@@ -1,0 +1,549 @@
+use std::cell::{Cell, RefCell};
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use serde_json::{Value, json};
+use workflow::{Checks, HostedRepository, Hosting, HostingError, PullRequest, PullState};
+
+const API: &str = "https://api.github.com";
+const LOG_LINES: usize = 80;
+const LOG_BYTES: usize = 20_000;
+const PASSING: [&str; 3] = ["success", "neutral", "skipped"];
+const CHECK_PAGES: u32 = 10;
+
+type Credential = Box<dyn Fn() -> Result<String, String> + Send>;
+
+pub struct GitHub {
+    credential: Credential,
+    requests: Cell<u64>,
+    rate_limit: RefCell<Option<RateLimit>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RateLimit {
+    pub remaining: u64,
+    pub limit: u64,
+    pub reset: u64,
+}
+
+struct Answer {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn json(&self) -> Result<Value, HostingError> {
+        serde_json::from_slice(&self.body).map_err(|error| {
+            HostingError::Transient(format!("the hosting answered no JSON: {error}"))
+        })
+    }
+}
+
+impl GitHub {
+    pub fn new(credential: Credential) -> GitHub {
+        GitHub {
+            credential,
+            requests: Cell::new(0),
+            rate_limit: RefCell::new(None),
+        }
+    }
+
+    pub fn requests(&self) -> u64 {
+        self.requests.get()
+    }
+
+    pub fn rate_limit(&self) -> Option<RateLimit> {
+        self.rate_limit.borrow().clone()
+    }
+
+    fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Answer, HostingError> {
+        let token = (self.credential)().map_err(HostingError::Refused)?;
+        let mut config = format!(
+            "url = \"{}\"\nrequest = \"{method}\"\nheader = \"Authorization: Bearer {token}\"\nheader = \"Accept: application/vnd.github+json\"\nheader = \"X-GitHub-Api-Version: 2022-11-28\"\nheader = \"User-Agent: factory\"\n",
+            quoted(&format!("{API}{path}"))?
+        );
+        if let Some(body) = body {
+            config.push_str(&format!(
+                "header = \"Content-Type: application/json\"\ndata-raw = \"{}\"\n",
+                quoted(&body.to_string())?
+            ));
+        }
+        self.requests.set(self.requests.get() + 1);
+        let answer = curl(&config)?;
+        let number = |name: &str| answer.header(name).and_then(|value| value.parse().ok());
+        if let (Some(remaining), Some(limit), Some(reset)) = (
+            number("x-ratelimit-remaining"),
+            number("x-ratelimit-limit"),
+            number("x-ratelimit-reset"),
+        ) {
+            *self.rate_limit.borrow_mut() = Some(RateLimit {
+                remaining,
+                limit,
+                reset,
+            });
+        }
+        let exhausted = answer.header("x-ratelimit-remaining") == Some("0");
+        match answer.status {
+            200..=399 => Ok(answer),
+            429 | 500..=599 => Err(transient(method, path, &answer)),
+            403 if exhausted => Err(transient(method, path, &answer)),
+            _ => Err(HostingError::Refused(format!(
+                "{method} {path} answered {}: {}",
+                answer.status,
+                message(&answer)
+            ))),
+        }
+    }
+
+    fn log_of(&self, slug: &str, job: u64) -> String {
+        let located = self
+            .call(
+                "GET",
+                &format!("/repos/{slug}/actions/jobs/{job}/logs"),
+                None,
+            )
+            .ok()
+            .and_then(|answer| answer.header("location").map(str::to_string));
+        let Some(location) = located else {
+            return "(the log of this job could not be read)".into();
+        };
+        let Ok(location) = quoted(&location) else {
+            return "(the log of this job has an address that was refused)".into();
+        };
+        let config = format!("url = \"{location}\"\n");
+        match curl(&config) {
+            Ok(answer) if answer.status == 200 => tail(&String::from_utf8_lossy(&answer.body)),
+            _ => "(the log of this job could not be downloaded)".into(),
+        }
+    }
+}
+
+impl Hosting for GitHub {
+    fn find_pull_request(
+        &self,
+        repository: &HostedRepository,
+    ) -> Result<Option<PullRequest>, HostingError> {
+        let Checked { slug, owner, .. } = checked(repository)?;
+        let head = encoded(&format!("{owner}:{}", repository.branch));
+        let answer = self.call(
+            "GET",
+            &format!("/repos/{slug}/pulls?head={head}&state=all&per_page=10"),
+            None,
+        )?;
+        let found = answer.json()?;
+        let number = found
+            .as_array()
+            .and_then(|pulls| pulls.first())
+            .and_then(|pull| pull["number"].as_u64());
+        match number {
+            Some(number) => self.pull_request(repository, number).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn pull_request(
+        &self,
+        repository: &HostedRepository,
+        number: u64,
+    ) -> Result<PullRequest, HostingError> {
+        let answer = self.call(
+            "GET",
+            &format!("/repos/{}/pulls/{number}", checked(repository)?.slug),
+            None,
+        )?;
+        pull_of(&answer.json()?)
+    }
+
+    fn open_pull_request(
+        &self,
+        repository: &HostedRepository,
+        title: &str,
+        body: &str,
+    ) -> Result<PullRequest, HostingError> {
+        let request = json!({
+            "title": title,
+            "body": body,
+            "head": repository.branch,
+            "base": repository.base,
+        });
+        let answer = self.call(
+            "POST",
+            &format!("/repos/{}/pulls", checked(repository)?.slug),
+            Some(request),
+        )?;
+        pull_of(&answer.json()?)
+    }
+
+    fn checks(&self, repository: &HostedRepository, commit: &str) -> Result<Checks, HostingError> {
+        let slug = checked(repository)?.slug;
+        let commit = commit_id(commit)?;
+        let mut runs = Vec::new();
+        let mut total = None;
+        for page in 1..=CHECK_PAGES {
+            let answer = self.call(
+                "GET",
+                &format!("/repos/{slug}/commits/{commit}/check-runs?per_page=100&page={page}"),
+                None,
+            )?;
+            let found = answer.json()?;
+            let listed = found["check_runs"].as_array().cloned().unwrap_or_default();
+            total = found["total_count"].as_u64();
+            let empty = listed.is_empty();
+            runs.extend(listed);
+            if empty || total.is_none_or(|total| runs.len() as u64 >= total) {
+                break;
+            }
+        }
+        let failed = match seen(&runs, total) {
+            Seen::Pending => return Ok(Checks::Pending),
+            Seen::Complete(failed) if failed.is_empty() => return Ok(Checks::Green),
+            Seen::Complete(failed) => failed,
+        };
+        let mut log = String::new();
+        for run in failed {
+            log.push_str(&format!(
+                "## {} ({})\n\n{}\n{}\n\n```\n{}\n```\n\n",
+                run["name"].as_str().unwrap_or("check"),
+                run["conclusion"].as_str().unwrap_or_default(),
+                run["html_url"].as_str().unwrap_or_default(),
+                run["output"]["title"].as_str().unwrap_or_default(),
+                run["id"]
+                    .as_u64()
+                    .map(|job| self.log_of(&slug, job))
+                    .unwrap_or_default()
+            ));
+        }
+        Ok(Checks::Red { log })
+    }
+
+    fn delete_branch(&self, repository: &HostedRepository) -> Result<(), HostingError> {
+        let Checked { slug, branch, .. } = checked(repository)?;
+        let path = format!("/repos/{slug}/git/refs/heads/{branch}");
+        match self.call("DELETE", &path, None) {
+            Err(HostingError::Refused(refusal)) if refusal.contains("answered 422") => Ok(()),
+            other => other.map(|_| ()),
+        }
+    }
+}
+
+enum Seen<'a> {
+    Pending,
+    Complete(Vec<&'a Value>),
+}
+
+fn seen(runs: &[Value], total: Option<u64>) -> Seen<'_> {
+    let all_listed = total == Some(runs.len() as u64);
+    if runs.is_empty() || !all_listed || runs.iter().any(|run| run["status"] != "completed") {
+        return Seen::Pending;
+    }
+    Seen::Complete(
+        runs.iter()
+            .filter(|run| !PASSING.contains(&run["conclusion"].as_str().unwrap_or_default()))
+            .collect(),
+    )
+}
+
+fn pull_of(pull: &Value) -> Result<PullRequest, HostingError> {
+    let state = match (pull["state"].as_str(), pull["merged"].as_bool()) {
+        (_, Some(true)) => PullState::Merged,
+        (Some("open"), _) => PullState::Open,
+        (Some("closed"), _) => PullState::Closed,
+        _ => {
+            return Err(HostingError::Transient(
+                "the hosting answered a pull request with no state".into(),
+            ));
+        }
+    };
+    Ok(PullRequest {
+        number: pull["number"].as_u64().unwrap_or_default(),
+        url: pull["html_url"].as_str().unwrap_or_default().to_string(),
+        state,
+        head: pull["head"]["sha"].as_str().unwrap_or_default().to_string(),
+        conflicts: pull["mergeable"].as_bool().map(|mergeable| !mergeable),
+    })
+}
+
+fn curl(config: &str) -> Result<Answer, HostingError> {
+    let mut child = Command::new("curl")
+        .args([
+            "--silent",
+            "--show-error",
+            "--include",
+            "--max-time",
+            "60",
+            "--config",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| HostingError::Transient(format!("cannot start curl: {error}")))?;
+    if let Some(mut input) = child.stdin.take() {
+        input
+            .write_all(config.as_bytes())
+            .map_err(|error| HostingError::Transient(format!("cannot instruct curl: {error}")))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|error| HostingError::Transient(format!("curl failed: {error}")))?;
+    if !output.status.success() {
+        return Err(HostingError::Transient(format!(
+            "the hosting was not reached: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    parse(&output.stdout)
+        .ok_or_else(|| HostingError::Transient("the hosting answered no HTTP response".into()))
+}
+
+fn parse(raw: &[u8]) -> Option<Answer> {
+    let mut rest = raw;
+    loop {
+        let end = rest.windows(4).position(|window| window == b"\r\n\r\n")?;
+        let head = String::from_utf8_lossy(&rest[..end]).into_owned();
+        rest = &rest[end + 4..];
+        let mut lines = head.split("\r\n");
+        let status: u16 = lines.next()?.split_whitespace().nth(1)?.parse().ok()?;
+        let more = rest.starts_with(b"HTTP/");
+        if more && (status < 200 || head.contains("Connection established")) {
+            continue;
+        }
+        let headers = lines
+            .filter_map(|line| line.split_once(':'))
+            .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
+            .collect();
+        return Some(Answer {
+            status,
+            headers,
+            body: rest.to_vec(),
+        });
+    }
+}
+
+fn quoted(text: &str) -> Result<String, HostingError> {
+    if text.chars().any(char::is_control) {
+        return Err(HostingError::Refused(
+            "refused a value with a control character for the hosting request".into(),
+        ));
+    }
+    Ok(text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+struct Checked {
+    slug: String,
+    owner: String,
+    branch: String,
+}
+
+fn checked(repository: &HostedRepository) -> Result<Checked, HostingError> {
+    let refused = |what: &str| {
+        HostingError::Refused(format!(
+            "refused the {what} of the repository {}",
+            repository.name
+        ))
+    };
+    let part = |text: &str| {
+        !text.is_empty()
+            && text != "."
+            && text != ".."
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+    };
+    let (owner, name) = repository
+        .slug
+        .split_once('/')
+        .filter(|(owner, name)| part(owner) && part(name))
+        .ok_or_else(|| refused("address"))?;
+    let branch = &repository.branch;
+    let ref_name = !branch.is_empty()
+        && !branch.starts_with(['/', '-', '.'])
+        && !branch.ends_with(['/', '.'])
+        && !branch.ends_with(".lock")
+        && !branch.contains("..")
+        && !branch.contains("//")
+        && !branch.contains("@{")
+        && branch.split('/').all(|segment| !segment.starts_with('.'))
+        && branch
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_./".contains(&byte));
+    if !ref_name {
+        return Err(refused("branch"));
+    }
+    Ok(Checked {
+        slug: format!("{}/{}", encoded(owner), encoded(name)),
+        owner: encoded(owner),
+        branch: branch.split('/').map(encoded).collect::<Vec<_>>().join("/"),
+    })
+}
+
+fn encoded(text: &str) -> String {
+    text.bytes()
+        .map(
+            |byte| match byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+                true => (byte as char).to_string(),
+                false => format!("%{byte:02X}"),
+            },
+        )
+        .collect()
+}
+
+fn commit_id(commit: &str) -> Result<&str, HostingError> {
+    let hex = commit
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    match hex && (commit.len() == 40 || commit.len() == 64) {
+        true => Ok(commit),
+        false => Err(HostingError::Refused(format!(
+            "refused the commit id {}",
+            commit.escape_default()
+        ))),
+    }
+}
+
+fn transient(method: &str, path: &str, answer: &Answer) -> HostingError {
+    let problem = format!(
+        "{method} {path} answered {}: {}",
+        answer.status,
+        message(answer)
+    );
+    eprintln!("factory-engine: the hosting failed for a while, retrying: {problem}");
+    HostingError::Transient(problem)
+}
+
+fn message(answer: &Answer) -> String {
+    match serde_json::from_slice::<Value>(&answer.body) {
+        Ok(value) => {
+            let mut text = value["message"].as_str().unwrap_or_default().to_string();
+            if let Some(errors) = value["errors"].as_array() {
+                for error in errors {
+                    let detail = error["message"]
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| error.to_string());
+                    text.push_str(&format!("; {detail}"));
+                }
+            }
+            text
+        }
+        Err(_) => String::from_utf8_lossy(&answer.body)
+            .chars()
+            .take(200)
+            .collect(),
+    }
+}
+
+fn tail(log: &str) -> String {
+    let lines: Vec<&str> = log.lines().collect();
+    let kept = lines[lines.len().saturating_sub(LOG_LINES)..].join("\n");
+    let start = kept.len().saturating_sub(LOG_BYTES);
+    let start = (start..=kept.len())
+        .find(|index| kept.is_char_boundary(*index))
+        .unwrap_or(kept.len());
+    kept[start..].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_behind_a_proxy_and_a_continue_reads_the_last_response() {
+        let raw = b"HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/2 201\r\nx-ratelimit-remaining: 4999\r\n\r\n{\"number\":3}";
+        let answer = parse(raw).unwrap();
+        assert_eq!(answer.status, 201);
+        assert_eq!(answer.header("X-RateLimit-Remaining"), Some("4999"));
+        assert_eq!(answer.json().unwrap()["number"], 3);
+    }
+
+    #[test]
+    fn a_merged_closed_and_conflicting_pull_request_read_as_such() {
+        let merged = json!({"number": 1, "state": "closed", "merged": true, "head": {"sha": "a"}});
+        let closed = json!({"number": 1, "state": "closed", "merged": false, "head": {"sha": "a"}});
+        let conflicting =
+            json!({"number": 1, "state": "open", "mergeable": false, "head": {"sha": "a"}});
+        assert_eq!(pull_of(&merged).unwrap().state, PullState::Merged);
+        assert_eq!(pull_of(&closed).unwrap().state, PullState::Closed);
+        assert_eq!(pull_of(&conflicting).unwrap().conflicts, Some(true));
+    }
+
+    #[test]
+    fn a_config_value_cannot_break_out_of_its_quotes_or_its_line() {
+        assert_eq!(quoted(r#"a"b\c"#).unwrap(), r#"a\"b\\c"#);
+        for forged in ["a\nheader = x", "a\rb", "a\0b"] {
+            assert!(quoted(forged).is_err(), "{forged:?}");
+        }
+    }
+
+    fn hosted(slug: &str, branch: &str) -> HostedRepository {
+        HostedRepository {
+            name: "api".into(),
+            slug: slug.into(),
+            base: "main".into(),
+            branch: branch.into(),
+        }
+    }
+
+    #[test]
+    fn only_a_plain_address_and_a_ref_name_enter_a_request_and_both_are_encoded() {
+        let plain = checked(&hosted("owner/api.rs", "factory/run-1-w1")).unwrap();
+        assert_eq!(plain.slug, "owner/api.rs");
+        assert_eq!(plain.branch, "factory/run-1-w1");
+        assert_eq!(encoded("owner:factory/w1"), "owner%3Afactory%2Fw1");
+        for slug in ["owner", "owner/api/x", "../api", "owner/a?b", "owner/a b"] {
+            assert!(checked(&hosted(slug, "factory/w1")).is_err(), "{slug}");
+        }
+        for branch in [
+            "",
+            "-x",
+            "a..b",
+            "a//b",
+            "a/.b",
+            "a.lock",
+            "a@{1",
+            "a?b",
+            "a&state=x",
+            "a b",
+        ] {
+            assert!(checked(&hosted("owner/api", branch)).is_err(), "{branch}");
+        }
+        assert!(commit_id("1111111111111111111111111111111111111111").is_ok());
+        assert!(commit_id("HEAD").is_err());
+    }
+
+    #[test]
+    fn checks_are_green_only_when_every_run_was_listed_and_completed() {
+        let done = |conclusion: &str| json!({"status": "completed", "conclusion": conclusion});
+        let queued = json!({"status": "queued", "conclusion": null});
+        assert!(matches!(seen(&[], Some(0)), Seen::Pending));
+        assert!(matches!(seen(&[], None), Seen::Pending));
+        assert!(matches!(seen(&[done("success")], Some(2)), Seen::Pending));
+        assert!(matches!(seen(&[done("success")], None), Seen::Pending));
+        assert!(matches!(
+            seen(&[done("success"), queued], Some(2)),
+            Seen::Pending
+        ));
+        assert!(
+            matches!(seen(&[done("success"), done("skipped")], Some(2)), Seen::Complete(failed) if failed.is_empty())
+        );
+        let runs = [done("success"), done("failure"), done("something-new")];
+        assert!(matches!(seen(&runs, Some(3)), Seen::Complete(failed) if failed.len() == 2));
+    }
+
+    #[test]
+    fn a_log_keeps_its_last_lines() {
+        let log: String = (0..200).map(|line| format!("line {line}\n")).collect();
+        let kept = tail(&log);
+        assert!(kept.starts_with("line 120"));
+        assert!(kept.ends_with("line 199"));
+    }
+}

@@ -1,0 +1,876 @@
+mod operations;
+
+pub use operations::{
+    Checks, Clock, DESCRIPTION_FILE, HostedRepository, Hosting, HostingError, HostingSetting,
+    Operations, PULL_REQUESTS_FILE, Publisher, PullRequest, PullState, Waiting,
+};
+
+use domain::{
+    Entry, Event, FACTORY_PART, Flow, Operation, Project, REQUEST_FILE, RecordedCommit, STEPS_PART,
+    State, Status, StepKind, StopReason, Verdict, Work, WorkRepository,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileEntry {
+    pub path: String,
+    pub content: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepRepository {
+    pub name: String,
+    pub writable: bool,
+    pub commit: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Start {
+    First,
+    Fresh { interrupted: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepRequest {
+    pub work: String,
+    pub project: String,
+    pub harness: String,
+    pub step: String,
+    pub kind: StepKind,
+    pub round: u32,
+    pub start: Start,
+    pub reason: Option<String>,
+    pub answered: Vec<String>,
+    pub repositories: Vec<StepRepository>,
+    pub folder: Vec<FileEntry>,
+    pub standing_answers: String,
+    pub instructions: Vec<FileEntry>,
+    pub earlier: Vec<FileEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepOutcome {
+    pub verdict: Verdict,
+    pub files: Vec<FileEntry>,
+    pub commits: Vec<RecordedCommit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StepEnd {
+    Handed(StepOutcome),
+    Unfinished { reason: String, known: bool },
+}
+
+pub trait Machine: Send {
+    fn run_step(&mut self, request: StepRequest) -> Result<StepEnd, String>;
+
+    fn end_work(&mut self, _last: &StepRequest) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+pub const FRESH_STARTS: u32 = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Visit {
+    pub end: StepEnd,
+    pub fresh_starts: u32,
+}
+
+pub fn run_visit(machine: &mut impl Machine, request: &StepRequest) -> Result<Visit, String> {
+    let mut request = request.clone();
+    let mut fresh_starts = 0;
+    loop {
+        match machine.run_step(request.clone())? {
+            StepEnd::Unfinished {
+                reason,
+                known: true,
+            } if fresh_starts < FRESH_STARTS => {
+                fresh_starts += 1;
+                request.start = Start::Fresh {
+                    interrupted: reason,
+                };
+            }
+            end => return Ok(Visit { end, fresh_starts }),
+        }
+    }
+}
+
+pub trait Store {
+    fn records(&self) -> Result<Vec<(u64, Event)>, String>;
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>, String>;
+    fn read_at(&self, record: u64, path: &str) -> Result<Option<Vec<u8>>, String>;
+    fn list(&self, directory: &str) -> Result<Vec<String>, String>;
+    fn record(
+        &self,
+        files: &[(String, Vec<u8>)],
+        events: &[Event],
+        message: &str,
+    ) -> Result<(), String>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub code: &'static str,
+    pub field: Option<&'static str>,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Problems(Vec<Problem>),
+    Store(String),
+}
+
+impl Refusal {
+    fn one(code: &'static str, field: &'static str, description: String) -> Refusal {
+        Refusal::Problems(vec![Problem {
+            code,
+            field: Some(field),
+            description,
+        }])
+    }
+}
+
+impl From<String> for Refusal {
+    fn from(error: String) -> Refusal {
+        Refusal::Store(error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    Project,
+    All,
+}
+
+pub struct Filing {
+    pub project: String,
+    pub flow: String,
+    pub harness: String,
+    pub earlier: Option<String>,
+    pub repositories: Vec<WorkRepository>,
+    pub request: String,
+}
+
+pub fn work_path(work: &str, path: &str) -> String {
+    format!("works/{work}/{path}")
+}
+
+pub fn instructions_path(project: &str, repository: &str) -> String {
+    format!("projects/{project}/instructions/{repository}.md")
+}
+
+pub struct Factory<S> {
+    store: S,
+}
+
+impl<S: Store> Factory<S> {
+    pub fn new(store: S) -> Factory<S> {
+        Factory { store }
+    }
+
+    pub fn state(&self) -> Result<State, Refusal> {
+        let records = self.store.records()?;
+        Ok(State::fold(
+            records.iter().map(|(record, event)| (*record, event)),
+        ))
+    }
+
+    pub fn add_project(
+        &self,
+        project: &str,
+        repositories: Vec<String>,
+        forbidden: Vec<String>,
+    ) -> Result<(), Refusal> {
+        if self.state()?.projects.contains_key(project) {
+            return Err(Refusal::one(
+                "project-exists",
+                "project",
+                format!("project `{project}` exists"),
+            ));
+        }
+        if repositories.is_empty() {
+            return Err(Refusal::one(
+                "no-repository",
+                "repositories",
+                "a project needs a repository".into(),
+            ));
+        }
+        if let Some(unknown) = forbidden.iter().find(|id| Operation::from_id(id).is_none()) {
+            return Err(Refusal::one(
+                "unknown-operation",
+                "forbidden",
+                format!("`{unknown}` is not an operation of the factory"),
+            ));
+        }
+        let event = Event::ProjectAdded {
+            project: project.to_string(),
+            repositories,
+            forbidden,
+        };
+        self.record(&[], &[event], &format!("add project {project}"))
+    }
+
+    pub fn add_flow(&self, project: Option<&str>, text: &str) -> Result<String, Refusal> {
+        let flow = Flow::parse(text)
+            .map_err(|error| Refusal::one("flow-invalid", "flow", error.to_string()))?;
+        if let Some(project) = project {
+            let state = self.state()?;
+            forbids(known_project(&state, project)?, &flow, "flow")?;
+        }
+        let event = Event::FlowAdded {
+            project: project.map(str::to_string),
+            text: text.to_string(),
+        };
+        self.record(&[], &[event], &format!("add flow {}", flow.name))?;
+        Ok(flow.name)
+    }
+
+    pub fn set_instructions(
+        &self,
+        project: &str,
+        repository: &str,
+        content: Vec<u8>,
+    ) -> Result<(), Refusal> {
+        let state = self.state()?;
+        if !known_project(&state, project)?
+            .repositories
+            .iter()
+            .any(|name| name == repository)
+        {
+            return Err(Refusal::one(
+                "unknown-repository",
+                "repository",
+                format!("project `{project}` has no repository `{repository}`"),
+            ));
+        }
+        let file = (instructions_path(project, repository), content);
+        let event = Event::InstructionsSet {
+            project: project.to_string(),
+            repository: repository.to_string(),
+        };
+        self.record(
+            &[file],
+            &[event],
+            &format!("set instructions of {project}/{repository}"),
+        )
+    }
+
+    pub fn add_standing_answer(&self, project: Option<&str>, text: &str) -> Result<u32, Refusal> {
+        let state = self.state()?;
+        if let Some(project) = project {
+            known_project(&state, project)?;
+        }
+        if text.trim().is_empty() {
+            return Err(Refusal::one(
+                "empty-text",
+                "text",
+                "a standing answer needs a text".into(),
+            ));
+        }
+        let id = state.next_standing_answer_id();
+        let event = Event::StandingAnswerAdded {
+            id,
+            project: project.map(str::to_string),
+            text: text.to_string(),
+        };
+        self.record(&[], &[event], &format!("add standing answer {id}"))?;
+        Ok(id)
+    }
+
+    pub fn remove_standing_answer(&self, id: u32) -> Result<(), Refusal> {
+        let state = self.state()?;
+        if !state.standing_answers.iter().any(|answer| answer.id == id) {
+            return Err(Refusal::one(
+                "unknown-standing-answer",
+                "id",
+                format!("no standing answer {id}"),
+            ));
+        }
+        let event = Event::StandingAnswerRemoved { id };
+        self.record(&[], &[event], &format!("remove standing answer {id}"))
+    }
+
+    pub fn file_work(&self, filing: Filing) -> Result<String, Refusal> {
+        let state = self.state()?;
+        let mut problems = Vec::new();
+        let mut problem = |code, field, description: String| {
+            problems.push(Problem {
+                code,
+                field: Some(field),
+                description,
+            })
+        };
+        let project = state.projects.get(&filing.project);
+        if project.is_none() {
+            problem(
+                "unknown-project",
+                "project",
+                format!("no project `{}`", filing.project),
+            );
+        }
+        let flow = state.flow(&filing.project, &filing.flow);
+        if flow.is_none() {
+            problem(
+                "unknown-flow",
+                "flow",
+                format!("no flow `{}` for project `{}`", filing.flow, filing.project),
+            );
+        }
+        if filing.harness.trim().is_empty() {
+            problem("no-harness", "harness", "a work needs a harness".into());
+        }
+        if filing.request.trim().is_empty() {
+            problem("empty-request", "request", "a work needs a request".into());
+        }
+        if let Some(earlier) = &filing.earlier {
+            match state.work(earlier) {
+                None => problem("unknown-work", "earlier", format!("no work `{earlier}`")),
+                Some(work) if work.status != Status::Ended => problem(
+                    "earlier-not-ended",
+                    "earlier",
+                    format!("work `{earlier}` has not ended"),
+                ),
+                Some(_) => {}
+            }
+        }
+        let mut repositories = filing.repositories;
+        if let Some(project) = project {
+            for repository in &repositories {
+                if !project.repositories.contains(&repository.name) {
+                    problem(
+                        "unknown-repository",
+                        "repositories",
+                        format!(
+                            "project `{}` has no repository `{}`",
+                            project.name, repository.name
+                        ),
+                    );
+                }
+            }
+            if repositories.is_empty() {
+                repositories = project
+                    .repositories
+                    .iter()
+                    .map(|name| WorkRepository {
+                        name: name.clone(),
+                        writable: true,
+                    })
+                    .collect();
+            }
+        }
+        if let (Some(project), Some(flow)) = (project, flow)
+            && let Err(Refusal::Problems(forbidden)) = forbids(project, &flow.flow, "flow")
+        {
+            problems.extend(forbidden);
+        }
+        let (Some(flow), true) = (flow, problems.is_empty()) else {
+            return Err(Refusal::Problems(problems));
+        };
+        let work = state.next_work_id();
+        let event = Event::WorkFiled {
+            work: work.clone(),
+            project: filing.project,
+            flow: flow.text.clone(),
+            harness: filing.harness,
+            earlier: filing.earlier,
+            repositories,
+        };
+        let request = (work_path(&work, REQUEST_FILE), filing.request.into_bytes());
+        self.record(&[request], &[event], &format!("file {work}"))?;
+        Ok(work)
+    }
+
+    pub fn answer(&self, work_id: &str, text: &str, keep: Option<Keep>) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let work = known_work(&state, work_id)?;
+        let Status::WaitingAnswer { question, .. } = &work.status else {
+            return Err(Refusal::one(
+                "no-question",
+                "work",
+                format!("work `{work_id}` waits for no answer"),
+            ));
+        };
+        if text.trim().is_empty() {
+            return Err(Refusal::one(
+                "empty-text",
+                "text",
+                "an answer needs a text".into(),
+            ));
+        }
+        let number = count(work, |entry| matches!(entry, Entry::Answer { .. })) + 1;
+        let file = format!("{FACTORY_PART}answers/{number}.md");
+        let content = format!("Question: {question}\n\nAnswer: {text}\n");
+        let mut events = vec![Event::QuestionAnswered {
+            work: work_id.to_string(),
+            file: file.clone(),
+        }];
+        if let Some(keep) = keep {
+            events.push(Event::StandingAnswerAdded {
+                id: state.next_standing_answer_id(),
+                project: (keep == Keep::Project).then(|| work.project.clone()),
+                text: text.to_string(),
+            });
+        }
+        self.record(
+            &[(work_path(work_id, &file), content.into_bytes())],
+            &events,
+            &format!("answer {work_id}"),
+        )
+    }
+
+    // shortcut: only a stop at the round limit takes a retry, and it gives one round; the other stops and `--rounds` come with the specification.
+    pub fn retry(&self, work_id: &str) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let work = known_work(&state, work_id)?;
+        let at_the_limit = matches!(
+            work.status,
+            Status::Stopped {
+                reason: StopReason::RoundLimit,
+                ..
+            }
+        );
+        if !at_the_limit {
+            return Err(Refusal::one(
+                "no-retry",
+                "work",
+                format!("work `{work_id}` is not stopped at its round limit"),
+            ));
+        }
+        let event = Event::WorkRetried {
+            work: work_id.to_string(),
+        };
+        self.record(&[], &[event], &format!("retry {work_id}"))
+    }
+
+    pub fn consent(
+        &self,
+        work_id: &str,
+        passed: bool,
+        remark: Option<&str>,
+    ) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let work = known_work(&state, work_id)?;
+        let Status::WaitingConsent { step } = work.status else {
+            return Err(Refusal::one(
+                "no-consent",
+                "work",
+                format!("work `{work_id}` waits for no consent"),
+            ));
+        };
+        let remark = remark.filter(|text| !text.trim().is_empty());
+        if !passed && remark.is_none() {
+            return Err(Refusal::one(
+                "remark-required",
+                "remark",
+                "a consent not passed needs a remark".into(),
+            ));
+        }
+        let mut files = Vec::new();
+        let remark_file = remark.map(|text| {
+            let number = count(work, |entry| {
+                matches!(
+                    entry,
+                    Entry::Consent {
+                        remark: Some(_),
+                        ..
+                    }
+                )
+            }) + 1;
+            let file = format!("{FACTORY_PART}remarks/{number}.md");
+            files.push((work_path(work_id, &file), format!("{text}\n").into_bytes()));
+            file
+        });
+        let event = Event::ConsentGiven {
+            work: work_id.to_string(),
+            step,
+            passed,
+            remark: remark_file,
+        };
+        let verdict = if passed { "passed" } else { "not passed" };
+        self.record(&files, &[event], &format!("consent of {work_id} {verdict}"))
+    }
+
+    pub fn folder(&self, work_id: &str) -> Result<Vec<FileEntry>, Refusal> {
+        let root = format!("works/{work_id}");
+        let mut entries = Vec::new();
+        for path in self.store.list(&root)? {
+            let content = self
+                .store
+                .read(&format!("{root}/{path}"))?
+                .unwrap_or_default();
+            entries.push(FileEntry { path, content });
+        }
+        Ok(entries)
+    }
+
+    pub fn read_file(
+        &self,
+        work_id: &str,
+        path: &str,
+        step: Option<&str>,
+        round: Option<u32>,
+    ) -> Result<Vec<u8>, Refusal> {
+        let state = self.state()?;
+        let work = known_work(&state, work_id)?;
+        let stored = work_path(work_id, path);
+        let content = match step {
+            None => self.store.read(&stored)?,
+            Some(name) => {
+                let run = work
+                    .flow
+                    .steps
+                    .iter()
+                    .position(|step| step.name == name)
+                    .and_then(|index| work.last_run_of(index, round))
+                    .ok_or_else(|| {
+                        Refusal::one(
+                            "unknown-step-run",
+                            "step",
+                            format!("work `{work_id}` has no such run of `{name}`"),
+                        )
+                    })?;
+                self.store.read_at(run.record, &stored)?
+            }
+        };
+        content.ok_or_else(|| {
+            Refusal::one(
+                "unknown-file",
+                "path",
+                format!("work `{work_id}` has no file `{path}` there"),
+            )
+        })
+    }
+
+    pub fn next_request(&self, skip: &[String]) -> Result<Option<StepRequest>, Refusal> {
+        let state = self.state()?;
+        let ready = state.works.iter().find_map(|work| match work.status {
+            Status::Ready { step } if !skip.contains(&work.id) => Some((work, step)),
+            _ => None,
+        });
+        let Some((work, step)) = ready else {
+            return Ok(None);
+        };
+        let standing_answers = state
+            .standing_answers_for(&work.project)
+            .iter()
+            .map(|answer| match &answer.project {
+                Some(project) => format!("- ({project}) {}\n", answer.text),
+                None => format!("- {}\n", answer.text),
+            })
+            .collect();
+        let project = &state.projects[&work.project];
+        let mut instructions = Vec::new();
+        for repository in &work.repositories {
+            if project.instructions.contains(&repository.name) {
+                let content = self
+                    .store
+                    .read(&instructions_path(&work.project, &repository.name))?
+                    .unwrap_or_default();
+                instructions.push(FileEntry {
+                    path: format!("{}.md", repository.name),
+                    content,
+                });
+            }
+        }
+        let earlier = match &work.earlier {
+            Some(earlier) => self.folder(earlier)?,
+            None => Vec::new(),
+        };
+        let definition = &work.flow.steps[step];
+        let (began, answers) = visit(work, step);
+        let mut answered = Vec::new();
+        for file in answers {
+            let content = self.store.read(&work_path(&work.id, file))?;
+            answered.push(String::from_utf8_lossy(&content.unwrap_or_default()).into_owned());
+        }
+        let reason = match began {
+            Some(Entry::Consent {
+                step: consent,
+                passed,
+                remark: Some(file),
+            }) => {
+                let remark = self.store.read(&work_path(&work.id, file))?;
+                Some(format!(
+                    "The owner {} the consent step {} and remarked:\n{}",
+                    if *passed { "passed" } else { "did not pass" },
+                    work.flow.steps[*consent].name,
+                    String::from_utf8_lossy(&remark.unwrap_or_default()).trim_end()
+                ))
+            }
+            Some(Entry::Step(run)) => match &run.verdict {
+                Verdict::NotPassed { report } => Some(format!(
+                    "The step {} did not pass and sent the work back; {}.",
+                    work.flow.steps[run.step].name,
+                    match report {
+                        Some(report) => format!("its report is {report} in the work folder"),
+                        None => "it left no report".into(),
+                    }
+                )),
+                _ => None,
+            },
+            _ => None,
+        };
+        Ok(Some(StepRequest {
+            work: work.id.clone(),
+            project: work.project.clone(),
+            harness: work.harness.clone(),
+            step: definition.name.clone(),
+            kind: definition.kind.clone(),
+            round: work.round(),
+            start: Start::First,
+            reason,
+            answered,
+            repositories: work
+                .repositories
+                .iter()
+                .map(|repository| StepRepository {
+                    name: repository.name.clone(),
+                    writable: repository.writable,
+                    commit: work.commits.get(&repository.name).cloned(),
+                })
+                .collect(),
+            folder: self.folder(&work.id)?,
+            standing_answers,
+            instructions,
+            earlier,
+        }))
+    }
+
+    pub fn hand_over(&self, request: &StepRequest, outcome: StepOutcome) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let work = known_work(&state, &request.work)?;
+        let step = running_step(work, request)?;
+        for recorded in &outcome.commits {
+            let writable = work
+                .repositories
+                .iter()
+                .any(|repository| repository.name == recorded.repository && repository.writable);
+            if !writable {
+                return Err(Refusal::one(
+                    "commit-not-writable",
+                    "commits",
+                    format!(
+                        "work `{}` does not write into repository `{}`",
+                        request.work, recorded.repository
+                    ),
+                ));
+            }
+        }
+        let commits = if work.flow.steps[step].is_checking() {
+            Vec::new()
+        } else {
+            outcome.commits
+        };
+        let part = match request.kind {
+            StepKind::Operation(_) => FACTORY_PART,
+            _ => STEPS_PART,
+        };
+        let changed: Vec<String> = outcome
+            .files
+            .iter()
+            .map(|file| format!("{part}{}", file.path))
+            .collect();
+        let files: Vec<(String, Vec<u8>)> = changed
+            .iter()
+            .zip(outcome.files)
+            .map(|(path, file)| (work_path(&request.work, path), file.content))
+            .collect();
+        let verdict = match outcome.verdict {
+            Verdict::NotPassed { report } => Verdict::NotPassed {
+                report: report.map(|path| format!("{part}{path}")),
+            },
+            other => other,
+        };
+        let summary = match &verdict {
+            Verdict::Passed => "passed",
+            Verdict::NotPassed { .. } => "not passed",
+            Verdict::Question { .. } => "asked a question",
+        };
+        let message = format!(
+            "{} {} round {} {summary}",
+            request.work, request.step, request.round
+        );
+        let event = Event::StepEnded {
+            work: request.work.clone(),
+            step,
+            round: request.round,
+            verdict,
+            files: changed,
+            commits,
+        };
+        self.record(&files, &[event], &message)
+    }
+
+    pub fn record_unfinished(
+        &self,
+        request: &StepRequest,
+        reason: &str,
+        fresh_starts: u32,
+    ) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let step = running_step(known_work(&state, &request.work)?, request)?;
+        let event = Event::StepUnfinished {
+            work: request.work.clone(),
+            step,
+            round: request.round,
+            fresh_starts,
+            reason: reason.to_string(),
+        };
+        let message = format!(
+            "{} {} round {} did not finish",
+            request.work, request.step, request.round
+        );
+        self.record(&[], &[event], &message)
+    }
+
+    fn record(
+        &self,
+        files: &[(String, Vec<u8>)],
+        events: &[Event],
+        message: &str,
+    ) -> Result<(), Refusal> {
+        Ok(self.store.record(files, events, message)?)
+    }
+}
+
+// The running visit of a step: the entry that began it and the answer files given in it, in order.
+fn visit(work: &Work, step: usize) -> (Option<&Entry>, Vec<&str>) {
+    let mut rest = work.history.as_slice();
+    let mut answers = Vec::new();
+    while let [earlier @ .., Entry::Step(run), Entry::Answer { file }] = rest
+        && run.step == step
+    {
+        answers.push(file.as_str());
+        rest = earlier;
+    }
+    answers.reverse();
+    (rest.last(), answers)
+}
+
+fn running_step(work: &Work, request: &StepRequest) -> Result<usize, Refusal> {
+    match work.status {
+        Status::Ready { step }
+            if work.flow.steps[step].name == request.step && work.round() == request.round =>
+        {
+            Ok(step)
+        }
+        _ => Err(Refusal::one(
+            "stale-step",
+            "step",
+            format!("work `{}` is not running `{}`", request.work, request.step),
+        )),
+    }
+}
+
+fn forbids(project: &Project, flow: &Flow, field: &'static str) -> Result<(), Refusal> {
+    match project.forbidden_in(flow).first() {
+        None => Ok(()),
+        Some(operation) => Err(Refusal::one(
+            "operation-forbidden",
+            field,
+            format!(
+                "project `{}` forbids `{}`, which flow `{}` holds",
+                project.name,
+                operation.id(),
+                flow.name
+            ),
+        )),
+    }
+}
+
+fn count(work: &Work, wanted: impl Fn(&Entry) -> bool) -> usize {
+    work.history.iter().filter(|entry| wanted(entry)).count()
+}
+
+fn known_project<'a>(state: &'a State, project: &str) -> Result<&'a Project, Refusal> {
+    state.projects.get(project).ok_or_else(|| {
+        Refusal::one(
+            "unknown-project",
+            "project",
+            format!("no project `{project}`"),
+        )
+    })
+}
+
+fn known_work<'a>(state: &'a State, work: &str) -> Result<&'a Work, Refusal> {
+    state
+        .work(work)
+        .ok_or_else(|| Refusal::one("unknown-work", "work", format!("no work `{work}`")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NeverFinishes {
+        known: bool,
+        starts: Vec<Start>,
+    }
+
+    impl Machine for NeverFinishes {
+        fn run_step(&mut self, request: StepRequest) -> Result<StepEnd, String> {
+            self.starts.push(request.start);
+            Ok(StepEnd::Unfinished {
+                reason: format!("session {} wrote no result", self.starts.len()),
+                known: self.known,
+            })
+        }
+    }
+
+    fn request() -> StepRequest {
+        StepRequest {
+            work: "w1".into(),
+            project: "shop".into(),
+            harness: "harness".into(),
+            step: "Build".into(),
+            kind: StepKind::Session {
+                class: "standard".into(),
+                skill: None,
+            },
+            round: 1,
+            start: Start::First,
+            reason: None,
+            answered: Vec::new(),
+            repositories: Vec::new(),
+            folder: Vec::new(),
+            standing_answers: String::new(),
+            instructions: Vec::new(),
+            earlier: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_unfinished_step_starts_fresh_twice_and_then_gives_up() {
+        let mut machine = NeverFinishes {
+            known: true,
+            starts: Vec::new(),
+        };
+        let visit = run_visit(&mut machine, &request()).unwrap();
+        assert_eq!(visit.fresh_starts, 2);
+        assert_eq!(
+            machine.starts,
+            [
+                Start::First,
+                Start::Fresh {
+                    interrupted: "session 1 wrote no result".into()
+                },
+                Start::Fresh {
+                    interrupted: "session 2 wrote no result".into()
+                },
+            ]
+        );
+        assert!(matches!(visit.end, StepEnd::Unfinished { .. }));
+    }
+
+    #[test]
+    fn a_session_that_ended_with_no_known_reason_goes_to_the_owner_at_once() {
+        let mut machine = NeverFinishes {
+            known: false,
+            starts: Vec::new(),
+        };
+        let visit = run_visit(&mut machine, &request()).unwrap();
+        assert_eq!(visit.fresh_starts, 0);
+        assert_eq!(machine.starts, [Start::First]);
+    }
+}

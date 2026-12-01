@@ -1,0 +1,9 @@
+[package]
+name = "integrations"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+workflow.workspace = true
+serde_json.workspace = true

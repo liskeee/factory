@@ -1,0 +1,472 @@
+use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use sandbox::{Ended, Execution, Exit, Grant, MEDIATOR_LOG, Mediation, Role, SESSION_HOME};
+
+const ROLES: &str = env!("CARGO_BIN_EXE_factory-executor");
+const PUBLIC_PROBE: &str = "registry.npmjs.org:443";
+
+struct Root(PathBuf);
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Root {
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn mediator_log(&self) -> String {
+        fs::read_to_string(self.path("run").join(MEDIATOR_LOG)).unwrap_or_default()
+    }
+}
+
+fn root(name: &str) -> Option<Root> {
+    if !sandbox::available() {
+        eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+        return None;
+    }
+    let root = std::env::temp_dir().join(format!("isolation-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    for directory in ["home", "work", "input"] {
+        fs::create_dir_all(root.join(directory)).unwrap();
+    }
+    Some(Root(root))
+}
+
+fn network() -> bool {
+    let reachable = PUBLIC_PROBE
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut addresses| addresses.next())
+        .is_some_and(|address| {
+            TcpStream::connect_timeout(&address, Duration::from_secs(3)).is_ok()
+        });
+    if !reachable {
+        eprintln!("skipped: {PUBLIC_PROBE} is unreachable from the host");
+    }
+    reachable
+}
+
+fn session(root: &Root, script: &str) -> Execution {
+    Execution {
+        program: "/usr/bin/bash".into(),
+        arguments: vec!["-c".into(), script.into()],
+        directory: SESSION_HOME.into(),
+        grants: vec![
+            Grant::writable(root.path("work"), "/factory/work"),
+            Grant::read_only(root.path("input"), "/factory/input"),
+        ],
+        environment: Vec::new(),
+        home: Some(root.path("home")),
+        mediation: Some(Mediation {
+            roles: ROLES.into(),
+            runtime: root.path("run"),
+            refused: Vec::new(),
+        }),
+        ..Execution::default()
+    }
+}
+
+fn record(name: &str, command: &str, output: &str) {
+    if let Some(directory) = std::env::var_os("FACTORY_TRANSCRIPT") {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(PathBuf::from(directory).join(format!("isolation-{name}.txt")))
+            .unwrap();
+        writeln!(file, "$ {command}\n{output}").unwrap();
+    }
+}
+
+fn run(name: &str, root: &Root, execution: &Execution) -> (Ended, String) {
+    let ran = sandbox::run(execution).unwrap();
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&ran.stdout),
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let shown = execution.arguments.last().cloned().unwrap_or_default();
+    record(name, &shown, &format!("{output}[{:?}]", ran.ended));
+    let log = root.mediator_log();
+    if !log.is_empty() {
+        record(name, "cat mediator.log", &log);
+    }
+    (ran.ended, output)
+}
+
+fn alive(namespace: u64) -> bool {
+    let link = PathBuf::from(format!("pid:[{namespace}]"));
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .any(|entry| fs::read_link(entry.path().join("ns/pid")).is_ok_and(|ns| ns == link))
+}
+
+#[test]
+fn a_session_reads_and_writes_only_its_grants() {
+    let Some(root) = root("grants") else {
+        return;
+    };
+    fs::write(root.path("input/brief.md"), "input\n").unwrap();
+    fs::write(root.path("host-secret"), "a host secret\n").unwrap();
+    let host_home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+    let script = format!(
+        r#"test -e {secret} && echo host-file-visible || echo host-file-hidden
+test -e {host_home} && echo host-home-visible || echo host-home-hidden
+cat /factory/input/brief.md
+printf changed > /factory/input/brief.md 2>/dev/null && echo input-written || echo input-refused
+for directory in /factory/work /home/session /tmp; do printf session > $directory/probe && echo wrote-$directory; done
+printf x > /usr/probe 2>/dev/null && echo system-written || echo system-refused
+printf x > /probe 2>/dev/null && echo root-written || echo root-refused
+ls /"#,
+        secret = root.path("host-secret").display()
+    );
+    let (ended, output) = run("grants", &root, &session(&root, &script));
+
+    assert_eq!(ended.exit, Exit::Code(0), "{output}");
+    for line in [
+        "host-file-hidden",
+        "host-home-hidden",
+        "input\n",
+        "input-refused",
+        "wrote-/factory/work",
+        "wrote-/home/session",
+        "wrote-/tmp",
+        "system-refused",
+        "root-refused",
+    ] {
+        assert!(output.contains(line), "{line} in {output}");
+    }
+    assert_eq!(read(&root.path("input/brief.md")), "input\n");
+    assert_eq!(read(&root.path("work/probe")), "session");
+    assert_eq!(read(&root.path("home/probe")), "session");
+}
+
+fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap()
+}
+
+#[test]
+fn a_session_environment_holds_only_the_fixed_set_and_no_privilege() {
+    let Some(root) = root("environment") else {
+        return;
+    };
+    let mut execution = session(&root, "");
+    execution.program = "/usr/bin/env".into();
+    execution.arguments = Vec::new();
+    execution
+        .environment
+        .push(("FACTORY_ADDED".into(), "by the caller".into()));
+    execution.path = vec!["/factory/toolchains/node/bin".into()];
+    let identity = (
+        "Ada \"the\" Owner".to_string(),
+        "ada@example.org".to_string(),
+    );
+    execution.identity = Some(identity.clone());
+    let (ended, output) = run("environment", &root, &execution);
+
+    assert_eq!(ended.exit, Exit::Code(0), "{output}");
+    let found: BTreeSet<String> = output.lines().map(str::to_string).collect();
+    let mut expected: BTreeSet<String> =
+        sandbox::session_environment(&execution.path, Some(&identity))
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect();
+    expected.insert("FACTORY_ADDED=by the caller".into());
+    expected.insert(format!("PWD={SESSION_HOME}"));
+    assert_eq!(found, expected);
+    assert!(found.contains("PATH=/factory/toolchains/node/bin:/usr/local/bin:/usr/bin:/bin"));
+    assert!(found.contains("GIT_COMMITTER_EMAIL=ada@example.org"));
+
+    // the identity is the read-only .gitconfig of the home, and no caller sets a key of it
+    execution.program = "/usr/bin/bash".into();
+    execution.arguments = vec![
+        "-c".into(),
+        "git config --global user.name; git config --global user.name other || echo refused".into(),
+    ];
+    let (_, output) = run("environment", &root, &execution);
+    assert!(output.contains("Ada \"the\" Owner\n"), "{output}");
+    assert!(output.contains("refused"), "{output}");
+    execution
+        .environment
+        .push(("GIT_AUTHOR_NAME".into(), "other".into()));
+    assert!(sandbox::run(&execution).is_err());
+
+    let (_, output) = run(
+        "environment",
+        &root,
+        &session(
+            &root,
+            "grep CapEff /proc/self/status; id -u; cut -d: -f1 /proc/net/dev | tail -n +3; cat ~/.ssh/config",
+        ),
+    );
+    assert!(output.contains("CapEff:\t0000000000000000"), "{output}");
+    assert!(output.contains(&rustix::process::getuid().as_raw().to_string()));
+    assert_eq!(
+        output
+            .lines()
+            .filter(|line| line.trim() == "lo" || line.contains("eth") || line.contains("en"))
+            .map(str::trim)
+            .collect::<Vec<_>>(),
+        vec!["lo"],
+        "{output}"
+    );
+    assert!(output.contains("ProxyCommand /factory/bin/factory-executor --role ssh-proxy %h %p"));
+}
+
+#[test]
+fn a_session_reaches_no_host_service_and_no_non_public_address() {
+    let Some(root) = root("host-services") else {
+        return;
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let script = format!(
+        r#"(echo > /dev/tcp/127.0.0.1/{port}) 2>/dev/null && echo host-loopback-reached || echo host-loopback-unreachable
+for target in 127.0.0.1:{port} localhost:{port} 10.0.0.1:443 192.168.1.1:443 169.254.169.254:80 '[::1]:443' '[fd00::1]:443' '[::ffff:127.0.0.1]:{port}'; do
+    exec 3<>/dev/tcp/127.0.0.1/8124
+    printf 'CONNECT %s HTTP/1.1\r\n\r\n' "$target" >&3
+    read -r status <&3
+    echo "$target -> $status"
+    exec 3<&-
+done
+curl -sS -o /dev/null -w 'plain http -> %{{http_code}}\n' http://example.com/"#
+    );
+    let (ended, output) = run("host-services", &root, &session(&root, &script));
+
+    assert_eq!(ended.exit, Exit::Code(0), "{output}");
+    assert!(output.contains("host-loopback-unreachable"), "{output}");
+    for target in [
+        format!("127.0.0.1:{port}"),
+        format!("localhost:{port}"),
+        "10.0.0.1:443".into(),
+        "192.168.1.1:443".into(),
+        "169.254.169.254:80".into(),
+        "[::1]:443".into(),
+        "[fd00::1]:443".into(),
+        format!("[::ffff:127.0.0.1]:{port}"),
+    ] {
+        assert!(
+            output.contains(&format!("{target} -> HTTP/1.1 403 Forbidden")),
+            "{target} in {output}"
+        );
+    }
+    assert!(output.contains("plain http -> 405"), "{output}");
+    assert!(matches!(listener.accept(), Err(error) if error.kind() == ErrorKind::WouldBlock));
+    let log = root.mediator_log();
+    assert!(
+        log.contains("refused CONNECT 10.0.0.1:443: 10.0.0.1 is not a public address"),
+        "{log}"
+    );
+    assert!(log.contains("refused GET http://example.com/"), "{log}");
+}
+
+#[test]
+fn a_session_reaches_a_public_host_only_through_the_mediator() {
+    let Some(root) = root("public") else {
+        return;
+    };
+    if !network() {
+        return;
+    }
+    let script = r#"curl -fsS -o /dev/null -w 'through the mediator -> %{http_code}\n' https://registry.npmjs.org/is-number/latest
+curl -sS --noproxy '*' --connect-timeout 3 -o /dev/null https://1.1.1.1/ 2>&1; echo "direct -> exit $?"
+git ls-remote https://github.com/octocat/Hello-World.git HEAD | cut -c1-12 | sed 's/^/https git -> /'
+ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/tmp/known_hosts -T git@github.com 2>&1 | tail -n 1"#;
+    let (_, output) = run("public", &root, &session(&root, script));
+
+    assert!(output.contains("through the mediator -> 200"), "{output}");
+    assert!(
+        output.contains("direct -> exit 7") || output.contains("direct -> exit 6"),
+        "{output}"
+    );
+    assert!(output.contains("https git -> "), "{output}");
+    assert!(output.contains("Permission denied (publickey)"), "{output}");
+    let log = root.mediator_log();
+    for target in ["registry.npmjs.org:443", "github.com:443", "github.com:22"] {
+        assert!(
+            log.contains(&format!("allowed CONNECT {target} via ")),
+            "{target} in {log}"
+        );
+    }
+    assert!(!log.contains("1.1.1.1"), "{log}");
+}
+
+#[test]
+fn a_session_keeps_its_own_loopback_for_its_servers() {
+    let Some(root) = root("own-loopback") else {
+        return;
+    };
+    if !Path::new("/usr/bin/python3").is_file() {
+        eprintln!("skipped: /usr/bin/python3 is missing");
+        return;
+    }
+    let script = r#"cd /factory/work && printf 'own server\n' > page.txt
+python3 -m http.server 8123 --bind 127.0.0.1 >/dev/null 2>&1 &
+for attempt in $(seq 50); do curl -fsS http://127.0.0.1:8123/page.txt 2>/dev/null && break; sleep 0.1; done"#;
+    let (ended, output) = run("own-loopback", &root, &session(&root, script));
+
+    assert_eq!(ended.exit, Exit::Code(0), "{output}");
+    assert!(output.contains("own server"), "{output}");
+    assert!(!root.mediator_log().contains("8123"));
+}
+
+#[test]
+fn a_process_left_in_the_background_is_dead_before_the_session_is_read_back() {
+    let Some(root) = root("background") else {
+        return;
+    };
+    let script = "setsid nohup sh -c 'trap \"\" TERM HUP; sleep 1; echo late > /factory/work/late' >/dev/null 2>&1 &
+echo started";
+    let mut isolated = sandbox::start(&session(&root, script)).unwrap();
+    let namespace = isolated.namespace();
+    let mut output = String::new();
+    isolated
+        .take_stdout()
+        .unwrap()
+        .read_to_string(&mut output)
+        .unwrap();
+    let ended = isolated.wait().unwrap();
+    let alive_after_wait = alive(namespace);
+    thread::sleep(Duration::from_secs(2));
+    record(
+        "background",
+        script,
+        &format!(
+            "{output}[{ended:?}]\nprocesses of pid namespace {namespace} after the wait: {alive_after_wait}\nlate file two seconds later: {}",
+            root.path("work/late").exists()
+        ),
+    );
+
+    assert_eq!(output, "started\n");
+    assert_eq!(ended.exit, Exit::Code(0));
+    assert!(!alive_after_wait);
+    assert!(!root.path("work/late").exists());
+}
+
+#[test]
+fn a_piped_session_whose_background_holds_its_output_ends_whole_and_closes_both_pipes() {
+    let Some(root) = root("piped") else {
+        return;
+    };
+    let script =
+        "setsid nohup sh -c 'trap \"\" TERM HUP; sleep 30; echo late > /factory/work/late' &
+echo out; echo err >&2";
+    let mut isolated = sandbox::start_piped(&session(&root, script)).unwrap();
+    let namespace = isolated.namespace();
+    let mut stdout = isolated.take_stdout().unwrap();
+    let mut stderr = isolated.take_stderr().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let ended = loop {
+        if let Some(ended) = isolated.try_wait().unwrap() {
+            break ended;
+        }
+        assert!(Instant::now() < deadline, "the session did not end");
+        thread::sleep(Duration::from_millis(50));
+    };
+    let alive_after_wait = alive(namespace);
+    let (mut output, mut errors) = (String::new(), String::new());
+    stdout.read_to_string(&mut output).unwrap();
+    stderr.read_to_string(&mut errors).unwrap();
+    record(
+        "piped",
+        script,
+        &format!(
+            "{output}{errors}[{ended:?}]\nprocesses of pid namespace {namespace} after the wait: {alive_after_wait}"
+        ),
+    );
+
+    assert_eq!((output.as_str(), errors.as_str()), ("out\n", "err\n"));
+    assert_eq!(ended.exit, Exit::Code(0));
+    assert!(!alive_after_wait);
+    assert!(!root.path("work/late").exists());
+}
+
+#[test]
+fn losing_the_mediator_ends_the_session() {
+    let Some(root) = root("mediator-lost") else {
+        return;
+    };
+    let mut isolated = sandbox::start(&session(&root, "echo running; sleep 60")).unwrap();
+    let namespace = isolated.namespace();
+    let mut stdout = isolated.take_stdout().unwrap();
+    let mut first = [0u8; 8];
+    stdout.read_exact(&mut first).unwrap();
+    let mediator = isolated.mediator_id().unwrap();
+    let started = Instant::now();
+    assert!(
+        Command::new("kill")
+            .args(["-KILL", &mediator.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let ended = isolated.wait().unwrap();
+    let elapsed = started.elapsed();
+    record(
+        "mediator-lost",
+        &format!("kill -KILL {mediator}"),
+        &format!(
+            "[{ended:?}] after {elapsed:?}; processes left: {}",
+            alive(namespace)
+        ),
+    );
+
+    assert_eq!(ended.lost, Some(Role::Mediator));
+    assert_eq!(ended.exit, Exit::Signal(9));
+    assert!(elapsed < Duration::from_secs(10));
+    assert!(!alive(namespace));
+}
+
+#[test]
+fn a_session_cannot_start_when_a_grant_is_missing() {
+    let Some(root) = root("missing-grant") else {
+        return;
+    };
+    let mut execution = session(&root, "true");
+    execution
+        .grants
+        .push(Grant::read_only(root.path("absent"), "/factory/absent"));
+    assert!(sandbox::start(&execution).is_err());
+    let mut execution = session(&root, "true");
+    execution
+        .environment
+        .push(("HTTPS_PROXY".into(), "http://elsewhere".into()));
+    assert!(sandbox::start(&execution).is_err());
+}
+
+#[test]
+fn a_host_the_session_refuses_is_refused_by_the_mediator_before_any_lookup() {
+    let Some(root) = root("refused-host") else {
+        return;
+    };
+    let mut execution = session(
+        &root,
+        "curl -sS -o /dev/null -w '%{http_code}\\n' https://refresh.invalid/ 2>&1; echo \"exit $?\"",
+    );
+    if let Some(mediation) = execution.mediation.as_mut() {
+        mediation.refused = vec!["refresh.invalid".into()];
+    }
+    let (_, output) = run("refused-host", &root, &execution);
+
+    assert!(output.contains("403"), "{output}");
+    let log = root.mediator_log();
+    assert!(
+        log.contains(
+            "refused CONNECT refresh.invalid:443: refresh.invalid is refused for this session"
+        ),
+        "{log}"
+    );
+}

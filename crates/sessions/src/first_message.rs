@@ -1,0 +1,165 @@
+use std::path::{Path, PathBuf};
+
+pub const REMINDER: &str = "Your turn ended and the result file is missing. Write the result file as your first message says; the step ends only with it.";
+
+pub struct SessionRepository {
+    pub name: String,
+    pub writable: bool,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SkillDelivery {
+    NotDelivered,
+    Discovered,
+    At(PathBuf),
+}
+
+pub struct FirstMessage<'a> {
+    pub work: &'a str,
+    pub step: &'a str,
+    pub round: u32,
+    pub request: &'a str,
+    pub folder: &'a Path,
+    // each read-only input with one word or two for its kind
+    pub inputs: &'a [(PathBuf, &'a str)],
+    pub skill: Option<&'a str>,
+    pub skill_delivery: SkillDelivery,
+    pub repositories: &'a [SessionRepository],
+    pub result_file: &'a Path,
+    pub interrupted: Option<&'a str>,
+    pub reason: Option<&'a str>,
+    pub answered: &'a [String],
+}
+
+impl FirstMessage<'_> {
+    pub fn text(&self) -> String {
+        let mut text = format!(
+            "You run the step {} of the work {}, round {}.\n",
+            self.step, self.work, self.round
+        );
+        if let Some(reason) = self.interrupted {
+            text.push_str(&format!(
+                "This step was interrupted: {reason}. The work folder and the repositories are as the interrupted session left them.\n"
+            ));
+        }
+        if let Some(reason) = self.reason {
+            text.push_str(&format!(
+                "Why this run of the step began: {}\n",
+                reason.trim_end()
+            ));
+        }
+        if !self.answered.is_empty() {
+            text.push_str("This step already asked the owner the questions below, in this order, and the owner answered. They are settled: do not ask them again.\n");
+            for answered in self.answered {
+                text.push_str(&format!("{}\n", answered.trim_end()));
+            }
+            text.push_str("The work folder and the repositories are as the session that asked left them, with its unfinished work.\n");
+        }
+        text.push_str(&format!("\nRequest:\n{}\n\n", self.request.trim_end()));
+        text.push_str(&format!("Work folder: {}\n", self.folder.display()));
+        text.push_str("Write the files this step leaves under steps/ in the work folder. The files under factory/ are read-only for you; changes to them are lost.\n");
+        text.push_str("Read-only inputs:\n");
+        for (input, kind) in self.inputs {
+            text.push_str(&format!("  {} ({kind})\n", input.display()));
+        }
+        match (self.skill, &self.skill_delivery) {
+            (None, _) => text.push_str("Skill: none\n"),
+            (Some(skill), SkillDelivery::NotDelivered) => text.push_str(&format!("Skill: {skill}\n")),
+            (Some(skill), SkillDelivery::Discovered) => text.push_str(&format!(
+                "Skill: {skill}\nThe skill {skill} is installed where you discover skills; use it for this step.\n"
+            )),
+            (Some(skill), SkillDelivery::At(directory)) => text.push_str(&format!(
+                "Skill: {skill}\nRead the skill at {} before you start, and follow it.\n",
+                directory.join(skill).join("SKILL.md").display()
+            )),
+        }
+        for repository in self.repositories {
+            let access = if repository.writable {
+                "write"
+            } else {
+                "read-only"
+            };
+            text.push_str(&format!(
+                "Repository {} ({access}): {}\n",
+                repository.name,
+                repository.path.display()
+            ));
+        }
+        text.push_str("In a repository only committed work passes to the next step; uncommitted changes and new untracked files are removed before the next step.\n");
+        text.push_str("A question to the owner ends this session and a fresh session gets the answer, so ask and do nothing more, and leave in the repositories the changes that are to last.\n");
+        text.push_str(&format!("Result file: {}\n", self.result_file.display()));
+        text.push_str(concat!(
+            "Write the result file last, as one JSON object: ",
+            r#"{"verdict":"passed"}, "#,
+            r#"{"verdict":"not-passed","report":"steps/<file>"} or "#,
+            r#"{"verdict":"question","question":"<question>","recommendation":"<answer you recommend>"}."#,
+            "\n"
+        ));
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_the_work_folder_the_result_file_and_the_interruption() {
+        let repositories = [SessionRepository {
+            name: "api".into(),
+            writable: true,
+            path: PathBuf::from("/state/works/w1/repositories/api"),
+        }];
+        let inputs = [
+            (
+                PathBuf::from("/state/works/w1/inputs/standing-answers.md"),
+                "standing answers",
+            ),
+            (
+                PathBuf::from("/state/works/w1/folder/factory/answers/1.md"),
+                "answer",
+            ),
+        ];
+        let answered = [
+            "Question: hello.txt or hi.txt?\n\nAnswer: hello.txt\n".to_string(),
+            "Question: hello or hi?\n\nAnswer: hi\n".to_string(),
+        ];
+        let message = FirstMessage {
+            work: "w1",
+            step: "Build",
+            round: 2,
+            request: "Add price alerts.\n",
+            folder: Path::new("/state/works/w1/folder"),
+            inputs: &inputs,
+            skill: Some("executing-plans"),
+            skill_delivery: SkillDelivery::At(PathBuf::from("/factory/skills")),
+            repositories: &repositories,
+            result_file: Path::new("/state/works/w1/result.json"),
+            interrupted: Some("the session exited with status 3"),
+            reason: Some(
+                "The owner did not pass the consent step Approve and remarked:\nNo emoji.\n",
+            ),
+            answered: &answered,
+        }
+        .text();
+        for line in [
+            "You run the step Build of the work w1, round 2.",
+            "This step was interrupted: the session exited with status 3.",
+            "Add price alerts.",
+            "Work folder: /state/works/w1/folder",
+            "Why this run of the step began: The owner did not pass the consent step Approve and remarked:\nNo emoji.\n",
+            "They are settled: do not ask them again.\nQuestion: hello.txt or hi.txt?\n\nAnswer: hello.txt\nQuestion: hello or hi?\n\nAnswer: hi\nThe work folder and the repositories are as the session that asked left them",
+            "  /state/works/w1/inputs/standing-answers.md (standing answers)",
+            "  /state/works/w1/folder/factory/answers/1.md (answer)",
+            "A question to the owner ends this session and a fresh session gets the answer, so ask and do nothing more",
+            "Skill: executing-plans",
+            "Read the skill at /factory/skills/executing-plans/SKILL.md before you start",
+            "Repository api (write): /state/works/w1/repositories/api",
+            "In a repository only committed work passes to the next step;",
+            "Result file: /state/works/w1/result.json",
+        ] {
+            assert!(message.contains(line), "{line} missing from {message}");
+        }
+    }
+}

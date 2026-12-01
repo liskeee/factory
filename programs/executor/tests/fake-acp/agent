@@ -1,0 +1,90 @@
+#!/usr/bin/python3 -I
+import json
+import os
+import sys
+
+FOLDER = "/factory/folder"
+HOME = os.environ["HOME"]
+
+
+def send(message):
+    message["jsonrpc"] = "2.0"
+    sys.stdout.write(json.dumps(message) + "\n")
+    sys.stdout.flush()
+
+
+def record(name, value):
+    with open(os.path.join(FOLDER, name), "a") as file:
+        file.write(json.dumps(value) + "\n")
+
+
+def update(session, body):
+    send({"method": "session/update", "params": {"sessionId": session, "update": body}})
+
+
+login = os.path.join(HOME, "login/auth.json")
+record("home.json", {
+    "login": open(login).read(),
+    "config": open(os.path.join(HOME, "config/fake.json")).read(),
+    "directory": os.path.isdir(os.path.join(HOME, "config/empty")),
+    "setting": os.environ.get("FAKE_SETTING"),
+    "cwd": os.getcwd(),
+})
+with open(login, "w") as file:
+    file.write("renewed")
+# a harness that keeps its login in a database creates files beside it
+open(os.path.join(HOME, "data/beside"), "w").close()
+chosen = {"model": "x/default", "effort": "high"}
+
+
+def options():
+    return [
+        {"id": "mode", "category": "mode", "type": "select", "currentValue": "build", "options": []},
+        {"id": "model", "category": "model", "type": "select", "currentValue": chosen["model"], "options": []},
+        {"id": "effort", "category": "thought_level", "type": "select", "currentValue": chosen["effort"], "options": []},
+    ]
+
+
+prompts = 0
+held = None
+for line in sys.stdin:
+    message = json.loads(line)
+    method = message.get("method")
+    if method is None:
+        record("replies.jsonl", message)
+        continue
+    record("requests.jsonl", {"method": method, "params": message.get("params")})
+    ident = message.get("id")
+    if method == "initialize":
+        send({"id": ident, "result": {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": []}})
+    elif method == "session/new":
+        send({"id": ident, "result": {"sessionId": "ses_1", "configOptions": options()}})
+    elif method == "session/set_config_option":
+        if message["params"]["value"] != "x/refused":
+            chosen[message["params"]["configId"]] = message["params"]["value"]
+        update("ses_1", {"sessionUpdate": "config_option_update", "configOptions": options()})
+        send({"id": ident, "result": {"configOptions": options()}})
+    elif method == "session/prompt":
+        prompts += 1
+        if prompts == 1:
+            send({"id": 0, "method": "session/request_permission", "params": {"sessionId": "ses_1", "toolCall": {"toolCallId": "c0"}, "options": [
+                {"optionId": "always", "kind": "allow_always", "name": "Always allow"},
+                {"optionId": "once", "kind": "allow_once", "name": "Allow once"},
+                {"optionId": "reject", "kind": "reject_once", "name": "Reject"},
+            ]}})
+            send({"id": 1, "method": "fs/read_text_file", "params": {"sessionId": "ses_1", "path": "/etc/hosts"}})
+            update("ses_other", {"sessionUpdate": "tool_call", "toolCallId": "c9", "title": "question", "rawInput": {"questions": [{"question": "Not this?", "options": []}]}})
+            update("ses_1", {"sessionUpdate": "usage_update", "used": 900, "size": 1000})
+            send({"id": ident, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 60, "outputTokens": 10, "totalTokens": 100, "cachedReadTokens": 30}}})
+        elif "another shape" in message["params"]["prompt"][0]["text"]:
+            update("ses_1", {"sessionUpdate": "tool_call", "toolCallId": "c2", "title": "question", "kind": "other", "status": "pending", "rawInput": {}})
+            update("ses_1", {"sessionUpdate": "tool_call_update", "toolCallId": "c2", "status": "in_progress", "rawInput": {"prompt": "hello.txt or hi.txt?"}})
+            held = ident
+        else:
+            update("ses_1", {"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "question", "kind": "other", "status": "pending", "rawInput": {}})
+            update("ses_1", {"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "in_progress", "title": "Asked 1 question", "rawInput": {"questions": [{"question": "hello.txt or hi.txt?", "header": "Name", "options": [{"label": "hi.txt", "description": ""}, {"label": "hello.txt (Recommended)", "description": ""}]}]}})
+            held = ident
+    elif method == "session/cancel" and held is not None:
+        send({"id": held, "result": {"stopReason": "cancelled", "usage": {"inputTokens": 20, "outputTokens": 0, "totalTokens": 20}}})
+        held = None
+record("ended", "stdin closed")

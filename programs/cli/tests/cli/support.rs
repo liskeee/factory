@@ -1,0 +1,365 @@
+use std::collections::VecDeque;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, Once};
+use std::thread;
+use std::time::Duration;
+
+use domain::Verdict;
+use workflow::{FileEntry, Machine, StepEnd, StepOutcome, StepRequest};
+
+#[derive(Clone, Default)]
+pub struct StandIn {
+    script: Arc<Mutex<VecDeque<(String, StepOutcome)>>>,
+    seen: Arc<Mutex<Vec<StepRequest>>>,
+}
+
+impl StandIn {
+    pub fn then(&self, step: &str, outcome: StepOutcome) -> &StandIn {
+        self.script
+            .lock()
+            .unwrap()
+            .push_back((step.to_string(), outcome));
+        self
+    }
+
+    pub fn seen(&self) -> Vec<StepRequest> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    pub fn last_seen(&self, step: &str) -> StepRequest {
+        self.seen()
+            .into_iter()
+            .rev()
+            .find(|request| request.step == step)
+            .unwrap()
+    }
+
+    pub fn script_is_spent(&self) -> bool {
+        self.script.lock().unwrap().is_empty()
+    }
+}
+
+impl Machine for StandIn {
+    fn run_step(&mut self, request: StepRequest) -> Result<StepEnd, String> {
+        self.seen.lock().unwrap().push(request.clone());
+        match self.script.lock().unwrap().pop_front() {
+            Some((step, outcome)) if step == request.step => Ok(StepEnd::Handed(outcome)),
+            Some((step, _)) => Err(format!(
+                "the stand-in expected {step}, the engine ran {}",
+                request.step
+            )),
+            None => Err(format!("the stand-in has no result for {}", request.step)),
+        }
+    }
+}
+
+pub fn file(path: &str, content: &str) -> FileEntry {
+    FileEntry {
+        path: path.into(),
+        content: content.as_bytes().to_vec(),
+    }
+}
+
+pub fn passed(files: Vec<FileEntry>) -> StepOutcome {
+    StepOutcome {
+        verdict: Verdict::Passed,
+        files,
+        commits: Vec::new(),
+    }
+}
+
+pub fn not_passed(report: &str, files: Vec<FileEntry>) -> StepOutcome {
+    StepOutcome {
+        verdict: Verdict::NotPassed {
+            report: Some(report.into()),
+        },
+        files,
+        commits: Vec::new(),
+    }
+}
+
+pub fn question(text: &str, recommendation: &str) -> StepOutcome {
+    StepOutcome {
+        verdict: Verdict::Question {
+            question: text.into(),
+            recommendation: Some(recommendation.into()),
+        },
+        files: Vec::new(),
+        commits: Vec::new(),
+    }
+}
+
+pub fn holds(files: &[FileEntry], path: &str) -> Option<String> {
+    files
+        .iter()
+        .find(|file| file.path == path)
+        .map(|file| String::from_utf8_lossy(&file.content).into_owned())
+}
+
+pub struct Run {
+    pub status: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub struct Factory {
+    pub root: PathBuf,
+    pub stand_in: StandIn,
+    transcript: Option<PathBuf>,
+    processes: Vec<Child>,
+}
+
+impl Drop for Factory {
+    fn drop(&mut self) {
+        for process in &mut self.processes {
+            let _ = process.kill();
+            let _ = process.wait();
+        }
+    }
+}
+
+fn program(name: &str) -> PathBuf {
+    static BUILT: Once = Once::new();
+    BUILT.call_once(|| {
+        let status = Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--quiet",
+                "--package",
+                "factory-engine",
+                "--package",
+                "factory-executor",
+            ])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "cannot build the engine and the executor");
+    });
+    Path::new(env!("CARGO_BIN_EXE_factory")).with_file_name(name)
+}
+
+fn wait_for(channel: &Path, log: &Path) {
+    for _ in 0..500 {
+        if channel.exists() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("no process listens at {}: {}", channel.display(), read(log));
+}
+
+impl Factory {
+    pub fn start(name: &str) -> Factory {
+        let root = fresh_root(name);
+        let stand_in = StandIn::default();
+        let options = factory_engine::Options {
+            workspace: root.join("data/factory/workspace"),
+            channel: root.join("run/factory/engine.sock"),
+        };
+        factory_engine::start(options, stand_in.clone()).unwrap();
+        Factory {
+            root,
+            stand_in,
+            transcript: transcript(name),
+            processes: Vec::new(),
+        }
+    }
+
+    pub fn start_processes(name: &str) -> Option<Factory> {
+        Factory::start_processes_with(name, &[], &[])
+    }
+
+    pub fn start_processes_with(
+        name: &str,
+        executor: &[(&str, String)],
+        engine: &[(&str, String)],
+    ) -> Option<Factory> {
+        if !Path::new("/usr/bin/bwrap").is_file() {
+            eprintln!("skipped: sessions run only under bubblewrap, and /usr/bin/bwrap is missing");
+            return None;
+        }
+        let root = fresh_root(name);
+        for directory in ["origins", "scenes"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        let mut factory = Factory {
+            root,
+            stand_in: StandIn::default(),
+            transcript: transcript(name),
+            processes: Vec::new(),
+        };
+        factory.note("The test starts factory-executor with the stand-in harness, then factory-engine, as processes.");
+        factory.spawn(
+            "factory-executor",
+            &[
+                ("XDG_STATE_HOME", "state"),
+                ("XDG_DATA_HOME", "data"),
+                ("FACTORY_ORIGINS", "origins"),
+                ("STAND_IN_SCENES", "scenes"),
+            ],
+            executor,
+            "run/factory/executor.sock",
+        );
+        factory.spawn(
+            "factory-engine",
+            &[("XDG_DATA_HOME", "data")],
+            engine,
+            "run/factory/engine.sock",
+        );
+        Some(factory)
+    }
+
+    fn spawn(
+        &mut self,
+        name: &str,
+        directories: &[(&str, &str)],
+        settings: &[(&str, String)],
+        channel: &str,
+    ) {
+        let log = self.root.join(format!("{name}.log"));
+        // the Git identity of the machine, which the commits of a session carry
+        let identity = self.root.join("gitconfig");
+        fs::write(
+            &identity,
+            "[user]\n\tname = owner\n\temail = owner@localhost\n",
+        )
+        .unwrap();
+        let mut command = Command::new(program(name));
+        command
+            .current_dir(&self.root)
+            .env("GIT_CONFIG_GLOBAL", identity)
+            .env("XDG_RUNTIME_DIR", self.root.join("run"))
+            .env(
+                "FACTORY_STAND_IN_HARNESS",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stand-in-harness"),
+            )
+            .env_remove("FACTORY_INSTANCE")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&log).unwrap());
+        for (variable, directory) in directories {
+            command.env(variable, self.root.join(directory));
+        }
+        for (variable, value) in settings {
+            command.env(variable, value);
+        }
+        self.processes.push(command.spawn().unwrap());
+        wait_for(&self.root.join(channel), &log);
+    }
+
+    pub fn git(&self, directory: &str, arguments: &[&str]) -> String {
+        let output = Command::new("git")
+            .args(arguments)
+            .current_dir(self.root.join(directory))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "owner")
+            .env("GIT_AUTHOR_EMAIL", "owner@localhost")
+            .env("GIT_COMMITTER_NAME", "owner")
+            .env("GIT_COMMITTER_EMAIL", "owner@localhost")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    pub fn write(&self, name: &str, content: &str) {
+        fs::write(self.root.join(name), content).unwrap();
+    }
+
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    pub fn note(&self, text: &str) {
+        self.append(&format!("# {text}\n\n"));
+    }
+
+    pub fn attach(&self, title: &str, text: &str) {
+        self.append(&format!("# {title}\n\n{text}\n"));
+    }
+
+    pub fn run(&self, arguments: &[&str]) -> Run {
+        let output = Command::new(env!("CARGO_BIN_EXE_factory"))
+            .args(arguments)
+            .current_dir(&self.root)
+            .env("XDG_RUNTIME_DIR", self.root.join("run"))
+            .env_remove("FACTORY_INSTANCE")
+            .output()
+            .unwrap();
+        let run = Run {
+            status: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        };
+        let shown: Vec<String> = arguments.iter().map(|argument| quoted(argument)).collect();
+        let mut entry = format!(
+            "$ factory {}\n{}{}",
+            shown.join(" "),
+            run.stdout,
+            run.stderr
+        );
+        if run.status != 0 {
+            entry.push_str(&format!("[exit status {}]\n", run.status));
+        }
+        self.append(&format!("{entry}\n"));
+        run
+    }
+
+    pub fn ok(&self, arguments: &[&str]) -> String {
+        let run = self.run(arguments);
+        assert_eq!(
+            run.status, 0,
+            "factory {arguments:?} failed: {}{}",
+            run.stdout, run.stderr
+        );
+        run.stdout
+    }
+
+    fn append(&self, text: &str) {
+        if let Some(path) = &self.transcript {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+        }
+    }
+}
+
+fn fresh_root(name: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("factory-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn transcript(name: &str) -> Option<PathBuf> {
+    std::env::var_os("FACTORY_TRANSCRIPT").map(|directory| {
+        let path = PathBuf::from(directory).join(format!("{name}.txt"));
+        let _ = fs::remove_file(&path);
+        path
+    })
+}
+
+fn quoted(argument: &str) -> String {
+    if argument.is_empty()
+        || argument.contains(|c: char| c.is_whitespace() || "'\"$&|;<>()".contains(c))
+    {
+        format!("'{}'", argument.replace('\'', "'\\''"))
+    } else {
+        argument.to_string()
+    }
+}
+
+pub fn read(path: &Path) -> String {
+    fs::read_to_string(path).unwrap()
+}

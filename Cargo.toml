@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "programs/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+rustix = { version = "1.1.6", features = ["fs", "net", "pipe", "process", "pty", "termios"] }
+domain = { path = "crates/domain" }
+workspace = { path = "crates/workspace" }
+sandbox = { path = "crates/sandbox" }
+sessions = { path = "crates/sessions" }
+repositories = { path = "crates/repositories" }
+integrations = { path = "crates/integrations" }
+workflow = { path = "crates/workflow" }
+contracts = { path = "crates/contracts" }
+factory-engine = { path = "programs/engine" }

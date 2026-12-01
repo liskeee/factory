@@ -1,0 +1,217 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use sandbox::{Execution, Grant, Mediation};
+use serde_json::{Value, json};
+use sessions::{
+    Acp, AcpConfiguration, AcpLaunch, AcpSession, Capability, HarnessSession, LiveQuestion,
+    Observation,
+};
+
+const ROLES: &str = env!("CARGO_BIN_EXE_factory-executor");
+const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-acp/agent");
+const FOLDER: &str = "/factory/folder";
+const LOGIN: &str = r#"{"token":"installed login"}"#;
+
+const FAKE_AGENT: AcpConfiguration = AcpConfiguration {
+    name: "fake",
+    title: "Fake",
+    program: "agent",
+    arguments: &[],
+    environment: &[("FAKE_SETTING", "1")],
+    login: &["login/auth.json", "data"],
+    files: &[("config/fake.json", "{\"written\": true}\n")],
+    directories: &["config/empty"],
+    skills: "config/skills",
+    models: &[("fast", "x/luna", None)],
+    refused: &["refresh.invalid"],
+    question_tool: Some("question"),
+    capabilities: &[Capability::ModelChoice, Capability::TokenUsage],
+    versions: &[],
+};
+
+struct Root(PathBuf);
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Root {
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn lines(&self, name: &str) -> Vec<Value> {
+        fs::read_to_string(self.path("folder").join(name))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn methods(&self) -> Vec<String> {
+        self.lines("requests.jsonl")
+            .iter()
+            .filter_map(|request| request["method"].as_str().map(str::to_string))
+            .collect()
+    }
+}
+
+fn root(name: &str) -> Option<Root> {
+    if !sandbox::available() || !Path::new("/usr/bin/python3").is_file() {
+        eprintln!("skipped: the fake ACP agent needs bubblewrap and /usr/bin/python3");
+        return None;
+    }
+    let root = Root(std::env::temp_dir().join(format!("acp-{name}-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&root.0);
+    for directory in [
+        "home",
+        "folder",
+        "release",
+        "private",
+        "owner/login",
+        "owner/data",
+    ] {
+        fs::create_dir_all(root.path(directory)).unwrap();
+    }
+    fs::copy(FAKE, root.path("release/agent")).unwrap();
+    Some(root)
+}
+
+fn start(root: &Root, model: &str, effort: Option<&str>) -> std::io::Result<AcpSession> {
+    let home = root.path("home");
+    let private = root.path("private");
+    let owner = root.path("owner");
+    fs::write(owner.join("login/auth.json"), LOGIN).unwrap();
+    let launch = AcpLaunch {
+        first_message: "Write the result file.",
+        model,
+        effort,
+        owner_home: &owner,
+        directory: Path::new(FOLDER),
+        home: &home,
+        private: &private,
+        skills: None,
+    };
+    let execution = Execution {
+        grants: vec![Grant::writable(root.path("folder"), FOLDER)],
+        home: Some(home.clone()),
+        mediation: Some(Mediation {
+            roles: ROLES.into(),
+            runtime: root.path("run"),
+            refused: Vec::new(),
+        }),
+        ..Execution::default()
+    };
+    AcpSession::start(
+        &Acp {
+            configuration: &FAKE_AGENT,
+            release: root.path("release"),
+        },
+        &launch,
+        execution,
+    )
+}
+
+#[test]
+fn a_session_on_an_acp_agent_takes_its_model_ends_turns_asks_and_stops() {
+    let Some(root) = root("session") else {
+        return;
+    };
+    let mut session = start(&root, "x/luna", Some("medium")).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    let usage = session.usage();
+    assert_eq!(usage.tokens, Some(100));
+    assert_eq!(usage.context_at_start, None);
+    assert_eq!(usage.model.as_deref(), Some("x/luna medium"));
+    assert!(usage.limits.is_empty());
+
+    session.remark("The result file is missing.").unwrap();
+    assert_eq!(
+        session.observe().unwrap(),
+        Observation::Question(vec![LiveQuestion {
+            question: "hello.txt or hi.txt?".into(),
+            recommendation: Some("hello.txt".into()),
+        }])
+    );
+    assert!(session.remark("Another remark.").is_err());
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
+
+    assert_eq!(
+        root.methods(),
+        [
+            "initialize",
+            "session/new",
+            "session/set_config_option",
+            "session/set_config_option",
+            "session/prompt",
+            "session/prompt",
+            "session/cancel",
+        ]
+    );
+    let requests = root.lines("requests.jsonl");
+    assert_eq!(
+        requests[0]["params"]["clientCapabilities"]["terminal"],
+        false
+    );
+    assert_eq!(requests[1]["params"]["cwd"], FOLDER);
+    assert_eq!(requests[2]["params"]["value"], "x/luna");
+    assert_eq!(
+        requests[3]["params"],
+        json!({ "sessionId": "ses_1", "configId": "effort", "value": "medium" })
+    );
+    assert_eq!(
+        requests[5]["params"]["prompt"][0]["text"],
+        "The result file is missing."
+    );
+    let replies = root.lines("replies.jsonl");
+    assert_eq!(
+        replies[0]["result"]["outcome"],
+        json!({ "outcome": "selected", "optionId": "once" })
+    );
+    assert_eq!(replies[1]["id"], 1);
+    assert!(replies[1]["error"].is_object());
+    let home = &root.lines("home.json")[0];
+    assert_eq!(home["login"], LOGIN);
+    assert_eq!(
+        fs::read_to_string(root.path("owner/login/auth.json")).unwrap(),
+        "renewed",
+        "a renewal in the session is the renewal of the installed login"
+    );
+    assert!(root.path("owner/data/beside").is_file());
+    assert_eq!(home["config"], "{\"written\": true}\n");
+    assert_eq!(home["directory"], true);
+    assert_eq!(home["setting"], "1");
+    assert_eq!(home["cwd"], FOLDER);
+    assert_eq!(root.lines("ended").len(), 1);
+}
+
+#[test]
+fn a_call_of_the_question_tool_in_another_shape_is_reported_and_not_waited_out() {
+    let Some(root) = root("unreadable") else {
+        return;
+    };
+    let mut session = start(&root, "x/luna", None).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    session.remark("Ask in another shape.").unwrap();
+    assert_eq!(
+        session.observe().unwrap(),
+        Observation::Unreadable(
+            r#"the question tool `question` was called with an input the adapter cannot read: {"prompt":"hello.txt or hi.txt?"}"#
+                .into()
+        )
+    );
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
+}
+
+#[test]
+fn a_model_the_agent_does_not_take_ends_the_start_before_any_prompt() {
+    let Some(root) = root("refused") else {
+        return;
+    };
+    let refused = start(&root, "x/refused", None).err().unwrap();
+    assert_eq!(refused.to_string(), "Fake did not take the model x/refused");
+    assert!(!root.methods().contains(&"session/prompt".to_string()));
+}

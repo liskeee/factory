@@ -1,0 +1,681 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use sandbox::{Execution, Grant, SESSION_HOME};
+use serde_json::{Value, json};
+
+use crate::app_server::{ECHOED_ID_BYTES, REFUSAL, live_question};
+use crate::harness::{Capability, HarnessSession, LiveQuestion, Observation, Usage, ended};
+use crate::json_lines::{CAPS, JsonLines};
+
+const PROTOCOL_VERSION: u64 = 1;
+const HARNESS: &str = "/factory/harness";
+const POLL: Duration = Duration::from_millis(200);
+const HANDSHAKE: Duration = Duration::from_secs(60);
+const STOPPING: Duration = Duration::from_secs(10);
+const DRAINING: Duration = Duration::from_secs(2);
+const ID_BYTES: usize = 128;
+const UNREADABLE_CHARS: usize = 2_000;
+const LOGIN_REQUIRED: i64 = -32000;
+const LOGIN_REQUIRED_SAID: &str =
+    "says a login is required: log in with the harness itself on this machine";
+const BETWEEN_TURNS: &str = "the harness takes a remark only between turns";
+
+pub struct AcpConfiguration {
+    pub name: &'static str,
+    pub title: &'static str,
+    pub program: &'static str,
+    pub arguments: &'static [&'static str],
+    pub environment: &'static [(&'static str, &'static str)],
+    // paths under the home, each a file or a directory, seen in the session at the same path
+    pub login: &'static [&'static str],
+    pub files: &'static [(&'static str, &'static str)],
+    pub directories: &'static [&'static str],
+    pub skills: &'static str,
+    pub models: &'static [(&'static str, &'static str, Option<&'static str>)],
+    pub refused: &'static [&'static str],
+    // naming the tool is the only declaration of the capability live question
+    pub question_tool: Option<&'static str>,
+    pub capabilities: &'static [Capability],
+    pub versions: &'static [&'static str],
+}
+
+impl AcpConfiguration {
+    pub fn model(&self, class: &str) -> Option<(&'static str, Option<&'static str>)> {
+        self.models
+            .iter()
+            .find(|(known, ..)| *known == class)
+            .map(|(_, model, effort)| (*model, *effort))
+    }
+}
+
+pub struct Acp {
+    pub configuration: &'static AcpConfiguration,
+    pub release: PathBuf,
+}
+
+pub struct AcpLaunch<'a> {
+    pub first_message: &'a str,
+    pub model: &'a str,
+    pub effort: Option<&'a str>,
+    pub owner_home: &'a Path,
+    pub directory: &'a Path,
+    pub home: &'a Path,
+    pub private: &'a Path,
+    pub skills: Option<&'a Path>,
+}
+
+#[derive(Debug, Default)]
+struct Agent {
+    session: Option<String>,
+    prompt: Option<u64>,
+    turns_ended: u32,
+    login_refused: bool,
+    tokens: Option<u64>,
+    question_tool: Option<&'static str>,
+    question_call: Option<String>,
+    question: Option<(String, Vec<LiveQuestion>)>,
+    unreadable: Option<String>,
+    responses: BTreeMap<u64, Value>,
+    awaited: Vec<u64>,
+}
+
+impl Agent {
+    fn take(&mut self, message: &Value) -> Option<Value> {
+        let method = message["method"].as_str();
+        let id = message.get("id").filter(|id| !id.is_null());
+        match (method, id) {
+            (Some(method), Some(id)) => self.request(method, id, &message["params"]),
+            (Some("session/update"), None) => {
+                if message["params"]["sessionId"].as_str() == self.session.as_deref() {
+                    self.update(&message["params"]["update"]);
+                }
+                None
+            }
+            (None, Some(id)) => {
+                if let Some(id) = id.as_u64().filter(|id| self.awaited.contains(id)) {
+                    self.awaited.retain(|awaited| *awaited != id);
+                    if self.prompt == Some(id) {
+                        self.prompt = None;
+                        self.turns_ended += 1;
+                        self.login_refused |= message["error"]["code"] == LOGIN_REQUIRED;
+                        let total = message["result"]["usage"]["totalTokens"].as_u64();
+                        self.tokens = self
+                            .tokens
+                            .zip(total)
+                            .map(|(sum, turn)| sum.saturating_add(turn));
+                    } else {
+                        self.responses.insert(id, message.clone());
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn request(&mut self, method: &str, id: &Value, params: &Value) -> Option<Value> {
+        let echoed = id.is_u64() || id.as_str().is_some_and(|id| id.len() <= ECHOED_ID_BYTES);
+        if !echoed {
+            return None;
+        }
+        if method == "session/request_permission" {
+            return Some(
+                json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": allowed(params) } }),
+            );
+        }
+        Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": REFUSAL } }))
+    }
+
+    fn update(&mut self, update: &Value) {
+        let Some(tool) = self.question_tool else {
+            return;
+        };
+        if !matches!(
+            update["sessionUpdate"].as_str(),
+            Some("tool_call" | "tool_call_update")
+        ) {
+            return;
+        }
+        let Some(call) = update["toolCallId"]
+            .as_str()
+            .filter(|call| call.len() <= ID_BYTES)
+        else {
+            return;
+        };
+        if update["title"].as_str() == Some(tool) {
+            self.question_call = Some(call.to_string());
+        }
+        if self.question.is_some() || self.question_call.as_deref() != Some(call) {
+            return;
+        }
+        let input = &update["rawInput"];
+        match live_question(input) {
+            Some(question) => self.question = Some((call.to_string(), question)),
+            // a call starts with an empty input; one that came in another shape does not mend on a repeat
+            None if !input.is_null() && *input != json!({}) => {
+                let shown: String = input.to_string().chars().take(UNREADABLE_CHARS).collect();
+                self.unreadable = Some(format!(
+                    "the question tool `{tool}` was called with an input the adapter cannot read: {shown}"
+                ));
+            }
+            None => {}
+        }
+    }
+}
+
+fn allowed(params: &Value) -> Value {
+    let options = params["options"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    ["allow_once", "allow_always"]
+        .iter()
+        .find_map(|kind| {
+            options.iter().find(|option| {
+                option["kind"] == *kind
+                    && option["optionId"]
+                        .as_str()
+                        .is_some_and(|id| id.len() <= ECHOED_ID_BYTES)
+            })
+        })
+        .map_or_else(
+            || json!({ "outcome": "cancelled" }),
+            |option| json!({ "outcome": "selected", "optionId": option["optionId"] }),
+        )
+}
+
+fn option(response: &Value, category: &str) -> Option<(String, Option<String>)> {
+    let options = response["result"]["configOptions"].as_array()?;
+    let option = options
+        .iter()
+        .find(|option| option["category"] == category)?;
+    Some((
+        option["id"].as_str()?.to_string(),
+        option["currentValue"].as_str().map(str::to_string),
+    ))
+}
+
+fn written(path: &Path, content: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, content)
+}
+
+pub struct AcpSession {
+    lines: JsonLines,
+    agent: Agent,
+    title: &'static str,
+    model: String,
+    next_id: u64,
+    turns_reported: u32,
+    question_reported: Option<String>,
+    started: Instant,
+}
+
+impl AcpSession {
+    pub fn start(
+        harness: &Acp,
+        launch: &AcpLaunch,
+        mut execution: Execution,
+    ) -> io::Result<AcpSession> {
+        let configuration = harness.configuration;
+        for (file, content) in configuration.files {
+            written(&launch.home.join(file), content.as_bytes())?;
+        }
+        for directory in configuration.directories {
+            fs::create_dir_all(launch.home.join(directory))?;
+        }
+        for place in configuration.login {
+            execution.grants.push(Grant::writable(
+                launch.owner_home.join(place),
+                Path::new(SESSION_HOME).join(place),
+            ));
+        }
+        fs::create_dir_all(launch.private)?;
+        let release = Path::new(HARNESS).join(configuration.name);
+        execution
+            .grants
+            .push(Grant::read_only(&harness.release, &release));
+        if let Some(skills) = launch.skills {
+            execution.grants.push(Grant::read_only(
+                skills,
+                Path::new(SESSION_HOME).join(configuration.skills),
+            ));
+        }
+        execution.environment.extend(
+            configuration
+                .environment
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string())),
+        );
+        if let Some(mediation) = execution.mediation.as_mut() {
+            mediation
+                .refused
+                .extend(configuration.refused.iter().map(|host| host.to_string()));
+        }
+        execution.program = release.join(configuration.program);
+        execution.arguments = configuration
+            .arguments
+            .iter()
+            .map(|argument| argument.to_string())
+            .collect();
+        execution.directory = launch.directory.to_path_buf();
+        let log = File::create(launch.private.join(format!("{}.log", configuration.name)))?;
+        let session = AcpSession {
+            lines: JsonLines::start(&execution, log, CAPS)?,
+            agent: Agent {
+                question_tool: configuration.question_tool,
+                tokens: configuration
+                    .capabilities
+                    .contains(&Capability::TokenUsage)
+                    .then_some(0),
+                ..Agent::default()
+            },
+            title: configuration.title,
+            model: [Some(launch.model), launch.effort]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" "),
+            next_id: 0,
+            turns_reported: 0,
+            question_reported: None,
+            started: Instant::now(),
+        };
+        session.begin(launch)
+    }
+
+    fn begin(mut self, launch: &AcpLaunch) -> io::Result<AcpSession> {
+        let initialize = self.request(
+            "initialize",
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": false, "writeTextFile": false },
+                    "terminal": false,
+                },
+                "clientInfo": { "name": "factory", "version": env!("CARGO_PKG_VERSION") },
+            }),
+        )?;
+        let initialize = self.answer(initialize, "the start")?;
+        if initialize["result"]["protocolVersion"].as_u64() != Some(PROTOCOL_VERSION) {
+            return Err(self.said("speaks another version of the protocol"));
+        }
+        let session = self.request(
+            "session/new",
+            json!({ "cwd": launch.directory, "mcpServers": [] }),
+        )?;
+        let session = self.answer(session, "the session")?;
+        let id = session["result"]["sessionId"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= ID_BYTES)
+            .ok_or_else(|| self.said("started a session with no id"))?
+            .to_string();
+        self.agent.session = Some(id.clone());
+        let mut options = session;
+        for (category, label, value) in [
+            ("model", "model", Some(launch.model)),
+            ("thought_level", "effort", launch.effort),
+        ] {
+            let Some(value) = value else {
+                continue;
+            };
+            let (option, mut current) = option(&options, category)
+                .ok_or_else(|| self.said(&format!("offers no choice of {label}")))?;
+            if current.as_deref() != Some(value) {
+                let chosen = self.request(
+                    "session/set_config_option",
+                    json!({ "sessionId": id, "configId": option, "value": value }),
+                )?;
+                options = self.answer(chosen, &format!("the {label}"))?;
+                current = self::option(&options, category).and_then(|(_, current)| current);
+            }
+            if current.as_deref() != Some(value) {
+                return Err(io::Error::other(format!(
+                    "{} did not take the {label} {value}",
+                    self.title
+                )));
+            }
+        }
+        self.prompt(launch.first_message)?;
+        Ok(self)
+    }
+
+    fn said(&self, what: &str) -> io::Error {
+        io::Error::other(format!("{} {what}", self.title))
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> io::Result<u64> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.agent.awaited.push(id);
+        self.lines.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }))?;
+        Ok(id)
+    }
+
+    fn answer(&mut self, id: u64, label: &str) -> io::Result<Value> {
+        let deadline = Instant::now() + HANDSHAKE;
+        loop {
+            if let Some(response) = self.agent.responses.remove(&id) {
+                if response["error"]["code"] == LOGIN_REQUIRED {
+                    return Err(self.said(LOGIN_REQUIRED_SAID));
+                }
+                if response.get("error").is_some() {
+                    return Err(self.said(&format!("refused {label}")));
+                }
+                return Ok(response);
+            }
+            if Instant::now() > deadline {
+                return Err(self.said(&format!("did not answer {label} in time")));
+            }
+            if let Some(end) = self.lines.isolated.try_wait()? {
+                return Err(self.said(&format!("ended before it answered {label}: {:?}", end.exit)));
+            }
+            self.pump(POLL)?;
+        }
+    }
+
+    fn prompt(&mut self, text: &str) -> io::Result<()> {
+        if self.agent.prompt.is_some() {
+            return Err(io::Error::other(BETWEEN_TURNS));
+        }
+        let session = self.agent.session.clone();
+        let prompt = self.request(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] }),
+        )?;
+        self.agent.prompt = Some(prompt);
+        Ok(())
+    }
+
+    fn take(&mut self, message: Option<Value>) -> bool {
+        let Some(message) = message else {
+            return false;
+        };
+        if let Some(reply) = self.agent.take(&message) {
+            let _ = self.lines.send(&reply);
+        }
+        true
+    }
+
+    fn pump(&mut self, wait: Duration) -> io::Result<()> {
+        let message = self.lines.next(wait)?;
+        self.take(message);
+        Ok(())
+    }
+
+    fn pump_available(&mut self) -> io::Result<()> {
+        for _ in 0..self.lines.per_poll() {
+            let message = self.lines.available()?;
+            if !self.take(message) {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn pump_until_closed(&mut self) -> io::Result<()> {
+        let deadline = Instant::now() + DRAINING;
+        loop {
+            let message = self.lines.until(deadline)?;
+            if !self.take(message) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl HarnessSession for AcpSession {
+    fn observe(&mut self) -> io::Result<Observation> {
+        loop {
+            self.lines.check()?;
+            if self.agent.login_refused {
+                return Err(self.said(LOGIN_REQUIRED_SAID));
+            }
+            if let Some(problem) = self.agent.unreadable.take() {
+                return Ok(Observation::Unreadable(problem));
+            }
+            // a question wins over the end of its turn: Antigravity ends the turn as it asks
+            if let Some((call, question)) = &self.agent.question
+                && self.question_reported.as_ref() != Some(call)
+            {
+                let question = question.clone();
+                self.question_reported = Some(call.clone());
+                return Ok(Observation::Question(question));
+            }
+            if self.agent.turns_ended > self.turns_reported {
+                self.turns_reported += 1;
+                return Ok(Observation::TurnEnded);
+            }
+            if let Some(end) = self.lines.isolated.try_wait()? {
+                self.pump_until_closed()?;
+                return Ok(ended(end));
+            }
+            self.pump(POLL)?;
+        }
+    }
+
+    fn remark(&mut self, text: &str) -> io::Result<()> {
+        self.prompt(text)
+    }
+
+    fn stop(&mut self) -> io::Result<Observation> {
+        if self.agent.prompt.is_some() {
+            let session = self.agent.session.clone();
+            let _ = self.lines.send(&json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": { "sessionId": session },
+            }));
+        }
+        self.lines.close_input();
+        let deadline = Instant::now() + STOPPING;
+        while Instant::now() < deadline {
+            if let Some(end) = self.lines.isolated.try_wait()? {
+                return Ok(ended(end));
+            }
+            let _ = self.pump(POLL);
+        }
+        self.lines.isolated.kill()?;
+        Ok(ended(self.lines.isolated.wait()?))
+    }
+
+    fn usage(&mut self) -> Usage {
+        let _ = self.pump_available();
+        let started = self.agent.session.is_some();
+        Usage {
+            tokens: self.agent.tokens.filter(|_| started),
+            // ACP reports no usage per model call, whatever `usage_update` carries (ticket 59)
+            context_at_start: None,
+            model: started.then(|| self.model.clone()),
+            seconds: self.started.elapsed().as_secs(),
+            limits: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent() -> Agent {
+        Agent {
+            session: Some("ses_1".into()),
+            question_tool: Some("question"),
+            tokens: Some(0),
+            ..Agent::default()
+        }
+    }
+
+    fn take(agent: &mut Agent, message: &str) -> Option<Value> {
+        agent.take(&serde_json::from_str(message).unwrap())
+    }
+
+    #[test]
+    fn a_prompt_response_ends_the_turn_and_adds_its_usage() {
+        let mut agent = agent();
+        agent.awaited.extend([4, 5]);
+        agent.prompt = Some(4);
+        take(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","usage":{"inputTokens":433,"outputTokens":3,"totalTokens":7622,"cachedReadTokens":7168}}}"#,
+        );
+        assert_eq!(
+            (agent.turns_ended, agent.tokens, agent.prompt),
+            (1, Some(7622), None)
+        );
+        agent.prompt = Some(5);
+        take(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","id":5,"error":{"code":-32603,"message":"Internal error"}}"#,
+        );
+        assert_eq!(
+            (agent.turns_ended, agent.tokens),
+            (2, None),
+            "one turn with no usage makes the usage of the session unknown"
+        );
+        agent.awaited.push(6);
+        agent.prompt = Some(6);
+        take(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"totalTokens":5}}}"#,
+        );
+        assert_eq!((agent.turns_ended, agent.tokens), (3, None));
+        assert!(!agent.login_refused);
+        agent.awaited.push(7);
+        agent.prompt = Some(7);
+        take(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"Authentication required: provider authentication required","data":{}}}"#,
+        );
+        assert!(agent.login_refused);
+        take(&mut agent, r#"{"jsonrpc":"2.0","id":9,"result":{}}"#);
+        assert!(agent.responses.is_empty());
+    }
+
+    #[test]
+    fn a_permission_is_allowed_once_and_every_other_request_is_refused() {
+        let mut agent = agent();
+        let reply = take(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","id":0,"method":"session/request_permission","params":{"sessionId":"ses_1","toolCall":{"toolCallId":"c"},"options":[{"optionId":"always","kind":"allow_always","name":"Always"},{"optionId":"once","kind":"allow_once","name":"Once"},{"optionId":"reject","kind":"reject_once","name":"Reject"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            reply["result"]["outcome"],
+            json!({ "outcome": "selected", "optionId": "once" })
+        );
+        let reply = take(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","id":1,"method":"session/request_permission","params":{"options":[{"optionId":"reject","kind":"reject_once"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(reply["result"]["outcome"]["outcome"], "cancelled");
+        let reply = take(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","id":"t","method":"terminal/create","params":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(reply["error"]["message"], REFUSAL);
+        let long = format!(
+            r#"{{"jsonrpc":"2.0","id":"{}","method":"fs/read_text_file"}}"#,
+            "i".repeat(65)
+        );
+        assert_eq!(take(&mut agent, &long), None);
+    }
+
+    #[test]
+    fn a_call_of_the_named_tool_with_questions_is_a_live_question() {
+        let mut agent = agent();
+        take(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"bash","kind":"execute","rawInput":{"questions":[{"question":"Not this?","options":[]}]}}}}"#,
+        );
+        assert!(agent.question.is_none());
+        take(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"tool_call","toolCallId":"c2","title":"question","kind":"other","rawInput":{"questions":[{"question":"Not this either?","options":[]}]}}}}"#,
+        );
+        assert!(agent.question.is_none());
+        take(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call","toolCallId":"c3","title":"question","kind":"other","status":"pending","rawInput":{}}}}"#,
+        );
+        assert!(agent.question.is_none());
+        take(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"c3","status":"in_progress","title":"Asked 1 question","rawInput":{"questions":[{"question":"hello.txt or hi.txt?","header":"Name","options":[{"label":"hi.txt","description":""},{"label":"hello.txt (Recommended)","description":""}]}]}}}}"#,
+        );
+        let (call, question) = agent.question.clone().unwrap();
+        assert_eq!(call, "c3");
+        assert_eq!(question[0].question, "hello.txt or hi.txt?");
+        assert_eq!(question[0].recommendation.as_deref(), Some("hello.txt"));
+        assert!(
+            agent.unreadable.is_none(),
+            "an empty input is a call that only started"
+        );
+    }
+
+    #[test]
+    fn a_call_of_the_named_tool_in_another_shape_is_unreadable() {
+        let mut agent = agent();
+        take(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call","toolCallId":"c1","title":"question","rawInput":{"prompt":"hello.txt or hi.txt?","choices":["hello.txt","hi.txt"]}}}}"#,
+        );
+        assert!(agent.question.is_none());
+        assert_eq!(
+            agent.unreadable.as_deref(),
+            Some(
+                r#"the question tool `question` was called with an input the adapter cannot read: {"choices":["hello.txt","hi.txt"],"prompt":"hello.txt or hi.txt?"}"#
+            )
+        );
+    }
+
+    #[test]
+    fn a_question_outlives_the_end_of_its_turn_and_its_options_may_be_plain_text() {
+        let mut agent = agent();
+        agent.question_tool = Some("Run ask_question");
+        agent.awaited.push(6);
+        agent.prompt = Some(6);
+        take(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_6544975712564083069","name":"ask_question","status":"pending","kind":"other","title":"Run ask_question","rawInput":{"questions":[{"is_multi_select":false,"options":["(Recommended) hello.txt","hi.txt"],"question":"Is the greeting file named hello.txt or hi.txt?"}]}}}}"#,
+        );
+        take(
+            &mut agent,
+            r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"totalTokens":13111}}}"#,
+        );
+        assert_eq!(agent.turns_ended, 1);
+        let (_, question) = agent.question.clone().unwrap();
+        assert_eq!(
+            question[0].question,
+            "Is the greeting file named hello.txt or hi.txt?"
+        );
+        assert_eq!(question[0].recommendation.as_deref(), Some("hello.txt"));
+    }
+
+    #[test]
+    fn an_option_is_found_by_its_category() {
+        let response = json!({ "result": { "configOptions": [
+            { "id": "mode", "category": "mode", "currentValue": "build" },
+            { "id": "model", "category": "model", "currentValue": "openai/gpt-6-luna" },
+        ] } });
+        assert_eq!(
+            option(&response, "model"),
+            Some(("model".into(), Some("openai/gpt-6-luna".into())))
+        );
+        assert_eq!(option(&response, "thought_level"), None);
+        assert_eq!(option(&json!({ "result": {} }), "model"), None);
+    }
+}

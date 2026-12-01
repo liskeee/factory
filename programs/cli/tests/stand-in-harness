@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+message=$1
+folder=$(sed -n 's/^Work folder: //p' <<<"$message")
+result=$(sed -n 's/^Result file: //p' <<<"$message")
+repository() {
+    sed -n "s/^Repository $1 ([a-z-]*): //p" <<<"$message"
+}
+scenes=$STAND_IN_SCENES
+session=$(( $(cat "$scenes/sessions" 2>/dev/null || echo 0) + 1 ))
+echo "$session" > "$scenes/sessions"
+printf '%s\n' "$message" > "$scenes/$session.message"
+source "$scenes/$session.sh" >&2
+echo turn-ended
+while read -r remark; do
+    printf '%s\n' "$remark" >> "$scenes/$session.remarks"
+    if [ -f "$scenes/$session.after-remark.sh" ]; then
+        source "$scenes/$session.after-remark.sh" >&2
+    fi
+    echo turn-ended
+done

@@ -1,0 +1,335 @@
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use sandbox::{Execution, Grant, SESSION_HOME};
+use serde_json::{Value, json};
+
+use crate::app_server::{AppServer, said};
+use crate::harness::{Capability, HarnessSession, Observation, Usage, ended};
+use crate::json_lines::{CAPS, JsonLines};
+use crate::transcript::plain;
+
+pub const CODEX_CAPABILITIES: &[Capability] = &[
+    Capability::ModelChoice,
+    Capability::LiveQuestion,
+    Capability::Remark,
+    Capability::TokenUsage,
+    Capability::LimitState,
+    Capability::SkillDiscovery,
+];
+pub const CODEX_VERSIONS: &[&str] = &["0.170.0"];
+
+const RELEASE: &str = "/factory/harness/codex";
+const PROGRAM: &str = "/factory/harness/codex/codex";
+const SKILLS: &str = ".agents/skills";
+const CONFIGURATION: &str = ".codex";
+pub const CODEX_LOGIN: &str = ".codex/auth.json";
+// Codex renews its login by a rename, which a file bound alone refuses: the directory is bound.
+const LOGIN_DIRECTORY: &str = "/factory/login/codex";
+const NO_LOGIN: &str = "Codex has no working login on this machine";
+const LOG: &str = "app-server.log";
+const CONFIG: &str = "check_for_update_on_startup = false
+
+[analytics]
+enabled = false
+
+[feedback]
+enabled = false
+
+[features]
+plugins = false
+remote_plugin = false
+apps = false
+tool_suggest = false
+memories = false
+";
+const POLL: Duration = Duration::from_millis(200);
+const HANDSHAKE: Duration = Duration::from_secs(60);
+const STOPPING: Duration = Duration::from_secs(10);
+const DRAINING: Duration = Duration::from_secs(2);
+const THREADS: usize = 256;
+
+pub struct Codex {
+    pub release: PathBuf,
+}
+
+pub struct CodexLaunch<'a> {
+    pub first_message: &'a str,
+    pub model: &'a str,
+    pub login: &'a Path,
+    pub directory: &'a Path,
+    pub home: &'a Path,
+    pub private: &'a Path,
+    pub skills: Option<&'a Path>,
+}
+
+pub fn codex_model(class: &str) -> Option<&'static str> {
+    match class {
+        "strong" => Some("gpt-6.2-sol"),
+        "standard" => Some("gpt-6.1-terra"),
+        "fast" => Some("gpt-6-luna"),
+        _ => None,
+    }
+}
+
+pub struct CodexSession {
+    lines: JsonLines,
+    server: AppServer,
+    next_id: u64,
+    turns_reported: u32,
+    question_reported: Option<Value>,
+    started: Instant,
+}
+
+impl CodexSession {
+    pub fn start(
+        harness: &Codex,
+        launch: &CodexLaunch,
+        mut execution: Execution,
+    ) -> io::Result<CodexSession> {
+        let inside_home = Path::new(SESSION_HOME);
+        let configuration = launch.home.join(CONFIGURATION);
+        fs::create_dir_all(&configuration)?;
+        fs::write(configuration.join("config.toml"), CONFIG)?;
+        fs::create_dir_all(launch.private)?;
+        execution
+            .grants
+            .push(Grant::read_only(&harness.release, RELEASE));
+        let (Some(directory), Some(file)) = (launch.login.parent(), launch.login.file_name())
+        else {
+            return Err(io::Error::other("the Codex login names no file"));
+        };
+        execution
+            .grants
+            .push(Grant::writable(directory, LOGIN_DIRECTORY));
+        std::os::unix::fs::symlink(
+            Path::new(LOGIN_DIRECTORY).join(file),
+            launch.home.join(CODEX_LOGIN),
+        )?;
+        if let Some(skills) = launch.skills {
+            execution
+                .grants
+                .push(Grant::read_only(skills, inside_home.join(SKILLS)));
+        }
+        execution.program = PROGRAM.into();
+        execution.arguments = vec!["app-server".into()];
+        execution.directory = launch.directory.to_path_buf();
+        let log = File::create(launch.private.join(LOG))?;
+        let session = CodexSession {
+            lines: JsonLines::start(&execution, log, CAPS)?,
+            server: AppServer::new(THREADS),
+            next_id: 0,
+            turns_reported: 0,
+            question_reported: None,
+            started: Instant::now(),
+        };
+        session.begin(launch)
+    }
+
+    fn begin(mut self, launch: &CodexLaunch) -> io::Result<CodexSession> {
+        let initialize = self.request(
+            "initialize",
+            json!({
+                "clientInfo": { "name": "factory", "title": null, "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": { "experimentalApi": true, "requestAttestation": false },
+            }),
+        )?;
+        self.answer(initialize, "the start")?;
+        self.lines.send(&json!({ "method": "initialized" }))?;
+        let account = self.request("account/read", json!({ "refreshToken": false }))?;
+        if self.answer(account, "to read its account")?["result"]["account"].is_null() {
+            return Err(io::Error::other(NO_LOGIN));
+        }
+        let thread = self.request(
+            "thread/start",
+            json!({
+                "cwd": launch.directory,
+                "approvalPolicy": "never",
+                "sandbox": "danger-full-access",
+                "model": launch.model,
+            }),
+        )?;
+        let thread = self.answer(thread, "the thread")?;
+        let thread = &thread["result"];
+        self.server.thread = Some(
+            thread["thread"]["id"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("Codex started a thread with no id"))?
+                .to_string(),
+        );
+        self.server.model = thread["model"]
+            .as_str()
+            .filter(|model| plain(model))
+            .map(str::to_string);
+        self.request("account/rateLimits/read", Value::Null)?;
+        self.turn(launch.first_message)?;
+        Ok(self)
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> io::Result<u64> {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.server.await_response(id);
+        let mut message = json!({ "id": id, "method": method });
+        if !params.is_null() {
+            message["params"] = params;
+        }
+        self.lines.send(&message)?;
+        Ok(id)
+    }
+
+    fn answer(&mut self, id: u64, label: &str) -> io::Result<Value> {
+        let deadline = Instant::now() + HANDSHAKE;
+        loop {
+            if let Some(response) = self.server.responses.remove(&id) {
+                if let Some(error) = response.get("error") {
+                    return Err(io::Error::other(format!(
+                        "Codex refused {label}: {}",
+                        said(error)
+                    )));
+                }
+                return Ok(response);
+            }
+            if Instant::now() > deadline {
+                return Err(io::Error::other(format!(
+                    "Codex did not answer {label} in time"
+                )));
+            }
+            if let Some(end) = self.lines.isolated.try_wait()? {
+                return Err(io::Error::other(format!(
+                    "Codex ended before it answered {label}: {:?}",
+                    end.exit
+                )));
+            }
+            self.pump(POLL)?;
+        }
+    }
+
+    fn turn(&mut self, text: &str) -> io::Result<()> {
+        let thread = self.server.thread.clone();
+        let input = json!([{ "type": "text", "text": text, "text_elements": [] }]);
+        match self.server.turn.clone() {
+            Some(turn) => self.request(
+                "turn/steer",
+                json!({ "threadId": thread, "input": input, "expectedTurnId": turn }),
+            ),
+            None => self.request("turn/start", json!({ "threadId": thread, "input": input })),
+        }
+        .map(drop)
+    }
+
+    fn take(&mut self, message: Option<Value>) -> io::Result<bool> {
+        let Some(message) = message else {
+            return Ok(false);
+        };
+        match self.server.take(&message) {
+            Ok(Some(reply)) => {
+                let _ = self.lines.send(&reply);
+                Ok(true)
+            }
+            Ok(None) => Ok(true),
+            Err(over) => Err(self.lines.fail(over)),
+        }
+    }
+
+    fn pump(&mut self, wait: Duration) -> io::Result<()> {
+        let message = self.lines.next(wait)?;
+        self.take(message).map(drop)
+    }
+
+    fn pump_available(&mut self) -> io::Result<()> {
+        for _ in 0..self.lines.per_poll() {
+            let message = self.lines.available()?;
+            if !self.take(message)? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn pump_until_closed(&mut self) -> io::Result<()> {
+        let deadline = Instant::now() + DRAINING;
+        loop {
+            let message = self.lines.until(deadline)?;
+            if !self.take(message)? {
+                return Ok(());
+            }
+        }
+    }
+}
+
+impl HarnessSession for CodexSession {
+    fn observe(&mut self) -> io::Result<Observation> {
+        loop {
+            self.lines.check()?;
+            if let Some(said) = &self.server.login_refused {
+                return Err(io::Error::other(format!("{NO_LOGIN}: {said}")));
+            }
+            if self.server.turns_ended > self.turns_reported {
+                self.turns_reported += 1;
+                return Ok(Observation::TurnEnded);
+            }
+            if let Some((id, question)) = &self.server.question
+                && self.question_reported.as_ref() != Some(id)
+            {
+                let question = question.clone();
+                self.question_reported = Some(id.clone());
+                return Ok(Observation::Question(question));
+            }
+            if let Some(end) = self.lines.isolated.try_wait()? {
+                self.pump_until_closed()?;
+                return Ok(ended(end));
+            }
+            self.pump(POLL)?;
+        }
+    }
+
+    fn remark(&mut self, text: &str) -> io::Result<()> {
+        self.turn(text)
+    }
+
+    fn stop(&mut self) -> io::Result<Observation> {
+        if let (Some(thread), Some(turn)) = (self.server.thread.clone(), self.server.turn.clone()) {
+            let _ = self.request(
+                "turn/interrupt",
+                json!({ "threadId": thread, "turnId": turn }),
+            );
+        }
+        self.lines.close_input();
+        let deadline = Instant::now() + STOPPING;
+        while Instant::now() < deadline {
+            if let Some(end) = self.lines.isolated.try_wait()? {
+                return Ok(ended(end));
+            }
+            let _ = self.pump(POLL);
+        }
+        self.lines.isolated.kill()?;
+        Ok(ended(self.lines.isolated.wait()?))
+    }
+
+    fn usage(&mut self) -> Usage {
+        let _ = self.pump_available();
+        Usage {
+            tokens: self.server.thread.as_ref().map(|_| self.server.tokens()),
+            context_at_start: self.server.context_at_start,
+            model: self.server.model.clone(),
+            seconds: self.started.elapsed().as_secs(),
+            limits: self.server.limits.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_class_names_a_model() {
+        assert_eq!(codex_model("strong"), Some("gpt-6.2-sol"));
+        assert_eq!(codex_model("standard"), Some("gpt-6.1-terra"));
+        assert_eq!(codex_model("fast"), Some("gpt-6-luna"));
+        assert_eq!(codex_model("huge"), None);
+    }
+}

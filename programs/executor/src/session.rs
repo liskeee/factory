@@ -1,0 +1,1168 @@
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+use contracts::{
+    FILE_LIMIT, FOLDER_LIMIT, Failure, FolderFile, LimitWindow, RepositoryCommit, SessionOrder,
+    SessionReport, SessionStart, SessionUsage,
+};
+use repositories::{Handed, WorkClone};
+use sandbox::{Execution, Grant, Mediation, Role, SESSION_HOME};
+use sessions::{
+    Acp, AcpConfiguration, AcpLaunch, AcpSession, Capability, ClaudeCode, ClaudeCodeSession,
+    ClaudeLaunch, Codex, CodexLaunch, CodexSession, FirstMessage, HarnessSession, LiveQuestion,
+    Observation, REMINDER, SessionRepository, SkillDelivery, StandInHarness, StandInSession, Usage,
+};
+
+use crate::Options;
+
+pub const UNRESOLVED: &str = "unresolved-execution";
+const STEPS: &str = "steps";
+const FACTORY_FILES: &str = "factory";
+const REQUEST: &str = "factory/request.md";
+const RESULT_LIMIT: u64 = 1_000_000;
+const ASKED_QUESTION_CHARS: usize = 100_000;
+const ASKED_RECOMMENDATION_CHARS: usize = 10_000;
+const FOLDER: &str = "/factory/folder";
+const INPUTS: &str = "/factory/inputs";
+const RESULT_DIRECTORY: &str = "/factory/result";
+const RESULT_FILE: &str = "/factory/result/result.json";
+const REPOSITORIES: &str = "/factory/repositories";
+const SKILLS: &str = "/factory/skills";
+const TOOLCHAINS: &str = "/factory/toolchains";
+const CACHE: &str = "/factory/cache";
+// the caches of package managers that rest in the kept cache of the work
+const CACHES: [(&str, &str); 3] = [
+    ("COREPACK_HOME", "corepack"),
+    ("npm_config_store_dir", "pnpm-store"),
+    ("npm_config_cache", "npm"),
+];
+const STAND_IN: &str = "stand-in";
+const CLAUDE_CODE: &str = "claude-code";
+const CODEX: &str = "codex";
+
+struct Layout {
+    folder: PathBuf,
+    inputs: PathBuf,
+    result: PathBuf,
+    result_file: PathBuf,
+    repositories: PathBuf,
+    home: PathBuf,
+    cache: PathBuf,
+    runtime: PathBuf,
+    login: PathBuf,
+    skills: PathBuf,
+}
+
+struct HeldClone {
+    name: String,
+    writable: bool,
+    start: String,
+    clone: WorkClone,
+}
+
+pub fn run(options: &Options, order: &SessionOrder) -> SessionReport {
+    match run_session(options, order) {
+        Ok(report) => report,
+        Err(failed) => SessionReport::Refused {
+            failure: Failure {
+                code: match failed {
+                    Failed::Unresolved(_) => UNRESOLVED.into(),
+                    Failed::Other(_) => "executor-failed".into(),
+                },
+                description: match failed {
+                    Failed::Unresolved(description) | Failed::Other(description) => description,
+                },
+                retry_safe: false,
+                problems: Vec::new(),
+            },
+        },
+    }
+}
+
+pub fn branch(work: &str) -> String {
+    format!("factory/{work}")
+}
+
+enum Failed {
+    Unresolved(String),
+    Other(String),
+}
+
+impl From<String> for Failed {
+    fn from(description: String) -> Failed {
+        Failed::Other(description)
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(description: &str) -> Failed {
+        Failed::Other(description.into())
+    }
+}
+
+fn failed(context: &str, error: io::Error) -> Failed {
+    let description = contracts::escaped(&format!("{context}: {error}"));
+    match sandbox::unresolved(&error) {
+        Some(_) => Failed::Unresolved(description),
+        None => Failed::Other(description),
+    }
+}
+
+enum Harness<'a> {
+    StandIn(&'a Path),
+    ClaudeCode(&'a Path, &'static str, PathBuf),
+    Codex(&'a Path, &'static str, PathBuf),
+    Acp(
+        &'static AcpConfiguration,
+        &'a Path,
+        (&'static str, Option<&'static str>),
+        PathBuf,
+    ),
+}
+
+impl Harness<'_> {
+    fn capabilities(&self) -> &'static [Capability] {
+        match self {
+            Harness::StandIn(_) => sessions::STAND_IN_CAPABILITIES,
+            Harness::ClaudeCode(..) => sessions::CLAUDE_CODE_CAPABILITIES,
+            Harness::Codex(..) => sessions::CODEX_CAPABILITIES,
+            Harness::Acp(configuration, ..) => configuration.capabilities,
+        }
+    }
+}
+
+const NO_HOME: &str = "HOME names no home directory to find the login of a harness in";
+
+fn no_model(order: &SessionOrder) -> String {
+    format!(
+        "the harness {} has no model for the class {}",
+        order.harness, order.class
+    )
+}
+
+// shortcut: only the default place under HOME; honour CLAUDE_CONFIG_DIR and CODEX_HOME when an owner keeps a harness elsewhere.
+fn installed_login(options: &Options, title: &str, place: &str) -> Result<PathBuf, Failed> {
+    let login = options.owner_home.as_deref().ok_or(NO_HOME)?.join(place);
+    if !login.is_file() {
+        return Err(no_login(title, &login));
+    }
+    Ok(login)
+}
+
+// Codex renews its login by a rename, which a file bound alone refuses, so the directory behind
+// the link is bound with the right to write: it must hold the login and its lock alone.
+fn codex_login(home: &Path) -> Result<PathBuf, Failed> {
+    let place = home.join(sessions::CODEX_LOGIN);
+    if !place.is_file() {
+        return Err(no_login("Codex", &place));
+    }
+    let own_directory = format!(
+        "move the login into a directory that holds nothing else and leave a link to it at {}",
+        place.display()
+    );
+    if !place.is_symlink() {
+        return Err(format!(
+            "Codex keeps its login in a plain file at {}: {own_directory}",
+            place.display()
+        )
+        .into());
+    }
+    let unreadable = |error: io::Error| format!("{}: {error}", place.display());
+    let login = place.canonicalize().map_err(unreadable)?;
+    let (Some(directory), Some(file)) = (login.parent(), login.file_name()) else {
+        return Err(no_login("Codex", &place));
+    };
+    let mut lock = file.to_os_string();
+    lock.push(".lock");
+    for entry in fs::read_dir(directory).map_err(unreadable)? {
+        let name = entry.map_err(unreadable)?.file_name();
+        if name != file && name != lock {
+            return Err(contracts::escaped(&format!(
+                "the Codex login rests in {} beside {}: {own_directory}",
+                directory.display(),
+                name.to_string_lossy()
+            ))
+            .into());
+        }
+    }
+    Ok(login)
+}
+
+fn no_login(title: &str, place: &Path) -> Failed {
+    format!(
+        "{title} has no login at {} on this machine: log in with {title} itself",
+        place.display()
+    )
+    .into()
+}
+
+fn harness<'a>(options: &'a Options, order: &'a SessionOrder) -> Result<Harness<'a>, Failed> {
+    match order.harness.as_str() {
+        STAND_IN => {
+            Ok(Harness::StandIn(options.harness.as_deref().ok_or(
+                "FACTORY_STAND_IN_HARNESS names no harness program",
+            )?))
+        }
+        CLAUDE_CODE => {
+            let program = options
+                .claude_code
+                .as_deref()
+                .ok_or("FACTORY_CLAUDE_CODE names no Claude Code program")?;
+            let model = sessions::class_model(&order.class).ok_or_else(|| no_model(order))?;
+            let login = installed_login(options, "Claude Code", sessions::CLAUDE_CODE_LOGIN)?;
+            Ok(Harness::ClaudeCode(program, model, login))
+        }
+        CODEX => {
+            let release = options
+                .codex
+                .as_deref()
+                .ok_or("FACTORY_CODEX names no Codex release directory")?;
+            let model = sessions::codex_model(&order.class).ok_or_else(|| no_model(order))?;
+            let login = codex_login(options.owner_home.as_deref().ok_or(NO_HOME)?)?;
+            Ok(Harness::Codex(release, model, login))
+        }
+        name if name == sessions::OPENCODE.name => acp_harness(
+            &sessions::OPENCODE,
+            options.opencode.as_deref(),
+            "FACTORY_OPENCODE",
+            options,
+            order,
+        ),
+        name if name == sessions::ANTIGRAVITY.name => acp_harness(
+            &sessions::ANTIGRAVITY,
+            options.antigravity.as_deref(),
+            "FACTORY_ANTIGRAVITY",
+            options,
+            order,
+        ),
+        other => Err(format!("the executor has no adapter for the harness {other}").into()),
+    }
+}
+
+fn acp_harness<'a>(
+    configuration: &'static AcpConfiguration,
+    release: Option<&'a Path>,
+    setting: &str,
+    options: &Options,
+    order: &SessionOrder,
+) -> Result<Harness<'a>, Failed> {
+    let release = release.ok_or_else(|| {
+        format!(
+            "{setting} names no {} release directory",
+            configuration.title
+        )
+    })?;
+    let model = configuration
+        .model(&order.class)
+        .ok_or_else(|| no_model(order))?;
+    let home = options.owner_home.as_deref().ok_or(NO_HOME)?;
+    let missing = |place: &&&str| !home.join(place).exists();
+    if let Some(place) = configuration.login.iter().find(missing) {
+        return Err(no_login(configuration.title, &home.join(place)));
+    }
+    Ok(Harness::Acp(configuration, release, model, home.into()))
+}
+
+// The global Git identity of the machine, read before every session and recorded nowhere.
+fn identity() -> Result<(String, String), Failed> {
+    let read = |key: &str| {
+        let output = Command::new("git")
+            .args(["config", "--global", "--get", key])
+            .output()
+            .ok()?;
+        let value = String::from_utf8(output.stdout).ok()?.trim().to_string();
+        (output.status.success() && !value.is_empty() && !value.contains(char::is_control))
+            .then_some(value)
+    };
+    match (read("user.name"), read("user.email")) {
+        (Some(name), Some(email)) => Ok((name, email)),
+        _ => Err("this machine has no Git identity for the commits of a session: set both with `git config --global user.name` and `git config --global user.email`".into()),
+    }
+}
+
+// Installs with mise, on the host and into a directory of the factory's own, what is not there yet.
+fn toolchains(options: &Options) -> Result<Vec<(&str, PathBuf)>, Failed> {
+    let data = options.state.join("toolchains");
+    let mut installed = Vec::new();
+    for (name, version) in &options.toolchains {
+        let place = data.join("installs").join(name).join(version);
+        if !place.join("bin").is_dir() {
+            let cannot = |cause: &str| {
+                contracts::escaped(&format!(
+                    "cannot install the toolchain {name} {version} with mise: {cause}"
+                ))
+            };
+            let output = Command::new("mise")
+                .args(["install", "--yes", &format!("{name}@{version}")])
+                .env("MISE_DATA_DIR", &data)
+                .env("MISE_CACHE_DIR", data.join("cache"))
+                // without its Corepack shims a session has no pnpm and no yarn on a read-only Node
+                .env("MISE_NODE_COREPACK", "1")
+                .output()
+                .map_err(|error| cannot(&error.to_string()))?;
+            if !output.status.success() || !place.join("bin").is_dir() {
+                let told = String::from_utf8_lossy(&output.stderr);
+                let end: String = told.trim().chars().rev().take(500).collect();
+                return Err(cannot(&end.chars().rev().collect::<String>()).into());
+            }
+        }
+        installed.push((name.as_str(), place));
+    }
+    Ok(installed)
+}
+
+fn run_session(options: &Options, order: &SessionOrder) -> Result<SessionReport, Failed> {
+    let harness = harness(options, order)?;
+    let identity = identity()?;
+    let toolchains = toolchains(options)?;
+    if !sandbox::available() {
+        return Err(format!(
+            "sessions run only under isolation, and {} is missing",
+            sandbox::BUBBLEWRAP
+        )
+        .into());
+    }
+    let root = options.state.join("works").join(name(&order.work)?);
+    let layout = Layout {
+        folder: root.join("folder"),
+        inputs: root.join("inputs"),
+        result: root.join("result"),
+        result_file: root.join("result").join("result.json"),
+        repositories: root.join("repositories"),
+        home: root.join("session").join("home"),
+        cache: root.join("cache"),
+        runtime: root.join("session").join("run"),
+        login: root.join("session").join("login"),
+        skills: root.join("session").join("skills"),
+    };
+    let first = order.start == SessionStart::First;
+    if first {
+        replace(
+            &layout.folder,
+            order.folder.iter().map(|file| (Path::new(""), file)),
+        )?;
+        let steps = layout.folder.join(STEPS);
+        fs::create_dir_all(&steps).map_err(|error| format!("{}: {error}", steps.display()))?;
+    }
+    let factory_files = layout.folder.join(FACTORY_FILES);
+    for directory in [&factory_files, &layout.result, &layout.cache] {
+        fs::create_dir_all(directory)
+            .map_err(|error| format!("{}: {error}", directory.display()))?;
+    }
+    fresh_directory(&layout.home)?;
+    replace(
+        &layout.skills,
+        order.skills.iter().map(|file| (Path::new(""), file)),
+    )?;
+    let skills = (!order.skills.is_empty()).then_some(layout.skills.as_path());
+    let native_skills = harness.capabilities().contains(&Capability::SkillDiscovery);
+    let skill_delivery = match (skills, native_skills) {
+        (None, _) => SkillDelivery::NotDelivered,
+        (Some(_), true) => SkillDelivery::Discovered,
+        (Some(_), false) => SkillDelivery::At(SKILLS.into()),
+    };
+    let inputs: Vec<(PathBuf, &str)> = write_inputs(&layout.inputs, order)?
+        .iter()
+        .filter_map(|path| path.strip_prefix(&layout.inputs).ok())
+        .map(|path| (Path::new(INPUTS).join(path), input_kind(path)))
+        .chain(
+            order
+                .folder
+                .iter()
+                .filter(|file| file.path.starts_with("factory/") && file.path != REQUEST)
+                .map(|file| (Path::new(FOLDER).join(&file.path), factory_kind(&file.path))),
+        )
+        .collect();
+    remove_file(&layout.result_file)?;
+    let clones = prepare_clones(options, order, &layout, first)?;
+    let repositories: Vec<SessionRepository> = clones
+        .iter()
+        .map(|clone| SessionRepository {
+            name: clone.name.clone(),
+            writable: clone.writable,
+            path: Path::new(REPOSITORIES).join(&clone.name),
+        })
+        .collect();
+    let mut grants = vec![
+        Grant::writable(&layout.folder, FOLDER),
+        Grant::read_only(&factory_files, Path::new(FOLDER).join(FACTORY_FILES)),
+        Grant::read_only(&layout.inputs, INPUTS),
+        Grant::writable(&layout.result, RESULT_DIRECTORY),
+        Grant::writable(&layout.cache, CACHE),
+    ];
+    for (name, place) in &toolchains {
+        grants.push(Grant::read_only(place, Path::new(TOOLCHAINS).join(name)));
+    }
+    for clone in &clones {
+        let inside = Path::new(REPOSITORIES).join(&clone.name);
+        grants.push(if clone.writable {
+            Grant::writable(clone.clone.path(), inside)
+        } else {
+            Grant::read_only(clone.clone.path(), inside)
+        });
+    }
+    let interrupted = match &order.start {
+        SessionStart::First => None,
+        SessionStart::Fresh { interrupted } => Some(interrupted.as_str()),
+    };
+    let message = FirstMessage {
+        work: &order.work,
+        step: &order.step,
+        round: order.round,
+        request: &order.request,
+        folder: Path::new(FOLDER),
+        inputs: &inputs,
+        skill: order.skill.as_deref(),
+        skill_delivery,
+        repositories: &repositories,
+        result_file: Path::new(RESULT_FILE),
+        interrupted,
+        reason: order.reason.as_deref(),
+        answered: &order.answered,
+    }
+    .text();
+    // a diagnostic file on the executor alone, like the terminal output of an adapter
+    fs::write(root.join("session").join("first-message.md"), &message)
+        .map_err(|error| format!("the first message: {error}"))?;
+    let mut execution = Execution {
+        directory: SESSION_HOME.into(),
+        grants,
+        home: Some(layout.home.clone()),
+        mediation: Some(Mediation {
+            roles: options.roles.clone(),
+            runtime: layout.runtime.clone(),
+            refused: Vec::new(),
+        }),
+        environment: CACHES
+            .iter()
+            .map(|(key, directory)| (key.to_string(), format!("{CACHE}/{directory}")))
+            .collect(),
+        path: toolchains
+            .iter()
+            .map(|(name, _)| Path::new(TOOLCHAINS).join(name).join("bin"))
+            .collect(),
+        identity: Some(identity.clone()),
+        ..Execution::default()
+    };
+    let mut session: Box<dyn HarnessSession> = match harness {
+        Harness::StandIn(program) => {
+            let stand_in = StandInHarness {
+                program: program.to_path_buf(),
+                scenes: options.scenes.clone(),
+            };
+            if let Some(skills) = skills {
+                execution.grants.push(Grant::read_only(skills, SKILLS));
+            }
+            Box::new(
+                StandInSession::start(&stand_in, &message, execution)
+                    .map_err(|error| failed("cannot start the stand-in harness", error))?,
+            )
+        }
+        Harness::ClaudeCode(program, model, login) => {
+            let mut added: Vec<PathBuf> = repositories
+                .iter()
+                .map(|repository| repository.path.clone())
+                .collect();
+            added.extend([PathBuf::from(INPUTS), PathBuf::from(RESULT_DIRECTORY)]);
+            let launch = ClaudeLaunch {
+                first_message: &message,
+                model,
+                login: &login,
+                directory: Path::new(FOLDER),
+                added: &added,
+                home: &layout.home,
+                private: &layout.login,
+                skills,
+            };
+            let claude_code = ClaudeCode {
+                program: program.to_path_buf(),
+            };
+            Box::new(
+                ClaudeCodeSession::start(&claude_code, &launch, execution)
+                    .map_err(|error| failed("cannot start Claude Code", error))?,
+            )
+        }
+        Harness::Codex(release, model, login) => {
+            let launch = CodexLaunch {
+                first_message: &message,
+                model,
+                login: &login,
+                directory: Path::new(FOLDER),
+                home: &layout.home,
+                private: &layout.login,
+                skills,
+            };
+            let codex = Codex {
+                release: release.to_path_buf(),
+            };
+            Box::new(
+                CodexSession::start(&codex, &launch, execution)
+                    .map_err(|error| failed("cannot start Codex", error))?,
+            )
+        }
+        Harness::Acp(configuration, release, (model, effort), home) => {
+            let launch = AcpLaunch {
+                first_message: &message,
+                model,
+                effort,
+                owner_home: &home,
+                directory: Path::new(FOLDER),
+                home: &layout.home,
+                private: &layout.login,
+                skills,
+            };
+            let acp = Acp {
+                configuration,
+                release: release.to_path_buf(),
+            };
+            Box::new(
+                AcpSession::start(&acp, &launch, execution).map_err(|error| {
+                    failed(&format!("cannot start {}", configuration.title), error)
+                })?,
+            )
+        }
+    };
+    let mut supervised = Supervised {
+        session: session.as_mut(),
+        order,
+        layout: &layout,
+        clones: &clones,
+        identity: &identity,
+    };
+    let report = supervised.run();
+    if report.is_err() {
+        let _ = supervised.session.stop();
+    }
+    report
+}
+
+struct Supervised<'a> {
+    session: &'a mut dyn HarnessSession,
+    order: &'a SessionOrder,
+    layout: &'a Layout,
+    clones: &'a [HeldClone],
+    identity: &'a (String, String),
+}
+
+impl Supervised<'_> {
+    fn run(&mut self) -> Result<SessionReport, Failed> {
+        let mut reminded = false;
+        let mut remarked = false;
+        loop {
+            let observation = match self.session.observe() {
+                Ok(observation) => observation,
+                Err(error) => {
+                    if let Some(over) = sessions::over_limit(&error) {
+                        let reason = over.to_string();
+                        self.stop()?;
+                        self.log(&format!("ended the session: {reason}"));
+                        return Ok(self.unfinished(reason, true));
+                    }
+                    return Err(failed("the session", error));
+                }
+            };
+            if let Observation::RoleLost(role) = observation {
+                return Ok(self.lost(role));
+            }
+            self.log_running_total(&observation);
+            if let Observation::Question(questions) = &observation {
+                self.log("ended the session: it asked a live question");
+                return self.hand_over(Some(asked(questions)));
+            }
+            if let Observation::Unreadable(problem) = &observation {
+                let problem = contracts::escaped(problem);
+                self.stop()?;
+                self.log(&format!("ended the session: {problem}"));
+                // not a known reason: a repeat does not mend it, so the owner is asked with no fresh start
+                return Ok(self.unfinished(problem, false));
+            }
+            if self.layout.result_file.symlink_metadata().is_ok() {
+                match handed_back(self.layout, &self.order.folder, None) {
+                    Ok(_) => return self.hand_over(None),
+                    Err(problem) if !remarked && observation == Observation::TurnEnded => {
+                        remarked = true;
+                        self.log("remarked on the handover");
+                        self.session.remark(&problem).ok();
+                        continue;
+                    }
+                    Err(problem) => {
+                        self.stop()?;
+                        return Ok(
+                            self.unfinished(format!("the handover was refused: {problem}"), true)
+                        );
+                    }
+                }
+            }
+            match observation {
+                Observation::TurnEnded if !reminded => {
+                    reminded = true;
+                    self.log("reminded of the result file");
+                    self.session.remark(REMINDER).ok();
+                }
+                Observation::TurnEnded => {
+                    self.stop()?;
+                    return Ok(self.unfinished(
+                        "the session ended its turn with no result file after the reminder".into(),
+                        true,
+                    ));
+                }
+                Observation::Exited(Some(status)) => {
+                    return Ok(self.unfinished(
+                        format!("the session exited with status {status} and no result file"),
+                        true,
+                    ));
+                }
+                Observation::Exited(None) => {
+                    return Ok(self.unfinished(
+                        "the session ended with no known reason and no result file".into(),
+                        false,
+                    ));
+                }
+                Observation::RoleLost(role) => return Ok(self.lost(role)),
+                Observation::Question(_) | Observation::Unreadable(_) => {}
+            }
+        }
+    }
+
+    fn hand_over(&mut self, asked: Option<Vec<u8>>) -> Result<SessionReport, Failed> {
+        if let Observation::RoleLost(role) = self.stop()? {
+            return Ok(self.lost(role));
+        }
+        let (result, files) = match handed_back(self.layout, &self.order.folder, asked) {
+            Ok(handed) => handed,
+            Err(problem) => {
+                return Ok(self.unfinished(format!("the handover was refused: {problem}"), true));
+            }
+        };
+        Ok(match commits(self.order, self.clones, self.identity)? {
+            Commits::Descending(commits) => SessionReport::HandedOver {
+                result,
+                files,
+                commits,
+                usage: self.usage(),
+            },
+            Commits::Refused(problem) => {
+                self.unfinished(format!("the handover was refused: {problem}"), true)
+            }
+        })
+    }
+
+    fn stop(&mut self) -> Result<Observation, Failed> {
+        self.session
+            .stop()
+            .map_err(|error| failed("the session", error))
+    }
+
+    fn log_running_total(&mut self, observation: &Observation) {
+        let event = match observation {
+            Observation::TurnEnded => "a turn ended",
+            Observation::Question(_) => "a live question is open",
+            _ => return,
+        };
+        if let Some(tokens) = self.session.usage().tokens {
+            self.log(&format!("{event}, running total {tokens} tokens"));
+        }
+    }
+
+    fn log(&self, event: &str) {
+        eprintln!(
+            "factory-executor: {} {} round {}: {event}",
+            self.order.work, self.order.step, self.order.round
+        );
+    }
+
+    fn usage(&mut self) -> SessionUsage {
+        let Usage {
+            tokens,
+            context_at_start,
+            model,
+            seconds,
+            limits,
+        } = self.session.usage();
+        SessionUsage {
+            tokens,
+            context_at_start,
+            model,
+            seconds,
+            limits: limits
+                .into_iter()
+                .map(|limit| LimitWindow {
+                    window: limit.window,
+                    used_percent: limit.used_percent,
+                    resets_at: limit.resets_at,
+                })
+                .collect(),
+        }
+    }
+
+    fn lost(&mut self, role: Role) -> SessionReport {
+        self.unfinished(
+            format!("the {role} of the session was lost, so the session was ended"),
+            true,
+        )
+    }
+
+    fn unfinished(&mut self, reason: String, known: bool) -> SessionReport {
+        SessionReport::Unfinished {
+            reason,
+            known,
+            usage: self.usage(),
+        }
+    }
+}
+
+// One question result for one call of the question tool: every question, each with its own recommended option.
+fn asked(questions: &[LiveQuestion]) -> Vec<u8> {
+    let bounded = |text: String, limit: usize| text.chars().take(limit).collect::<String>();
+    let numbered = |texts: Vec<&str>, between: &str| match texts.as_slice() {
+        [only] => only.to_string(),
+        several => several
+            .iter()
+            .enumerate()
+            .map(|(index, text)| format!("{}. {text}", index + 1))
+            .collect::<Vec<_>>()
+            .join(between),
+    };
+    let question = numbered(
+        questions
+            .iter()
+            .map(|asked| asked.question.as_str())
+            .collect(),
+        "\n",
+    );
+    let mut result = serde_json::json!({
+        "verdict": "question",
+        "question": contracts::escaped_lines(&bounded(question, ASKED_QUESTION_CHARS)),
+    });
+    if questions.iter().any(|asked| asked.recommendation.is_some()) {
+        let recommendation = numbered(
+            questions
+                .iter()
+                .map(|asked| {
+                    asked
+                        .recommendation
+                        .as_deref()
+                        .unwrap_or("no recommendation")
+                })
+                .collect(),
+            "; ",
+        );
+        result["recommendation"] =
+            contracts::escaped(&bounded(recommendation, ASKED_RECOMMENDATION_CHARS)).into();
+    }
+    result.to_string().into_bytes()
+}
+
+fn input_kind(path: &Path) -> &'static str {
+    match path
+        .components()
+        .next()
+        .and_then(|part| part.as_os_str().to_str())
+    {
+        Some("standing-answers.md") => "standing answers",
+        Some("instructions") => "project instructions",
+        Some("earlier") => "earlier work",
+        _ => "input",
+    }
+}
+
+// shortcut: the kind of a file of the factory is read from its place in the folder, where the
+// skeleton has no attachments and keeps red checks and conflicts in one report; the specification names the kinds.
+fn factory_kind(path: &str) -> &'static str {
+    match path.split('/').nth(1) {
+        Some("answers") => "answer",
+        Some("remarks") => "remark",
+        Some("checks") => "report of red checks or a conflict",
+        Some("pull-requests.md") => "pull requests",
+        _ => "file of the factory",
+    }
+}
+
+enum Commits {
+    Descending(Vec<RepositoryCommit>),
+    Refused(String),
+}
+
+fn commits(
+    order: &SessionOrder,
+    clones: &[HeldClone],
+    identity: &(String, String),
+) -> Result<Commits, Failed> {
+    let mut commits = Vec::new();
+    for clone in clones.iter().filter(|clone| clone.writable) {
+        let in_repository = |error: io::Error| failed(&format!("repository {}", clone.name), error);
+        let commit = match clone
+            .clone
+            .handed_back(&branch(&order.work), &clone.start)
+            .map_err(in_repository)?
+        {
+            Handed::Descends(commit) => commit,
+            Handed::Refused(problem) => {
+                return Ok(Commits::Refused(format!(
+                    "repository {}: {problem}",
+                    clone.name
+                )));
+            }
+        };
+        // shortcut: refused after the session ended, like a rewritten history; the decision gives one remark in the session first.
+        if let Some(foreign) = clone
+            .clone
+            .foreign_commit(&commit, &clone.start, identity)
+            .map_err(in_repository)?
+        {
+            let foreign: String = foreign.chars().take(500).collect();
+            return Ok(Commits::Refused(contracts::escaped(&format!(
+                "repository {}: {foreign}",
+                clone.name
+            ))));
+        }
+        commits.push(RepositoryCommit {
+            repository: clone.name.clone(),
+            commit,
+        });
+    }
+    Ok(Commits::Descending(commits))
+}
+
+fn prepare_clones(
+    options: &Options,
+    order: &SessionOrder,
+    layout: &Layout,
+    first: bool,
+) -> Result<Vec<HeldClone>, Failed> {
+    let mut clones = Vec::new();
+    for repository in &order.repositories {
+        let origins = options
+            .origins
+            .as_deref()
+            .ok_or("FACTORY_ORIGINS names no directory of origin repositories")?;
+        let directory = name(&repository.name)?;
+        let in_repository =
+            |error: io::Error| failed(&format!("repository {}", repository.name), error);
+        let place = layout.repositories.join(directory);
+        // before every session, so that a base that moved on the hosting reaches the clone
+        repositories::refresh(
+            &origins.join(directory),
+            &options.hosting_credential,
+            Mediation {
+                roles: options.roles.clone(),
+                runtime: layout.runtime.clone(),
+                refused: Vec::new(),
+            },
+        )
+        .map_err(|error| {
+            failed(
+                &format!("cannot refresh the mirror of {}", repository.name),
+                error,
+            )
+        })?;
+        // after a question the clone stays as the session left it; one that is gone starts from the recorded commit
+        let left = !order.answered.is_empty() && place.exists();
+        let clone = WorkClone::ensure(&origins.join(directory), &place).map_err(in_repository)?;
+        let start = match (&repository.commit, repository.writable) {
+            (Some(commit), true) => commit.clone(),
+            _ => clone.origin_head().map_err(in_repository)?,
+        };
+        if first && !left {
+            if repository.writable {
+                clone.put_back(&branch(&order.work), &start)
+            } else {
+                clone.put_back_read_only(&start)
+            }
+            .map_err(in_repository)?;
+        }
+        clones.push(HeldClone {
+            name: repository.name.clone(),
+            writable: repository.writable,
+            start,
+            clone,
+        });
+    }
+    Ok(clones)
+}
+
+fn write_inputs(inputs: &Path, order: &SessionOrder) -> Result<Vec<PathBuf>, String> {
+    let standing_answers = FolderFile {
+        path: "standing-answers.md".into(),
+        content: order.standing_answers.clone().into_bytes(),
+    };
+    let files = std::iter::once((Path::new(""), &standing_answers))
+        .chain(
+            order
+                .instructions
+                .iter()
+                .map(|file| (Path::new("instructions"), file)),
+        )
+        .chain(
+            order
+                .earlier
+                .iter()
+                .map(|file| (Path::new("earlier"), file)),
+        );
+    replace(inputs, files)
+}
+
+fn replace<'a>(
+    directory: &Path,
+    files: impl Iterator<Item = (&'a Path, &'a FolderFile)>,
+) -> Result<Vec<PathBuf>, String> {
+    match fs::remove_dir_all(directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", directory.display())),
+    }
+    let mut written = Vec::new();
+    for (prefix, file) in files {
+        let target = directory.join(prefix).join(relative(&file.path)?);
+        let parent = target.parent().unwrap_or(directory);
+        fs::create_dir_all(parent)
+            .and_then(|()| fs::write(&target, &file.content))
+            .map_err(|error| format!("{}: {error}", target.display()))?;
+        written.push(target);
+    }
+    fs::create_dir_all(directory).map_err(|error| format!("{}: {error}", directory.display()))?;
+    Ok(written)
+}
+
+fn fresh_directory(directory: &Path) -> Result<(), String> {
+    match fs::remove_dir_all(directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}: {error}", directory.display())),
+    }
+    fs::create_dir_all(directory).map_err(|error| format!("{}: {error}", directory.display()))
+}
+
+fn remove_file(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+fn handed_back(
+    layout: &Layout,
+    sent: &[FolderFile],
+    asked: Option<Vec<u8>>,
+) -> Result<(Vec<u8>, Vec<FolderFile>), String> {
+    let result = match asked {
+        Some(result) => result,
+        None => read_regular(&layout.result_file, RESULT_LIMIT)
+            .map_err(|problem| format!("the result file {problem}"))?,
+    };
+    let folder = &layout.folder;
+    let steps = folder.join(STEPS);
+    let mut found = Vec::new();
+    for directory in [folder, &steps] {
+        match directory.symlink_metadata() {
+            Ok(metadata) if metadata.is_dir() => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound && directory == &steps => {
+                return Ok((result, Vec::new()));
+            }
+            _ => return Err(format!("{} is not a directory", directory.display())),
+        }
+    }
+    list(&steps, STEPS, &mut found)?;
+    let sent: BTreeMap<&str, &[u8]> = sent
+        .iter()
+        .map(|file| (file.path.as_str(), file.content.as_slice()))
+        .collect();
+    let mut total = 0;
+    let mut changed = Vec::new();
+    for path in found {
+        let content = read_regular(&folder.join(&path), FILE_LIMIT)
+            .map_err(|problem| format!("{path} {problem}"))?;
+        total += content.len() as u64;
+        if total > FOLDER_LIMIT {
+            return Err(format!(
+                "the files of steps hold more than the limit of {FOLDER_LIMIT} bytes a folder"
+            ));
+        }
+        if sent.get(path.as_str()) != Some(&content.as_slice()) {
+            changed.push(FolderFile { path, content });
+        }
+    }
+    Ok((result, changed))
+}
+
+fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(path)
+        .map_err(|error| format!("cannot be opened as a regular file: {error}"))?;
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("is not a regular file".into());
+    }
+    let mut content = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut content)
+        .map_err(|error| error.to_string())?;
+    if content.len() as u64 > limit {
+        return Err(format!("holds more than the limit of {limit} bytes"));
+    }
+    Ok(content)
+}
+
+fn list(directory: &Path, prefix: &str, found: &mut Vec<String>) -> Result<(), String> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("{prefix}: {error}")),
+    };
+    let mut entries: Vec<_> = entries
+        .collect::<Result<_, _>>()
+        .map_err(|error| format!("{prefix}: {error}"))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let file_name = entry.file_name();
+        let file_name = file_name
+            .to_str()
+            .ok_or_else(|| format!("{prefix} holds a name that is not UTF-8"))?;
+        if file_name.chars().any(char::is_control) {
+            return Err(format!(
+                "{prefix} holds a name with a control character: {}",
+                contracts::escaped(file_name)
+            ));
+        }
+        let path = format!("{prefix}/{file_name}");
+        let metadata = entry
+            .path()
+            .symlink_metadata()
+            .map_err(|error| format!("{path}: {error}"))?;
+        if metadata.is_dir() {
+            list(&entry.path(), &path, found)?;
+        } else if metadata.is_file() {
+            found.push(path);
+        } else {
+            return Err(format!("{path} is not a regular file or a directory"));
+        }
+    }
+    Ok(())
+}
+
+fn relative(path: &str) -> Result<&Path, String> {
+    let relative = Path::new(path);
+    let normal = relative
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)));
+    if normal && !path.is_empty() {
+        Ok(relative)
+    } else {
+        Err(format!("refused the path `{path}`"))
+    }
+}
+
+fn name(word: &str) -> Result<&str, String> {
+    let single = relative(word)?.components().count() == 1;
+    if single {
+        Ok(word)
+    } else {
+        Err(format!("refused the name `{word}`"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_codex_login_is_the_file_a_link_points_to_in_a_directory_of_its_own() {
+        let root = std::env::temp_dir().join(format!("codex-login-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".codex")).unwrap();
+        fs::create_dir_all(root.join("login")).unwrap();
+        let place = root.join(".codex/auth.json");
+        let refused = |home: &Path| match codex_login(home) {
+            Err(Failed::Other(description)) => description,
+            _ => panic!("the login was taken"),
+        };
+        assert!(refused(&root).contains("has no login at"));
+        fs::write(&place, "{}").unwrap();
+        assert!(refused(&root).starts_with("Codex keeps its login in a plain file at"));
+        fs::rename(&place, root.join("login/auth.json")).unwrap();
+        std::os::unix::fs::symlink(root.join("login/auth.json"), &place).unwrap();
+        fs::write(root.join("login/auth.json.lock"), "").unwrap();
+        let login = codex_login(&root).ok().unwrap();
+        assert_eq!(
+            login,
+            root.join("login").canonicalize().unwrap().join("auth.json")
+        );
+        fs::write(root.join("login/history\n.jsonl"), "").unwrap();
+        let beside = refused(&root);
+        assert!(beside.contains("beside history\\u{a}.jsonl"), "{beside}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_name_with_a_newline_and_an_escape_is_refused_and_shown_escaped() {
+        let root = std::env::temp_dir().join(format!("listing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("plan\n\u{1b}[31mforged.md"), "x").unwrap();
+        let problem = list(&root, STEPS, &mut Vec::new()).unwrap_err();
+        assert!(!problem.chars().any(char::is_control), "{problem:?}");
+        assert!(
+            problem.contains("plan\\u{a}\\u{1b}[31mforged.md"),
+            "{problem}"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_live_question_of_any_length_stays_within_the_result_limit() {
+        let question = LiveQuestion {
+            question: "\u{1b}".repeat(5_000_000),
+            recommendation: Some("\u{7}".repeat(5_000_000)),
+        };
+        let result = asked(&[question]);
+        assert!(result.len() as u64 <= RESULT_LIMIT, "{}", result.len());
+        let result: serde_json::Value = serde_json::from_slice(&result).unwrap();
+        assert!(result["question"].as_str().unwrap().starts_with("\\u{1b}"));
+    }
+
+    #[test]
+    fn one_call_with_several_questions_gives_one_result_with_each_recommendation() {
+        let question = |text: &str, recommendation: Option<&str>| LiveQuestion {
+            question: text.into(),
+            recommendation: recommendation.map(str::to_string),
+        };
+        let one: serde_json::Value =
+            serde_json::from_slice(&asked(&[question("a or b?", Some("a"))])).unwrap();
+        assert_eq!(
+            one,
+            serde_json::json!({ "verdict": "question", "question": "a or b?", "recommendation": "a" })
+        );
+        let three = asked(&[
+            question("a or b?", Some("a")),
+            question("c or d?", None),
+            question("e or f?", Some("f")),
+        ]);
+        let three: serde_json::Value = serde_json::from_slice(&three).unwrap();
+        assert_eq!(three["question"], "1. a or b?\n2. c or d?\n3. e or f?");
+        assert_eq!(three["recommendation"], "1. a; 2. no recommendation; 3. f");
+    }
+
+    #[test]
+    fn text_from_a_session_never_marks_an_execution_unresolved() {
+        let spoofed = io::Error::other(
+            "git: unresolved execution: processes of pid namespace 1 are still alive",
+        );
+        let typed = io::Error::other(sandbox::Unresolved { namespace: 1 });
+        assert!(matches!(
+            failed("repository api", spoofed),
+            Failed::Other(_)
+        ));
+        assert!(matches!(
+            failed("the session", typed),
+            Failed::Unresolved(_)
+        ));
+    }
+}
