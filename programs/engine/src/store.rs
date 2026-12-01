@@ -24,11 +24,12 @@ impl workflow::Store for GitStore {
     fn record(
         &self,
         files: &[(String, Vec<u8>)],
+        removed: &[String],
         events: &[Event],
         message: &str,
     ) -> Result<(), String> {
         self.0
-            .record(files, events, message)
+            .record(files, removed, events, message)
             .map(|_| ())
             .map_err(|error| error.to_string())
     }

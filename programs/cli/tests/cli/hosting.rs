@@ -18,7 +18,8 @@ operation wait-for-checks back=Build
 const PASSED: &str = r#"printf '{"verdict":"passed"}' > "$result""#;
 const PLAN: &str = r#"printf -- '- [ ] add a greeting\n' > "$folder/steps/plan.md"
 printf '{"verdict":"passed"}' > "$result""#;
-const DESCRIPTION: &str = r#"printf '# Add a greeting\n\nAdds greeting-t25.md for the hosting proof.\n' > "$folder/steps/pull-request.md""#;
+const DESCRIPTION: &str = r#"mkdir -p "$folder/steps/pull-request"
+printf '# Add a greeting\n\nAdds greeting-t25.md for the hosting proof.\n' > "$folder/steps/pull-request/tiny.md""#;
 
 struct Sandbox {
     slug: String,
@@ -280,7 +281,7 @@ fn red_checks_send_the_work_back_with_the_log_and_green_checks_end_it() {
         factory,
         4,
         &format!(
-            r#"cp "$folder/factory/checks/visit-1.md" "$scenes/4.checks"
+            r#"cp "$folder/factory/checks/tiny.md" "$scenes/4.checks"
 cd "$(repository tiny)"
 git rm --quiet FAIL
 git commit --quiet --message 'remove FAIL'
@@ -312,7 +313,7 @@ git commit --quiet --message 'remove FAIL'
 }
 
 #[test]
-fn a_conflict_with_the_base_branch_sends_the_work_back_within_the_round_limit() {
+fn a_conflict_with_the_base_branch_uses_no_round_and_stops_the_work_when_it_returns() {
     let Some(run) = start("conflict", "900", None) else {
         return;
     };
@@ -351,32 +352,36 @@ git commit --quiet --all --message 'change the readme'
     scene(factory, 1, PLAN);
     scene(factory, 2, &conflicting);
     scene(factory, 3, PASSED);
+    factory.note("Build comes back for the conflict and commits again without merging the base.");
     scene(
         factory,
         4,
         &format!(
-            r#"cp "$folder/factory/checks/visit-1.md" "$scenes/4.checks"
+            r#"cp "$folder/factory/conflicts/tiny.md" "$scenes/4.conflict"
 {conflicting}"#
         ),
     );
     scene(factory, 5, PASSED);
-    scene(factory, 6, &conflicting);
-    scene(factory, 7, PASSED);
     let filed = file(factory);
     let show = factory.ok(&["work", "show", "w1"]);
     logs(factory);
     assert_eq!(filed.status, 1, "{}{}", filed.stdout, filed.stderr);
-    assert!(show.contains("the round limit is reached"), "{show}");
-    let checks = read(&factory.path("scenes/4.checks"));
-    factory.attach("the report Build read in round 2", &checks);
     assert!(
-        checks.contains("conflicts with its base branch"),
-        "{checks}"
+        show.contains(&format!("the conflict with {base} in tiny returned")),
+        "{show}"
+    );
+    assert!(show.contains("takes: retry, back, end"), "{show}");
+    assert!(show.contains("rounds used: 0 of 3"), "{show}");
+    let report = read(&factory.path("scenes/4.conflict"));
+    factory.attach("the report Build read in its second visit", &report);
+    assert!(
+        report.contains(&format!("conflicts with its base branch {base}")),
+        "{report}"
     );
 }
 
 #[test]
-fn a_pull_request_closed_by_hand_asks_the_owner() {
+fn a_pull_request_closed_by_hand_stops_the_work_and_a_retry_opens_it_again() {
     let Some(run) = start("closed", "900", None) else {
         return;
     };
@@ -422,13 +427,30 @@ fn a_pull_request_closed_by_hand_asks_the_owner() {
     let pending = factory.ok(&["pending"]);
     logs(factory);
     assert!(closed.is_some());
-    assert_eq!(output.status.code(), Some(0));
-    assert!(show.contains("closed without a merge"), "{show}");
-    assert!(pending.contains("closed without a merge"), "{pending}");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        show.contains("the pull request of tiny was closed without a merge"),
+        "{show}"
+    );
+    assert!(show.contains("takes: retry, back, end"), "{show}");
+    assert!(pending.contains("factory work retry w1"), "{pending}");
+
+    factory.note(
+        "The owner retries: the factory opens the pull request again and waits for its checks.",
+    );
+    let retried = factory.run(&["work", "retry", "w1", "--wait"]);
+    logs(factory);
+    assert_eq!(retried.status, 0, "{}{}", retried.stdout, retried.stderr);
+    assert!(
+        retried.stdout.contains("status: ended"),
+        "{}",
+        retried.stdout
+    );
+    assert_eq!(run.sandbox.pull_requests(), [closed.unwrap()]);
 }
 
 #[test]
-fn checks_past_the_time_limit_ask_the_owner() {
+fn checks_past_the_time_limit_stop_the_work() {
     let Some(run) = start("limit", "15", None) else {
         return;
     };
@@ -439,20 +461,20 @@ fn checks_past_the_time_limit_ask_the_owner() {
     let filed = file(factory);
     let show = factory.ok(&["work", "show", "w1"]);
     logs(factory);
-    assert_eq!(filed.status, 0, "{}{}", filed.stdout, filed.stderr);
+    assert_eq!(filed.status, 1, "{}{}", filed.stdout, filed.stderr);
     assert!(
-        show.contains("no result within the limit of 15 s"),
+        show.contains(
+            "the checks gave no result: the checks of tiny did not end within the limit of 15 s"
+        ),
         "{show}"
     );
-    assert!(
-        show.contains("rounds used: 0") || !show.contains("rounds used: 1"),
-        "{show}"
-    );
+    assert!(show.contains("takes: retry, back, pass, end"), "{show}");
+    assert!(show.contains("rounds used: 0 of 3"), "{show}");
     assert!(!engine_lines(factory, "wait-for-checks visit 1").is_empty());
 }
 
 #[test]
-fn a_refusal_by_the_hosting_asks_the_owner_and_an_answer_runs_the_step_again() {
+fn a_refusal_by_the_hosting_stops_the_work_and_a_retry_runs_the_step_again() {
     let Some(run) = start("refusal", "900", Some("no-such-base-of-t25")) else {
         return;
     };
@@ -461,23 +483,29 @@ fn a_refusal_by_the_hosting_asks_the_owner_and_an_answer_runs_the_step_again() {
     scene(factory, 2, &build(false));
     scene(factory, 3, PASSED);
     let filed = file(factory);
-    assert_eq!(filed.status, 0, "{}{}", filed.stdout, filed.stderr);
-    factory.note("The owner answers; Open pull request runs again, pushes the same commit and is refused again.");
-    let again = factory.run(&["answer", "w1", "--wait", "Run it again."]);
+    assert_eq!(filed.status, 1, "{}{}", filed.stdout, filed.stderr);
+    factory.note("The owner retries; Open pull request runs again, pushes the same commit and is refused again.");
+    let again = factory.run(&["work", "retry", "w1", "--wait"]);
     let show = factory.ok(&["work", "show", "w1"]);
     let mediator = factory.path("state/factory/works/w1/operation/run/mediator.log");
     factory.attach("mediator log of the last push", &read(&mediator));
     logs(factory);
     assert!(
-        filed.stdout.contains("The hosting refused"),
+        filed.stdout.contains("the hosting refused"),
         "{}",
         filed.stdout
     );
     assert!(filed.stdout.contains("422"), "{}", filed.stdout);
-    assert_eq!(again.status, 0, "{}{}", again.stdout, again.stderr);
-    assert!(show.contains("The hosting refused"), "{show}");
+    assert!(
+        filed.stdout.contains("takes: retry, end"),
+        "{}",
+        filed.stdout
+    );
+    assert_eq!(again.status, 1, "{}{}", again.stdout, again.stderr);
+    assert!(show.contains("the hosting refused"), "{show}");
     assert!(read(&mediator).contains("allowed CONNECT github.com:443"));
-    assert_eq!(engine_lines(factory, "open-pull-request visit 1").len(), 2);
+    assert_eq!(engine_lines(factory, "open-pull-request visit 1").len(), 1);
+    assert_eq!(engine_lines(factory, "open-pull-request visit 2").len(), 1);
     assert_eq!(
         run.sandbox.remote_branches(),
         [run.sandbox.branch(), run.sandbox.base()]

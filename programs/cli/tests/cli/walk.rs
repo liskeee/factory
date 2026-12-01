@@ -1,3 +1,6 @@
+use domain::{Conflict, StopReason};
+use workflow::{StepEnd, StepOutcome};
+
 use crate::support::{Factory, file, holds, not_passed, passed, question, read};
 
 const SPECIFICATION_FLOW: &str = "flow specification
@@ -258,7 +261,7 @@ fn the_build_flow_walks_with_a_review_that_sends_the_work_back() {
         )
         .then(
             "Build",
-            passed(vec![file("pull-request.md", "Add price alerts\n")]),
+            passed(vec![file("pull-request/api.md", "Add price alerts\n")]),
         )
         .then(
             "Review",
@@ -543,5 +546,214 @@ fn a_stop_refuses_the_commands_it_does_not_take_and_the_owner_ends_a_work_in_any
     assert_eq!(factory.ok(&["pending"]), "nothing waits for the owner\n");
     refused(&["answer", "w1", "The price page."], "no-question");
     assert!(stand_in.cleaned("w1"));
+    assert!(stand_in.script_is_spent());
+}
+
+const HOSTED_FLOW: &str = "flow hosted
+rounds 3
+session Build class=standard
+operation open-pull-request back=Build
+operation wait-for-checks back=Build
+";
+
+fn file_hosted(factory: &Factory) -> crate::support::Run {
+    factory.write("hosted.flow", HOSTED_FLOW);
+    factory.ok(&["flow", "add", "hosted.flow"]);
+    factory.run(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "hosted",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "--wait",
+        "Add price alerts.",
+    ])
+}
+
+#[test]
+fn outcomes_of_the_hosting_outside_the_change_stop_the_work_for_the_owner() {
+    let factory = Factory::start("hosting-stops");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    stand_in.then("Build", passed(Vec::new())).then_end(
+        "open-pull-request",
+        StepEnd::Stopped(StopReason::HostingRefused {
+            cause: "the branch is protected (repository api)".into(),
+        }),
+    );
+    let run = file_hosted(&factory);
+    assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains(
+            "status: stopped at open-pull-request: the hosting refused: the branch is protected (repository api)\ntakes: retry, end\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("rounds used: 0 of 3"), "{}", run.stdout);
+    assert_eq!(
+        factory.ok(&["pending"]),
+        "bookshop w1: stopped at open-pull-request: the hosting refused: the branch is protected (repository api)
+    factory work retry w1
+    factory work end w1
+"
+    );
+    let back = factory.run(&["work", "back", "w1", "--to", "Build", "--remark", "Go."]);
+    assert!(back.stderr.contains("no-back"), "{}", back.stderr);
+
+    factory
+        .note("The owner removes the cause and retries; the pull request is then closed by hand.");
+    stand_in
+        .then("open-pull-request", passed(Vec::new()))
+        .then_end(
+            "wait-for-checks",
+            StepEnd::Stopped(StopReason::PullRequestClosed {
+                repository: "api".into(),
+            }),
+        );
+    let run = factory.run(&["work", "retry", "w1", "--wait"]);
+    assert!(
+        run.stdout.contains(
+            "status: stopped at wait-for-checks: the pull request of api was closed without a merge\ntakes: retry, back, end\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    assert!(!stand_in.last_seen("open-pull-request").reopen);
+
+    factory.note("The owner retries: the factory opens the pull request again, and its checks give no result.");
+    stand_in.then_end(
+        "wait-for-checks",
+        StepEnd::Stopped(StopReason::ChecksWithoutResult {
+            cause: "the checks of api did not end within the limit of 3600 s".into(),
+        }),
+    );
+    let run = factory.run(&["work", "retry", "w1", "--wait"]);
+    assert!(
+        run.stdout.contains(
+            "status: stopped at wait-for-checks: the checks gave no result: the checks of api did not end within the limit of 3600 s\ntakes: retry, back, pass, end\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    let retried = stand_in.last_seen("wait-for-checks");
+    assert!(
+        retried.reopen,
+        "the retry of a closed pull request opens it again"
+    );
+    assert_eq!(retried.visit, 2);
+    assert!(
+        run.stdout.contains(
+            "  stopped at wait-for-checks: the pull request of api was closed without a merge\n  owner: retry at wait-for-checks\n"
+        ),
+        "{}",
+        run.stdout
+    );
+
+    factory.note("The owner goes on with no result of the checks.");
+    let run = factory.run(&["work", "pass", "w1", "--wait"]);
+    assert_eq!(run.status, 0, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("status: ended\n"), "{}", run.stdout);
+    assert!(run.stdout.contains("rounds used: 0 of 3"), "{}", run.stdout);
+    assert!(stand_in.script_is_spent());
+}
+
+fn conflict_with(commit: &str) -> StepOutcome {
+    StepOutcome {
+        conflicts: vec![Conflict {
+            repository: "api".into(),
+            base: "main".into(),
+            commit: commit.into(),
+        }],
+        ..not_passed(
+            "conflicts/api.md",
+            vec![file(
+                "conflicts/api.md",
+                "# api: the pull request conflicts\n",
+            )],
+        )
+    }
+}
+
+#[test]
+fn a_conflict_uses_no_round_and_stops_the_work_when_it_returns_against_the_same_base() {
+    let factory = Factory::start("conflict");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    stand_in
+        .then("Build", passed(Vec::new()))
+        .then(
+            "open-pull-request",
+            not_passed(
+                "open-pull-request.md",
+                vec![file("open-pull-request.md", "No description file.\n")],
+            ),
+        )
+        .then("Build", passed(Vec::new()))
+        .then("open-pull-request", passed(Vec::new()))
+        .then(
+            "wait-for-checks",
+            not_passed(
+                "checks/api.md",
+                vec![file("checks/api.md", "lint failed\n")],
+            ),
+        )
+        .then("Build", passed(Vec::new()))
+        .then("open-pull-request", passed(Vec::new()))
+        .then("wait-for-checks", conflict_with("base-1"))
+        .then("Build", passed(Vec::new()))
+        .then("open-pull-request", passed(Vec::new()))
+        .then("wait-for-checks", conflict_with("base-1"));
+    let run = file_hosted(&factory);
+    assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains(
+            "status: stopped at wait-for-checks: the conflict with main in api returned\ntakes: retry, back, end\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains("rounds used: 2 of 3"),
+        "an Open pull request that does not pass and red checks use a round each, a conflict none: {}",
+        run.stdout
+    );
+
+    let build = stand_in.last_seen("Build");
+    assert_eq!(
+        build.reason.as_deref(),
+        Some(
+            "The step wait-for-checks did not pass and sent the work back; its report is factory/conflicts/api.md in the work folder."
+        )
+    );
+    assert!(holds(&build.folder, "factory/conflicts/api.md").is_some());
+    assert_eq!(
+        holds(&build.folder, "factory/checks/api.md"),
+        None,
+        "the log of red checks of an earlier visit left the folder"
+    );
+    assert_eq!(holds(&build.folder, "factory/open-pull-request.md"), None);
+    let files = factory.ok(&["work", "files", "w1"]);
+    assert!(files.contains("factory/conflicts/api.md"), "{files}");
+    assert!(!files.contains("factory/checks/api.md"), "{files}");
+    assert!(!files.contains("factory/open-pull-request.md"), "{files}");
+    let earlier = factory.ok(&[
+        "work",
+        "read",
+        "--step",
+        "wait-for-checks",
+        "--visit",
+        "1",
+        "w1",
+        "factory/checks/api.md",
+    ]);
+    assert_eq!(
+        earlier, "lint failed\n",
+        "the store keeps the earlier version"
+    );
     assert!(stand_in.script_is_spent());
 }

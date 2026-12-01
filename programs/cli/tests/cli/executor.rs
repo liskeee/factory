@@ -146,7 +146,8 @@ git -C "$(repository web)" log --format=%s > "$scenes/5.web-log"
 cp "$folder/steps/review.md" "$scenes/5.review"
 printf 'fn alert() { link_to_unsubscribe() }\n' > alert.rs
 git commit --quiet --all --message 'add the unsubscribe link'
-printf 'Add price alerts\n' > "$folder/steps/pull-request.md"
+mkdir "$folder/steps/pull-request"
+printf 'Add price alerts\n' > "$folder/steps/pull-request/api.md"
 printf '{"verdict":"passed"}' > "$result"
 "#,
     );
@@ -246,7 +247,7 @@ printf '{"verdict":"passed"}' > "$result"
 
     factory.note("The owner reads the files the sessions handed back with their step results.");
     let files = factory.ok(&["work", "files", "w1"]);
-    assert!(files.contains("steps/pull-request.md"), "{files}");
+    assert!(files.contains("steps/pull-request/api.md"), "{files}");
     assert_eq!(
         factory.ok(&["work", "read", "w1", "factory/request.md"]),
         REQUEST

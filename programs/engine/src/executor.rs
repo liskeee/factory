@@ -432,6 +432,7 @@ fn handed_over(
                 commit: recorded.commit,
             })
             .collect(),
+        conflicts: Vec::new(),
     }))
 }
 

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::state::StopReason;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkRepository {
     pub name: String,
@@ -9,6 +11,14 @@ pub struct WorkRepository {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordedCommit {
     pub repository: String,
+    pub commit: String,
+}
+
+// A pull request that conflicts with `commit`, the tip of its base branch `base`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conflict {
+    pub repository: String,
+    pub base: String,
     pub commit: String,
 }
 
@@ -63,13 +73,25 @@ pub enum Event {
         step: usize,
         verdict: Verdict,
         files: Vec<String>,
+        // the reports of an earlier visit that left the folder
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed: Vec<String>,
         commits: Vec<RecordedCommit>,
+        // an operation that did not pass for a conflict alone, which uses no round
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        conflicts: Vec<Conflict>,
     },
     StepUnfinished {
         work: String,
         step: usize,
         fresh_starts: u32,
         reason: String,
+    },
+    // an operation met a cause outside the change: the work stops for the owner
+    StepStopped {
+        work: String,
+        step: usize,
+        reason: StopReason,
     },
     QuestionAnswered {
         work: String,

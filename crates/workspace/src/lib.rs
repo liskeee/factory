@@ -56,10 +56,11 @@ impl Store {
     pub fn record(
         &self,
         files: &[(String, Vec<u8>)],
+        removed: &[String],
         events: &[Event],
         message: &str,
     ) -> io::Result<String> {
-        let result = self.write_record(files, events, message);
+        let result = self.write_record(files, removed, events, message);
         if result.is_err() {
             let _ = git(&self.root, &["reset", "--quiet", "--hard", "HEAD"]);
             let _ = git(&self.root, &["clean", "--quiet", "-fd"]);
@@ -70,9 +71,16 @@ impl Store {
     fn write_record(
         &self,
         files: &[(String, Vec<u8>)],
+        removed: &[String],
         events: &[Event],
         message: &str,
     ) -> io::Result<String> {
+        for path in removed {
+            match fs::remove_file(self.root.join(checked(path)?)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
         for (path, content) in files {
             let target = self.root.join(checked(path)?);
             if let Some(parent) = target.parent() {
@@ -226,6 +234,7 @@ mod tests {
         store
             .record(
                 &[("works/w1/steps/plan.md".into(), b"one".to_vec())],
+                &[],
                 &[removed(1)],
                 "first",
             )
@@ -233,6 +242,7 @@ mod tests {
         store
             .record(
                 &[("works/w1/steps/plan.md".into(), b"two".to_vec())],
+                &[],
                 &[removed(2)],
                 "second",
             )
@@ -251,6 +261,21 @@ mod tests {
             store.list("works/w1").unwrap(),
             vec!["steps/plan.md".to_string()]
         );
+        store
+            .record(
+                &[],
+                &["works/w1/steps/plan.md".into()],
+                &[removed(3)],
+                "third",
+            )
+            .unwrap();
+        assert!(store.list("works/w1").unwrap().is_empty());
+        assert_eq!(store.read("works/w1/steps/plan.md").unwrap(), None);
+        assert_eq!(
+            store.read_at(2, "works/w1/steps/plan.md").unwrap().unwrap(),
+            b"two",
+            "a removed file keeps its earlier versions"
+        );
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }
@@ -261,6 +286,7 @@ mod tests {
         let store = Store::open(&root).unwrap();
         let outcome = store.record(
             &[("works/../../x".into(), Vec::new())],
+            &[],
             &[removed(1)],
             "escape",
         );

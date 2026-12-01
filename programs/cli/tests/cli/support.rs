@@ -12,17 +12,21 @@ use workflow::{FileEntry, Machine, StepEnd, StepOutcome, StepRepository, StepReq
 
 #[derive(Clone, Default)]
 pub struct StandIn {
-    script: Arc<Mutex<VecDeque<(String, StepOutcome)>>>,
+    script: Arc<Mutex<VecDeque<(String, StepEnd)>>>,
     seen: Arc<Mutex<Vec<StepRequest>>>,
     cleaned: Arc<Mutex<Vec<String>>>,
 }
 
 impl StandIn {
     pub fn then(&self, step: &str, outcome: StepOutcome) -> &StandIn {
+        self.then_end(step, StepEnd::Handed(outcome))
+    }
+
+    pub fn then_end(&self, step: &str, end: StepEnd) -> &StandIn {
         self.script
             .lock()
             .unwrap()
-            .push_back((step.to_string(), outcome));
+            .push_back((step.to_string(), end));
         self
     }
 
@@ -58,7 +62,7 @@ impl Machine for StandIn {
     fn run_step(&mut self, request: StepRequest) -> Result<StepEnd, String> {
         self.seen.lock().unwrap().push(request.clone());
         match self.script.lock().unwrap().pop_front() {
-            Some((step, outcome)) if step == request.step => Ok(StepEnd::Handed(outcome)),
+            Some((step, end)) if step == request.step => Ok(end),
             Some((step, _)) => Err(format!(
                 "the stand-in expected {step}, the engine ran {}",
                 request.step
@@ -85,6 +89,7 @@ pub fn passed(files: Vec<FileEntry>) -> StepOutcome {
         verdict: Verdict::Passed,
         files,
         commits: Vec::new(),
+        conflicts: Vec::new(),
     }
 }
 
@@ -95,6 +100,7 @@ pub fn not_passed(report: &str, files: Vec<FileEntry>) -> StepOutcome {
         },
         files,
         commits: Vec::new(),
+        conflicts: Vec::new(),
     }
 }
 
@@ -106,6 +112,7 @@ pub fn question(text: &str, recommendation: &str) -> StepOutcome {
         },
         files: Vec::new(),
         commits: Vec::new(),
+        conflicts: Vec::new(),
     }
 }
 

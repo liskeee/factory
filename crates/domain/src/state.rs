@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
-use crate::event::{Event, RecordedCommit, Verdict, WorkRepository};
+use serde::{Deserialize, Serialize};
+
+use crate::event::{Conflict, Event, RecordedCommit, Verdict, WorkRepository};
 use crate::flow::{Flow, Operation, StepKind};
 
 pub const REQUEST_FILE: &str = "factory/request.md";
@@ -42,7 +44,9 @@ pub struct StepRun {
     pub visit: u32,
     pub verdict: Verdict,
     pub files: Vec<String>,
+    pub removed: Vec<String>,
     pub commits: Vec<RecordedCommit>,
+    pub conflicts: Vec<Conflict>,
     pub record: u64,
 }
 
@@ -96,29 +100,44 @@ pub enum Entry {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "stop", rename_all = "kebab-case")]
 pub enum StopReason {
     RoundLimit,
     NoWayBack,
     Unfinished,
+    ConflictReturned { repository: String, base: String },
+    ChecksWithoutResult { cause: String },
+    PullRequestClosed { repository: String },
+    HostingRefused { cause: String },
 }
 
 impl StopReason {
-    pub fn id(self) -> &'static str {
+    pub fn id(&self) -> &'static str {
         match self {
             StopReason::RoundLimit => "round-limit",
             StopReason::NoWayBack => "no-way-back",
             StopReason::Unfinished => "unfinished",
+            StopReason::ConflictReturned { .. } => "conflict-returned",
+            StopReason::ChecksWithoutResult { .. } => "checks-without-result",
+            StopReason::PullRequestClosed { .. } => "pull-request-closed",
+            StopReason::HostingRefused { .. } => "hosting-refused",
         }
     }
 
     // the commands the stop takes, in the order the owner reads them
-    pub fn takes(self) -> &'static [Command] {
+    pub fn takes(&self) -> &'static [Command] {
         match self {
-            StopReason::RoundLimit => &[Command::Retry, Command::Back, Command::Pass, Command::End],
-            StopReason::NoWayBack | StopReason::Unfinished => {
+            StopReason::RoundLimit | StopReason::ChecksWithoutResult { .. } => {
+                &[Command::Retry, Command::Back, Command::Pass, Command::End]
+            }
+            StopReason::NoWayBack
+            | StopReason::Unfinished
+            | StopReason::ConflictReturned { .. }
+            | StopReason::PullRequestClosed { .. } => {
                 &[Command::Retry, Command::Back, Command::End]
             }
+            StopReason::HostingRefused { .. } => &[Command::Retry, Command::End],
         }
     }
 }
@@ -182,6 +201,8 @@ pub struct Work {
     pub visits: Vec<u32>,
     pub rounds_used: u32,
     pub commits: BTreeMap<String, String>,
+    // the commit of the base branch each repository last conflicted with
+    pub conflicts: BTreeMap<String, String>,
     pub status: Status,
 }
 
@@ -195,6 +216,9 @@ impl Work {
         for entry in &self.history {
             match entry {
                 Entry::Step(run) => {
+                    for file in &run.removed {
+                        files.remove(file);
+                    }
                     for file in &run.files {
                         let origin = Origin::Step {
                             step: run.step,
@@ -255,6 +279,20 @@ impl Work {
     fn end_step(&mut self, run: StepRun) {
         let step = run.step;
         let verdict = run.verdict.clone();
+        let conflict = !run.conflicts.is_empty();
+        // the same commit of the base again: the session did not resolve the conflict
+        let returned = run
+            .conflicts
+            .iter()
+            .find(|conflict| self.conflicts.get(&conflict.repository) == Some(&conflict.commit))
+            .map(|conflict| StopReason::ConflictReturned {
+                repository: conflict.repository.clone(),
+                base: conflict.base.clone(),
+            });
+        for conflict in &run.conflicts {
+            self.conflicts
+                .insert(conflict.repository.clone(), conflict.commit.clone());
+        }
         for recorded in &run.commits {
             self.commits
                 .insert(recorded.repository.clone(), recorded.commit.clone());
@@ -272,13 +310,16 @@ impl Work {
                     recommendation,
                 }
             }
-            Verdict::NotPassed { .. } => match self.flow.steps[step].back {
-                None => self.stop(step, StopReason::NoWayBack),
+            Verdict::NotPassed { .. } => match (returned, self.flow.steps[step].back) {
+                (Some(returned), _) => self.stop(step, returned),
+                (None, None) => self.stop(step, StopReason::NoWayBack),
+                // the cause of a conflict lies outside the work, so it uses no round
+                (None, Some(back)) if conflict => self.enter(back),
                 // a limit of N allows N ways back; the work stops at the next step not passed
-                Some(_) if self.rounds_used >= self.flow.rounds => {
+                (None, Some(_)) if self.rounds_used >= self.flow.rounds => {
                     self.stop(step, StopReason::RoundLimit)
                 }
-                Some(back) => {
+                (None, Some(back)) => {
                     self.rounds_used += 1;
                     self.enter(back);
                 }
@@ -287,7 +328,10 @@ impl Work {
     }
 
     fn stop(&mut self, step: usize, reason: StopReason) {
-        self.history.push(Entry::Stop { step, reason });
+        self.history.push(Entry::Stop {
+            step,
+            reason: reason.clone(),
+        });
         self.status = Status::Stopped { step, reason };
     }
 
@@ -432,6 +476,7 @@ impl State {
                     flow,
                     rounds_used: 0,
                     commits: BTreeMap::new(),
+                    conflicts: BTreeMap::new(),
                     status: Status::Ended { by_owner: false },
                 };
                 work.enter(0);
@@ -442,7 +487,9 @@ impl State {
                 step,
                 verdict,
                 files,
+                removed,
                 commits,
+                conflicts,
             } => {
                 if let Some(work) = self.work_mut(&work) {
                     work.end_step(StepRun {
@@ -450,7 +497,9 @@ impl State {
                         visit: work.visit(step),
                         verdict,
                         files,
+                        removed,
                         commits,
+                        conflicts,
                         record,
                     });
                 }
@@ -471,6 +520,11 @@ impl State {
                     work.stop(step, StopReason::Unfinished);
                 }
             }
+            Event::StepStopped { work, step, reason } => {
+                if let Some(work) = self.work_mut(&work) {
+                    work.stop(step, reason);
+                }
+            }
             Event::QuestionAnswered { work, file } => {
                 if let Some(work) = self.work_mut(&work)
                     && let Status::WaitingAnswer { step, .. } = work.status
@@ -481,7 +535,7 @@ impl State {
             }
             Event::WorkRetried { work, rounds } => {
                 if let Some(work) = self.work_mut(&work)
-                    && let Status::Stopped { step, reason } = work.status
+                    && let Status::Stopped { step, reason } = work.status.clone()
                 {
                     match (reason, work.flow.steps[step].back) {
                         (StopReason::RoundLimit, Some(back)) => {
@@ -572,6 +626,7 @@ mod tests {
             step,
             verdict,
             files: vec!["steps/report.md".into()],
+            removed: Vec::new(),
             commits: (step == 0)
                 .then(|| RecordedCommit {
                     repository: "api".into(),
@@ -579,6 +634,7 @@ mod tests {
                 })
                 .into_iter()
                 .collect(),
+            conflicts: Vec::new(),
         }
     }
 
@@ -735,6 +791,151 @@ mod tests {
         assert_eq!(StopReason::RoundLimit.takes(), [Retry, Back, Pass, End]);
         assert_eq!(StopReason::NoWayBack.takes(), [Retry, Back, End]);
         assert_eq!(StopReason::Unfinished.takes(), [Retry, Back, End]);
+    }
+
+    const HOSTED: &str = "flow build\nrounds 1\nsession Build class=standard\noperation open-pull-request back=Build\noperation wait-for-checks back=Build\n";
+
+    // Build and Open pull request pass, and Wait for checks finds a conflict with `commit` of main
+    fn conflict_with(commit: &str) -> Vec<Event> {
+        vec![
+            ended(0, Verdict::Passed),
+            ended(1, Verdict::Passed),
+            Event::StepEnded {
+                work: "w1".into(),
+                step: 2,
+                verdict: not_passed(),
+                files: vec!["factory/conflicts/api.md".into()],
+                removed: vec!["factory/checks/api.md".into()],
+                commits: Vec::new(),
+                conflicts: vec![Conflict {
+                    repository: "api".into(),
+                    base: "main".into(),
+                    commit: commit.into(),
+                }],
+            },
+        ]
+    }
+
+    fn hosted(rounds: &[&str]) -> Vec<Event> {
+        let mut events = filed();
+        if let Event::WorkFiled { flow, .. } = &mut events[0] {
+            *flow = HOSTED.into();
+        }
+        events.extend(rounds.iter().flat_map(|commit| conflict_with(commit)));
+        events
+    }
+
+    #[test]
+    fn a_conflict_with_the_base_sends_the_work_back_and_uses_no_round() {
+        let mut red = hosted(&[]);
+        red.extend([ended(0, Verdict::Passed), ended(1, Verdict::Passed)]);
+        red.push(Event::StepEnded {
+            work: "w1".into(),
+            step: 2,
+            verdict: not_passed(),
+            files: vec!["factory/checks/api.md".into()],
+            removed: Vec::new(),
+            commits: Vec::new(),
+            conflicts: Vec::new(),
+        });
+        assert!(fold(&red).files().contains_key("factory/checks/api.md"));
+        red.extend(conflict_with("base-1"));
+        let files = fold(&red).files();
+        assert!(files.contains_key("factory/conflicts/api.md"));
+        assert!(
+            !files.contains_key("factory/checks/api.md"),
+            "a report the visit did not write again leaves the folder"
+        );
+
+        let work = fold(&hosted(&["base-1"]));
+        assert_eq!(work.status, Status::Ready { step: 0 });
+        assert_eq!(work.rounds_used, 0);
+
+        let mut events = hosted(&["base-1"]);
+        events.extend([ended(0, Verdict::Passed), ended(1, Verdict::Passed)]);
+        events.push(ended(2, not_passed()));
+        events.extend(conflict_with("base-2"));
+        let work = fold(&events);
+        assert_eq!(
+            work.status,
+            Status::Ready { step: 0 },
+            "a base that moved again is a new conflict, also at the round limit"
+        );
+        assert_eq!((work.rounds_used, work.flow.rounds), (1, 1));
+    }
+
+    #[test]
+    fn a_conflict_that_returns_against_the_same_commit_of_the_base_stops_the_work() {
+        let mut events = hosted(&["base-1", "base-1"]);
+        let work = fold(&events);
+        let returned = StopReason::ConflictReturned {
+            repository: "api".into(),
+            base: "main".into(),
+        };
+        assert_eq!(work.status, stopped(2, returned.clone()));
+        assert_eq!(work.rounds_used, 0);
+        assert_eq!(
+            returned.takes(),
+            [Command::Retry, Command::Back, Command::End]
+        );
+
+        events.push(Event::WorkRetried {
+            work: "w1".into(),
+            rounds: None,
+        });
+        let work = fold(&events);
+        assert_eq!(work.status, Status::Ready { step: 2 });
+        assert_eq!(work.visit(2), 3, "the retry runs Wait for checks again");
+    }
+
+    #[test]
+    fn a_cause_outside_the_change_stops_the_work_and_uses_no_round() {
+        use Command::{Back, End, Pass, Retry};
+        let closed = StopReason::PullRequestClosed {
+            repository: "api".into(),
+        };
+        let refused = StopReason::HostingRefused {
+            cause: "no right to push".into(),
+        };
+        let no_result = StopReason::ChecksWithoutResult {
+            cause: "the checks did not end within 3600 s".into(),
+        };
+        assert_eq!(closed.takes(), [Retry, Back, End]);
+        assert_eq!(refused.takes(), [Retry, End]);
+        assert_eq!(no_result.takes(), [Retry, Back, Pass, End]);
+        assert_eq!(
+            [closed.id(), refused.id(), no_result.id()],
+            [
+                "pull-request-closed",
+                "hosting-refused",
+                "checks-without-result"
+            ]
+        );
+
+        let mut events = hosted(&[]);
+        events.extend([ended(0, Verdict::Passed), ended(1, Verdict::Passed)]);
+        events.push(Event::StepStopped {
+            work: "w1".into(),
+            step: 2,
+            reason: no_result.clone(),
+        });
+        let work = fold(&events);
+        assert_eq!(work.status, stopped(2, no_result.clone()));
+        assert_eq!(work.rounds_used, 0);
+        assert_eq!(
+            work.history.last(),
+            Some(&Entry::Stop {
+                step: 2,
+                reason: no_result
+            })
+        );
+
+        events.push(Event::StepPassedByOwner { work: "w1".into() });
+        assert_eq!(
+            fold(&events).status,
+            Status::Ended { by_owner: false },
+            "the owner goes on with no result of the checks"
+        );
     }
 
     #[test]

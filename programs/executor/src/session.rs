@@ -770,13 +770,14 @@ fn input_kind(path: &Path) -> &'static str {
     }
 }
 
-// shortcut: the kind of a file of the factory is read from its place in the folder, where the
-// skeleton has no attachments and keeps red checks and conflicts in one report; the specification names the kinds.
+// shortcut: the skeleton has no attachments, no reviewer's remarks and no child works, so their kinds are not named; add each with the slice that writes its files.
 fn factory_kind(path: &str) -> &'static str {
     match path.split('/').nth(1) {
         Some("answers") => "answer",
         Some("remarks") => "remark",
-        Some("checks") => "report of red checks or a conflict",
+        Some("checks") => "log of red checks",
+        Some("conflicts") => "conflict report",
+        Some("open-pull-request.md") => "report of Open pull request",
         Some("pull-requests.md") => "pull requests",
         _ => "file of the factory",
     }

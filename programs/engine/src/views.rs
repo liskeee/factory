@@ -29,7 +29,7 @@ pub fn work_view(work: &Work, waiting: &BTreeMap<String, String>) -> WorkView {
         Status::Stopped { step, reason } => StatusView::Stopped {
             step: name(*step),
             stop: reason.id().into(),
-            reason: stop_reason(work, *reason),
+            reason: stop_reason(work, reason),
             commands: reason.takes().iter().map(|c| c.id().into()).collect(),
         },
         Status::Ended { by_owner } => StatusView::Ended {
@@ -74,8 +74,16 @@ pub fn work_view(work: &Work, waiting: &BTreeMap<String, String>) -> WorkView {
     }
 }
 
-fn stop_reason(work: &Work, reason: StopReason) -> String {
+fn stop_reason(work: &Work, reason: &StopReason) -> String {
     match reason {
+        StopReason::ConflictReturned { repository, base } => {
+            format!("the conflict with {base} in {repository} returned")
+        }
+        StopReason::ChecksWithoutResult { cause } => format!("the checks gave no result: {cause}"),
+        StopReason::PullRequestClosed { repository } => {
+            format!("the pull request of {repository} was closed without a merge")
+        }
+        StopReason::HostingRefused { cause } => format!("the hosting refused: {cause}"),
         StopReason::RoundLimit => "the round limit is reached".into(),
         StopReason::NoWayBack => {
             "a step did not pass and the flow names no step to go back to".into()
@@ -159,7 +167,7 @@ fn entry_view(work: &Work, entry: &Entry) -> EntryView {
             // the reason of an unfinished step stands in the entry before this one
             reason: match reason {
                 StopReason::Unfinished => "the step did not finish".into(),
-                other => stop_reason(work, *other),
+                other => stop_reason(work, other),
             },
         },
         Entry::Command {
@@ -211,6 +219,7 @@ fn consent_view(work: &Work, consent: usize) -> ConsentView {
             // a way back the round limit held uses a round only once the owner retries it
             Entry::Step(run)
                 if steps[run.step].back.is_some()
+                    && run.conflicts.is_empty()
                     && matches!(run.verdict, Verdict::NotPassed { .. })
                     && (!matches!(history.get(index + 1), Some(Entry::Stop { .. }))
                         || matches!(
@@ -284,7 +293,7 @@ pub fn pending(work: &Work) -> Option<PendingDecision> {
             )],
         ),
         Status::Stopped { step, reason } => (
-            format!("stopped at {}: {}", name(*step), stop_reason(work, *reason)),
+            format!("stopped at {}: {}", name(*step), stop_reason(work, reason)),
             reason
                 .takes()
                 .iter()

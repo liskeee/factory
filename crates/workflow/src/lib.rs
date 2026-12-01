@@ -1,13 +1,13 @@
 mod operations;
 
 pub use operations::{
-    Checks, Clock, DESCRIPTION_FILE, HostedRepository, Hosting, HostingError, HostingSetting,
-    Operations, PULL_REQUESTS_FILE, Publisher, PullRequest, PullState, Waiting,
+    Checks, Clock, HostedRepository, Hosting, HostingError, HostingSetting, Operations,
+    PULL_REQUESTS_FILE, Publisher, PullRequest, PullState, Waiting,
 };
 
 use domain::{
-    Command, Entry, Event, FACTORY_PART, Flow, Operation, Project, REQUEST_FILE, RecordedCommit,
-    STEPS_PART, State, Status, StepKind, StopReason, Verdict, Work, WorkRepository,
+    Command, Conflict, Entry, Event, FACTORY_PART, Flow, Operation, Project, REQUEST_FILE,
+    RecordedCommit, STEPS_PART, State, Status, StepKind, StopReason, Verdict, Work, WorkRepository,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +38,8 @@ pub struct StepRequest {
     pub kind: StepKind,
     pub visit: u32,
     pub start: Start,
+    // the owner retried the stop at a closed pull request, so the operation opens it again
+    pub reopen: bool,
     pub reason: Option<String>,
     pub answered: Vec<String>,
     pub repositories: Vec<StepRepository>,
@@ -52,12 +54,16 @@ pub struct StepOutcome {
     pub verdict: Verdict,
     pub files: Vec<FileEntry>,
     pub commits: Vec<RecordedCommit>,
+    // an operation that did not pass for a conflict alone names each one
+    pub conflicts: Vec<Conflict>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StepEnd {
     Handed(StepOutcome),
     Unfinished { reason: String, known: bool },
+    // an operation met a cause outside the change
+    Stopped(StopReason),
 }
 
 pub trait Machine: Send {
@@ -104,6 +110,7 @@ pub trait Store {
     fn record(
         &self,
         files: &[(String, Vec<u8>)],
+        removed: &[String],
         events: &[Event],
         message: &str,
     ) -> Result<(), String>;
@@ -677,6 +684,20 @@ impl<S: Store> Factory<S> {
             kind: definition.kind.clone(),
             visit: work.visit(step),
             start: Start::First,
+            reopen: matches!(
+                work.history.as_slice(),
+                [
+                    ..,
+                    Entry::Stop {
+                        reason: StopReason::PullRequestClosed { .. },
+                        ..
+                    },
+                    Entry::Command {
+                        command: Command::Retry,
+                        ..
+                    }
+                ]
+            ),
             reason,
             answered,
             repositories: work
@@ -734,6 +755,26 @@ impl<S: Store> Factory<S> {
             .zip(outcome.files)
             .map(|(path, file)| (work_path(&request.work, path), file.content))
             .collect();
+        // what an operation leaves in its places is their whole new state: an earlier report it did not write again leaves the folder
+        let places = match request.kind {
+            StepKind::Operation(operation) => operations::report_places(operation),
+            _ => &[],
+        };
+        let mut removed = Vec::new();
+        if !places.is_empty() {
+            for path in self.store.list(&format!("works/{}", request.work))? {
+                let report = path
+                    .strip_prefix(FACTORY_PART)
+                    .is_some_and(|rest| places.iter().any(|place| rest.starts_with(place)));
+                if report && !changed.contains(&path) {
+                    removed.push(path);
+                }
+            }
+        }
+        let stored: Vec<String> = removed
+            .iter()
+            .map(|path| work_path(&request.work, path))
+            .collect();
         let verdict = match outcome.verdict {
             Verdict::NotPassed { report } => Verdict::NotPassed {
                 report: report.map(|path| format!("{part}{path}")),
@@ -754,9 +795,29 @@ impl<S: Store> Factory<S> {
             step,
             verdict,
             files: changed,
+            removed,
             commits,
+            conflicts: outcome.conflicts,
         };
-        self.record(&files, &[event], &message)
+        Ok(self.store.record(&files, &stored, &[event], &message)?)
+    }
+
+    pub fn stop_step(&self, request: &StepRequest, reason: StopReason) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let step = running_step(known_work(&state, &request.work)?, request)?;
+        let message = format!(
+            "{} {} visit {} stopped: {}",
+            request.work,
+            request.step,
+            request.visit,
+            reason.id()
+        );
+        let event = Event::StepStopped {
+            work: request.work.clone(),
+            step,
+            reason,
+        };
+        self.record(&[], &[event], &message)
     }
 
     pub fn record_unfinished(
@@ -786,7 +847,7 @@ impl<S: Store> Factory<S> {
         events: &[Event],
         message: &str,
     ) -> Result<(), Refusal> {
-        Ok(self.store.record(files, events, message)?)
+        Ok(self.store.record(files, &[], events, message)?)
     }
 }
 
@@ -822,7 +883,7 @@ fn stop_that_takes(
     command: Command,
     code: &'static str,
 ) -> Result<StopReason, Refusal> {
-    let Status::Stopped { step, reason } = work.status else {
+    let Status::Stopped { step, reason } = &work.status else {
         return Err(Refusal::one(
             code,
             "work",
@@ -837,12 +898,12 @@ fn stop_that_takes(
             format!(
                 "work `{}` is stopped at {} and takes {}",
                 work.id,
-                work.flow.steps[step].name,
+                work.flow.steps[*step].name,
                 takes.join(", ")
             ),
         ));
     }
-    Ok(reason)
+    Ok(reason.clone())
 }
 
 // The next remark of the owner among the files of the factory, of a consent or of a `back`.
@@ -945,6 +1006,7 @@ mod tests {
             },
             visit: 1,
             start: Start::First,
+            reopen: false,
             reason: None,
             answered: Vec::new(),
             repositories: Vec::new(),

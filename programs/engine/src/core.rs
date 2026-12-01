@@ -85,6 +85,7 @@ impl Core {
                     self.factory
                         .record_unfinished(request, &reason, visit.fresh_starts)
                 }
+                StepEnd::Stopped(reason) => self.factory.stop_step(request, reason),
             }
             .map_err(|refusal| failure(refusal).description)
         });

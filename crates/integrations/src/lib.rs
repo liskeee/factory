@@ -182,6 +182,38 @@ impl Hosting for GitHub {
         pull_of(&answer.json()?)
     }
 
+    fn reopen_pull_request(
+        &self,
+        repository: &HostedRepository,
+        number: u64,
+    ) -> Result<PullRequest, HostingError> {
+        let answer = self.call(
+            "PATCH",
+            &format!("/repos/{}/pulls/{number}", checked(repository)?.slug),
+            Some(json!({"state": "open"})),
+        )?;
+        pull_of(&answer.json()?)
+    }
+
+    fn base_commit(&self, repository: &HostedRepository) -> Result<String, HostingError> {
+        let base = HostedRepository {
+            branch: repository.base.clone(),
+            ..repository.clone()
+        };
+        let Checked { slug, branch, .. } = checked(&base)?;
+        let answer = self.call(
+            "GET",
+            &format!("/repos/{slug}/git/ref/heads/{branch}"),
+            None,
+        )?;
+        match answer.json()?["object"]["sha"].as_str() {
+            Some(commit) => Ok(commit.to_string()),
+            None => Err(HostingError::Transient(
+                "the hosting answered a branch with no commit".into(),
+            )),
+        }
+    }
+
     fn checks(&self, repository: &HostedRepository, commit: &str) -> Result<Checks, HostingError> {
         let slug = checked(repository)?.slug;
         let commit = commit_id(commit)?;

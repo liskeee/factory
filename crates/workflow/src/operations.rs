@@ -1,11 +1,24 @@
 use std::time::Duration;
 
-use domain::{Operation, Verdict};
+use domain::{Conflict, Operation, StopReason, Verdict};
 
 use crate::{FileEntry, StepEnd, StepOutcome, StepRepository, StepRequest};
 
-pub const DESCRIPTION_FILE: &str = "steps/pull-request.md";
 pub const PULL_REQUESTS_FILE: &str = "pull-requests.md";
+const OPEN_REPORT: &str = "open-pull-request.md";
+
+// The places among the files of the factory whose whole state an operation leaves at its result.
+pub fn report_places(operation: Operation) -> &'static [&'static str] {
+    match operation {
+        Operation::OpenPullRequest => &[OPEN_REPORT],
+        Operation::WaitForChecks => &["checks/", "conflicts/"],
+        Operation::Merge | Operation::WaitForMerge => &[],
+    }
+}
+
+fn description_file(repository: &str) -> String {
+    format!("steps/pull-request/{repository}.md")
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostingSetting {
@@ -79,6 +92,13 @@ pub trait Hosting {
         title: &str,
         body: &str,
     ) -> Result<PullRequest, HostingError>;
+    fn reopen_pull_request(
+        &self,
+        repository: &HostedRepository,
+        number: u64,
+    ) -> Result<PullRequest, HostingError>;
+    // the commit at the tip of the base branch
+    fn base_commit(&self, repository: &HostedRepository) -> Result<String, HostingError>;
     fn checks(&self, repository: &HostedRepository, commit: &str) -> Result<Checks, HostingError>;
     fn delete_branch(&self, repository: &HostedRepository) -> Result<(), HostingError>;
 }
@@ -119,13 +139,6 @@ struct Target {
 impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
     pub fn run(&mut self, operation: Operation, request: &StepRequest) -> Result<StepEnd, String> {
         let targets = self.targets(request)?;
-        if targets.is_empty() {
-            return Ok(not_passed(
-                "no-commits.md",
-                "No repository of the work has a recorded commit, so there is no branch to publish.\n"
-                    .into(),
-            ));
-        }
         match operation {
             Operation::OpenPullRequest => self.open(request, &targets),
             Operation::WaitForChecks => self.wait(request, &targets),
@@ -214,16 +227,34 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
     }
 
     fn open(&mut self, request: &StepRequest, targets: &[Target]) -> Result<StepEnd, String> {
-        let Some((title, body)) = description(request) else {
-            return Ok(not_passed(
-                "pull-request.md",
-                format!(
-                    "Open pull request needs `{DESCRIPTION_FILE}` in the work folder: its first line is the title, the rest the description.\n"
-                ),
-            ));
-        };
-        let mut lines = String::new();
+        let mut missing = String::new();
+        if targets.is_empty() {
+            missing.push_str(
+                "No repository of the work has a recorded commit, so there is no branch to publish.\n",
+            );
+        }
+        let mut descriptions = Vec::new();
         for target in targets {
+            let file = description_file(&target.hosted.name);
+            match description(request, &file) {
+                Some(description) => descriptions.push(description),
+                None => missing.push_str(&format!(
+                    "Open pull request needs `{file}` in the work folder: its first line is the title, the rest the description.\n"
+                )),
+            }
+        }
+        if !missing.is_empty() {
+            return Ok(not_passed(
+                vec![FileEntry {
+                    path: OPEN_REPORT.into(),
+                    content: missing.into_bytes(),
+                }],
+                Vec::new(),
+            ));
+        }
+        let mut lines = String::new();
+        // shortcut: a description gets no links to the other pull requests of the work; add them with the works across several repositories.
+        for (target, (title, body)) in targets.iter().zip(&descriptions) {
             let hosted = &target.hosted;
             let existing = match self.retried(|hosting| hosting.find_pull_request(hosted)) {
                 Ok(existing) => existing,
@@ -231,21 +262,25 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
             };
             let pull = match existing {
                 Some(pull) if pull.state == PullState::Merged => pull,
-                Some(pull) if pull.state == PullState::Closed => return Ok(closed(hosted, &pull)),
+                Some(pull) if pull.state == PullState::Closed && !request.reopen => {
+                    return Ok(closed(hosted));
+                }
                 existing => {
                     if let Some(refusal) = self.pushed(request, target)? {
                         return Ok(refused(hosted, &refusal));
                     }
-                    match existing {
-                        Some(pull) => pull,
-                        None => {
-                            match self
-                                .retried(|hosting| hosting.open_pull_request(hosted, &title, &body))
-                            {
-                                Ok(pull) => pull,
-                                Err(refusal) => return Ok(refused(hosted, &refusal)),
-                            }
+                    let published = match existing {
+                        Some(pull) if pull.state == PullState::Open => Ok(pull),
+                        Some(pull) => {
+                            self.retried(|hosting| hosting.reopen_pull_request(hosted, pull.number))
                         }
+                        None => {
+                            self.retried(|hosting| hosting.open_pull_request(hosted, title, body))
+                        }
+                    };
+                    match published {
+                        Ok(pull) => pull,
+                        Err(refusal) => return Ok(refused(hosted, &refusal)),
                     }
                 }
             };
@@ -261,31 +296,44 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
                 content: lines.into_bytes(),
             }],
             commits: Vec::new(),
+            conflicts: Vec::new(),
         }))
     }
 
     fn wait(&mut self, request: &StepRequest, targets: &[Target]) -> Result<StepEnd, String> {
+        if targets.is_empty() {
+            return Ok(no_result(
+                "no repository of the work has a recorded commit, so no pull request has checks"
+                    .into(),
+            ));
+        }
         let started = self.clock.elapsed();
         let mut numbers = Vec::new();
         for target in targets {
             let hosted = &target.hosted;
-            match self.retried(|hosting| hosting.find_pull_request(hosted)) {
+            let found = match self.retried(|hosting| hosting.find_pull_request(hosted)) {
+                // the owner's retry of a closed pull request opens it again
+                Ok(Some(pull)) if pull.state == PullState::Closed && request.reopen => self
+                    .retried(|hosting| hosting.reopen_pull_request(hosted, pull.number))
+                    .map(Some),
+                found => found,
+            };
+            match found {
                 Ok(Some(pull)) => numbers.push(pull.number),
                 Ok(None) => {
-                    return Ok(ask(
-                        format!(
-                            "Wait for checks found no pull request of {} from {} on {}. End the work, or open one in the hosting and answer to run the same step again?",
-                            hosted.name, hosted.branch, hosted.slug
-                        ),
-                        "end the work",
-                    ));
+                    return Ok(no_result(format!(
+                        "the hosting lists no pull request of {} from {}",
+                        hosted.name, hosted.branch
+                    )));
                 }
                 Err(refusal) => return Ok(refused(hosted, &refusal)),
             }
         }
         loop {
             let mut pending = Vec::new();
-            let mut report = String::new();
+            let mut red = Vec::new();
+            let mut reports = Vec::new();
+            let mut conflicts = Vec::new();
             for (target, number) in targets.iter().zip(&numbers) {
                 let hosted = &target.hosted;
                 let pull = match self.retried(|hosting| hosting.pull_request(hosted, *number)) {
@@ -294,7 +342,7 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
                 };
                 match pull.state {
                     PullState::Merged => continue,
-                    PullState::Closed => return Ok(closed(hosted, &pull)),
+                    PullState::Closed => return Ok(closed(hosted)),
                     PullState::Open => {}
                 }
                 if pull.head != target.commit {
@@ -307,52 +355,68 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
                     ));
                 }
                 if pull.conflicts == Some(true) {
-                    report.push_str(&format!(
-                        "# {}: the pull request {} conflicts with its base branch {}\n\nThe fresh base is `origin/{}` in the clone of {}: the factory fetched it, and you cannot fetch. Merge it into the branch of the work and resolve the conflict. Only a merge passes; a rebase or an amended commit is refused.\n\n",
-                        hosted.name, pull.url, hosted.base, hosted.base, hosted.name
-                    ));
+                    let commit = match self.retried(|hosting| hosting.base_commit(hosted)) {
+                        Ok(commit) => commit,
+                        Err(refusal) => return Ok(refused(hosted, &refusal)),
+                    };
+                    reports.push(FileEntry {
+                        path: format!("conflicts/{}.md", hosted.name),
+                        content: format!(
+                            "# {}: the pull request {} conflicts with its base branch {}\n\nThe fresh base is `origin/{}` in the clone of {}: the factory fetched it, and you cannot fetch. Merge it into the branch of the work and resolve the conflict. Only a merge passes; a rebase or an amended commit is refused.\n",
+                            hosted.name, pull.url, hosted.base, hosted.base, hosted.name
+                        )
+                        .into_bytes(),
+                    });
+                    conflicts.push(Conflict {
+                        repository: hosted.name.clone(),
+                        base: hosted.base.clone(),
+                        commit,
+                    });
                     continue;
                 }
                 match self.retried(|hosting| hosting.checks(hosted, &target.commit)) {
                     Ok(Checks::Green) => {}
                     Ok(Checks::Pending) => pending.push(hosted.name.clone()),
-                    Ok(Checks::Red { log }) => report.push_str(&format!(
-                        "# {}: the checks of {} at {} are red\n\n{log}\n\n",
-                        hosted.name, pull.url, target.commit
-                    )),
+                    Ok(Checks::Red { log }) => red.push(FileEntry {
+                        path: format!("checks/{}.md", hosted.name),
+                        content: format!(
+                            "# {}: the checks of {} at {} are red\n\n{}\n",
+                            hosted.name,
+                            pull.url,
+                            target.commit,
+                            log.trim_end()
+                        )
+                        .into_bytes(),
+                    }),
                     Err(refusal) => return Ok(refused(hosted, &refusal)),
                 }
             }
-            if !report.is_empty() {
-                return Ok(not_passed(
-                    &format!("checks/visit-{}.md", request.visit),
-                    report,
-                ));
+            if !red.is_empty() {
+                // red anywhere uses a round, whatever conflicts beside it
+                red.extend(reports);
+                return Ok(not_passed(red, Vec::new()));
+            }
+            if !reports.is_empty() {
+                return Ok(not_passed(reports, conflicts));
             }
             if pending.is_empty() {
                 return Ok(passed());
             }
             let waited = self.clock.elapsed().saturating_sub(started);
             if waited >= self.waiting.limit {
-                return Ok(ask(
-                    format!(
-                        "The checks of {} gave no result within the limit of {} s. Wait longer, send the work back, or pass?",
-                        pending.join(", "),
-                        self.waiting.limit.as_secs()
-                    ),
-                    "wait longer",
-                ));
+                return Ok(no_result(format!(
+                    "the checks of {} did not end within the limit of {} s",
+                    pending.join(", "),
+                    self.waiting.limit.as_secs()
+                )));
             }
             self.clock.sleep(self.waiting.interval);
         }
     }
 }
 
-fn description(request: &StepRequest) -> Option<(String, String)> {
-    let file = request
-        .folder
-        .iter()
-        .find(|file| file.path == DESCRIPTION_FILE)?;
+fn description(request: &StepRequest, path: &str) -> Option<(String, String)> {
+    let file = request.folder.iter().find(|file| file.path == path)?;
     let text = String::from_utf8_lossy(&file.content);
     let text = text.trim_start();
     let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
@@ -365,51 +429,36 @@ fn passed() -> StepEnd {
         verdict: Verdict::Passed,
         files: Vec::new(),
         commits: Vec::new(),
+        conflicts: Vec::new(),
     })
 }
 
-fn not_passed(report: &str, text: String) -> StepEnd {
+// Not passed with the reports, the first of which is the report of the step.
+fn not_passed(files: Vec<FileEntry>, conflicts: Vec<Conflict>) -> StepEnd {
     StepEnd::Handed(StepOutcome {
         verdict: Verdict::NotPassed {
-            report: Some(report.into()),
+            report: files.first().map(|file| file.path.clone()),
         },
-        files: vec![FileEntry {
-            path: report.into(),
-            content: text.into_bytes(),
-        }],
+        files,
         commits: Vec::new(),
+        conflicts,
     })
 }
 
-fn ask(question: String, recommendation: &str) -> StepEnd {
-    StepEnd::Handed(StepOutcome {
-        verdict: Verdict::Question {
-            question,
-            recommendation: Some(recommendation.into()),
-        },
-        files: Vec::new(),
-        commits: Vec::new(),
-    })
+fn no_result(cause: String) -> StepEnd {
+    StepEnd::Stopped(StopReason::ChecksWithoutResult { cause })
 }
 
 fn refused(hosted: &HostedRepository, refusal: &str) -> StepEnd {
-    ask(
-        format!(
-            "The hosting refused an operation on {} ({}): {refusal}. Remove the cause and answer to run the same step again.",
-            hosted.name, hosted.slug
-        ),
-        "run the step again once the cause is removed",
-    )
+    StepEnd::Stopped(StopReason::HostingRefused {
+        cause: format!("{refusal} (repository {})", hosted.name),
+    })
 }
 
-fn closed(hosted: &HostedRepository, pull: &PullRequest) -> StepEnd {
-    ask(
-        format!(
-            "The pull request {} of {} was closed without a merge. End the work, or reopen it in the hosting and answer to run the same step again?",
-            pull.url, hosted.name
-        ),
-        "end the work",
-    )
+fn closed(hosted: &HostedRepository) -> StepEnd {
+    StepEnd::Stopped(StopReason::PullRequestClosed {
+        repository: hosted.name.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -423,12 +472,14 @@ mod tests {
     use crate::Start;
 
     const COMMIT: &str = "1111111111111111111111111111111111111111";
+    const BASE: &str = "2222222222222222222222222222222222222222";
 
     #[derive(Default)]
     struct FakeHosting {
         existing: RefCell<Option<PullRequest>>,
         polls: RefCell<VecDeque<Result<(PullRequest, Checks), HostingError>>>,
         opened: RefCell<Vec<(String, String)>>,
+        reopened: RefCell<Vec<u64>>,
         open_refusal: Option<String>,
         deleted: RefCell<Vec<String>>,
         requests: RefCell<u32>,
@@ -477,6 +528,21 @@ mod tests {
         fn checks(&self, _: &HostedRepository, _: &str) -> Result<Checks, HostingError> {
             *self.requests.borrow_mut() += 1;
             self.poll().map(|(_, checks)| checks)
+        }
+
+        fn reopen_pull_request(
+            &self,
+            _: &HostedRepository,
+            number: u64,
+        ) -> Result<PullRequest, HostingError> {
+            self.reopened.borrow_mut().push(number);
+            let pull = open(COMMIT);
+            *self.existing.borrow_mut() = Some(pull.clone());
+            Ok(pull)
+        }
+
+        fn base_commit(&self, _: &HostedRepository) -> Result<String, HostingError> {
+            Ok(BASE.into())
         }
 
         fn delete_branch(&self, repository: &HostedRepository) -> Result<(), HostingError> {
@@ -546,6 +612,7 @@ mod tests {
             kind: StepKind::Operation(operation),
             visit: 2,
             start: Start::First,
+            reopen: false,
             reason: None,
             answered: Vec::new(),
             repositories: vec![
@@ -562,7 +629,7 @@ mod tests {
             ],
             folder: description
                 .map(|text| FileEntry {
-                    path: DESCRIPTION_FILE.into(),
+                    path: "steps/pull-request/api.md".into(),
                     content: text.as_bytes().to_vec(),
                 })
                 .into_iter()
@@ -609,7 +676,21 @@ mod tests {
     fn verdict(end: &StepEnd) -> &Verdict {
         match end {
             StepEnd::Handed(outcome) => &outcome.verdict,
-            StepEnd::Unfinished { .. } => panic!("an operation always hands over"),
+            other => panic!("expected a result, found {other:?}"),
+        }
+    }
+
+    fn stop(end: &StepEnd) -> &StopReason {
+        match end {
+            StepEnd::Stopped(reason) => reason,
+            other => panic!("expected a stop, found {other:?}"),
+        }
+    }
+
+    fn refusal(end: &StepEnd) -> &str {
+        match stop(end) {
+            StopReason::HostingRefused { cause } => cause,
+            other => panic!("expected a refusal, found {other:?}"),
         }
     }
 
@@ -619,13 +700,6 @@ mod tests {
         };
         let file = outcome.files.iter().find(|file| file.path == path).unwrap();
         String::from_utf8_lossy(&file.content).into_owned()
-    }
-
-    fn question(end: &StepEnd) -> String {
-        match verdict(end) {
-            Verdict::Question { question, .. } => question.clone(),
-            other => panic!("expected a question, found {other:?}"),
-        }
     }
 
     #[test]
@@ -686,18 +760,43 @@ mod tests {
     }
 
     #[test]
-    fn open_pull_request_without_a_description_does_not_pass() {
+    fn open_pull_request_does_not_pass_with_one_line_for_each_thing_that_is_missing() {
+        let hosting = FakeHosting::default();
+        let mut publisher = FakePublisher::default();
+        let mut undescribed = request(Operation::OpenPullRequest, None);
         let end = run(
-            &FakeHosting::default(),
-            &mut FakePublisher::default(),
+            &hosting,
+            &mut publisher,
             &mut FakeClock::default(),
-            &request(Operation::OpenPullRequest, None),
+            &undescribed,
         );
-        assert!(matches!(verdict(&end), Verdict::NotPassed { .. }));
+        assert_eq!(
+            verdict(&end),
+            &Verdict::NotPassed {
+                report: Some(OPEN_REPORT.into())
+            }
+        );
+        assert_eq!(
+            file(&end, OPEN_REPORT),
+            "Open pull request needs `steps/pull-request/api.md` in the work folder: its first line is the title, the rest the description.\n"
+        );
+        assert!(publisher.pushed.is_empty(), "nothing is published");
+
+        undescribed.repositories[0].commit = None;
+        let end = run(
+            &hosting,
+            &mut publisher,
+            &mut FakeClock::default(),
+            &undescribed,
+        );
+        assert_eq!(
+            file(&end, OPEN_REPORT),
+            "No repository of the work has a recorded commit, so there is no branch to publish.\n"
+        );
     }
 
     #[test]
-    fn a_transient_push_failure_is_retried_and_a_refusal_asks_the_owner() {
+    fn a_transient_push_failure_is_retried_and_a_refusal_stops_the_work() {
         let hosting = FakeHosting::default();
         let mut publisher = FakePublisher {
             answers: VecDeque::from([
@@ -715,12 +814,12 @@ mod tests {
             &request(Operation::OpenPullRequest, Some("Title\n")),
         );
         assert_eq!(clock.sleeps, 2);
-        assert!(question(&end).contains("protected branch"), "{end:?}");
+        assert!(refusal(&end).contains("protected branch"), "{end:?}");
         assert!(hosting.opened.borrow().is_empty());
     }
 
     #[test]
-    fn a_refused_pull_request_asks_the_owner() {
+    fn a_refused_pull_request_stops_the_work() {
         let hosting = FakeHosting {
             open_refusal: Some("422 base invalid".into()),
             ..FakeHosting::default()
@@ -731,7 +830,42 @@ mod tests {
             &mut FakeClock::default(),
             &request(Operation::OpenPullRequest, Some("Title\n")),
         );
-        assert!(question(&end).contains("422 base invalid"));
+        assert!(refusal(&end).contains("422 base invalid"));
+    }
+
+    #[test]
+    fn a_closed_pull_request_stops_the_work_and_the_retry_opens_it_again() {
+        let hosting = FakeHosting {
+            existing: RefCell::new(Some(with(PullState::Closed))),
+            ..FakeHosting::default()
+        };
+        let mut publisher = FakePublisher::default();
+        let mut request = request(Operation::OpenPullRequest, Some("Title\n"));
+        let end = run(
+            &hosting,
+            &mut publisher,
+            &mut FakeClock::default(),
+            &request,
+        );
+        assert_eq!(
+            stop(&end),
+            &StopReason::PullRequestClosed {
+                repository: "api".into()
+            }
+        );
+        assert!(publisher.pushed.is_empty());
+
+        request.reopen = true;
+        let end = run(
+            &hosting,
+            &mut publisher,
+            &mut FakeClock::default(),
+            &request,
+        );
+        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(*hosting.reopened.borrow(), [7]);
+        assert_eq!(publisher.pushed.len(), 1);
+        assert!(hosting.opened.borrow().is_empty());
     }
 
     fn waiting(polls: Vec<Result<(PullRequest, Checks), HostingError>>) -> (StepEnd, FakeClock) {
@@ -748,6 +882,13 @@ mod tests {
             &request(Operation::WaitForChecks, None),
         );
         (end, clock)
+    }
+
+    fn conflicts(end: &StepEnd) -> &[Conflict] {
+        match end {
+            StepEnd::Handed(outcome) => &outcome.conflicts,
+            other => panic!("expected a result, found {other:?}"),
+        }
     }
 
     #[test]
@@ -774,26 +915,90 @@ mod tests {
         assert_eq!(
             verdict(&end),
             &Verdict::NotPassed {
-                report: Some("checks/visit-2.md".into())
+                report: Some("checks/api.md".into())
             }
         );
-        assert!(file(&end, "checks/visit-2.md").contains("FAIL exists"));
+        assert_eq!(
+            file(&end, "checks/api.md"),
+            format!(
+                "# api: the checks of https://hosting/pull/7 at {COMMIT} are red\n\ncheck: failure\nFAIL exists\n"
+            )
+        );
+        assert!(conflicts(&end).is_empty(), "red checks use a round");
     }
 
     #[test]
-    fn a_conflict_does_not_pass_with_a_report() {
+    fn a_conflict_does_not_pass_with_a_report_of_its_own_and_the_commit_of_the_base() {
         let conflicting = PullRequest {
             conflicts: Some(true),
             ..open(COMMIT)
         };
         let (end, _) = waiting(vec![Ok((conflicting, Checks::Pending))]);
-        assert!(file(&end, "checks/visit-2.md").contains("conflicts with its base branch main"));
+        assert_eq!(
+            verdict(&end),
+            &Verdict::NotPassed {
+                report: Some("conflicts/api.md".into())
+            }
+        );
+        assert_eq!(
+            file(&end, "conflicts/api.md"),
+            "# api: the pull request https://hosting/pull/7 conflicts with its base branch main\n\nThe fresh base is `origin/main` in the clone of api: the factory fetched it, and you cannot fetch. Merge it into the branch of the work and resolve the conflict. Only a merge passes; a rebase or an amended commit is refused.\n"
+        );
+        assert_eq!(
+            conflicts(&end),
+            [Conflict {
+                repository: "api".into(),
+                base: "main".into(),
+                commit: BASE.into()
+            }]
+        );
     }
 
     #[test]
-    fn a_pull_request_closed_by_hand_asks_the_owner() {
+    fn a_pull_request_closed_by_hand_stops_the_work() {
         let (end, _) = waiting(vec![Ok((with(PullState::Closed), Checks::Pending))]);
-        assert!(question(&end).contains("closed without a merge"));
+        assert_eq!(
+            stop(&end),
+            &StopReason::PullRequestClosed {
+                repository: "api".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_retry_of_the_wait_opens_a_closed_pull_request_again() {
+        let hosting = FakeHosting {
+            existing: RefCell::new(Some(with(PullState::Closed))),
+            polls: RefCell::new(vec![Ok((open(COMMIT), Checks::Green))].into()),
+            ..FakeHosting::default()
+        };
+        let mut request = request(Operation::WaitForChecks, None);
+        request.reopen = true;
+        let end = run(
+            &hosting,
+            &mut FakePublisher::default(),
+            &mut FakeClock::default(),
+            &request,
+        );
+        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(*hosting.reopened.borrow(), [7]);
+    }
+
+    #[test]
+    fn a_wait_with_no_pull_request_stops_the_work() {
+        let hosting = FakeHosting::default();
+        let end = run(
+            &hosting,
+            &mut FakePublisher::default(),
+            &mut FakeClock::default(),
+            &request(Operation::WaitForChecks, None),
+        );
+        assert_eq!(
+            stop(&end),
+            &StopReason::ChecksWithoutResult {
+                cause: "the hosting lists no pull request of api from factory/w1".into()
+            }
+        );
     }
 
     #[test]
@@ -803,16 +1008,21 @@ mod tests {
     }
 
     #[test]
-    fn checks_past_the_time_limit_ask_the_owner_without_using_a_round() {
+    fn checks_past_the_time_limit_stop_the_work() {
         let (end, clock) = waiting(vec![Ok((open(COMMIT), Checks::Pending))]);
-        assert!(question(&end).contains("no result within the limit of 60 s"));
+        assert_eq!(
+            stop(&end),
+            &StopReason::ChecksWithoutResult {
+                cause: "the checks of api did not end within the limit of 60 s".into()
+            }
+        );
         assert_eq!(clock.now, Duration::from_secs(60));
     }
 
     #[test]
-    fn a_branch_moved_under_the_factory_asks_the_owner() {
+    fn a_branch_moved_under_the_factory_is_a_refusal() {
         let (end, _) = waiting(vec![Ok((open("2222"), Checks::Pending))]);
-        assert!(question(&end).contains("moved under the factory"));
+        assert!(refusal(&end).contains("moved under the factory"));
     }
 
     #[test]
