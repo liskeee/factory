@@ -1,0 +1,207 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use sandbox::{Execution, Grant, Mediation};
+use serde_json::Value;
+use sessions::{
+    Codex, CodexLaunch, CodexSession, HarnessSession, Limit, LiveQuestion, Observation,
+};
+
+const ROLES: &str = env!("CARGO_BIN_EXE_factory-executor");
+const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-codex/codex");
+const FOLDER: &str = "/factory/folder";
+
+struct Root(PathBuf);
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Root {
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn lines(&self, name: &str) -> Vec<Value> {
+        fs::read_to_string(self.path("folder").join(name))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+
+fn root(name: &str, refused: Option<&str>) -> Option<Root> {
+    if !sandbox::available() || !Path::new("/usr/bin/python3").is_file() {
+        eprintln!("skipped: the fake app-server needs bubblewrap and /usr/bin/python3");
+        return None;
+    }
+    let root = Root(std::env::temp_dir().join(format!("codex-{name}-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&root.0);
+    for directory in ["home", "folder", "release", "private", "owner/login"] {
+        fs::create_dir_all(root.path(directory)).unwrap();
+    }
+    fs::copy(FAKE, root.path("release/codex")).unwrap();
+    if let Some(refused) = refused {
+        fs::write(root.path("release/refuse-login"), refused).unwrap();
+    }
+    Some(root)
+}
+
+fn start(root: &Root) -> std::io::Result<CodexSession> {
+    let login = root.path("owner/login/auth.json");
+    fs::write(
+        &login,
+        r#"{"tokens":{"access_token":"first","refresh_token":"r"}}"#,
+    )
+    .unwrap();
+    let home = root.path("home");
+    let private = root.path("private");
+    let launch = CodexLaunch {
+        first_message: "Write the result file.",
+        model: "gpt-6-luna",
+        login: &login,
+        directory: Path::new(FOLDER),
+        home: &home,
+        private: &private,
+        skills: None,
+    };
+    let execution = Execution {
+        grants: vec![Grant::writable(root.path("folder"), FOLDER)],
+        home: Some(home.clone()),
+        mediation: Some(Mediation {
+            roles: ROLES.into(),
+            runtime: root.path("run"),
+            refused: Vec::new(),
+        }),
+        ..Execution::default()
+    };
+    CodexSession::start(
+        &Codex {
+            release: root.path("release"),
+        },
+        &launch,
+        execution,
+    )
+}
+
+#[test]
+fn a_session_on_the_app_server_ends_turns_takes_remarks_asks_and_stops() {
+    let Some(root) = root("session", None) else {
+        return;
+    };
+    let mut session = start(&root).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    let usage = session.usage();
+    assert_eq!(usage.tokens, Some(150));
+    assert_eq!(usage.context_at_start, Some(50));
+    assert_eq!(usage.model.as_deref(), Some("gpt-6-luna"));
+
+    session.remark("The result file is missing.").unwrap();
+    assert_eq!(
+        session.observe().unwrap(),
+        Observation::Question(vec![LiveQuestion {
+            question: "hello.txt or hi.txt?".into(),
+            recommendation: Some("hello.txt".into()),
+        }])
+    );
+    let usage = session.usage();
+    assert_eq!(usage.tokens, Some(180));
+    assert_eq!(usage.context_at_start, Some(50));
+    assert!(usage.limits.contains(&Limit {
+        window: "seven_day".into(),
+        used_percent: 31,
+        resets_at: 1_795_600_000,
+    }));
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
+
+    let requests = root.lines("requests.jsonl");
+    let methods: Vec<&str> = requests
+        .iter()
+        .filter_map(|request| request["method"].as_str())
+        .collect();
+    assert_eq!(
+        methods,
+        [
+            "initialize",
+            "initialized",
+            "account/read",
+            "thread/start",
+            "account/rateLimits/read",
+            "turn/start",
+            "turn/start",
+            "turn/interrupt",
+        ]
+    );
+    assert_eq!(
+        fs::read_to_string(root.path("owner/login/auth.json")).unwrap(),
+        r#"{"tokens": {"access_token": "renewed", "refresh_token": "r"}}"#,
+        "a renewal in the session, renamed over the login through the link, is kept on the host"
+    );
+    assert!(root.path("home/.codex/auth.json").is_symlink());
+    assert_eq!(fs::read_dir(root.path("owner/login")).unwrap().count(), 1);
+    assert_eq!(requests[3]["params"]["approvalPolicy"], "never");
+    assert_eq!(requests[3]["params"]["sandbox"], "danger-full-access");
+    assert_eq!(
+        requests[6]["params"]["input"][0]["text"],
+        "The result file is missing."
+    );
+    let replies = root.lines("replies.jsonl");
+    let ids: Vec<&Value> = replies.iter().map(|reply| &reply["id"]).collect();
+    assert_eq!(ids, [&Value::from(50)]);
+    assert!(replies.iter().all(|reply| reply["error"].is_object()));
+    assert_eq!(root.lines("ended").len(), 1);
+    let home = fs::read_to_string(root.path("home/.codex/config.toml")).unwrap();
+    assert!(home.contains("check_for_update_on_startup = false"));
+}
+
+#[test]
+fn a_codex_with_no_working_login_ends_the_start() {
+    let Some(root) = root("refused", Some("account")) else {
+        return;
+    };
+    let refused = start(&root).err().unwrap();
+    assert_eq!(
+        refused.to_string(),
+        "Codex has no working login on this machine"
+    );
+    let methods: Vec<String> = root
+        .lines("requests.jsonl")
+        .iter()
+        .filter_map(|request| request["method"].as_str().map(str::to_string))
+        .collect();
+    assert!(
+        !methods.contains(&"thread/start".to_string()),
+        "{methods:?}"
+    );
+}
+
+const SENTENCE: &str = "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.";
+
+#[test]
+fn a_codex_that_refuses_to_read_its_account_says_why_in_its_own_sentence() {
+    let Some(root) = root("refused-read", Some("error")) else {
+        return;
+    };
+    let refused = start(&root).err().unwrap();
+    assert_eq!(
+        refused.to_string(),
+        format!("Codex refused to read its account: {SENTENCE}")
+    );
+}
+
+#[test]
+fn a_turn_failed_as_unauthorized_ends_the_session_as_a_login_that_does_not_work() {
+    let Some(root) = root("refused-turn", Some("turn")) else {
+        return;
+    };
+    let mut session = start(&root).unwrap();
+    let refused = session.observe().err().unwrap();
+    assert_eq!(
+        refused.to_string(),
+        format!("Codex has no working login on this machine: {SENTENCE}")
+    );
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
+}

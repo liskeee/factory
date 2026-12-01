@@ -1,0 +1,104 @@
+use std::fmt;
+use std::io;
+
+use sandbox::{Ended, Exit, Role};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Capability {
+    ModelChoice,
+    LiveQuestion,
+    Remark,
+    TokenUsage,
+    LimitState,
+    EndReason,
+    Transcript,
+    TerminalTakeover,
+    SkillDiscovery,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveQuestion {
+    pub question: String,
+    pub recommendation: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Observation {
+    TurnEnded,
+    // one call of the question tool: every question of it
+    Question(Vec<LiveQuestion>),
+    // a call of the question tool the adapter cannot read, as the owner is told it
+    Unreadable(String),
+    Exited(Option<i32>),
+    RoleLost(Role),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Limit {
+    pub window: String,
+    pub used_percent: u32,
+    pub resets_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub tokens: Option<u64>,
+    pub context_at_start: Option<u64>,
+    pub model: Option<String>,
+    pub seconds: u64,
+    pub limits: Vec<Limit>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverLimit {
+    pub file: String,
+    pub limit: u64,
+}
+
+impl fmt::Display for OverLimit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "the session wrote {} over the limit of {} bytes",
+            self.file, self.limit
+        )
+    }
+}
+
+impl std::error::Error for OverLimit {}
+
+pub fn over_limit(error: &io::Error) -> Option<&OverLimit> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<OverLimit>())
+}
+
+pub(crate) fn exceeded(file: &str, limit: u64) -> io::Error {
+    io::Error::other(OverLimit {
+        file: file.to_string(),
+        limit,
+    })
+}
+
+pub trait HarnessSession {
+    fn observe(&mut self) -> io::Result<Observation>;
+    fn remark(&mut self, text: &str) -> io::Result<()>;
+    fn stop(&mut self) -> io::Result<Observation>;
+    fn usage(&mut self) -> Usage;
+}
+
+pub(crate) fn ended(ended: Ended) -> Observation {
+    match ended {
+        Ended {
+            lost: Some(role), ..
+        } => Observation::RoleLost(role),
+        Ended {
+            exit: Exit::Code(code),
+            ..
+        } => Observation::Exited(Some(code)),
+        Ended {
+            exit: Exit::Signal(_),
+            ..
+        } => Observation::Exited(None),
+    }
+}

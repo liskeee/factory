@@ -1,0 +1,255 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value;
+
+use crate::app_server::live_question;
+use crate::harness::{Limit, LiveQuestion};
+
+const QUESTION_TOOL: &str = "AskUserQuestion";
+const SAID_CHARS: usize = 300;
+
+#[derive(Default)]
+pub(crate) struct Transcript {
+    pub(crate) turns_ended: u32,
+    pub(crate) model: Option<String>,
+    // Claude Code's own sentence of a call its login was refused for
+    pub(crate) login_refused: Option<String>,
+    // the input of the first model call of the main conversation, cache included
+    pub(crate) context_at_start: Option<u64>,
+    tokens: BTreeMap<String, u64>,
+    asked: Vec<(String, Vec<LiveQuestion>)>,
+    answered: BTreeSet<String>,
+}
+
+impl Transcript {
+    pub(crate) fn read_main(&mut self, line: &str) {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        match record["type"].as_str() {
+            Some("system")
+                if record["subtype"] == "turn_duration"
+                    && record["pendingBackgroundAgentCount"].as_u64().unwrap_or(0) == 0 =>
+            {
+                self.turns_ended += 1
+            }
+            Some("assistant") => {
+                if record["error"] == "authentication_failed" {
+                    let said = blocks(&record)
+                        .iter()
+                        .find_map(|block| block["text"].as_str());
+                    self.login_refused = Some(
+                        said.unwrap_or("authentication failed")
+                            .chars()
+                            .take(SAID_CHARS)
+                            .collect(),
+                    );
+                }
+                if let Some(model) = record["message"]["model"]
+                    .as_str()
+                    .filter(|model| plain(model))
+                {
+                    self.model = Some(model.to_string());
+                    // an entry Claude Code wrote itself names no plain model and is no model call
+                    if self.context_at_start.is_none() {
+                        self.context_at_start = input(&record);
+                    }
+                }
+                for block in blocks(&record) {
+                    if block["type"] == "tool_use" && block["name"] == QUESTION_TOOL {
+                        let id = block["id"].as_str().unwrap_or_default().to_string();
+                        let asked = live_question(&block["input"]).unwrap_or_default();
+                        self.asked.push((id, asked));
+                    }
+                }
+                self.count(&record);
+            }
+            Some("user") => {
+                for block in blocks(&record) {
+                    if block["type"] == "tool_result"
+                        && let Some(id) = block["tool_use_id"].as_str()
+                    {
+                        self.answered.insert(id.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn read_subagent(&mut self, line: &str) {
+        if let Ok(record) = serde_json::from_str::<Value>(line)
+            && record["type"] == "assistant"
+        {
+            self.count(&record);
+        }
+    }
+
+    pub(crate) fn tokens(&self) -> u64 {
+        self.tokens.values().sum()
+    }
+
+    pub(crate) fn pending_question(&self) -> Option<&(String, Vec<LiveQuestion>)> {
+        self.asked
+            .iter()
+            .rev()
+            .find(|(id, _)| !self.answered.contains(id))
+    }
+
+    fn count(&mut self, record: &Value) {
+        let message = &record["message"];
+        let (Some(id), Some(usage)) = (message["id"].as_str(), message["usage"].as_object()) else {
+            return;
+        };
+        let total = [
+            "input_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ]
+        .iter()
+        .filter_map(|key| usage.get(*key).and_then(Value::as_u64))
+        .sum();
+        self.tokens.insert(id.to_string(), total);
+    }
+}
+
+fn input(record: &Value) -> Option<u64> {
+    let usage = record["message"]["usage"].as_object()?;
+    Some(
+        [
+            "input_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ]
+        .iter()
+        .filter_map(|key| usage.get(*key).and_then(Value::as_u64))
+        .sum(),
+    )
+}
+
+fn blocks(record: &Value) -> &[Value] {
+    record["message"]["content"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+pub(crate) fn limits(status: &str) -> Vec<Limit> {
+    let Ok(status) = serde_json::from_str::<Value>(status) else {
+        return Vec::new();
+    };
+    let Some(windows) = status["rate_limits"].as_object() else {
+        return Vec::new();
+    };
+    windows
+        .iter()
+        .filter(|(window, _)| plain(window))
+        .filter_map(|(window, state)| {
+            Some(Limit {
+                window: window.clone(),
+                used_percent: u32::try_from(state["used_percentage"].as_u64()?).ok()?,
+                resets_at: state["resets_at"].as_u64()?,
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn plain(word: &str) -> bool {
+    !word.is_empty()
+        && word.len() <= 100
+        && word
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "._-".contains(character))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assistant(id: &str, output: u64, content: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","message":{{"id":"{id}","model":"claude-haiku-5-5","usage":{{"input_tokens":2,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000,"output_tokens":{output}}},"content":{content}}}}}"#
+        )
+    }
+
+    #[test]
+    fn an_entry_of_a_refused_login_carries_the_sentence_of_claude_code() {
+        let mut transcript = Transcript::default();
+        transcript.read_main(&assistant("m1", 5, r#"[{"type":"text","text":"hi"}]"#));
+        assert_eq!(transcript.login_refused, None);
+        // as Claude Code 2.1.332 writes it
+        transcript.read_main(r#"{"type":"assistant","message":{"id":"m2","model":"<synthetic>","role":"assistant","usage":{"input_tokens":0,"output_tokens":0},"content":[{"type":"text","text":"Login expired · Please run /login"}]},"error":"authentication_failed","isApiErrorMessage":true}"#);
+        assert_eq!(
+            transcript.login_refused.as_deref(),
+            Some("Login expired · Please run /login")
+        );
+    }
+
+    #[test]
+    fn one_total_counts_every_message_once_with_cache_reads_and_subagents() {
+        let mut transcript = Transcript::default();
+        transcript.read_main(&assistant("m1", 5, "[]"));
+        transcript.read_main(&assistant("m1", 10, "[]"));
+        transcript.read_main(&assistant("m2", 20, "[]"));
+        transcript.read_subagent(&assistant("s1", 30, "[]"));
+        transcript.read_main(r#"{"type":"system","subtype":"turn_duration","durationMs":5,"pendingBackgroundAgentCount":1}"#);
+        assert_eq!(transcript.turns_ended, 0);
+        transcript.read_main(r#"{"type":"system","subtype":"turn_duration","durationMs":5}"#);
+        transcript.read_main("not json");
+        assert_eq!(transcript.tokens(), 3 * 1102 + 10 + 20 + 30);
+        assert_eq!(transcript.turns_ended, 1);
+        assert_eq!(transcript.model.as_deref(), Some("claude-haiku-5-5"));
+    }
+
+    #[test]
+    fn the_context_at_the_start_is_the_input_of_the_first_model_call_of_the_main_conversation() {
+        let mut transcript = Transcript::default();
+        transcript.read_subagent(&assistant("s1", 30, "[]"));
+        transcript.read_main(r#"{"type":"assistant","message":{"id":"m0","model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0},"content":[]}}"#);
+        assert_eq!(transcript.context_at_start, None);
+        transcript.read_main(&assistant("m1", 5, "[]"));
+        transcript.read_main(
+            r#"{"type":"assistant","message":{"id":"m2","model":"claude-haiku-5-5","usage":{"input_tokens":9,"cache_read_input_tokens":5000,"output_tokens":1},"content":[]}}"#,
+        );
+        assert_eq!(transcript.context_at_start, Some(1102));
+    }
+
+    #[test]
+    fn a_question_is_pending_until_its_tool_result_arrives() {
+        let mut transcript = Transcript::default();
+        let asked = r#"[{"type":"tool_use","id":"t1","name":"AskUserQuestion","input":{"questions":[{"question":"a.txt or b.txt?","options":[{"label":"b.txt"},{"label":"a.txt (Recommended)"}]}]}}]"#;
+        transcript.read_main(&assistant("m1", 5, asked));
+        assert_eq!(
+            transcript
+                .pending_question()
+                .map(|(_, question)| question.clone()),
+            Some(vec![LiveQuestion {
+                question: "a.txt or b.txt?".into(),
+                recommendation: Some("a.txt".into()),
+            }])
+        );
+        transcript.read_main(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"a.txt"}]}}"#,
+        );
+        assert!(transcript.pending_question().is_none());
+    }
+
+    #[test]
+    fn the_limit_state_comes_from_the_rate_limits_of_the_status() {
+        let status = r#"{"rate_limits":{"seven_day":{"used_percentage":36,"resets_at":1795672800},"five_hour":{"resets_at":1}}}"#;
+        assert_eq!(
+            limits(status),
+            vec![Limit {
+                window: "seven_day".into(),
+                used_percent: 36,
+                resets_at: 1795672800,
+            }]
+        );
+        assert!(limits("{}").is_empty());
+        assert!(
+            limits(r#"{"rate_limits":{"seven\n\u001b[31m":{"used_percentage":1,"resets_at":1}}}"#)
+                .is_empty()
+        );
+    }
+}

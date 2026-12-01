@@ -1,0 +1,488 @@
+use std::fs::{self, DirBuilder};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::support::{Factory, Run, read};
+
+const BUILD_FLOW: &str = "flow build
+rounds 3
+session Plan class=fast
+session Build class=fast
+session Review class=fast back=Build
+operation open-pull-request
+operation wait-for-checks back=Build
+";
+
+const PASSED: &str = r#"printf '{"verdict":"passed"}' > "$result""#;
+const PLAN: &str = r#"printf -- '- [ ] add a greeting\n' > "$folder/steps/plan.md"
+printf '{"verdict":"passed"}' > "$result""#;
+const DESCRIPTION: &str = r#"printf '# Add a greeting\n\nAdds greeting-t25.md for the hosting proof.\n' > "$folder/steps/pull-request.md""#;
+
+struct Sandbox {
+    slug: String,
+    run: String,
+}
+
+impl Sandbox {
+    fn from_env(scenario: &str) -> Option<Sandbox> {
+        let Some(slug) = std::env::var("FACTORY_HOSTING_SANDBOX")
+            .ok()
+            .filter(|slug| !slug.is_empty())
+        else {
+            eprintln!(
+                "skipped: FACTORY_HOSTING_SANDBOX must name a scratch repository owner/name on GitHub that the gh login of this machine may push to"
+            );
+            return None;
+        };
+        let seconds = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        Some(Sandbox {
+            slug,
+            run: format!("t25-{seconds}-{scenario}"),
+        })
+    }
+
+    fn base(&self) -> String {
+        format!("{}-base", self.run)
+    }
+
+    fn branch(&self) -> String {
+        format!("factory/{}-w1", self.run)
+    }
+
+    fn gh(&self, arguments: &[&str]) -> String {
+        let output = Command::new("gh").args(arguments).output().unwrap();
+        assert!(
+            output.status.success(),
+            "gh {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn pull_requests(&self) -> Vec<String> {
+        self.gh(&[
+            "pr",
+            "list",
+            "--repo",
+            &self.slug,
+            "--state",
+            "open",
+            "--head",
+            &self.branch(),
+            "--json",
+            "number",
+            "--jq",
+            ".[].number",
+        ])
+        .lines()
+        .map(str::to_string)
+        .collect()
+    }
+
+    fn remote_branches(&self) -> Vec<String> {
+        let output = Command::new("git")
+            .args([
+                "ls-remote",
+                "--heads",
+                &format!("git@github.com:{}.git", self.slug),
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split_once("refs/heads/"))
+            .map(|(_, branch)| branch.to_string())
+            .filter(|branch| branch.contains(&self.run))
+            .collect()
+    }
+}
+
+struct Run25 {
+    factory: Factory,
+    sandbox: Sandbox,
+}
+
+impl Drop for Run25 {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.factory.path(CREDENTIAL));
+        for number in self.sandbox.pull_requests() {
+            let _ = Command::new("gh")
+                .args(["pr", "close", &number, "--repo", &self.sandbox.slug])
+                .output();
+        }
+        for branch in self.sandbox.remote_branches() {
+            let _ = Command::new("gh")
+                .args([
+                    "api",
+                    "--method",
+                    "DELETE",
+                    &format!("repos/{}/git/refs/heads/{branch}", self.sandbox.slug),
+                ])
+                .output();
+        }
+        let left = self.sandbox.remote_branches();
+        let open = self.sandbox.pull_requests();
+        self.factory.attach(
+            "teardown",
+            &format!(
+                "open pull requests of the run: {open:?}\nremote branches of the run: {left:?}"
+            ),
+        );
+    }
+}
+
+const CREDENTIAL: &str = "data/factory/credentials/hosting/github.com";
+
+fn start(scenario: &str, limit: &str, base: Option<&str>) -> Option<Run25> {
+    let sandbox = Sandbox::from_env(scenario)?;
+    let factory = Factory::start_processes_with(
+        &format!("hosting-{scenario}"),
+        &[],
+        &[
+            ("FACTORY_HOSTING", "hosting".into()),
+            ("FACTORY_POLL_SECONDS", "10".into()),
+            ("FACTORY_CHECKS_SECONDS", limit.into()),
+        ],
+    )?;
+    let directory = factory.path("data/factory/credentials/hosting");
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    for part in ["data/factory/credentials", "data/factory"] {
+        fs::set_permissions(
+            factory.path(part),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+    }
+    let token = Command::new("gh").args(["auth", "token"]).output().unwrap();
+    assert!(token.status.success(), "gh auth token failed");
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(factory.path(CREDENTIAL))
+        .and_then(|mut file| std::io::Write::write_all(&mut file, &token.stdout))
+        .unwrap();
+    let run = Run25 { factory, sandbox };
+    let factory = &run.factory;
+    let slug = &run.sandbox.slug;
+    let base_branch = base.map_or_else(|| run.sandbox.base(), str::to_string);
+    factory.note(&format!(
+        "Run {} against {slug}: the test makes the base branch {} from master and a local origin from it.",
+        run.sandbox.run,
+        run.sandbox.base()
+    ));
+    let clone = Command::new("git")
+        .args([
+            "clone",
+            "--quiet",
+            "--branch",
+            "master",
+            &format!("git@github.com:{slug}.git"),
+            "origins/tiny",
+        ])
+        .current_dir(&factory.root)
+        .status()
+        .unwrap();
+    assert!(clone.success());
+    factory.git(
+        "origins/tiny",
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            &format!("master:refs/heads/{}", run.sandbox.base()),
+        ],
+    );
+    factory.write(
+        "hosting",
+        &format!(
+            "repository tiny github={slug} base={base_branch} branches=factory/{}-\n",
+            run.sandbox.run
+        ),
+    );
+    factory.write("build.flow", BUILD_FLOW);
+    factory.ok(&["project", "add", "sandbox", "--repository", "tiny"]);
+    factory.ok(&["flow", "add", "build.flow"]);
+    Some(run)
+}
+
+fn scene(factory: &Factory, session: u32, script: &str) {
+    factory.write(&format!("scenes/{session}.sh"), script);
+}
+
+fn file(factory: &Factory) -> Run {
+    factory.run(&[
+        "work",
+        "file",
+        "sandbox",
+        "--flow",
+        "build",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "tiny",
+        "--wait",
+        "Add a greeting file.",
+    ])
+}
+
+fn engine_lines(factory: &Factory, needle: &str) -> Vec<String> {
+    read(&factory.path("factory-engine.log"))
+        .lines()
+        .filter(|line| line.contains(needle))
+        .map(str::to_string)
+        .collect()
+}
+
+fn logs(factory: &Factory) {
+    factory.attach(
+        "factory-engine log",
+        &read(&factory.path("factory-engine.log")),
+    );
+    factory.attach(
+        "factory-executor log",
+        &read(&factory.path("factory-executor.log")),
+    );
+}
+
+fn build(fail: bool) -> String {
+    format!(
+        r#"cd "$(repository tiny)"
+printf 'Hello from the hosting proof.\n' > greeting-t25.md
+{}
+git add --all
+git commit --quiet --message 'add a greeting'
+{DESCRIPTION}
+{PASSED}"#,
+        if fail { "touch FAIL" } else { "" }
+    )
+}
+
+#[test]
+fn red_checks_send_the_work_back_with_the_log_and_green_checks_end_it() {
+    let Some(run) = start("red-green", "900", None) else {
+        return;
+    };
+    let factory = &run.factory;
+    scene(factory, 1, PLAN);
+    scene(factory, 2, &build(true));
+    scene(factory, 3, PASSED);
+    scene(
+        factory,
+        4,
+        &format!(
+            r#"cp "$folder/factory/checks/round-1.md" "$scenes/4.checks"
+cd "$(repository tiny)"
+git rm --quiet FAIL
+git commit --quiet --message 'remove FAIL'
+{PASSED}"#
+        ),
+    );
+    scene(factory, 5, PASSED);
+    factory.note(
+        "The owner files a build work; Build adds FAIL in round 1 and removes it in round 2.",
+    );
+    let started = Instant::now();
+    let filed = file(factory);
+    let seconds = started.elapsed().as_secs();
+    let show = factory.ok(&["work", "show", "w1"]);
+    factory.note(&format!("The filing returned after {seconds} s."));
+    logs(factory);
+    assert_eq!(filed.status, 0, "{}{}", filed.stdout, filed.stderr);
+    assert!(show.contains("ended"), "{show}");
+    let checks = read(&factory.path("scenes/4.checks"));
+    factory.attach("the report Build read in round 2", &checks);
+    assert!(checks.contains("are red"), "{checks}");
+    assert!(
+        !factory.path("state/factory/works/w1").exists(),
+        "cleanup left the clones of the ended work"
+    );
+    let pulls = factory.ok(&["work", "read", "w1", "factory/pull-requests.md"]);
+    assert!(pulls.contains(&run.sandbox.branch()), "{pulls}");
+    assert_eq!(run.sandbox.pull_requests().len(), 1);
+}
+
+#[test]
+fn a_conflict_with_the_base_branch_sends_the_work_back_within_the_round_limit() {
+    let Some(run) = start("conflict", "900", None) else {
+        return;
+    };
+    let factory = &run.factory;
+    let base = run.sandbox.base();
+    factory.git(
+        "origins/tiny",
+        &["checkout", "--quiet", "-b", "moved", "master"],
+    );
+    factory.write(
+        "origins/tiny/README.md",
+        "# software-factory-sandbox\nThe base branch moved under the work.\n",
+    );
+    factory.git(
+        "origins/tiny",
+        &["commit", "--quiet", "--all", "--message", "move the base"],
+    );
+    factory.git(
+        "origins/tiny",
+        &[
+            "push",
+            "--quiet",
+            "origin",
+            &format!("moved:refs/heads/{base}"),
+        ],
+    );
+    factory.git("origins/tiny", &["checkout", "--quiet", "master"]);
+    factory.note("The base branch on the hosting moved after the local origin was taken.");
+    let conflicting = format!(
+        r#"cd "$(repository tiny)"
+printf '# software-factory-sandbox\nThe work changed this line too, in session %s.\n' "$(cat "$scenes/sessions")" > README.md
+git commit --quiet --all --message 'change the readme'
+{DESCRIPTION}
+{PASSED}"#
+    );
+    scene(factory, 1, PLAN);
+    scene(factory, 2, &conflicting);
+    scene(factory, 3, PASSED);
+    scene(
+        factory,
+        4,
+        &format!(
+            r#"cp "$folder/factory/checks/round-1.md" "$scenes/4.checks"
+{conflicting}"#
+        ),
+    );
+    scene(factory, 5, PASSED);
+    scene(factory, 6, &conflicting);
+    scene(factory, 7, PASSED);
+    let filed = file(factory);
+    let show = factory.ok(&["work", "show", "w1"]);
+    logs(factory);
+    assert_eq!(filed.status, 1, "{}{}", filed.stdout, filed.stderr);
+    assert!(show.contains("the round limit is reached"), "{show}");
+    let checks = read(&factory.path("scenes/4.checks"));
+    factory.attach("the report Build read in round 2", &checks);
+    assert!(
+        checks.contains("conflicts with its base branch"),
+        "{checks}"
+    );
+}
+
+#[test]
+fn a_pull_request_closed_by_hand_asks_the_owner() {
+    let Some(run) = start("closed", "900", None) else {
+        return;
+    };
+    let factory = &run.factory;
+    scene(factory, 1, PLAN);
+    scene(factory, 2, &build(false));
+    scene(factory, 3, PASSED);
+    let root = factory.root.clone();
+    let waiting = thread::spawn(move || {
+        Command::new(env!("CARGO_BIN_EXE_factory"))
+            .args([
+                "work",
+                "file",
+                "sandbox",
+                "--flow",
+                "build",
+                "--harness",
+                "stand-in",
+                "--repository",
+                "tiny",
+                "--wait",
+                "Add a greeting file.",
+            ])
+            .current_dir(&root)
+            .env("XDG_RUNTIME_DIR", root.join("run"))
+            .env_remove("FACTORY_INSTANCE")
+            .output()
+            .unwrap()
+    });
+    let closed = (0..120).find_map(|_| {
+        thread::sleep(Duration::from_secs(1));
+        let open = run.sandbox.pull_requests();
+        let number = open.first()?.clone();
+        run.sandbox
+            .gh(&["pr", "close", &number, "--repo", &run.sandbox.slug]);
+        Some(number)
+    });
+    factory.note(&format!(
+        "The test closed pull request {closed:?} by hand while the work waited for checks."
+    ));
+    let output = waiting.join().unwrap();
+    let show = factory.ok(&["work", "show", "w1"]);
+    let pending = factory.ok(&["pending"]);
+    logs(factory);
+    assert!(closed.is_some());
+    assert_eq!(output.status.code(), Some(0));
+    assert!(show.contains("closed without a merge"), "{show}");
+    assert!(pending.contains("closed without a merge"), "{pending}");
+}
+
+#[test]
+fn checks_past_the_time_limit_ask_the_owner() {
+    let Some(run) = start("limit", "15", None) else {
+        return;
+    };
+    let factory = &run.factory;
+    scene(factory, 1, PLAN);
+    scene(factory, 2, &build(false));
+    scene(factory, 3, PASSED);
+    let filed = file(factory);
+    let show = factory.ok(&["work", "show", "w1"]);
+    logs(factory);
+    assert_eq!(filed.status, 0, "{}{}", filed.stdout, filed.stderr);
+    assert!(
+        show.contains("no result within the limit of 15 s"),
+        "{show}"
+    );
+    assert!(
+        show.contains("rounds used: 0") || !show.contains("rounds used: 1"),
+        "{show}"
+    );
+    assert!(!engine_lines(factory, "wait-for-checks round 1").is_empty());
+}
+
+#[test]
+fn a_refusal_by_the_hosting_asks_the_owner_and_an_answer_runs_the_step_again() {
+    let Some(run) = start("refusal", "900", Some("no-such-base-of-t25")) else {
+        return;
+    };
+    let factory = &run.factory;
+    scene(factory, 1, PLAN);
+    scene(factory, 2, &build(false));
+    scene(factory, 3, PASSED);
+    let filed = file(factory);
+    assert_eq!(filed.status, 0, "{}{}", filed.stdout, filed.stderr);
+    factory.note("The owner answers; Open pull request runs again, pushes the same commit and is refused again.");
+    let again = factory.run(&["answer", "w1", "--wait", "Run it again."]);
+    let show = factory.ok(&["work", "show", "w1"]);
+    let mediator = factory.path("state/factory/works/w1/operation/run/mediator.log");
+    factory.attach("mediator log of the last push", &read(&mediator));
+    logs(factory);
+    assert!(
+        filed.stdout.contains("The hosting refused"),
+        "{}",
+        filed.stdout
+    );
+    assert!(filed.stdout.contains("422"), "{}", filed.stdout);
+    assert_eq!(again.status, 0, "{}{}", again.stdout, again.stderr);
+    assert!(show.contains("The hosting refused"), "{show}");
+    assert!(read(&mediator).contains("allowed CONNECT github.com:443"));
+    assert_eq!(engine_lines(factory, "open-pull-request round 1").len(), 2);
+    assert_eq!(
+        run.sandbox.remote_branches(),
+        [run.sandbox.branch(), run.sandbox.base()]
+            .into_iter()
+            .filter(|branch| run.sandbox.remote_branches().contains(branch))
+            .collect::<Vec<_>>()
+    );
+}

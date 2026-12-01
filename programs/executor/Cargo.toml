@@ -1,0 +1,17 @@
+[package]
+name = "factory-executor"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "factory-executor"
+path = "src/main.rs"
+
+[dependencies]
+contracts.workspace = true
+sandbox.workspace = true
+sessions.workspace = true
+repositories.workspace = true
+rustix.workspace = true
+serde_json.workspace = true

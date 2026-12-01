@@ -1,0 +1,349 @@
+mod arguments;
+mod client;
+mod output;
+
+use std::fs;
+use std::path::{Component, Path};
+use std::process::ExitCode;
+use std::thread;
+use std::time::Duration;
+
+use contracts::{Failure, Keep, Reply, RepositoryChoice, Request, Response, StatusView};
+
+use arguments::Arguments;
+
+const HELP: &str = "factory - the native Software Factory
+
+Entry points:
+  factory project add <project> --repository <name>... [--forbid <operation>]
+  factory flow add <file> [--project <project>]
+  factory instructions set <project> <repository> <file>
+  factory answers add|list|remove ...      standing answers
+  factory work file <project> --flow <flow> --harness <harness> <request>
+  factory work show|files|read|export <work> ...
+  factory work retry <work>                one more round for a work stopped at its round limit
+  factory pending                          decisions waiting for the owner
+  factory answer <work> <text>             answer a question of a work
+  factory consent <work> pass|fail         end a consent step
+
+Every command takes --json; work file, work retry, answer and consent take --wait.
+";
+
+enum Plan {
+    Send {
+        request: Request,
+        done: String,
+        wait_for: Option<String>,
+    },
+    Export {
+        work: String,
+        directory: String,
+    },
+}
+
+fn main() -> ExitCode {
+    let mut arguments = Arguments::new(std::env::args().skip(1).collect());
+    let json = arguments.flag("--json");
+    if arguments.is_empty() {
+        print!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
+    let plan = match plan(&mut arguments) {
+        Ok(plan) => plan,
+        Err(usage) => {
+            eprintln!("factory: {usage}\n\n{HELP}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(plan, json) {
+        Ok(code) => code,
+        Err(failure) => {
+            if json {
+                output::json(&Response::Refused(failure));
+            } else {
+                eprintln!(
+                    "factory: refused ({}): {}",
+                    failure.code, failure.description
+                );
+                for problem in &failure.problems {
+                    let field = problem.field.as_deref().unwrap_or("-");
+                    eprintln!("  {field}: {} ({})", problem.description, problem.code);
+                }
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn send(request: Request, done: String) -> Plan {
+    Plan::Send {
+        request,
+        done,
+        wait_for: None,
+    }
+}
+
+fn plan(arguments: &mut Arguments) -> Result<Plan, String> {
+    let group = arguments.word("a command")?;
+    let plan = match group.as_str() {
+        "project" => {
+            arguments.expect("add")?;
+            let repositories = arguments.all("--repository");
+            let forbidden = arguments.all("--forbid");
+            let project = arguments.word("a project")?;
+            let done = format!("added project {project}");
+            send(
+                Request::AddProject {
+                    project,
+                    repositories,
+                    forbidden,
+                },
+                done,
+            )
+        }
+        "flow" => {
+            arguments.expect("add")?;
+            let project = arguments.option("--project");
+            let text = read_text(&arguments.word("a flow file")?)?;
+            send(Request::AddFlow { project, text }, String::new())
+        }
+        "instructions" => {
+            arguments.expect("set")?;
+            let project = arguments.word("a project")?;
+            let repository = arguments.word("a repository")?;
+            let text = read_text(&arguments.word("an instructions file")?)?;
+            let done = format!("set the instructions of {project}/{repository}");
+            send(
+                Request::SetInstructions {
+                    project,
+                    repository,
+                    text,
+                },
+                done,
+            )
+        }
+        "answers" => {
+            let action = arguments.word("add, list or remove")?;
+            let project = arguments.option("--project");
+            match action.as_str() {
+                "add" => {
+                    let text = arguments.word("a text")?;
+                    send(Request::AddStandingAnswer { project, text }, String::new())
+                }
+                "list" => send(Request::ListStandingAnswers { project }, String::new()),
+                "remove" => {
+                    let id = arguments.number("a standing answer id")?;
+                    let done = format!("removed standing answer {id}");
+                    send(Request::RemoveStandingAnswer { id }, done)
+                }
+                other => return Err(format!("unknown action `answers {other}`")),
+            }
+        }
+        "work" => work_plan(arguments)?,
+        "pending" => {
+            let project = arguments.option("--project");
+            send(Request::Pending { project }, String::new())
+        }
+        "answer" => {
+            let wait = arguments.flag("--wait");
+            let keep = match arguments.option("--keep").as_deref() {
+                None => None,
+                Some("project") => Some(Keep::Project),
+                Some("all") => Some(Keep::All),
+                Some(other) => return Err(format!("--keep takes project or all, not `{other}`")),
+            };
+            let work = arguments.word("a work")?;
+            let text = arguments.word("an answer")?;
+            Plan::Send {
+                done: format!("answered {work}"),
+                wait_for: wait.then(|| work.clone()),
+                request: Request::Answer { work, text, keep },
+            }
+        }
+        "consent" => {
+            let wait = arguments.flag("--wait");
+            let remark = arguments.option("--remark");
+            let work = arguments.word("a work")?;
+            let passed = match arguments.word("pass or fail")?.as_str() {
+                "pass" => true,
+                "fail" => false,
+                other => return Err(format!("consent takes pass or fail, not `{other}`")),
+            };
+            let verdict = if passed { "passed" } else { "did not pass" };
+            Plan::Send {
+                done: format!("{verdict} the consent of {work}"),
+                wait_for: wait.then(|| work.clone()),
+                request: Request::Consent {
+                    work,
+                    passed,
+                    remark,
+                },
+            }
+        }
+        other => return Err(format!("unknown command `{other}`")),
+    };
+    arguments.finish()?;
+    Ok(plan)
+}
+
+fn work_plan(arguments: &mut Arguments) -> Result<Plan, String> {
+    let action = arguments.word("file, show, files, read, retry or export")?;
+    Ok(match action.as_str() {
+        "file" => {
+            let wait = arguments.flag("--wait");
+            let flow = arguments.option("--flow").ok_or("work file needs --flow")?;
+            let harness = arguments
+                .option("--harness")
+                .ok_or("work file needs --harness")?;
+            let earlier = arguments.option("--earlier");
+            let writable = arguments.all("--repository");
+            let read_only = arguments.all("--read-only");
+            let repositories = writable
+                .into_iter()
+                .map(|name| (name, true))
+                .chain(read_only.into_iter().map(|name| (name, false)))
+                .map(|(name, writable)| RepositoryChoice { name, writable })
+                .collect();
+            let project = arguments.word("a project")?;
+            let request = arguments.word("a request")?;
+            Plan::Send {
+                request: Request::FileWork {
+                    project,
+                    flow,
+                    harness,
+                    earlier,
+                    repositories,
+                    request,
+                },
+                done: String::new(),
+                wait_for: wait.then(String::new),
+            }
+        }
+        "show" => send(
+            Request::ShowWork {
+                work: arguments.word("a work")?,
+            },
+            String::new(),
+        ),
+        "files" => send(
+            Request::ListFiles {
+                work: arguments.word("a work")?,
+            },
+            String::new(),
+        ),
+        "read" => {
+            let step = arguments.option("--step");
+            let round = match arguments.option("--round") {
+                Some(round) => Some(round.parse().map_err(|_| "--round takes a number")?),
+                None => None,
+            };
+            let work = arguments.word("a work")?;
+            let path = arguments.word("a path")?;
+            send(
+                Request::ReadFile {
+                    work,
+                    path,
+                    step,
+                    round,
+                },
+                String::new(),
+            )
+        }
+        "retry" => {
+            let wait = arguments.flag("--wait");
+            let work = arguments.word("a work")?;
+            Plan::Send {
+                done: format!("gave {work} one more round"),
+                wait_for: wait.then(|| work.clone()),
+                request: Request::Retry { work },
+            }
+        }
+        "export" => Plan::Export {
+            work: arguments.word("a work")?,
+            directory: arguments.word("a directory")?,
+        },
+        other => return Err(format!("unknown action `work {other}`")),
+    })
+}
+
+fn read_text(file: &str) -> Result<String, String> {
+    fs::read_to_string(file).map_err(|error| format!("{file}: {error}"))
+}
+
+fn run(plan: Plan, json: bool) -> Result<ExitCode, Failure> {
+    match plan {
+        Plan::Export { work, directory } => {
+            let reply = client::send(Request::ExportWork { work: work.clone() })?;
+            let Reply::Export { files } = &reply else {
+                return Err(client::unexpected(&reply));
+            };
+            for file in files {
+                export(&directory, &file.path, &file.content)?;
+            }
+            if json {
+                output::json(&Response::Ok(reply));
+            } else {
+                println!("exported {} files of {work} to {directory}", files.len());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Plan::Send {
+            request,
+            done,
+            wait_for,
+        } => {
+            let reply = client::send(request)?;
+            let Some(work) = wait_for else {
+                output::reply(&reply, &done, json);
+                return Ok(ExitCode::SUCCESS);
+            };
+            let work = match &reply {
+                Reply::WorkFiled { work } => work.clone(),
+                _ => work,
+            };
+            if !json {
+                output::reply(&reply, &done, json);
+            }
+            wait(&work, json)
+        }
+    }
+}
+
+fn export(directory: &str, path: &str, content: &[u8]) -> Result<(), Failure> {
+    let relative = Path::new(path);
+    if !relative
+        .components()
+        .all(|component| matches!(component, Component::Normal(_)))
+    {
+        return Err(client::local(format!("refused the path `{path}`")));
+    }
+    let target = Path::new(directory).join(relative);
+    target
+        .parent()
+        .map_or(Ok(()), fs::create_dir_all)
+        .and_then(|()| fs::write(&target, content))
+        .map_err(|error| client::local(format!("{}: {error}", target.display())))
+}
+
+fn wait(work: &str, json: bool) -> Result<ExitCode, Failure> {
+    loop {
+        let reply = client::send(Request::ShowWork {
+            work: work.to_string(),
+        })?;
+        let Reply::Work(view) = &reply else {
+            return Err(client::unexpected(&reply));
+        };
+        let settled = match view.status {
+            StatusView::Running { .. } => None,
+            StatusView::Stopped { .. } | StatusView::WaitingForExecutor { .. } => {
+                Some(ExitCode::FAILURE)
+            }
+            _ => Some(ExitCode::SUCCESS),
+        };
+        if let Some(code) = settled {
+            output::reply(&reply, "", json);
+            return Ok(code);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
