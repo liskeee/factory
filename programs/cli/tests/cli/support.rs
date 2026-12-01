@@ -8,12 +8,13 @@ use std::thread;
 use std::time::Duration;
 
 use domain::Verdict;
-use workflow::{FileEntry, Machine, StepEnd, StepOutcome, StepRequest};
+use workflow::{FileEntry, Machine, StepEnd, StepOutcome, StepRepository, StepRequest};
 
 #[derive(Clone, Default)]
 pub struct StandIn {
     script: Arc<Mutex<VecDeque<(String, StepOutcome)>>>,
     seen: Arc<Mutex<Vec<StepRequest>>>,
+    cleaned: Arc<Mutex<Vec<String>>>,
 }
 
 impl StandIn {
@@ -40,6 +41,17 @@ impl StandIn {
     pub fn script_is_spent(&self) -> bool {
         self.script.lock().unwrap().is_empty()
     }
+
+    // the cleanup runs after the command that ended the work returned
+    pub fn cleaned(&self, work: &str) -> bool {
+        for _ in 0..500 {
+            if self.cleaned.lock().unwrap().iter().any(|w| w == work) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
 }
 
 impl Machine for StandIn {
@@ -53,6 +65,11 @@ impl Machine for StandIn {
             )),
             None => Err(format!("the stand-in has no result for {}", request.step)),
         }
+    }
+
+    fn end_work(&mut self, work: &str, _: &[StepRepository]) -> Result<(), String> {
+        self.cleaned.lock().unwrap().push(work.to_string());
+        Ok(())
     }
 }
 

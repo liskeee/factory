@@ -412,7 +412,7 @@ fn run_session(options: &Options, order: &SessionOrder) -> Result<SessionReport,
     let message = FirstMessage {
         work: &order.work,
         step: &order.step,
-        round: order.round,
+        visit: order.visit,
         request: &order.request,
         folder: Path::new(FOLDER),
         inputs: &inputs,
@@ -670,8 +670,8 @@ impl Supervised<'_> {
 
     fn log(&self, event: &str) {
         eprintln!(
-            "factory-executor: {} {} round {}: {event}",
-            self.order.work, self.order.step, self.order.round
+            "factory-executor: {} {} visit {}: {event}",
+            self.order.work, self.order.step, self.order.visit
         );
     }
 

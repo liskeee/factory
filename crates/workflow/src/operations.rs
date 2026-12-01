@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use domain::{Operation, Verdict};
 
-use crate::{FileEntry, StepEnd, StepOutcome, StepRequest};
+use crate::{FileEntry, StepEnd, StepOutcome, StepRepository, StepRequest};
 
 pub const DESCRIPTION_FILE: &str = "steps/pull-request.md";
 pub const PULL_REQUESTS_FILE: &str = "pull-requests.md";
@@ -135,9 +135,9 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
         }
     }
 
-    pub fn clean_up(&self, request: &StepRequest) -> Vec<String> {
+    pub fn clean_up(&self, work: &str, repositories: &[StepRepository]) -> Vec<String> {
         let mut problems = Vec::new();
-        for repository in request.repositories.iter().filter(|r| r.writable) {
+        for repository in repositories.iter().filter(|r| r.writable) {
             let Some(setting) = self
                 .settings
                 .iter()
@@ -145,7 +145,7 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
             else {
                 continue;
             };
-            let hosted = setting.for_work(&request.work);
+            let hosted = setting.for_work(work);
             let merged = match self.hosting.find_pull_request(&hosted) {
                 Ok(pull) => pull.is_some_and(|pull| pull.state == PullState::Merged),
                 Err(HostingError::Transient(problem) | HostingError::Refused(problem)) => {
@@ -325,7 +325,7 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
             }
             if !report.is_empty() {
                 return Ok(not_passed(
-                    &format!("checks/round-{}.md", request.round),
+                    &format!("checks/visit-{}.md", request.visit),
                     report,
                 ));
             }
@@ -420,7 +420,7 @@ mod tests {
     use domain::StepKind;
 
     use super::*;
-    use crate::{Start, StepRepository};
+    use crate::Start;
 
     const COMMIT: &str = "1111111111111111111111111111111111111111";
 
@@ -544,7 +544,7 @@ mod tests {
             harness: "harness".into(),
             step: operation.id().into(),
             kind: StepKind::Operation(operation),
-            round: 2,
+            visit: 2,
             start: Start::First,
             reason: None,
             answered: Vec::new(),
@@ -774,10 +774,10 @@ mod tests {
         assert_eq!(
             verdict(&end),
             &Verdict::NotPassed {
-                report: Some("checks/round-2.md".into())
+                report: Some("checks/visit-2.md".into())
             }
         );
-        assert!(file(&end, "checks/round-2.md").contains("FAIL exists"));
+        assert!(file(&end, "checks/visit-2.md").contains("FAIL exists"));
     }
 
     #[test]
@@ -787,7 +787,7 @@ mod tests {
             ..open(COMMIT)
         };
         let (end, _) = waiting(vec![Ok((conflicting, Checks::Pending))]);
-        assert!(file(&end, "checks/round-2.md").contains("conflicts with its base branch main"));
+        assert!(file(&end, "checks/visit-2.md").contains("conflicts with its base branch main"));
     }
 
     #[test]
@@ -866,7 +866,7 @@ mod tests {
                 },
                 settings: &settings,
             }
-            .clean_up(&request);
+            .clean_up(&request.work, &request.repositories);
             assert!(problems.is_empty());
             assert_eq!(hosting.deleted.borrow().len(), deleted);
         }

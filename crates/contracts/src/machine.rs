@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::messages::{Failure, ProtocolRange, RepositoryCommit};
 
-pub const MACHINE_PROTOCOL_MIN: u32 = 4;
-pub const MACHINE_PROTOCOL_MAX: u32 = 4;
+pub const MACHINE_PROTOCOL_MIN: u32 = 5;
+pub const MACHINE_PROTOCOL_MAX: u32 = 5;
 pub const FILE_LIMIT: u64 = 20_000_000;
 pub const FOLDER_LIMIT: u64 = 200_000_000;
 
@@ -82,7 +82,7 @@ pub enum EndReport {
 pub struct SessionOrder {
     pub work: String,
     pub step: String,
-    pub round: u32,
+    pub visit: u32,
     pub harness: String,
     pub class: String,
     pub skill: Option<String>,
@@ -165,9 +165,9 @@ mod tests {
 
     #[test]
     fn an_order_with_an_unknown_field_is_rejected() {
-        let order = r#"{"order":"run-session","work":"w1","step":"Build","round":1,"harness":"stand-in","class":"fast","skill":null,"skills":[],"request":"","start":{"start":"first"},"reason":null,"answered":[],"repositories":[],"folder":[],"standing_answers":"","instructions":[],"earlier":[]}"#;
+        let order = r#"{"order":"run-session","work":"w1","step":"Build","visit":1,"harness":"stand-in","class":"fast","skill":null,"skills":[],"request":"","start":{"start":"first"},"reason":null,"answered":[],"repositories":[],"folder":[],"standing_answers":"","instructions":[],"earlier":[]}"#;
         assert!(serde_json::from_str::<Order>(order).is_ok());
-        let unknown = order.replace(r#""round":1"#, r#""round":1,"login":"any""#);
+        let unknown = order.replace(r#""visit":1"#, r#""visit":1,"login":"any""#);
         assert!(serde_json::from_str::<Order>(&unknown).is_err());
     }
 

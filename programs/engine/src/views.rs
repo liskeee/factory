@@ -4,7 +4,7 @@ use contracts::{
     ConsentView, EntryView, FileView, PendingDecision, ReportView, RepositoryChoice,
     RepositoryCommit, StatusView, WorkView,
 };
-use domain::{Entry, Origin, Status, StepKind, StopReason, Verdict, Work};
+use domain::{Command, Entry, Origin, Status, StepKind, StopReason, Verdict, Work};
 
 pub fn work_view(work: &Work, waiting: &BTreeMap<String, String>) -> WorkView {
     let name = |step: usize| work.flow.steps[step].name.clone();
@@ -28,9 +28,13 @@ pub fn work_view(work: &Work, waiting: &BTreeMap<String, String>) -> WorkView {
         Status::WaitingConsent { step } => StatusView::WaitingConsent { step: name(*step) },
         Status::Stopped { step, reason } => StatusView::Stopped {
             step: name(*step),
+            stop: reason.id().into(),
             reason: stop_reason(work, *reason),
+            commands: reason.takes().iter().map(|c| c.id().into()).collect(),
         },
-        Status::Ended => StatusView::Ended,
+        Status::Ended { by_owner } => StatusView::Ended {
+            outcome: if *by_owner { "cancelled" } else { "walked" }.into(),
+        },
     };
     let consent = match work.status {
         Status::WaitingConsent { step } => Some(consent_view(work, step)),
@@ -76,14 +80,19 @@ fn stop_reason(work: &Work, reason: StopReason) -> String {
         StopReason::NoWayBack => {
             "a step did not pass and the flow names no step to go back to".into()
         }
-        StopReason::Unfinished => match work.history.last() {
-            Some(Entry::Unfinished {
-                fresh_starts,
-                reason,
-                ..
-            }) => unfinished(*fresh_starts, reason),
-            _ => "the step did not finish".into(),
-        },
+        StopReason::Unfinished => work
+            .history
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                Entry::Unfinished {
+                    fresh_starts,
+                    reason,
+                    ..
+                } => Some(unfinished(*fresh_starts, reason)),
+                _ => None,
+            })
+            .unwrap_or_else(|| "the step did not finish".into()),
     }
 }
 
@@ -110,7 +119,7 @@ fn entry_view(work: &Work, entry: &Entry) -> EntryView {
     match entry {
         Entry::Step(run) => EntryView::Step {
             step: work.flow.steps[run.step].name.clone(),
-            round: run.round,
+            visit: run.visit,
             verdict: verdict_name(&run.verdict).into(),
             report: report_of(&run.verdict),
             files: run.files.clone(),
@@ -135,13 +144,32 @@ fn entry_view(work: &Work, entry: &Entry) -> EntryView {
         Entry::Answer { file } => EntryView::Answer { file: file.clone() },
         Entry::Unfinished {
             step,
-            round,
+            visit,
             fresh_starts,
             reason,
         } => EntryView::Unfinished {
             step: work.flow.steps[*step].name.clone(),
-            round: *round,
+            visit: *visit,
             description: unfinished(*fresh_starts, reason),
+        },
+        Entry::Remark { file } => EntryView::Remark { file: file.clone() },
+        Entry::Stop { step, reason } => EntryView::Stop {
+            step: work.flow.steps[*step].name.clone(),
+            stop: reason.id().into(),
+            // the reason of an unfinished step stands in the entry before this one
+            reason: match reason {
+                StopReason::Unfinished => "the step did not finish".into(),
+                other => stop_reason(work, *other),
+            },
+        },
+        Entry::Command {
+            command,
+            step,
+            description,
+        } => EntryView::Command {
+            command: command.id().into(),
+            step: work.flow.steps[*step].name.clone(),
+            description: description.clone(),
         },
     }
 }
@@ -160,29 +188,42 @@ fn consent_view(work: &Work, consent: usize) -> ConsentView {
                 {
                     let report = ReportView {
                         step: steps[run.step].name.clone(),
-                        round: run.round,
+                        visit: run.visit,
                         report: report_of(&run.verdict),
                     };
                     last_reports.insert(run.step, report);
                 }
             }
-            Entry::Answer { file } => {
+            Entry::Answer { file } | Entry::Remark { file } => {
                 changed_files.insert(file.clone());
             }
-            Entry::Consent { .. } | Entry::Unfinished { .. } => {}
+            Entry::Consent { .. }
+            | Entry::Unfinished { .. }
+            | Entry::Stop { .. }
+            | Entry::Command { .. } => {}
         }
     }
-    let rounds_used_by = work
-        .history
+    let history = &work.history;
+    let rounds_used_by = history
         .iter()
-        .filter_map(|entry| match entry {
+        .enumerate()
+        .filter_map(|(index, entry)| match entry {
+            // a way back the round limit held uses a round only once the owner retries it
             Entry::Step(run)
                 if steps[run.step].back.is_some()
-                    && matches!(run.verdict, Verdict::NotPassed { .. }) =>
+                    && matches!(run.verdict, Verdict::NotPassed { .. })
+                    && (!matches!(history.get(index + 1), Some(Entry::Stop { .. }))
+                        || matches!(
+                            history.get(index + 2),
+                            Some(Entry::Command {
+                                command: Command::Retry,
+                                ..
+                            })
+                        )) =>
             {
                 Some(ReportView {
                     step: steps[run.step].name.clone(),
-                    round: run.round,
+                    visit: run.visit,
                     report: report_of(&run.verdict),
                 })
             }
@@ -208,11 +249,11 @@ pub fn file_views(work: &Work) -> Vec<FileView> {
             path,
             changed_by: match origin {
                 Origin::Filing => "filing".into(),
-                Origin::Step { step, round } => {
-                    format!("{} round {round}", work.flow.steps[step].name)
+                Origin::Step { step, visit } => {
+                    format!("{} visit {visit}", work.flow.steps[step].name)
                 }
                 Origin::Answer => "owner's answer".into(),
-                Origin::Consent => "owner's remark".into(),
+                Origin::Remark => "owner's remark".into(),
             },
         })
         .collect()
@@ -220,7 +261,7 @@ pub fn file_views(work: &Work) -> Vec<FileView> {
 
 pub fn pending(work: &Work) -> Option<PendingDecision> {
     let name = |step: usize| &work.flow.steps[step].name;
-    let (description, command) = match &work.status {
+    let (description, commands) = match &work.status {
         Status::WaitingAnswer {
             step,
             question,
@@ -232,19 +273,34 @@ pub fn pending(work: &Work) -> Option<PendingDecision> {
                 .unwrap_or_default();
             (
                 format!("{} asks: {question}{recommended}", name(*step)),
-                format!("factory answer {} <answer>", work.id),
+                vec![format!("factory answer {} <answer>", work.id)],
             )
         }
         Status::WaitingConsent { step } => (
             format!("consent at {}", name(*step)),
-            format!("factory consent {} pass|fail [--remark <remark>]", work.id),
+            vec![format!(
+                "factory consent {} pass|fail [--remark <remark>]",
+                work.id
+            )],
         ),
         Status::Stopped { step, reason } => (
             format!("stopped at {}: {}", name(*step), stop_reason(work, *reason)),
-            match reason {
-                StopReason::RoundLimit => format!("factory work retry {}", work.id),
-                _ => format!("factory work show {}", work.id),
-            },
+            reason
+                .takes()
+                .iter()
+                .map(|command| match (command, reason) {
+                    (Command::Retry, StopReason::RoundLimit) => {
+                        format!("factory work retry {} [--rounds <N>]", work.id)
+                    }
+                    (Command::Back, _) => {
+                        format!(
+                            "factory work back {} --to <step> --remark <remark>",
+                            work.id
+                        )
+                    }
+                    _ => format!("factory work {} {}", command.id(), work.id),
+                })
+                .collect(),
         ),
         _ => return None,
     };
@@ -252,6 +308,6 @@ pub fn pending(work: &Work) -> Option<PendingDecision> {
         project: work.project.clone(),
         work: work.id.clone(),
         description,
-        command,
+        commands,
     })
 }

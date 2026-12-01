@@ -107,7 +107,7 @@ fn a_reminder_reaches_a_running_session_after_its_turn_ends() {
         run.stderr
     );
     assert!(
-        executor.contains("w1 Note round 1: reminded of the result file"),
+        executor.contains("w1 Note visit 1: reminded of the result file"),
         "{executor}"
     );
     let listed = factory.ok(&["work", "read", "w1", "steps/files.md"]);

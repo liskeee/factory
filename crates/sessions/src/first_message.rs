@@ -18,7 +18,7 @@ pub enum SkillDelivery {
 pub struct FirstMessage<'a> {
     pub work: &'a str,
     pub step: &'a str,
-    pub round: u32,
+    pub visit: u32,
     pub request: &'a str,
     pub folder: &'a Path,
     // each read-only input with one word or two for its kind
@@ -35,8 +35,8 @@ pub struct FirstMessage<'a> {
 impl FirstMessage<'_> {
     pub fn text(&self) -> String {
         let mut text = format!(
-            "You run the step {} of the work {}, round {}.\n",
-            self.step, self.work, self.round
+            "You run the step {} of the work {}, visit {}.\n",
+            self.step, self.work, self.visit
         );
         if let Some(reason) = self.interrupted {
             text.push_str(&format!(
@@ -128,7 +128,7 @@ mod tests {
         let message = FirstMessage {
             work: "w1",
             step: "Build",
-            round: 2,
+            visit: 2,
             request: "Add price alerts.\n",
             folder: Path::new("/state/works/w1/folder"),
             inputs: &inputs,
@@ -144,7 +144,7 @@ mod tests {
         }
         .text();
         for line in [
-            "You run the step Build of the work w1, round 2.",
+            "You run the step Build of the work w1, visit 2.",
             "This step was interrupted: the session exited with status 3.",
             "Add price alerts.",
             "Work folder: /state/works/w1/folder",

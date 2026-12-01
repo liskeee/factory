@@ -198,11 +198,15 @@ fn walk_specification(factory: &Factory) {
     factory.note("The owner passes the consent and the work ends.");
     let ended = factory.ok(&["consent", "--wait", "w1", "pass"]);
     assert!(ended.contains("status: ended"), "{ended}");
+    assert!(
+        stand_in.cleaned("w1"),
+        "a work that ends at a consent is cleaned up"
+    );
 
     factory.note("The owner lists, reads and exports the work folder.");
     let files = factory.ok(&["work", "files", "w1"]);
     assert!(files.contains("steps/mock.html"), "{files}");
-    assert!(files.contains("Mock round 1"), "{files}");
+    assert!(files.contains("Mock visit 2"), "{files}");
     let mock = factory.ok(&["work", "read", "w1", "steps/mock.html"]);
     assert_eq!(mock, "<button class=green>Follow price</button>\n");
     factory.ok(&["work", "export", "w1", "exported-w1"]);
@@ -288,7 +292,7 @@ fn the_build_flow_walks_with_a_review_that_sends_the_work_back() {
     ]);
     assert!(ended.contains("filed w2"), "{ended}");
     assert!(
-        ended.contains("Review round 1: not passed, report steps/review.md"),
+        ended.contains("Review visit 1: not passed, report steps/review.md"),
         "{ended}"
     );
     assert!(ended.contains("status: ended"), "{ended}");
@@ -303,21 +307,21 @@ fn the_build_flow_walks_with_a_review_that_sends_the_work_back() {
         .collect();
     assert_eq!(instructions, ["api.md"]);
     let second_build = stand_in.last_seen("Build");
-    assert_eq!(second_build.round, 2);
+    assert_eq!(second_build.visit, 2);
     assert_eq!(
         holds(&second_build.folder, "steps/review.md").as_deref(),
         Some("The alert email has no unsubscribe link.\n")
     );
 
     let files = factory.ok(&["work", "files", "w2"]);
-    assert!(files.contains("Review round 2"), "{files}");
+    assert!(files.contains("Review visit 2"), "{files}");
     assert!(files.contains("factory/checks.log"), "{files}");
     let first_review = factory.ok(&[
         "work",
         "read",
         "--step",
         "Review",
-        "--round",
+        "--visit",
         "1",
         "w2",
         "steps/review.md",
@@ -326,21 +330,25 @@ fn the_build_flow_walks_with_a_review_that_sends_the_work_back() {
     assert!(stand_in.script_is_spent());
 }
 
+fn red_round(stand_in: &crate::support::StandIn) {
+    stand_in
+        .then("Build", passed(Vec::new()))
+        .then("Review", passed(Vec::new()))
+        .then("open-pull-request", passed(Vec::new()))
+        .then(
+            "wait-for-checks",
+            not_passed("checks.log", vec![file("checks.log", "lint failed\n")]),
+        );
+}
+
 #[test]
-fn red_checks_stop_the_work_at_the_round_limit() {
+fn a_limit_of_three_rounds_stops_at_the_fourth_red_and_the_owner_answers_the_stop() {
     let factory = Factory::start("rounds");
     set_up(&factory);
     let stand_in = &factory.stand_in;
     stand_in.then("Plan", passed(Vec::new()));
-    for _ in 0..3 {
-        stand_in
-            .then("Build", passed(Vec::new()))
-            .then("Review", passed(Vec::new()))
-            .then("open-pull-request", passed(Vec::new()))
-            .then(
-                "wait-for-checks",
-                not_passed("checks.log", vec![file("checks.log", "lint failed\n")]),
-            );
+    for _ in 0..4 {
+        red_round(stand_in);
     }
     let run = factory.run(&[
         "work",
@@ -356,35 +364,184 @@ fn red_checks_stop_the_work_at_the_round_limit() {
     assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
     assert!(
         run.stdout
-            .contains("stopped at wait-for-checks: the round limit is reached"),
+            .contains("status: stopped at wait-for-checks: the round limit is reached\ntakes: retry, back, pass, end\n"),
         "{}",
         run.stdout
     );
     assert!(run.stdout.contains("rounds used: 3 of 3"), "{}", run.stdout);
-    let pending = factory.ok(&["pending", "--project", "bookshop"]);
     assert!(
-        pending.contains("w1: stopped at wait-for-checks"),
-        "{pending}"
+        run.stdout.contains("wait-for-checks visit 4: not passed"),
+        "{}",
+        run.stdout
     );
-    assert!(pending.contains("factory work retry w1"), "{pending}");
+    let pending = factory.ok(&["pending", "--project", "bookshop"]);
+    assert_eq!(
+        pending,
+        "bookshop w1: stopped at wait-for-checks: the round limit is reached
+    factory work retry w1 [--rounds <N>]
+    factory work back w1 --to <step> --remark <remark>
+    factory work pass w1
+    factory work end w1
+"
+    );
     assert!(stand_in.script_is_spent());
 
-    factory.note("The owner gives the work one more round, and its checks pass.");
-    stand_in
-        .then("Build", passed(Vec::new()))
-        .then("Review", passed(Vec::new()))
-        .then("open-pull-request", passed(Vec::new()))
-        .then("wait-for-checks", passed(Vec::new()));
+    factory.note(
+        "The owner gives the work one more round; its checks are red again and it stops again.",
+    );
+    red_round(stand_in);
     let run = factory.run(&["work", "retry", "w1", "--wait"]);
-    assert_eq!(run.status, 0, "{}{}", run.stdout, run.stderr);
-    assert!(run.stdout.contains("status: ended"), "{}", run.stdout);
-    assert!(run.stdout.contains("rounds used: 3 of 4"), "{}", run.stdout);
+    assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.starts_with("retried w1\n"), "{}", run.stdout);
+    assert!(run.stdout.contains("rounds used: 4 of 4"), "{}", run.stdout);
     assert!(
-        run.stdout.contains("Build round 4: passed"),
+        run.stdout.contains("  owner: retry at wait-for-checks\n"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        stand_in.last_seen("Build").reason.as_deref(),
+        Some(
+            "The step wait-for-checks did not pass and sent the work back; its report is factory/checks.log in the work folder."
+        )
+    );
+
+    factory.note("The owner sends the work back to Plan with a remark, which uses no round.");
+    stand_in.then("Plan", passed(Vec::new()));
+    red_round(stand_in);
+    let run = factory.run(&[
+        "work",
+        "back",
+        "w1",
+        "--to",
+        "Plan",
+        "--remark",
+        "Plan the lint fix first.",
+        "--wait",
+    ]);
+    assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.starts_with("sent w1 back to Plan\n"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("rounds used: 4 of 4"), "{}", run.stdout);
+    assert!(
+        run.stdout.contains("  owner: back at wait-for-checks\n  owner's remark factory/remarks/1.md\n  Plan visit 2: passed\n"),
+        "{}",
+        run.stdout
+    );
+    let plan = stand_in.last_seen("Plan");
+    assert_eq!(
+        plan.reason.as_deref(),
+        Some("The owner sent the work back to this step and remarked:\nPlan the lint fix first.")
+    );
+    assert_eq!(
+        holds(&plan.folder, "factory/remarks/1.md").as_deref(),
+        Some("Plan the lint fix first.\n")
+    );
+
+    factory
+        .note("The owner passes the step against its red checks, and the work walks to its end.");
+    let run = factory.run(&["work", "pass", "w1", "--wait"]);
+    assert_eq!(run.status, 0, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.starts_with("passed the stopped step of w1\n"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("status: ended\n"), "{}", run.stdout);
+    assert!(
+        run.stdout.contains("  owner: passed wait-for-checks\n"),
         "{}",
         run.stdout
     );
     assert!(stand_in.script_is_spent());
-    let run = factory.run(&["work", "retry", "w1"]);
-    assert!(run.stderr.contains("no-retry"), "{}", run.stderr);
+    assert!(stand_in.cleaned("w1"));
+    for (command, code) in [
+        ("retry", "no-retry"),
+        ("pass", "no-pass"),
+        ("end", "already-ended"),
+    ] {
+        let run = factory.run(&["work", command, "w1"]);
+        assert_eq!(run.status, 1);
+        assert!(run.stderr.contains(code), "{}", run.stderr);
+    }
+}
+
+#[test]
+fn a_stop_refuses_the_commands_it_does_not_take_and_the_owner_ends_a_work_in_any_state() {
+    let factory = Factory::start("stops");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    stand_in.then(
+        "Plan",
+        not_passed(
+            "plan.md",
+            vec![file("plan.md", "The request names no page.\n")],
+        ),
+    );
+    let run = factory.run(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "build",
+        "--harness",
+        "stand-in",
+        "--wait",
+        "Make it better.",
+    ]);
+    assert!(
+        run.stdout.contains(
+            "status: stopped at Plan: a step did not pass and the flow names no step to go back to\ntakes: retry, back, end\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("rounds used: 0 of 3"), "{}", run.stdout);
+
+    let refused = |arguments: &[&str], code: &str| {
+        let run = factory.run(arguments);
+        assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+        assert!(run.stderr.contains(code), "{}", run.stderr);
+        run.stderr
+    };
+    let no_pass = refused(&["work", "pass", "w1"], "no-pass");
+    assert!(no_pass.contains("takes retry, back, end"), "{no_pass}");
+    refused(
+        &["work", "retry", "w1", "--rounds", "2"],
+        "rounds-without-limit",
+    );
+    refused(
+        &["work", "back", "w1", "--to", "Deploy", "--remark", "Go."],
+        "unknown-step",
+    );
+    let usage = factory.run(&["work", "back", "w1", "--to", "Plan"]);
+    assert_eq!(usage.status, 2, "{}", usage.stderr);
+    let usage = factory.run(&["work", "retry", "w1", "--rounds", "0"]);
+    assert_eq!(usage.status, 2, "{}", usage.stderr);
+
+    factory.note("The owner runs the stopped step again; it asks, and the owner ends the work instead of answering.");
+    stand_in.then("Plan", question("Which page?", "the price page"));
+    let run = factory.ok(&["work", "retry", "w1", "--wait"]);
+    assert!(
+        run.contains("waiting for the owner's answer at Plan"),
+        "{run}"
+    );
+    assert_eq!(stand_in.last_seen("Plan").visit, 2);
+    assert_eq!(
+        stand_in.last_seen("Plan").reason.as_deref(),
+        Some(
+            "This step did not pass and the owner runs it again; its report is steps/plan.md in the work folder."
+        )
+    );
+    assert_eq!(factory.ok(&["work", "end", "w1"]), "ended w1\n");
+    let show = factory.ok(&["work", "show", "w1"]);
+    assert!(show.contains("status: ended by the owner\n"), "{show}");
+    assert!(show.contains("  owner: end at Plan\n"), "{show}");
+    assert_eq!(factory.ok(&["pending"]), "nothing waits for the owner\n");
+    refused(&["answer", "w1", "The price page."], "no-question");
+    assert!(stand_in.cleaned("w1"));
+    assert!(stand_in.script_is_spent());
 }

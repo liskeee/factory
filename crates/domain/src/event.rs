@@ -61,7 +61,6 @@ pub enum Event {
     StepEnded {
         work: String,
         step: usize,
-        round: u32,
         verdict: Verdict,
         files: Vec<String>,
         commits: Vec<RecordedCommit>,
@@ -69,7 +68,6 @@ pub enum Event {
     StepUnfinished {
         work: String,
         step: usize,
-        round: u32,
         fresh_starts: u32,
         reason: String,
     },
@@ -77,8 +75,20 @@ pub enum Event {
         work: String,
         file: String,
     },
-    // the owner's answer to a stop at the round limit: one more round
+    // the owner's four commands at a stop; `rounds` only at the round limit
     WorkRetried {
+        work: String,
+        rounds: Option<u32>,
+    },
+    WorkSentBack {
+        work: String,
+        to: usize,
+        remark: String,
+    },
+    StepPassedByOwner {
+        work: String,
+    },
+    WorkEnded {
         work: String,
     },
     ConsentGiven {

@@ -280,7 +280,7 @@ fn red_checks_send_the_work_back_with_the_log_and_green_checks_end_it() {
         factory,
         4,
         &format!(
-            r#"cp "$folder/factory/checks/round-1.md" "$scenes/4.checks"
+            r#"cp "$folder/factory/checks/visit-1.md" "$scenes/4.checks"
 cd "$(repository tiny)"
 git rm --quiet FAIL
 git commit --quiet --message 'remove FAIL'
@@ -355,7 +355,7 @@ git commit --quiet --all --message 'change the readme'
         factory,
         4,
         &format!(
-            r#"cp "$folder/factory/checks/round-1.md" "$scenes/4.checks"
+            r#"cp "$folder/factory/checks/visit-1.md" "$scenes/4.checks"
 {conflicting}"#
         ),
     );
@@ -448,7 +448,7 @@ fn checks_past_the_time_limit_ask_the_owner() {
         show.contains("rounds used: 0") || !show.contains("rounds used: 1"),
         "{show}"
     );
-    assert!(!engine_lines(factory, "wait-for-checks round 1").is_empty());
+    assert!(!engine_lines(factory, "wait-for-checks visit 1").is_empty());
 }
 
 #[test]
@@ -477,7 +477,7 @@ fn a_refusal_by_the_hosting_asks_the_owner_and_an_answer_runs_the_step_again() {
     assert_eq!(again.status, 0, "{}{}", again.stdout, again.stderr);
     assert!(show.contains("The hosting refused"), "{show}");
     assert!(read(&mediator).contains("allowed CONNECT github.com:443"));
-    assert_eq!(engine_lines(factory, "open-pull-request round 1").len(), 2);
+    assert_eq!(engine_lines(factory, "open-pull-request visit 1").len(), 2);
     assert_eq!(
         run.sandbox.remote_branches(),
         [run.sandbox.branch(), run.sandbox.base()]

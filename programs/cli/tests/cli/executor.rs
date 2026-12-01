@@ -186,11 +186,11 @@ printf '{"verdict":"passed"}' > "$result"
             "{step} in {show}"
         )
     };
-    recorded("Plan round 1", &base);
-    recorded("Build round 1", &build);
-    recorded("Build round 2", &rebuilt);
-    assert!(!history_line(&show, "Review round 1").contains("recorded"));
-    assert!(!history_line(&show, "Review round 2").contains("recorded"));
+    recorded("Plan visit 1", &base);
+    recorded("Build visit 1", &build);
+    recorded("Build visit 2", &rebuilt);
+    assert!(!history_line(&show, "Review visit 1").contains("recorded"));
+    assert!(!history_line(&show, "Review visit 2").contains("recorded"));
     assert!(
         show.contains(&format!("recorded commit: api {rebuilt}")),
         "{show}"
@@ -233,7 +233,7 @@ printf '{"verdict":"passed"}' > "$result"
     );
     let first_message = scene_file(&factory, "1.message");
     for line in [
-        "You run the step Plan of the work w1, round 1.",
+        "You run the step Plan of the work w1, visit 1.",
         REQUEST,
         "Skill: writing-plans",
         "inputs/instructions/api.md",
@@ -261,7 +261,7 @@ printf '{"verdict":"passed"}' > "$result"
             "read",
             "--step",
             "Review",
-            "--round",
+            "--visit",
             "1",
             "w1",
             "steps/review.md"

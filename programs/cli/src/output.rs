@@ -39,9 +39,12 @@ pub fn reply(reply: &Reply, done: &str, as_json: bool) {
             }
             for decision in decisions {
                 println!(
-                    "{} {}: {}\n    {}",
-                    decision.project, decision.work, decision.description, decision.command
+                    "{} {}: {}",
+                    decision.project, decision.work, decision.description
                 );
+                for command in &decision.commands {
+                    println!("    {command}");
+                }
             }
         }
     }
@@ -66,8 +69,9 @@ fn status(status: &StatusView) -> String {
             text
         }
         StatusView::WaitingConsent { step } => format!("waiting for the owner's consent at {step}"),
-        StatusView::Stopped { step, reason } => format!("stopped at {step}: {reason}"),
-        StatusView::Ended => "ended".into(),
+        StatusView::Stopped { step, reason, .. } => format!("stopped at {step}: {reason}"),
+        StatusView::Ended { outcome } if outcome == "cancelled" => "ended by the owner".into(),
+        StatusView::Ended { .. } => "ended".into(),
     }
 }
 
@@ -75,13 +79,13 @@ fn entry(entry: &EntryView) -> String {
     match entry {
         EntryView::Step {
             step,
-            round,
+            visit,
             verdict,
             report,
             files,
             commits,
         } => {
-            let mut text = format!("{step} round {round}: {verdict}");
+            let mut text = format!("{step} visit {visit}: {verdict}");
             if let Some(report) = report {
                 text.push_str(&format!(", report {report}"));
             }
@@ -110,15 +114,21 @@ fn entry(entry: &EntryView) -> String {
         EntryView::Answer { file } => format!("owner's answer {file}"),
         EntryView::Unfinished {
             step,
-            round,
+            visit,
             description,
-        } => format!("{step} round {round}: {description}"),
+        } => format!("{step} visit {visit}: {description}"),
+        EntryView::Remark { file } => format!("owner's remark {file}"),
+        EntryView::Stop { step, reason, .. } => format!("stopped at {step}: {reason}"),
+        EntryView::Command { command, step, .. } if command == "pass" => {
+            format!("owner: passed {step}")
+        }
+        EntryView::Command { command, step, .. } => format!("owner: {command} at {step}"),
     }
 }
 
 fn report(report: &ReportView) -> String {
     let file = report.report.as_deref().unwrap_or("no report");
-    format!("{} round {}: {file}", report.step, report.round)
+    format!("{} visit {}: {file}", report.step, report.visit)
 }
 
 fn work(view: &WorkView) -> String {
@@ -146,6 +156,9 @@ fn work(view: &WorkView) -> String {
         text.push_str(&format!("earlier work: {earlier}\n"));
     }
     text.push_str(&format!("status: {}\n", status(&view.status)));
+    if let StatusView::Stopped { commands, .. } = &view.status {
+        text.push_str(&format!("takes: {}\n", commands.join(", ")));
+    }
     text.push_str(&format!(
         "rounds used: {} of {}\n",
         view.rounds_used, view.round_limit

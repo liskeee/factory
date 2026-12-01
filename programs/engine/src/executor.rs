@@ -14,7 +14,7 @@ use integrations::GitHub;
 use serde::de::DeserializeOwned;
 use workflow::{
     Clock, FileEntry, HostedRepository, HostingError, HostingSetting, Machine, Operations,
-    Publisher, Start, StepEnd, StepOutcome, StepRequest, Waiting,
+    Publisher, Start, StepEnd, StepOutcome, StepRepository, StepRequest, Waiting,
 };
 
 use crate::server::VERSION;
@@ -94,10 +94,10 @@ impl LocalExecutor {
             },
         );
         eprintln!(
-            "factory-engine: {} {} round {}: {} hosting requests in {} s at an interval of {} s, rate limit {rate}",
+            "factory-engine: {} {} visit {}: {} hosting requests in {} s at an interval of {} s, rate limit {rate}",
             request.work,
             request.step,
-            request.round,
+            request.visit,
             self.github.requests() - requests,
             clock.elapsed().as_secs(),
             self.waiting.interval.as_secs()
@@ -183,10 +183,8 @@ impl Publisher for ExecutorPublisher<'_> {
 }
 
 impl Machine for LocalExecutor {
-    fn end_work(&mut self, last: &StepRequest) -> Result<(), String> {
-        let order = Order::EndWork(EndOrder {
-            work: last.work.clone(),
-        });
+    fn end_work(&mut self, work: &str, repositories: &[StepRepository]) -> Result<(), String> {
+        let order = Order::EndWork(EndOrder { work: work.into() });
         if let EndReport::Refused { failure } = self.exchange::<EndReport>(&order)? {
             return Err(failure.description);
         }
@@ -200,7 +198,7 @@ impl Machine for LocalExecutor {
             waiting: self.waiting,
             settings: &settings,
         }
-        .clean_up(last);
+        .clean_up(work, repositories);
         match problems.is_empty() {
             true => Ok(()),
             false => Err(problems.join("; ")),
@@ -216,7 +214,7 @@ impl Machine for LocalExecutor {
         let order = Order::RunSession(Box::new(SessionOrder {
             work: request.work.clone(),
             step: request.step.clone(),
-            round: request.round,
+            visit: request.visit,
             harness: request.harness.clone(),
             class: class.clone(),
             skill: skill.clone(),
@@ -355,10 +353,10 @@ fn log_usage(request: &StepRequest, usage: &SessionUsage) {
         })
         .collect();
     eprintln!(
-        "factory-engine: {} {} round {} on {}: session of {} s, {tokens}, model {}, limits [{}], context at start {context}",
+        "factory-engine: {} {} visit {} on {}: session of {} s, {tokens}, model {}, limits [{}], context at start {context}",
         request.work,
         request.step,
-        request.round,
+        request.visit,
         request.harness,
         usage.seconds,
         usage.model.as_deref().unwrap_or("unknown"),

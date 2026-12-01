@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 3;
-pub const PROTOCOL_MAX: u32 = 3;
+pub const PROTOCOL_MIN: u32 = 4;
+pub const PROTOCOL_MAX: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -102,7 +102,7 @@ pub enum Request {
         work: String,
         path: String,
         step: Option<String>,
-        round: Option<u32>,
+        visit: Option<u32>,
     },
     ExportWork {
         work: String,
@@ -118,6 +118,18 @@ pub enum Request {
         remark: Option<String>,
     },
     Retry {
+        work: String,
+        rounds: Option<u32>,
+    },
+    Back {
+        work: String,
+        to: String,
+        remark: String,
+    },
+    Pass {
+        work: String,
+    },
+    End {
         work: String,
     },
     Pending {
@@ -205,9 +217,14 @@ pub enum StatusView {
     },
     Stopped {
         step: String,
+        stop: String,
         reason: String,
+        commands: Vec<String>,
     },
-    Ended,
+    // `walked` or `cancelled`
+    Ended {
+        outcome: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,7 +239,7 @@ pub struct RepositoryCommit {
 pub enum EntryView {
     Step {
         step: String,
-        round: u32,
+        visit: u32,
         verdict: String,
         report: Option<String>,
         files: Vec<String>,
@@ -238,7 +255,20 @@ pub enum EntryView {
     },
     Unfinished {
         step: String,
-        round: u32,
+        visit: u32,
+        description: String,
+    },
+    Remark {
+        file: String,
+    },
+    Stop {
+        step: String,
+        stop: String,
+        reason: String,
+    },
+    Command {
+        command: String,
+        step: String,
         description: String,
     },
 }
@@ -258,7 +288,7 @@ pub struct ConsentView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportView {
     pub step: String,
-    pub round: u32,
+    pub visit: u32,
     pub report: Option<String>,
 }
 
@@ -279,7 +309,7 @@ pub struct PendingDecision {
     pub project: String,
     pub work: String,
     pub description: String,
-    pub command: String,
+    pub commands: Vec<String>,
 }
 
 #[cfg(test)]

@@ -1,17 +1,28 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use contracts::{
     ExportedFile, Failure, FieldProblem, Reply, Request, Response, StandingAnswerView,
 };
 use domain::WorkRepository;
-use workflow::{Factory, Filing, Keep, Refusal, StepEnd, StepRequest, Visit};
+use workflow::{Factory, Filing, Keep, Refusal, StepEnd, StepRepository, StepRequest, Visit};
 
 use crate::store::GitStore;
 use crate::views;
 
+// What the walker does next: a step of a work, or the built-in cleanup of a work that ended.
+pub enum Task {
+    Step(Box<StepRequest>),
+    CleanUp {
+        work: String,
+        repositories: Vec<StepRepository>,
+    },
+}
+
 pub struct Core {
     factory: Factory<GitStore>,
     waiting: BTreeMap<String, String>,
+    // shortcut: the works whose cleanup is owed are kept in memory, so a restart of the engine drops them; the cleanup becomes an event of the store with the slice that records what it left.
+    ended: VecDeque<String>,
 }
 
 impl Core {
@@ -19,20 +30,39 @@ impl Core {
         Core {
             factory: Factory::new(GitStore(store)),
             waiting: BTreeMap::new(),
+            ended: VecDeque::new(),
         }
     }
 
-    pub fn handle(&self, request: Request) -> Response {
+    pub fn handle(&mut self, request: Request) -> Response {
         match self.reply(request) {
             Ok(reply) => Response::Ok(reply),
             Err(refusal) => Response::Refused(failure(refusal)),
         }
     }
 
-    pub fn next_request(&self) -> Option<StepRequest> {
+    pub fn next_task(&mut self) -> Option<Task> {
+        while let Some(work) = self.ended.pop_front() {
+            if let Ok(state) = self.factory.state()
+                && let Some(work) = state.work(&work)
+            {
+                return Some(Task::CleanUp {
+                    work: work.id.clone(),
+                    repositories: work
+                        .repositories
+                        .iter()
+                        .map(|repository| StepRepository {
+                            name: repository.name.clone(),
+                            writable: repository.writable,
+                            commit: work.commits.get(&repository.name).cloned(),
+                        })
+                        .collect(),
+                });
+            }
+        }
         let skip: Vec<String> = self.waiting.keys().cloned().collect();
         match self.factory.next_request(&skip) {
-            Ok(request) => request,
+            Ok(request) => request.map(|request| Task::Step(Box::new(request))),
             Err(refusal) => {
                 eprintln!(
                     "factory-engine: cannot prepare a step: {}",
@@ -43,7 +73,11 @@ impl Core {
         }
     }
 
-    pub fn finish(&mut self, request: &StepRequest, visit: Result<Visit, String>) -> bool {
+    pub fn finish(&mut self, request: &StepRequest, visit: Result<Visit, String>) {
+        // shortcut: the session of a work the owner ended runs to its end and its result is dropped here; the engine stops such a session with the slice that ends a running work.
+        if self.has_ended(&request.work) {
+            return;
+        }
         let handed = visit.and_then(|visit| {
             match visit.end {
                 StepEnd::Handed(outcome) => self.factory.hand_over(request, outcome),
@@ -54,18 +88,28 @@ impl Core {
             }
             .map_err(|refusal| failure(refusal).description)
         });
-        if let Err(reason) = handed {
-            self.waiting.insert(request.work.clone(), reason);
-            return false;
+        match handed {
+            Err(reason) => {
+                self.waiting.insert(request.work.clone(), reason);
+            }
+            Ok(()) => self.owe_cleanup(&request.work),
         }
-        self.factory.state().is_ok_and(|state| {
-            state
-                .work(&request.work)
-                .is_some_and(|work| work.status == domain::Status::Ended)
-        })
     }
 
-    fn reply(&self, request: Request) -> Result<Reply, Refusal> {
+    fn has_ended(&self, work: &str) -> bool {
+        self.factory
+            .state()
+            .is_ok_and(|state| state.work(work).is_some_and(|work| work.status.is_ended()))
+    }
+
+    // A work ends at a step the walker ran, at a consent, at a `pass` or at an `end`.
+    fn owe_cleanup(&mut self, work: &str) {
+        if self.has_ended(work) {
+            self.ended.push_back(work.to_string());
+        }
+    }
+
+    fn reply(&mut self, request: Request) -> Result<Reply, Refusal> {
         let factory = &self.factory;
         Ok(match request {
             Request::AddProject {
@@ -150,9 +194,9 @@ impl Core {
                 work,
                 path,
                 step,
-                round,
+                visit,
             } => Reply::Content {
-                content: factory.read_file(&work, &path, step.as_deref(), round)?,
+                content: factory.read_file(&work, &path, step.as_deref(), visit)?,
             },
             Request::ExportWork { work } => {
                 factory
@@ -183,10 +227,25 @@ impl Core {
                 remark,
             } => {
                 factory.consent(&work, passed, remark.as_deref())?;
+                self.owe_cleanup(&work);
                 Reply::Done
             }
-            Request::Retry { work } => {
-                factory.retry(&work)?;
+            Request::Retry { work, rounds } => {
+                factory.retry(&work, rounds)?;
+                Reply::Done
+            }
+            Request::Back { work, to, remark } => {
+                factory.back(&work, &to, &remark)?;
+                Reply::Done
+            }
+            Request::Pass { work } => {
+                factory.pass(&work)?;
+                self.owe_cleanup(&work);
+                Reply::Done
+            }
+            Request::End { work } => {
+                factory.end(&work)?;
+                self.owe_cleanup(&work);
                 Reply::Done
             }
             Request::Pending { project } => Reply::Pending {

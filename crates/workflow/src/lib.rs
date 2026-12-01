@@ -6,8 +6,8 @@ pub use operations::{
 };
 
 use domain::{
-    Entry, Event, FACTORY_PART, Flow, Operation, Project, REQUEST_FILE, RecordedCommit, STEPS_PART,
-    State, Status, StepKind, StopReason, Verdict, Work, WorkRepository,
+    Command, Entry, Event, FACTORY_PART, Flow, Operation, Project, REQUEST_FILE, RecordedCommit,
+    STEPS_PART, State, Status, StepKind, StopReason, Verdict, Work, WorkRepository,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,7 +36,7 @@ pub struct StepRequest {
     pub harness: String,
     pub step: String,
     pub kind: StepKind,
-    pub round: u32,
+    pub visit: u32,
     pub start: Start,
     pub reason: Option<String>,
     pub answered: Vec<String>,
@@ -63,7 +63,8 @@ pub enum StepEnd {
 pub trait Machine: Send {
     fn run_step(&mut self, request: StepRequest) -> Result<StepEnd, String>;
 
-    fn end_work(&mut self, _last: &StepRequest) -> Result<(), String> {
+    // the built-in cleanup of a work that ended, either way
+    fn end_work(&mut self, _work: &str, _repositories: &[StepRepository]) -> Result<(), String> {
         Ok(())
     }
 }
@@ -326,7 +327,7 @@ impl<S: Store> Factory<S> {
         if let Some(earlier) = &filing.earlier {
             match state.work(earlier) {
                 None => problem("unknown-work", "earlier", format!("no work `{earlier}`")),
-                Some(work) if work.status != Status::Ended => problem(
+                Some(work) if !work.status.is_ended() => problem(
                     "earlier-not-ended",
                     "earlier",
                     format!("work `{earlier}` has not ended"),
@@ -419,28 +420,80 @@ impl<S: Store> Factory<S> {
         )
     }
 
-    // shortcut: only a stop at the round limit takes a retry, and it gives one round; the other stops and `--rounds` come with the specification.
-    pub fn retry(&self, work_id: &str) -> Result<(), Refusal> {
+    pub fn retry(&self, work_id: &str, rounds: Option<u32>) -> Result<(), Refusal> {
         let state = self.state()?;
-        let work = known_work(&state, work_id)?;
-        let at_the_limit = matches!(
-            work.status,
-            Status::Stopped {
-                reason: StopReason::RoundLimit,
-                ..
-            }
-        );
-        if !at_the_limit {
+        let reason = stop_that_takes(known_work(&state, work_id)?, Command::Retry, "no-retry")?;
+        if rounds.is_some() && reason != StopReason::RoundLimit {
             return Err(Refusal::one(
-                "no-retry",
-                "work",
+                "rounds-without-limit",
+                "rounds",
                 format!("work `{work_id}` is not stopped at its round limit"),
             ));
         }
         let event = Event::WorkRetried {
             work: work_id.to_string(),
+            rounds,
         };
         self.record(&[], &[event], &format!("retry {work_id}"))
+    }
+
+    pub fn back(&self, work_id: &str, to: &str, remark: &str) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let work = known_work(&state, work_id)?;
+        stop_that_takes(work, Command::Back, "no-back")?;
+        let Some(to) = work.flow.steps.iter().position(|step| step.name == to) else {
+            return Err(Refusal::one(
+                "unknown-step",
+                "to",
+                format!("the flow of work `{work_id}` has no step `{to}`"),
+            ));
+        };
+        if remark.trim().is_empty() {
+            return Err(Refusal::one(
+                "remark-required",
+                "remark",
+                "a work is sent back with a remark".into(),
+            ));
+        }
+        let (file, content) = remark_file(work, remark);
+        let event = Event::WorkSentBack {
+            work: work_id.to_string(),
+            to,
+            remark: file.clone(),
+        };
+        self.record(
+            &[(work_path(work_id, &file), content)],
+            &[event],
+            &format!("send {work_id} back to {}", work.flow.steps[to].name),
+        )
+    }
+
+    pub fn pass(&self, work_id: &str) -> Result<(), Refusal> {
+        let state = self.state()?;
+        stop_that_takes(known_work(&state, work_id)?, Command::Pass, "no-pass")?;
+        let event = Event::StepPassedByOwner {
+            work: work_id.to_string(),
+        };
+        self.record(
+            &[],
+            &[event],
+            &format!("pass the stopped step of {work_id}"),
+        )
+    }
+
+    pub fn end(&self, work_id: &str) -> Result<(), Refusal> {
+        let state = self.state()?;
+        if known_work(&state, work_id)?.status.is_ended() {
+            return Err(Refusal::one(
+                "already-ended",
+                "work",
+                format!("work `{work_id}` has ended"),
+            ));
+        }
+        let event = Event::WorkEnded {
+            work: work_id.to_string(),
+        };
+        self.record(&[], &[event], &format!("end {work_id}"))
     }
 
     pub fn consent(
@@ -468,17 +521,8 @@ impl<S: Store> Factory<S> {
         }
         let mut files = Vec::new();
         let remark_file = remark.map(|text| {
-            let number = count(work, |entry| {
-                matches!(
-                    entry,
-                    Entry::Consent {
-                        remark: Some(_),
-                        ..
-                    }
-                )
-            }) + 1;
-            let file = format!("{FACTORY_PART}remarks/{number}.md");
-            files.push((work_path(work_id, &file), format!("{text}\n").into_bytes()));
+            let (file, content) = remark_file(work, text);
+            files.push((work_path(work_id, &file), content));
             file
         });
         let event = Event::ConsentGiven {
@@ -509,7 +553,7 @@ impl<S: Store> Factory<S> {
         work_id: &str,
         path: &str,
         step: Option<&str>,
-        round: Option<u32>,
+        visit: Option<u32>,
     ) -> Result<Vec<u8>, Refusal> {
         let state = self.state()?;
         let work = known_work(&state, work_id)?;
@@ -522,7 +566,7 @@ impl<S: Store> Factory<S> {
                     .steps
                     .iter()
                     .position(|step| step.name == name)
-                    .and_then(|index| work.last_run_of(index, round))
+                    .and_then(|index| work.last_run_of(index, visit))
                     .ok_or_else(|| {
                         Refusal::one(
                             "unknown-step-run",
@@ -585,6 +629,13 @@ impl<S: Store> Factory<S> {
             answered.push(String::from_utf8_lossy(&content.unwrap_or_default()).into_owned());
         }
         let reason = match began {
+            Some(Entry::Remark { file }) => {
+                let remark = self.store.read(&work_path(&work.id, file))?;
+                Some(format!(
+                    "The owner sent the work back to this step and remarked:\n{}",
+                    String::from_utf8_lossy(&remark.unwrap_or_default()).trim_end()
+                ))
+            }
             Some(Entry::Consent {
                 step: consent,
                 passed,
@@ -600,8 +651,15 @@ impl<S: Store> Factory<S> {
             }
             Some(Entry::Step(run)) => match &run.verdict {
                 Verdict::NotPassed { report } => Some(format!(
-                    "The step {} did not pass and sent the work back; {}.",
-                    work.flow.steps[run.step].name,
+                    "{}; {}.",
+                    if run.step == step {
+                        "This step did not pass and the owner runs it again".to_string()
+                    } else {
+                        format!(
+                            "The step {} did not pass and sent the work back",
+                            work.flow.steps[run.step].name
+                        )
+                    },
                     match report {
                         Some(report) => format!("its report is {report} in the work folder"),
                         None => "it left no report".into(),
@@ -617,7 +675,7 @@ impl<S: Store> Factory<S> {
             harness: work.harness.clone(),
             step: definition.name.clone(),
             kind: definition.kind.clone(),
-            round: work.round(),
+            visit: work.visit(step),
             start: Start::First,
             reason,
             answered,
@@ -688,13 +746,12 @@ impl<S: Store> Factory<S> {
             Verdict::Question { .. } => "asked a question",
         };
         let message = format!(
-            "{} {} round {} {summary}",
-            request.work, request.step, request.round
+            "{} {} visit {} {summary}",
+            request.work, request.step, request.visit
         );
         let event = Event::StepEnded {
             work: request.work.clone(),
             step,
-            round: request.round,
             verdict,
             files: changed,
             commits,
@@ -713,13 +770,12 @@ impl<S: Store> Factory<S> {
         let event = Event::StepUnfinished {
             work: request.work.clone(),
             step,
-            round: request.round,
             fresh_starts,
             reason: reason.to_string(),
         };
         let message = format!(
-            "{} {} round {} did not finish",
-            request.work, request.step, request.round
+            "{} {} visit {} did not finish",
+            request.work, request.step, request.visit
         );
         self.record(&[], &[event], &message)
     }
@@ -745,13 +801,72 @@ fn visit(work: &Work, step: usize) -> (Option<&Entry>, Vec<&str>) {
         rest = earlier;
     }
     answers.reverse();
+    // a stop and the retry that answered it began nothing: the visit began with what stopped
+    while let [
+        earlier @ ..,
+        Entry::Stop { .. }
+        | Entry::Command {
+            command: Command::Retry,
+            ..
+        },
+    ] = rest
+    {
+        rest = earlier;
+    }
     (rest.last(), answers)
+}
+
+// The stop the work stands at, if it takes the command.
+fn stop_that_takes(
+    work: &Work,
+    command: Command,
+    code: &'static str,
+) -> Result<StopReason, Refusal> {
+    let Status::Stopped { step, reason } = work.status else {
+        return Err(Refusal::one(
+            code,
+            "work",
+            format!("work `{}` is not stopped", work.id),
+        ));
+    };
+    if !reason.takes().contains(&command) {
+        let takes: Vec<&str> = reason.takes().iter().map(|taken| taken.id()).collect();
+        return Err(Refusal::one(
+            code,
+            "work",
+            format!(
+                "work `{}` is stopped at {} and takes {}",
+                work.id,
+                work.flow.steps[step].name,
+                takes.join(", ")
+            ),
+        ));
+    }
+    Ok(reason)
+}
+
+// The next remark of the owner among the files of the factory, of a consent or of a `back`.
+fn remark_file(work: &Work, text: &str) -> (String, Vec<u8>) {
+    let number = count(work, |entry| {
+        matches!(
+            entry,
+            Entry::Remark { .. }
+                | Entry::Consent {
+                    remark: Some(_),
+                    ..
+                }
+        )
+    }) + 1;
+    (
+        format!("{FACTORY_PART}remarks/{number}.md"),
+        format!("{text}\n").into_bytes(),
+    )
 }
 
 fn running_step(work: &Work, request: &StepRequest) -> Result<usize, Refusal> {
     match work.status {
         Status::Ready { step }
-            if work.flow.steps[step].name == request.step && work.round() == request.round =>
+            if work.flow.steps[step].name == request.step && work.visit(step) == request.visit =>
         {
             Ok(step)
         }
@@ -828,7 +943,7 @@ mod tests {
                 class: "standard".into(),
                 skill: None,
             },
-            round: 1,
+            visit: 1,
             start: Start::First,
             reason: None,
             answered: Vec::new(),

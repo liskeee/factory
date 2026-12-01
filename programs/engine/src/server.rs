@@ -9,7 +9,7 @@ use contracts::{
 };
 use workflow::Machine;
 
-use crate::core::Core;
+use crate::core::{Core, Task};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -75,14 +75,14 @@ pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<En
 
 fn walk(shared: &Shared, mut machine: impl Machine) {
     loop {
-        let request = {
+        let task = {
             let mut core = shared
                 .core
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             loop {
-                if let Some(request) = core.next_request() {
-                    break request;
+                if let Some(task) = core.next_task() {
+                    break task;
                 }
                 core = shared
                     .work_arrived
@@ -90,17 +90,20 @@ fn walk(shared: &Shared, mut machine: impl Machine) {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
             }
         };
-        let visit = workflow::run_visit(&mut machine, &request);
-        let ended = shared
-            .core
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .finish(&request, visit);
-        if ended && let Err(problem) = machine.end_work(&request) {
-            eprintln!(
-                "factory-engine: the cleanup of {} is incomplete: {problem}",
-                request.work
-            );
+        match task {
+            Task::Step(request) => {
+                let visit = workflow::run_visit(&mut machine, &request);
+                shared
+                    .core
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .finish(&request, visit);
+            }
+            Task::CleanUp { work, repositories } => {
+                if let Err(problem) = machine.end_work(&work, &repositories) {
+                    eprintln!("factory-engine: the cleanup of {work} is incomplete: {problem}");
+                }
+            }
         }
     }
 }
@@ -137,7 +140,7 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
     )?;
     let response = match read_message::<Request>(&mut reader) {
         Ok(request) => {
-            let core = shared
+            let mut core = shared
                 .core
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());

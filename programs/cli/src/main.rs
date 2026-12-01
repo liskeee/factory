@@ -21,12 +21,12 @@ Entry points:
   factory answers add|list|remove ...      standing answers
   factory work file <project> --flow <flow> --harness <harness> <request>
   factory work show|files|read|export <work> ...
-  factory work retry <work>                one more round for a work stopped at its round limit
   factory pending                          decisions waiting for the owner
   factory answer <work> <text>             answer a question of a work
   factory consent <work> pass|fail         end a consent step
+  factory work retry|back|pass|end <work>  answer a stop, or end a work
 
-Every command takes --json; work file, work retry, answer and consent take --wait.
+Every command takes --json. The commands that move a work take --wait.
 ";
 
 enum Plan {
@@ -187,7 +187,7 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, String> {
 }
 
 fn work_plan(arguments: &mut Arguments) -> Result<Plan, String> {
-    let action = arguments.word("file, show, files, read, retry or export")?;
+    let action = arguments.word("file, show, files, read, export, retry, back, pass or end")?;
     Ok(match action.as_str() {
         "file" => {
             let wait = arguments.flag("--wait");
@@ -233,10 +233,13 @@ fn work_plan(arguments: &mut Arguments) -> Result<Plan, String> {
         ),
         "read" => {
             let step = arguments.option("--step");
-            let round = match arguments.option("--round") {
-                Some(round) => Some(round.parse().map_err(|_| "--round takes a number")?),
+            let visit = match arguments.option("--visit") {
+                Some(visit) => Some(visit.parse().map_err(|_| "--visit takes a number")?),
                 None => None,
             };
+            if visit.is_some() && step.is_none() {
+                return Err("--visit goes with --step".into());
+            }
             let work = arguments.word("a work")?;
             let path = arguments.word("a path")?;
             send(
@@ -244,18 +247,56 @@ fn work_plan(arguments: &mut Arguments) -> Result<Plan, String> {
                     work,
                     path,
                     step,
-                    round,
+                    visit,
                 },
                 String::new(),
             )
         }
         "retry" => {
             let wait = arguments.flag("--wait");
+            let rounds = match arguments.option("--rounds") {
+                Some(rounds) => match rounds.parse() {
+                    Ok(rounds) if rounds >= 1 => Some(rounds),
+                    _ => return Err("--rounds takes a whole number, 1 or more".into()),
+                },
+                None => None,
+            };
             let work = arguments.word("a work")?;
             Plan::Send {
-                done: format!("gave {work} one more round"),
+                done: format!("retried {work}"),
                 wait_for: wait.then(|| work.clone()),
-                request: Request::Retry { work },
+                request: Request::Retry { work, rounds },
+            }
+        }
+        "back" => {
+            let wait = arguments.flag("--wait");
+            let to = arguments.option("--to").ok_or("work back needs --to")?;
+            let remark = arguments
+                .option("--remark")
+                .ok_or("work back needs --remark")?;
+            let work = arguments.word("a work")?;
+            Plan::Send {
+                done: format!("sent {work} back to {to}"),
+                wait_for: wait.then(|| work.clone()),
+                request: Request::Back { work, to, remark },
+            }
+        }
+        "pass" => {
+            let wait = arguments.flag("--wait");
+            let work = arguments.word("a work")?;
+            Plan::Send {
+                done: format!("passed the stopped step of {work}"),
+                wait_for: wait.then(|| work.clone()),
+                request: Request::Pass { work },
+            }
+        }
+        "end" => {
+            let wait = arguments.flag("--wait");
+            let work = arguments.word("a work")?;
+            Plan::Send {
+                done: format!("ended {work}"),
+                wait_for: wait.then(|| work.clone()),
+                request: Request::End { work },
             }
         }
         "export" => Plan::Export {
