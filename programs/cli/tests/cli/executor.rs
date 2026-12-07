@@ -161,7 +161,7 @@ printf '{"verdict":"passed"}' > "$result"
 
     factory.note("The owner files a build work that writes api and reads web.");
     let run = file_build_work(&factory, REQUEST);
-    assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.status, 12, "{}{}", run.stdout, run.stderr);
     assert!(
         run.stdout.contains(
             "waiting for an executor at open-pull-request: the repository api has no hosting configured"
@@ -289,7 +289,7 @@ printf '{"verdict":"passed"}' > "$result"
 
     factory.note("The owner files a work whose Plan never hands over a result.");
     let run = file_build_work(&factory, "Plan something.");
-    assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
     assert!(
         run.stdout.contains(
             "stopped at Plan: the step did not finish after 2 fresh starts: the session exited with status 4 and no result file"

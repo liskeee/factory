@@ -41,6 +41,7 @@ dependencies = [
  "contracts",
  "domain",
  "factory-engine",
+ "libc",
  "serde_json",
  "workflow",
 ]

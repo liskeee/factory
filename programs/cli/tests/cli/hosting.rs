@@ -365,7 +365,7 @@ git commit --quiet --all --message 'change the readme'
     let filed = file(factory);
     let show = factory.ok(&["work", "show", "w1"]);
     logs(factory);
-    assert_eq!(filed.status, 1, "{}{}", filed.stdout, filed.stderr);
+    assert_eq!(filed.status, 11, "{}{}", filed.stdout, filed.stderr);
     assert!(
         show.contains(&format!("the conflict with {base} in tiny returned")),
         "{show}"
@@ -461,7 +461,7 @@ fn checks_past_the_time_limit_stop_the_work() {
     let filed = file(factory);
     let show = factory.ok(&["work", "show", "w1"]);
     logs(factory);
-    assert_eq!(filed.status, 1, "{}{}", filed.stdout, filed.stderr);
+    assert_eq!(filed.status, 11, "{}{}", filed.stdout, filed.stderr);
     assert!(
         show.contains(
             "the checks gave no result: the checks of tiny did not end within the limit of 15 s"
@@ -483,7 +483,7 @@ fn a_refusal_by_the_hosting_stops_the_work_and_a_retry_runs_the_step_again() {
     scene(factory, 2, &build(false));
     scene(factory, 3, PASSED);
     let filed = file(factory);
-    assert_eq!(filed.status, 1, "{}{}", filed.stdout, filed.stderr);
+    assert_eq!(filed.status, 11, "{}{}", filed.stdout, filed.stderr);
     factory.note("The owner retries; Open pull request runs again, pushes the same commit and is refused again.");
     let again = factory.run(&["work", "retry", "w1", "--wait"]);
     let show = factory.ok(&["work", "show", "w1"]);
@@ -501,7 +501,7 @@ fn a_refusal_by_the_hosting_stops_the_work_and_a_retry_runs_the_step_again() {
         "{}",
         filed.stdout
     );
-    assert_eq!(again.status, 1, "{}{}", again.stdout, again.stderr);
+    assert_eq!(again.status, 11, "{}{}", again.stdout, again.stderr);
     assert!(show.contains("the hosting refused"), "{show}");
     assert!(read(&mediator).contains("allowed CONNECT github.com:443"));
     assert_eq!(engine_lines(factory, "open-pull-request visit 1").len(), 1);

@@ -1,16 +1,17 @@
 mod arguments;
 mod client;
+mod interrupt;
 mod output;
 
 use std::fs;
 use std::path::{Component, Path};
 use std::process::ExitCode;
-use std::thread;
 use std::time::Duration;
 
 use contracts::{Failure, Keep, Reply, RepositoryChoice, Request, Response, StatusView};
 
 use arguments::Arguments;
+use interrupt::Interrupt;
 
 const HELP: &str = "factory - the native Software Factory
 
@@ -59,6 +60,11 @@ fn main() -> ExitCode {
     match run(plan, json) {
         Ok(code) => code,
         Err(failure) => {
+            let status = if failure.code == "wait-interrupted" {
+                130
+            } else {
+                1
+            };
             if json {
                 output::json(&Response::Refused(failure));
             } else {
@@ -71,7 +77,7 @@ fn main() -> ExitCode {
                     eprintln!("  {field}: {} ({})", problem.description, problem.code);
                 }
             }
-            ExitCode::FAILURE
+            ExitCode::from(status)
         }
     }
 }
@@ -346,6 +352,7 @@ fn run(plan: Plan, json: bool) -> Result<ExitCode, Failure> {
             done,
             wait_for,
         } => {
+            let ending = matches!(request, Request::End { .. });
             let reply = client::send(request)?;
             let Some(work) = wait_for else {
                 output::reply(&reply, &done, json);
@@ -355,10 +362,11 @@ fn run(plan: Plan, json: bool) -> Result<ExitCode, Failure> {
                 Reply::WorkFiled { work } => work.clone(),
                 _ => work,
             };
+            let interrupt = Interrupt::block();
             if !json {
                 output::reply(&reply, &done, json);
             }
-            wait(&work, json)
+            wait(&work, ending, &interrupt, json)
         }
     }
 }
@@ -379,25 +387,59 @@ fn export(directory: &str, path: &str, content: &[u8]) -> Result<(), Failure> {
         .map_err(|error| client::local(format!("{}: {error}", target.display())))
 }
 
-fn wait(work: &str, json: bool) -> Result<ExitCode, Failure> {
+fn wait(work: &str, ending: bool, interrupt: &Interrupt, json: bool) -> Result<ExitCode, Failure> {
     loop {
         let reply = client::send(Request::ShowWork {
             work: work.to_string(),
-        })?;
+        })
+        .map_err(|failure| lost(work, failure))?;
         let Reply::Work(view) = &reply else {
             return Err(client::unexpected(&reply));
         };
-        let settled = match view.status {
-            StatusView::Running { .. } => None,
-            StatusView::Stopped { .. } | StatusView::WaitingForExecutor { .. } => {
-                Some(ExitCode::FAILURE)
-            }
-            _ => Some(ExitCode::SUCCESS),
-        };
-        if let Some(code) = settled {
+        if let Some(status) = exit_status(&view.status, ending) {
             output::reply(&reply, "", json);
-            return Ok(code);
+            return Ok(ExitCode::from(status));
         }
-        thread::sleep(Duration::from_millis(20));
+        if interrupt.came_within(Duration::from_millis(20)) {
+            return Err(Failure {
+                code: "wait-interrupted".into(),
+                description: format!(
+                    "stopped waiting; the command was accepted and {work} goes on: see factory work show {work}"
+                ),
+                retry_safe: false,
+                problems: Vec::new(),
+            });
+        }
+    }
+}
+
+fn exit_status(status: &StatusView, ending: bool) -> Option<u8> {
+    Some(match status {
+        StatusView::Running { .. } => return None,
+        StatusView::WaitingAnswer { .. }
+        | StatusView::WaitingConsent { .. }
+        | StatusView::WaitingProposal { .. } => 10,
+        StatusView::Stopped { .. } => 11,
+        StatusView::WaitingForExecutor { .. } => 12,
+        StatusView::Ended { outcome } if outcome == "cancelled" && !ending => 13,
+        StatusView::Ended { .. } => 0,
+    })
+}
+
+fn lost(work: &str, failure: Failure) -> Failure {
+    if !matches!(
+        failure.code.as_str(),
+        "engine-unreachable" | "connection-lost"
+    ) {
+        return failure;
+    }
+    Failure {
+        code: "wait-lost".into(),
+        description: format!(
+            "lost the engine while waiting ({}); the command was accepted: see factory work show {work}",
+            failure.description
+        ),
+        retry_safe: false,
+        problems: Vec::new(),
     }
 }

@@ -67,21 +67,24 @@ fn walk_specification(factory: &Factory) {
         ),
     );
     factory.note("The owner files a specification work that reads both repositories.");
-    let filed = factory.ok(&[
-        "work",
-        "file",
-        "bookshop",
-        "--flow",
-        "specification",
-        "--harness",
-        "stand-in",
-        "--read-only",
-        "api",
-        "--read-only",
-        "web",
-        "--wait",
-        REQUEST,
-    ]);
+    let filed = factory.exits(
+        10,
+        &[
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "specification",
+            "--harness",
+            "stand-in",
+            "--read-only",
+            "api",
+            "--read-only",
+            "web",
+            "--wait",
+            REQUEST,
+        ],
+    );
     assert!(filed.contains("filed w1"), "{filed}");
     assert!(
         filed.contains("question: Should the email go out once a day or at once?"),
@@ -127,7 +130,10 @@ fn walk_specification(factory: &Factory) {
             passed(vec![file("mock.html", "<button>Follow price</button>\n")]),
         );
     factory.note("The owner answers the question and keeps the answer for the project.");
-    let answered = factory.ok(&["answer", "--keep", "project", "--wait", "w1", "Once a day."]);
+    let answered = factory.exits(
+        10,
+        &["answer", "--keep", "project", "--wait", "w1", "Once a day."],
+    );
     assert!(
         answered.contains("waiting for the owner's consent at Approve"),
         "{answered}"
@@ -173,14 +179,17 @@ fn walk_specification(factory: &Factory) {
             )]),
         );
     factory.note("The owner does not pass the consent, with a remark, and the work goes back to Specification.");
-    let refused = factory.ok(&[
-        "consent",
-        "--remark",
-        "Make the button green.",
-        "--wait",
-        "w1",
-        "fail",
-    ]);
+    let refused = factory.exits(
+        10,
+        &[
+            "consent",
+            "--remark",
+            "Make the button green.",
+            "--wait",
+            "w1",
+            "fail",
+        ],
+    );
     assert!(refused.contains("rounds used: 0 of 3"), "{refused}");
     let remarked = stand_in.last_seen("Specification");
     assert_eq!(
@@ -364,7 +373,7 @@ fn a_limit_of_three_rounds_stops_at_the_fourth_red_and_the_owner_answers_the_sto
         "--wait",
         "Fix the lint.",
     ]);
-    assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
     assert!(
         run.stdout
             .contains("status: stopped at wait-for-checks: the round limit is reached\ntakes: retry, back, pass, end\n"),
@@ -394,7 +403,7 @@ fn a_limit_of_three_rounds_stops_at_the_fourth_red_and_the_owner_answers_the_sto
     );
     red_round(stand_in);
     let run = factory.run(&["work", "retry", "w1", "--wait"]);
-    assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
     assert!(run.stdout.starts_with("retried w1\n"), "{}", run.stdout);
     assert!(run.stdout.contains("rounds used: 4 of 4"), "{}", run.stdout);
     assert!(
@@ -422,7 +431,7 @@ fn a_limit_of_three_rounds_stops_at_the_fourth_red_and_the_owner_answers_the_sto
         "Plan the lint fix first.",
         "--wait",
     ]);
-    assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
     assert!(
         run.stdout.starts_with("sent w1 back to Plan\n"),
         "{}",
@@ -527,7 +536,7 @@ fn a_stop_refuses_the_commands_it_does_not_take_and_the_owner_ends_a_work_in_any
 
     factory.note("The owner runs the stopped step again; it asks, and the owner ends the work instead of answering.");
     stand_in.then("Plan", question("Which page?", "the price page"));
-    let run = factory.ok(&["work", "retry", "w1", "--wait"]);
+    let run = factory.exits(10, &["work", "retry", "w1", "--wait"]);
     assert!(
         run.contains("waiting for the owner's answer at Plan"),
         "{run}"
@@ -584,6 +593,7 @@ fn a_step_proposes_a_change_of_the_flow_the_owner_declines_it_and_then_changes_t
         "--wait",
         "Fix the typo on the price page.",
     ]);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
     assert!(
         run.stdout.contains(
             "status: waiting for the owner's word on a flow proposal at Plan\nproposal: steps/proposal.md\n"
@@ -618,7 +628,7 @@ fn a_step_proposes_a_change_of_the_flow_the_owner_declines_it_and_then_changes_t
 
     factory.note("The owner declines the proposal with an answer, and Plan runs again in a fresh session of the same visit.");
     stand_in.then("Plan", proposed());
-    let run = factory.ok(&["answer", "--wait", "w1", "Stay with the build flow."]);
+    let run = factory.exits(10, &["answer", "--wait", "w1", "Stay with the build flow."]);
     assert!(run.contains("flow proposal at Plan"), "{run}");
     let seen = stand_in.last_seen("Plan");
     assert_eq!(seen.visit, 1);
@@ -680,7 +690,7 @@ fn outcomes_of_the_hosting_outside_the_change_stop_the_work_for_the_owner() {
         }),
     );
     let run = file_hosted(&factory);
-    assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
     assert!(
         run.stdout.contains(
             "status: stopped at open-pull-request: the hosting refused: the branch is protected (repository api)\ntakes: retry, end\n"
@@ -803,7 +813,7 @@ fn a_conflict_uses_no_round_and_stops_the_work_when_it_returns_against_the_same_
         .then("open-pull-request", passed(Vec::new()))
         .then("wait-for-checks", conflict_with("base-1"));
     let run = file_hosted(&factory);
-    assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
     assert!(
         run.stdout.contains(
             "status: stopped at wait-for-checks: the conflict with main in api returned\ntakes: retry, back, end\n"

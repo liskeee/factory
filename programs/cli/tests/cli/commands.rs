@@ -76,17 +76,20 @@ fn a_work_cannot_name_an_earlier_work_that_has_not_ended() {
     factory
         .stand_in
         .then("Build", crate::support::question("Which?", "this one"));
-    factory.ok(&[
-        "work",
-        "file",
-        "bookshop",
-        "--flow",
-        "one",
-        "--harness",
-        "stand-in",
-        "--wait",
-        "First.",
-    ]);
+    factory.exits(
+        10,
+        &[
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "one",
+            "--harness",
+            "stand-in",
+            "--wait",
+            "First.",
+        ],
+    );
     let run = factory.run(&[
         "work",
         "file",

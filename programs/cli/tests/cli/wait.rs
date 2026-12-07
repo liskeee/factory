@@ -1,0 +1,142 @@
+use std::fs;
+
+use crate::support::{Factory, file, not_passed, passed, question};
+
+const QUICK_FLOW: &str = "flow quick
+rounds 3
+session Build class=standard skill=executing-plans
+consent Approve back=Build
+";
+
+fn set_up(factory: &Factory) {
+    factory.write("quick.flow", QUICK_FLOW);
+    factory.ok(&["project", "add", "bookshop", "--repository", "api"]);
+    factory.ok(&["flow", "add", "quick.flow"]);
+}
+
+fn file_quick(request: &str) -> [&str; 9] {
+    [
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "quick",
+        "--harness",
+        "stand-in",
+        "--wait",
+        request,
+    ]
+}
+
+#[test]
+fn a_waiting_command_returns_with_the_status_of_the_state_the_work_reaches() {
+    let factory = Factory::start("wait-statuses");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+
+    factory.note("A question gives 10.");
+    stand_in.then("Build", question("Which price?", "the lowest"));
+    let filed = factory.exits(10, &file_quick("Add price alerts."));
+    assert!(filed.starts_with("filed w1\n"), "{filed}");
+    assert!(
+        filed.contains("waiting for the owner's answer at Build"),
+        "{filed}"
+    );
+
+    factory.note("A consent gives 10, and with --json the one object is the view of the work.");
+    stand_in.then("Build", passed(vec![file("plan.md", "# Plan\n")]));
+    let answered = factory.exits(10, &["--json", "answer", "--wait", "w1", "The lowest."]);
+    assert_eq!(answered.lines().count(), 1, "{answered}");
+    assert!(
+        answered.starts_with(r#"{"ok":{"reply":"work""#),
+        "{answered}"
+    );
+    assert!(
+        answered.contains(r#""state":"waiting-consent""#),
+        "{answered}"
+    );
+
+    factory.note("A stop gives 11.");
+    stand_in.then(
+        "Build",
+        not_passed("build.md", vec![file("build.md", "It does not build.\n")]),
+    );
+    let stopped = factory.exits(
+        11,
+        &["consent", "--remark", "Build it.", "--wait", "w1", "fail"],
+    );
+    assert!(stopped.contains("status: stopped at Build"), "{stopped}");
+
+    factory.note("The owner's own end --wait gives 0.");
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    assert!(ended.starts_with("ended w1\n"), "{ended}");
+    assert!(ended.contains("status: ended by the owner\n"), "{ended}");
+
+    factory
+        .note("A work the owner ends while another command waits for it gives 13 to that command.");
+    stand_in.hold();
+    stand_in.then("Build", passed(Vec::new()));
+    let mut waiting = factory.begin(&file_quick("Add stock alerts."));
+    assert_eq!(waiting.accepted(), "filed w2\n");
+    factory.ok(&["work", "end", "w2"]);
+    let run = waiting.finish(&factory);
+    stand_in.release();
+    assert_eq!(run.status, 13, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains("status: ended by the owner\n"),
+        "{}",
+        run.stdout
+    );
+
+    factory.note("A walked flow gives 0.");
+    stand_in
+        .then("Build", passed(Vec::new()))
+        .then("Build", passed(Vec::new()));
+    factory.exits(10, &file_quick("Add a wish list."));
+    let walked = factory.exits(0, &["consent", "--wait", "w3", "pass"]);
+    assert!(walked.contains("status: ended\n"), "{walked}");
+}
+
+#[test]
+fn ctrl_c_ends_only_the_waiting_and_a_lost_engine_ends_it_with_wait_lost() {
+    let factory = Factory::start("wait-interrupted");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    stand_in.hold();
+    stand_in
+        .then("Build", passed(Vec::new()))
+        .then("Build", passed(Vec::new()));
+
+    factory.note("The owner presses Ctrl-C on a waiting command while the session runs.");
+    let mut waiting = factory.begin(&file_quick("Add price alerts."));
+    assert_eq!(waiting.accepted(), "filed w1\n");
+    waiting.interrupt();
+    let run = waiting.finish(&factory);
+    assert_eq!(run.status, 130, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stderr
+            .starts_with("factory: refused (wait-interrupted): "),
+        "{}",
+        run.stderr
+    );
+    let shown = factory.ok(&["work", "show", "w1"]);
+    assert!(shown.contains("status: running Build\n"), "{shown}");
+
+    factory.note("The engine goes away while a command waits for its work.");
+    let mut waiting = factory.begin(&file_quick("Add stock alerts."));
+    assert_eq!(waiting.accepted(), "filed w2\n");
+    fs::remove_file(factory.path("run/factory/engine.sock")).unwrap();
+    let run = waiting.finish(&factory);
+    stand_in.release();
+    assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stderr.starts_with("factory: refused (wait-lost): "),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        run.stderr.contains("factory work show w2"),
+        "{}",
+        run.stderr
+    );
+}

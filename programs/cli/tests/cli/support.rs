@@ -1,8 +1,9 @@
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::Duration;
@@ -15,6 +16,7 @@ pub struct StandIn {
     script: Arc<Mutex<VecDeque<(String, StepEnd)>>>,
     seen: Arc<Mutex<Vec<StepRequest>>>,
     cleaned: Arc<Mutex<Vec<String>>>,
+    held: Arc<AtomicBool>,
 }
 
 impl StandIn {
@@ -28,6 +30,15 @@ impl StandIn {
             .unwrap()
             .push_back((step.to_string(), end));
         self
+    }
+
+    // a step that starts while the stand-in is held runs until it is released
+    pub fn hold(&self) {
+        self.held.store(true, Ordering::SeqCst);
+    }
+
+    pub fn release(&self) {
+        self.held.store(false, Ordering::SeqCst);
     }
 
     pub fn seen(&self) -> Vec<StepRequest> {
@@ -61,6 +72,9 @@ impl StandIn {
 impl Machine for StandIn {
     fn run_step(&mut self, request: StepRequest) -> Result<StepEnd, String> {
         self.seen.lock().unwrap().push(request.clone());
+        while self.held.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+        }
         match self.script.lock().unwrap().pop_front() {
             Some((step, end)) if step == request.step => Ok(end),
             Some((step, _)) => Err(format!(
@@ -138,6 +152,46 @@ pub struct Run {
     pub status: i32,
     pub stdout: String,
     pub stderr: String,
+}
+
+pub struct Waiting {
+    shown: String,
+    child: Child,
+    stdout: BufReader<ChildStdout>,
+    printed: String,
+}
+
+impl Waiting {
+    // the sentence of the command, printed once the engine has accepted it
+    pub fn accepted(&mut self) -> &str {
+        self.stdout.read_line(&mut self.printed).unwrap();
+        &self.printed
+    }
+
+    pub fn interrupt(&self) {
+        let pid = self.child.id().to_string();
+        let sent = Command::new("kill").args(["-INT", &pid]).status().unwrap();
+        assert!(sent.success());
+    }
+
+    pub fn finish(mut self, factory: &Factory) -> Run {
+        self.stdout.read_to_string(&mut self.printed).unwrap();
+        let mut stderr = String::new();
+        let _ = self
+            .child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr);
+        let status = self.child.wait().unwrap();
+        let run = Run {
+            status: status.code().unwrap_or(-1),
+            stdout: self.printed,
+            stderr,
+        };
+        factory.record(&self.shown, &run);
+        run
+    }
 }
 
 pub struct Factory {
@@ -321,38 +375,60 @@ impl Factory {
         self.append(&format!("# {title}\n\n{text}\n"));
     }
 
-    pub fn run(&self, arguments: &[&str]) -> Run {
-        let output = Command::new(env!("CARGO_BIN_EXE_factory"))
+    fn command(&self, arguments: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_factory"));
+        command
             .args(arguments)
             .current_dir(&self.root)
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
-            .env_remove("FACTORY_INSTANCE")
-            .output()
-            .unwrap();
+            .env_remove("FACTORY_INSTANCE");
+        command
+    }
+
+    pub fn run(&self, arguments: &[&str]) -> Run {
+        let output = self.command(arguments).output().unwrap();
         let run = Run {
             status: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         };
-        let shown: Vec<String> = arguments.iter().map(|argument| quoted(argument)).collect();
-        let mut entry = format!(
-            "$ factory {}\n{}{}",
-            shown.join(" "),
-            run.stdout,
-            run.stderr
-        );
+        self.record(&shown(arguments), &run);
+        run
+    }
+
+    // a command that goes on in the background while the test runs others
+    pub fn begin(&self, arguments: &[&str]) -> Waiting {
+        let mut child = self
+            .command(arguments)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        Waiting {
+            shown: shown(arguments),
+            stdout: BufReader::new(child.stdout.take().unwrap()),
+            child,
+            printed: String::new(),
+        }
+    }
+
+    fn record(&self, shown: &str, run: &Run) {
+        let mut entry = format!("$ factory {shown}\n{}{}", run.stdout, run.stderr);
         if run.status != 0 {
             entry.push_str(&format!("[exit status {}]\n", run.status));
         }
         self.append(&format!("{entry}\n"));
-        run
     }
 
     pub fn ok(&self, arguments: &[&str]) -> String {
+        self.exits(0, arguments)
+    }
+
+    pub fn exits(&self, status: i32, arguments: &[&str]) -> String {
         let run = self.run(arguments);
         assert_eq!(
-            run.status, 0,
-            "factory {arguments:?} failed: {}{}",
+            run.status, status,
+            "factory {arguments:?}: {}{}",
             run.stdout, run.stderr
         );
         run.stdout
@@ -383,6 +459,11 @@ fn transcript(name: &str) -> Option<PathBuf> {
         let _ = fs::remove_file(&path);
         path
     })
+}
+
+fn shown(arguments: &[&str]) -> String {
+    let shown: Vec<String> = arguments.iter().map(|argument| quoted(argument)).collect();
+    shown.join(" ")
 }
 
 fn quoted(argument: &str) -> String {
