@@ -40,7 +40,7 @@ pub struct StandingAnswer {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StepRun {
-    pub step: usize,
+    pub step: String,
     pub visit: u32,
     pub verdict: Verdict,
     pub files: Vec<String>,
@@ -56,6 +56,7 @@ pub enum Command {
     Back,
     Pass,
     End,
+    Flow,
 }
 
 impl Command {
@@ -65,21 +66,23 @@ impl Command {
             Command::Back => "back",
             Command::Pass => "pass",
             Command::End => "end",
+            Command::Flow => "flow",
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+// An entry names its step, since the owner may change the flow of a work.
 pub enum Entry {
     Step(StepRun),
     Unfinished {
-        step: usize,
+        step: String,
         visit: u32,
         fresh_starts: u32,
         reason: String,
     },
     Consent {
-        step: usize,
+        step: String,
         passed: bool,
         remark: Option<String>,
     },
@@ -90,12 +93,12 @@ pub enum Entry {
         file: String,
     },
     Stop {
-        step: usize,
+        step: String,
         reason: StopReason,
     },
     Command {
         command: Command,
-        step: usize,
+        step: String,
         description: String,
     },
 }
@@ -155,6 +158,11 @@ pub enum Status {
     WaitingConsent {
         step: usize,
     },
+    // `proposal` is the report in which the step proposes a change of the flow
+    WaitingProposal {
+        step: usize,
+        proposal: String,
+    },
     Stopped {
         step: usize,
         reason: StopReason,
@@ -169,11 +177,22 @@ impl Status {
         matches!(self, Status::Ended { .. })
     }
 
+    pub fn waits_for_owner(&self) -> bool {
+        matches!(
+            self,
+            Status::WaitingAnswer { .. }
+                | Status::WaitingConsent { .. }
+                | Status::WaitingProposal { .. }
+                | Status::Stopped { .. }
+        )
+    }
+
     pub fn step(&self) -> Option<usize> {
         match self {
             Status::Ready { step }
             | Status::WaitingAnswer { step, .. }
             | Status::WaitingConsent { step }
+            | Status::WaitingProposal { step, .. }
             | Status::Stopped { step, .. } => Some(*step),
             Status::Ended { .. } => None,
         }
@@ -183,7 +202,7 @@ impl Status {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Origin {
     Filing,
-    Step { step: usize, visit: u32 },
+    Step { step: String, visit: u32 },
     Answer,
     Remark,
 }
@@ -197,8 +216,8 @@ pub struct Work {
     pub earlier: Option<String>,
     pub repositories: Vec<WorkRepository>,
     pub history: Vec<Entry>,
-    // how many times the work arrived at each step
-    pub visits: Vec<u32>,
+    // how many times the work arrived at each step, by its name
+    pub visits: BTreeMap<String, u32>,
     pub rounds_used: u32,
     pub commits: BTreeMap<String, String>,
     // the commit of the base branch each repository last conflicted with
@@ -208,7 +227,16 @@ pub struct Work {
 
 impl Work {
     pub fn visit(&self, step: usize) -> u32 {
-        self.visits.get(step).copied().unwrap_or(0)
+        self.flow
+            .steps
+            .get(step)
+            .and_then(|step| self.visits.get(&step.name))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn name(&self, step: usize) -> String {
+        self.flow.steps[step].name.clone()
     }
 
     pub fn files(&self) -> BTreeMap<String, Origin> {
@@ -221,7 +249,7 @@ impl Work {
                     }
                     for file in &run.files {
                         let origin = Origin::Step {
-                            step: run.step,
+                            step: run.step.clone(),
                             visit: run.visit,
                         };
                         files.insert(file.clone(), origin);
@@ -256,7 +284,7 @@ impl Work {
         &self.history[start..]
     }
 
-    pub fn last_run_of(&self, step: usize, visit: Option<u32>) -> Option<&StepRun> {
+    pub fn last_run_of(&self, step: &str, visit: Option<u32>) -> Option<&StepRun> {
         self.history.iter().rev().find_map(|entry| match entry {
             Entry::Step(run) if run.step == step && visit.is_none_or(|v| v == run.visit) => {
                 Some(run)
@@ -266,8 +294,8 @@ impl Work {
     }
 
     fn enter(&mut self, step: usize) {
-        if let Some(visits) = self.visits.get_mut(step) {
-            *visits += 1;
+        if let Some(next) = self.flow.steps.get(step) {
+            *self.visits.entry(next.name.clone()).or_default() += 1;
         }
         self.status = match self.flow.steps.get(step) {
             None => Status::Ended { by_owner: false },
@@ -276,8 +304,7 @@ impl Work {
         };
     }
 
-    fn end_step(&mut self, run: StepRun) {
-        let step = run.step;
+    fn end_step(&mut self, step: usize, run: StepRun) {
         let verdict = run.verdict.clone();
         let conflict = !run.conflicts.is_empty();
         // the same commit of the base again: the session did not resolve the conflict
@@ -310,6 +337,12 @@ impl Work {
                     recommendation,
                 }
             }
+            Verdict::FlowProposal { report } => {
+                self.status = Status::WaitingProposal {
+                    step,
+                    proposal: report,
+                }
+            }
             Verdict::NotPassed { .. } => match (returned, self.flow.steps[step].back) {
                 (Some(returned), _) => self.stop(step, returned),
                 (None, None) => self.stop(step, StopReason::NoWayBack),
@@ -329,7 +362,7 @@ impl Work {
 
     fn stop(&mut self, step: usize, reason: StopReason) {
         self.history.push(Entry::Stop {
-            step,
+            step: self.name(step),
             reason: reason.clone(),
         });
         self.status = Status::Stopped { step, reason };
@@ -338,7 +371,7 @@ impl Work {
     fn command(&mut self, command: Command, step: usize, description: String) {
         self.history.push(Entry::Command {
             command,
-            step,
+            step: self.name(step),
             description,
         });
     }
@@ -472,7 +505,7 @@ impl State {
                     earlier,
                     repositories,
                     history: Vec::new(),
-                    visits: vec![0; flow.steps.len()],
+                    visits: BTreeMap::new(),
                     flow,
                     rounds_used: 0,
                     commits: BTreeMap::new(),
@@ -492,16 +525,19 @@ impl State {
                 conflicts,
             } => {
                 if let Some(work) = self.work_mut(&work) {
-                    work.end_step(StepRun {
+                    work.end_step(
                         step,
-                        visit: work.visit(step),
-                        verdict,
-                        files,
-                        removed,
-                        commits,
-                        conflicts,
-                        record,
-                    });
+                        StepRun {
+                            step: work.name(step),
+                            visit: work.visit(step),
+                            verdict,
+                            files,
+                            removed,
+                            commits,
+                            conflicts,
+                            record,
+                        },
+                    );
                 }
             }
             Event::StepUnfinished {
@@ -512,7 +548,7 @@ impl State {
             } => {
                 if let Some(work) = self.work_mut(&work) {
                     work.history.push(Entry::Unfinished {
-                        step,
+                        step: work.name(step),
                         visit: work.visit(step),
                         fresh_starts,
                         reason,
@@ -525,9 +561,11 @@ impl State {
                     work.stop(step, reason);
                 }
             }
+            // an answer at a proposal declines it
             Event::QuestionAnswered { work, file } => {
                 if let Some(work) = self.work_mut(&work)
-                    && let Status::WaitingAnswer { step, .. } = work.status
+                    && let Status::WaitingAnswer { step, .. } | Status::WaitingProposal { step, .. } =
+                        work.status
                 {
                     work.history.push(Entry::Answer { file });
                     work.status = Status::Ready { step };
@@ -581,6 +619,20 @@ impl State {
                     work.status = Status::Ended { by_owner: true };
                 }
             }
+            Event::FlowChanged { work, flow, at } => {
+                if let Some(work) = self.work_mut(&work)
+                    && work.status.waits_for_owner()
+                    && let Some(step) = work.status.step()
+                    && let Ok(flow) = Flow::parse(&flow)
+                    && let Some(target) = flow.steps.get(at)
+                {
+                    let description = format!("to {} at {}", flow.name, target.name);
+                    work.command(Command::Flow, step, description);
+                    // the rounds used stay, the limit comes from the new flow
+                    work.flow = flow;
+                    work.enter(at);
+                }
+            }
             Event::ConsentGiven {
                 work,
                 step,
@@ -589,7 +641,7 @@ impl State {
             } => {
                 if let Some(work) = self.work_mut(&work) {
                     work.history.push(Entry::Consent {
-                        step,
+                        step: work.name(step),
                         passed,
                         remark,
                     });
@@ -652,7 +704,7 @@ mod tests {
         Status::Stopped { step, reason }
     }
 
-    fn commands(work: &Work) -> Vec<(Command, usize, &str)> {
+    fn commands(work: &Work) -> Vec<(Command, &str, &str)> {
         work.history
             .iter()
             .filter_map(|entry| match entry {
@@ -660,7 +712,7 @@ mod tests {
                     command,
                     step,
                     description,
-                } => Some((*command, *step, description.as_str())),
+                } => Some((*command, step.as_str(), description.as_str())),
                 _ => None,
             })
             .collect()
@@ -700,7 +752,7 @@ mod tests {
         assert_eq!(
             work.history.last(),
             Some(&Entry::Stop {
-                step: 1,
+                step: "Review".into(),
                 reason: StopReason::RoundLimit
             })
         );
@@ -716,7 +768,10 @@ mod tests {
         let work = fold(&events);
         assert_eq!(work.status, Status::Ready { step: 0 });
         assert_eq!((work.rounds_used, work.flow.rounds), (3, 3));
-        assert_eq!(commands(&work), [(Command::Retry, 1, "1 more round")]);
+        assert_eq!(
+            commands(&work),
+            [(Command::Retry, "Review", "1 more round")]
+        );
 
         events.push(ended(0, Verdict::Passed));
         events.push(ended(1, not_passed()));
@@ -755,7 +810,7 @@ mod tests {
         let work = fold(&events);
         assert_eq!(work.status, Status::Ready { step: 0 });
         assert_eq!(work.rounds_used, 2);
-        assert_eq!(commands(&work), [(Command::Back, 1, "to Build")]);
+        assert_eq!(commands(&work), [(Command::Back, "Review", "to Build")]);
         assert_eq!(work.files()["factory/remarks/1.md"], Origin::Remark);
     }
 
@@ -765,10 +820,10 @@ mod tests {
         events.push(Event::StepPassedByOwner { work: "w1".into() });
         let work = fold(&events);
         assert_eq!(work.status, Status::WaitingConsent { step: 2 });
-        assert_eq!(commands(&work), [(Command::Pass, 1, "")]);
+        assert_eq!(commands(&work), [(Command::Pass, "Review", "")]);
         assert!(
             matches!(
-                work.last_run_of(1, None).unwrap().verdict,
+                work.last_run_of("Review", None).unwrap().verdict,
                 Verdict::NotPassed { .. }
             ),
             "the step keeps the verdict it ended with"
@@ -925,7 +980,7 @@ mod tests {
         assert_eq!(
             work.history.last(),
             Some(&Entry::Stop {
-                step: 2,
+                step: "wait-for-checks".into(),
                 reason: no_result
             })
         );
@@ -1003,6 +1058,98 @@ mod tests {
         assert_eq!(work.status, Status::Ready { step: 0 });
         assert_eq!(work.rounds_used, 0);
         assert!(work.since_last_consent().is_empty());
+    }
+
+    const FIX: &str =
+        "flow fix\nrounds 5\nsession Build class=standard\nsession Check class=strong back=Build\n";
+
+    fn flow_changed(flow: &str, at: usize) -> Event {
+        Event::FlowChanged {
+            work: "w1".into(),
+            flow: flow.into(),
+            at,
+        }
+    }
+
+    #[test]
+    fn a_flow_proposal_waits_for_the_owner_and_a_decline_runs_the_step_again_in_its_visit() {
+        let mut events = filed();
+        let proposal = Verdict::FlowProposal {
+            report: "steps/proposal.md".into(),
+        };
+        events.push(ended(0, proposal));
+        assert_eq!(
+            fold(&events).status,
+            Status::WaitingProposal {
+                step: 0,
+                proposal: "steps/proposal.md".into()
+            }
+        );
+        events.push(Event::QuestionAnswered {
+            work: "w1".into(),
+            file: "factory/answers/1.md".into(),
+        });
+        let work = fold(&events);
+        assert_eq!(work.status, Status::Ready { step: 0 });
+        assert_eq!((work.visit(0), work.rounds_used), (1, 0));
+    }
+
+    #[test]
+    fn the_owner_changes_the_flow_of_a_stopped_work_and_the_rounds_used_stay() {
+        let mut events = reviews_not_passed(3);
+        events.push(flow_changed(FIX, 0));
+        let work = fold(&events);
+        assert_eq!(work.flow.name, "fix");
+        assert_eq!(work.status, Status::Ready { step: 0 });
+        assert_eq!(
+            (work.rounds_used, work.flow.rounds),
+            (2, 5),
+            "the limit comes from the new flow"
+        );
+        assert_eq!(work.visit(0), 4, "Build goes on counting its visits");
+        assert_eq!(work.visit(1), 0);
+        assert_eq!(
+            commands(&work),
+            [(Command::Flow, "Review", "to fix at Build")]
+        );
+        assert_eq!(
+            work.last_run_of("Review", Some(3)).unwrap().step,
+            "Review",
+            "the history keeps the steps of the earlier flow"
+        );
+
+        events.push(ended(0, Verdict::Passed));
+        events.push(ended(1, not_passed()));
+        let work = fold(&events);
+        assert_eq!(work.status, Status::Ready { step: 0 });
+        assert_eq!(work.rounds_used, 3);
+        assert_eq!(
+            work.files()["steps/report.md"],
+            Origin::Step {
+                step: "Check".into(),
+                visit: 1
+            }
+        );
+    }
+
+    #[test]
+    fn the_flow_changes_only_while_the_work_waits_for_the_owner() {
+        let mut events = filed();
+        events.push(flow_changed(FIX, 1));
+        let work = fold(&events);
+        assert_eq!(work.flow.name, "build");
+        assert!(commands(&work).is_empty());
+
+        events.push(ended(
+            0,
+            Verdict::FlowProposal {
+                report: "steps/proposal.md".into(),
+            },
+        ));
+        events.push(flow_changed(FIX, 1));
+        let work = fold(&events);
+        assert_eq!(work.flow.name, "fix");
+        assert_eq!(work.status, Status::Ready { step: 1 });
     }
 
     #[test]

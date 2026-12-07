@@ -412,6 +412,17 @@ fn handed_over(
                 )));
             }
         },
+        Ok(Verdict::FlowProposal { report }) => match report.strip_prefix(STEPS_PART) {
+            Some(report) => Verdict::FlowProposal {
+                report: contracts::escaped(report),
+            },
+            None => {
+                return Ok(invalid(format!(
+                    "the report `{}` is not a file of steps",
+                    contracts::escaped(&report)
+                )));
+            }
+        },
         Ok(Verdict::Question {
             question,
             recommendation,

@@ -116,6 +116,17 @@ pub fn question(text: &str, recommendation: &str) -> StepOutcome {
     }
 }
 
+pub fn proposal(report: &str, files: Vec<FileEntry>) -> StepOutcome {
+    StepOutcome {
+        verdict: Verdict::FlowProposal {
+            report: report.into(),
+        },
+        files,
+        commits: Vec::new(),
+        conflicts: Vec::new(),
+    }
+}
+
 pub fn holds(files: &[FileEntry], path: &str) -> Option<String> {
     files
         .iter()

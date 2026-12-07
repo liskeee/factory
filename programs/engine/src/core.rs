@@ -249,6 +249,10 @@ impl Core {
                 self.owe_cleanup(&work);
                 Reply::Done
             }
+            Request::ChangeFlow { work, flow, at } => {
+                factory.change_flow(&work, &flow, at.as_deref())?;
+                Reply::Done
+            }
             Request::Pending { project } => Reply::Pending {
                 decisions: factory
                     .state()?

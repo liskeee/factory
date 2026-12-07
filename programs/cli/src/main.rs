@@ -22,9 +22,10 @@ Entry points:
   factory work file <project> --flow <flow> --harness <harness> <request>
   factory work show|files|read|export <work> ...
   factory pending                          decisions waiting for the owner
-  factory answer <work> <text>             answer a question of a work
+  factory answer <work> <text>             answer a question or decline a flow proposal
   factory consent <work> pass|fail         end a consent step
   factory work retry|back|pass|end <work>  answer a stop, or end a work
+  factory work flow <work> <flow>          change the flow of a waiting work
 
 Every command takes --json. The commands that move a work take --wait.
 ";
@@ -187,7 +188,8 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, String> {
 }
 
 fn work_plan(arguments: &mut Arguments) -> Result<Plan, String> {
-    let action = arguments.word("file, show, files, read, export, retry, back, pass or end")?;
+    let action =
+        arguments.word("file, show, files, read, export, retry, back, pass, end or flow")?;
     Ok(match action.as_str() {
         "file" => {
             let wait = arguments.flag("--wait");
@@ -297,6 +299,17 @@ fn work_plan(arguments: &mut Arguments) -> Result<Plan, String> {
                 done: format!("ended {work}"),
                 wait_for: wait.then(|| work.clone()),
                 request: Request::End { work },
+            }
+        }
+        "flow" => {
+            let wait = arguments.flag("--wait");
+            let at = arguments.option("--at");
+            let work = arguments.word("a work")?;
+            let flow = arguments.word("a flow")?;
+            Plan::Send {
+                done: format!("changed the flow of {work} to {flow}"),
+                wait_for: wait.then(|| work.clone()),
+                request: Request::ChangeFlow { work, flow, at },
             }
         }
         "export" => Plan::Export {

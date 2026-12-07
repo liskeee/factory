@@ -392,12 +392,17 @@ impl<S: Store> Factory<S> {
     pub fn answer(&self, work_id: &str, text: &str, keep: Option<Keep>) -> Result<(), Refusal> {
         let state = self.state()?;
         let work = known_work(&state, work_id)?;
-        let Status::WaitingAnswer { question, .. } = &work.status else {
-            return Err(Refusal::one(
-                "no-question",
-                "work",
-                format!("work `{work_id}` waits for no answer"),
-            ));
+        let asked = match &work.status {
+            Status::WaitingAnswer { question, .. } => format!("Question: {question}"),
+            // an answer at a proposal to change the flow declines it
+            Status::WaitingProposal { proposal, .. } => format!("Proposal: {proposal}"),
+            _ => {
+                return Err(Refusal::one(
+                    "no-question",
+                    "work",
+                    format!("work `{work_id}` waits for no answer"),
+                ));
+            }
         };
         if text.trim().is_empty() {
             return Err(Refusal::one(
@@ -408,7 +413,7 @@ impl<S: Store> Factory<S> {
         }
         let number = count(work, |entry| matches!(entry, Entry::Answer { .. })) + 1;
         let file = format!("{FACTORY_PART}answers/{number}.md");
-        let content = format!("Question: {question}\n\nAnswer: {text}\n");
+        let content = format!("{asked}\n\nAnswer: {text}\n");
         let mut events = vec![Event::QuestionAnswered {
             work: work_id.to_string(),
             file: file.clone(),
@@ -503,6 +508,55 @@ impl<S: Store> Factory<S> {
         self.record(&[], &[event], &format!("end {work_id}"))
     }
 
+    pub fn change_flow(&self, work_id: &str, flow: &str, at: Option<&str>) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let work = known_work(&state, work_id)?;
+        let Some(stood) = work.status.step().filter(|_| work.status.waits_for_owner()) else {
+            return Err(Refusal::one(
+                "not-waiting",
+                "work",
+                format!("work `{work_id}` does not wait for the owner"),
+            ));
+        };
+        let Some(defined) = state.flow(&work.project, flow) else {
+            return Err(Refusal::one(
+                "unknown-flow",
+                "flow",
+                format!("no flow `{flow}` for project `{}`", work.project),
+            ));
+        };
+        let steps = &defined.flow.steps;
+        let at = match at {
+            Some(name) => steps
+                .iter()
+                .position(|step| step.name == name)
+                .ok_or_else(|| {
+                    Refusal::one(
+                        "unknown-step",
+                        "at",
+                        format!("flow `{flow}` has no step `{name}`"),
+                    )
+                })?,
+            // the step of the same name as the one the work stood at, or else the first
+            None => steps
+                .iter()
+                .position(|step| step.name == work.flow.steps[stood].name)
+                .unwrap_or(0),
+        };
+        // shortcut: of the checks of a filing only the forbidden operations run, since flows name no child works and steps no capabilities yet; the other two come with those slices.
+        forbids(known_project(&state, &work.project)?, &defined.flow, "flow")?;
+        let event = Event::FlowChanged {
+            work: work_id.to_string(),
+            flow: defined.text.clone(),
+            at,
+        };
+        self.record(
+            &[],
+            &[event],
+            &format!("change the flow of {work_id} to {flow}"),
+        )
+    }
+
     pub fn consent(
         &self,
         work_id: &str,
@@ -568,19 +622,13 @@ impl<S: Store> Factory<S> {
         let content = match step {
             None => self.store.read(&stored)?,
             Some(name) => {
-                let run = work
-                    .flow
-                    .steps
-                    .iter()
-                    .position(|step| step.name == name)
-                    .and_then(|index| work.last_run_of(index, visit))
-                    .ok_or_else(|| {
-                        Refusal::one(
-                            "unknown-step-run",
-                            "step",
-                            format!("work `{work_id}` has no such run of `{name}`"),
-                        )
-                    })?;
+                let run = work.last_run_of(name, visit).ok_or_else(|| {
+                    Refusal::one(
+                        "unknown-step-run",
+                        "step",
+                        format!("work `{work_id}` has no such run of `{name}`"),
+                    )
+                })?;
                 self.store.read_at(run.record, &stored)?
             }
         };
@@ -652,20 +700,17 @@ impl<S: Store> Factory<S> {
                 Some(format!(
                     "The owner {} the consent step {} and remarked:\n{}",
                     if *passed { "passed" } else { "did not pass" },
-                    work.flow.steps[*consent].name,
+                    consent,
                     String::from_utf8_lossy(&remark.unwrap_or_default()).trim_end()
                 ))
             }
             Some(Entry::Step(run)) => match &run.verdict {
                 Verdict::NotPassed { report } => Some(format!(
                     "{}; {}.",
-                    if run.step == step {
+                    if run.step == definition.name {
                         "This step did not pass and the owner runs it again".to_string()
                     } else {
-                        format!(
-                            "The step {} did not pass and sent the work back",
-                            work.flow.steps[run.step].name
-                        )
+                        format!("The step {} did not pass and sent the work back", run.step)
                     },
                     match report {
                         Some(report) => format!("its report is {report} in the work folder"),
@@ -779,12 +824,16 @@ impl<S: Store> Factory<S> {
             Verdict::NotPassed { report } => Verdict::NotPassed {
                 report: report.map(|path| format!("{part}{path}")),
             },
+            Verdict::FlowProposal { report } => Verdict::FlowProposal {
+                report: format!("{part}{report}"),
+            },
             other => other,
         };
         let summary = match &verdict {
             Verdict::Passed => "passed",
             Verdict::NotPassed { .. } => "not passed",
             Verdict::Question { .. } => "asked a question",
+            Verdict::FlowProposal { .. } => "proposed a change of the flow",
         };
         let message = format!(
             "{} {} visit {} {summary}",
@@ -856,7 +905,7 @@ fn visit(work: &Work, step: usize) -> (Option<&Entry>, Vec<&str>) {
     let mut rest = work.history.as_slice();
     let mut answers = Vec::new();
     while let [earlier @ .., Entry::Step(run), Entry::Answer { file }] = rest
-        && run.step == step
+        && run.step == work.flow.steps[step].name
     {
         answers.push(file.as_str());
         rest = earlier;

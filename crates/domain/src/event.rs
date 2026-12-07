@@ -33,6 +33,9 @@ pub enum Verdict {
         question: String,
         recommendation: Option<String>,
     },
+    FlowProposal {
+        report: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +115,12 @@ pub enum Event {
     },
     WorkEnded {
         work: String,
+    },
+    // the owner changed the flow of a waiting work; it goes on at `at` of the new flow
+    FlowChanged {
+        work: String,
+        flow: String,
+        at: usize,
     },
     ConsentGiven {
         work: String,

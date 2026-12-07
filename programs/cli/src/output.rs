@@ -69,6 +69,11 @@ fn status(status: &StatusView) -> String {
             text
         }
         StatusView::WaitingConsent { step } => format!("waiting for the owner's consent at {step}"),
+        StatusView::WaitingProposal { step, proposal } => {
+            format!(
+                "waiting for the owner's word on a flow proposal at {step}\nproposal: {proposal}"
+            )
+        }
         StatusView::Stopped { step, reason, .. } => format!("stopped at {step}: {reason}"),
         StatusView::Ended { outcome } if outcome == "cancelled" => "ended by the owner".into(),
         StatusView::Ended { .. } => "ended".into(),
@@ -122,6 +127,11 @@ fn entry(entry: &EntryView) -> String {
         EntryView::Command { command, step, .. } if command == "pass" => {
             format!("owner: passed {step}")
         }
+        EntryView::Command {
+            command,
+            step,
+            description,
+        } if command == "flow" => format!("owner: changed the flow at {step} {description}"),
         EntryView::Command { command, step, .. } => format!("owner: {command} at {step}"),
     }
 }

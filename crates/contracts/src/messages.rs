@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 4;
-pub const PROTOCOL_MAX: u32 = 4;
+pub const PROTOCOL_MIN: u32 = 5;
+pub const PROTOCOL_MAX: u32 = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -132,6 +132,11 @@ pub enum Request {
     End {
         work: String,
     },
+    ChangeFlow {
+        work: String,
+        flow: String,
+        at: Option<String>,
+    },
     Pending {
         project: Option<String>,
     },
@@ -214,6 +219,11 @@ pub enum StatusView {
     },
     WaitingConsent {
         step: String,
+    },
+    // `proposal` is the report of the step, in the work folder
+    WaitingProposal {
+        step: String,
+        proposal: String,
     },
     Stopped {
         step: String,

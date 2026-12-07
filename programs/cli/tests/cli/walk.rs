@@ -1,7 +1,7 @@
 use domain::{Conflict, StopReason};
 use workflow::{StepEnd, StepOutcome};
 
-use crate::support::{Factory, file, holds, not_passed, passed, question, read};
+use crate::support::{Factory, file, holds, not_passed, passed, proposal, question, read};
 
 const SPECIFICATION_FLOW: &str = "flow specification
 rounds 3
@@ -546,6 +546,100 @@ fn a_stop_refuses_the_commands_it_does_not_take_and_the_owner_ends_a_work_in_any
     assert_eq!(factory.ok(&["pending"]), "nothing waits for the owner\n");
     refused(&["answer", "w1", "The price page."], "no-question");
     assert!(stand_in.cleaned("w1"));
+    assert!(stand_in.script_is_spent());
+}
+
+const FIX_FLOW: &str = "flow fix
+rounds 1
+session Build class=standard
+session Check class=strong back=Build
+";
+
+#[test]
+fn a_step_proposes_a_change_of_the_flow_the_owner_declines_it_and_then_changes_the_flow() {
+    let factory = Factory::start("proposal");
+    set_up(&factory);
+    factory.write("fix.flow", FIX_FLOW);
+    factory.ok(&["flow", "add", "fix.flow"]);
+    let stand_in = &factory.stand_in;
+    let proposed = || {
+        proposal(
+            "proposal.md",
+            vec![file(
+                "proposal.md",
+                "A one-line fix: the fix flow suits it.\n",
+            )],
+        )
+    };
+    stand_in.then("Plan", proposed());
+    factory.note("Plan proposes the fix flow in place of the build flow.");
+    let run = factory.run(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "build",
+        "--harness",
+        "stand-in",
+        "--wait",
+        "Fix the typo on the price page.",
+    ]);
+    assert!(
+        run.stdout.contains(
+            "status: waiting for the owner's word on a flow proposal at Plan\nproposal: steps/proposal.md\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout
+            .contains("  Plan visit 1: flow proposal, report steps/proposal.md"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        factory.ok(&["pending"]),
+        "bookshop w1: Plan proposes a change of the flow: steps/proposal.md
+    factory work flow w1 <flow> [--at <step>]
+    factory answer w1 <answer>
+    factory work end w1
+"
+    );
+    let refused = |arguments: &[&str], code: &str| {
+        let run = factory.run(arguments);
+        assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+        assert!(run.stderr.contains(code), "{}", run.stderr);
+    };
+    refused(&["work", "flow", "w1", "release"], "unknown-flow");
+    refused(
+        &["work", "flow", "w1", "fix", "--at", "Deploy"],
+        "unknown-step",
+    );
+
+    factory.note("The owner declines the proposal with an answer, and Plan runs again in a fresh session of the same visit.");
+    stand_in.then("Plan", proposed());
+    let run = factory.ok(&["answer", "--wait", "w1", "Stay with the build flow."]);
+    assert!(run.contains("flow proposal at Plan"), "{run}");
+    let seen = stand_in.last_seen("Plan");
+    assert_eq!(seen.visit, 1);
+    assert_eq!(
+        seen.answered,
+        ["Proposal: steps/proposal.md\n\nAnswer: Stay with the build flow.\n"]
+    );
+
+    factory.note("The owner accepts the second proposal; the fix flow has no Plan, so the work goes on at its first step.");
+    stand_in.then("Build", passed(Vec::new()));
+    stand_in.then("Check", passed(Vec::new()));
+    let run = factory.ok(&["work", "flow", "--wait", "w1", "fix"]);
+    assert!(run.contains("status: ended\n"), "{run}");
+    assert!(
+        run.contains(
+            "  owner: changed the flow at Plan to fix at Build\n  Build visit 1: passed\n"
+        ),
+        "{run}"
+    );
+    assert!(run.contains("rounds used: 0 of 1"), "{run}");
+    refused(&["work", "flow", "w1", "build"], "not-waiting");
     assert!(stand_in.script_is_spent());
 }
 

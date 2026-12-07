@@ -92,8 +92,9 @@ impl FirstMessage<'_> {
         text.push_str(concat!(
             "Write the result file last, as one JSON object: ",
             r#"{"verdict":"passed"}, "#,
-            r#"{"verdict":"not-passed","report":"steps/<file>"} or "#,
-            r#"{"verdict":"question","question":"<question>","recommendation":"<answer you recommend>"}."#,
+            r#"{"verdict":"not-passed","report":"steps/<file>"}, "#,
+            r#"{"verdict":"question","question":"<question>","recommendation":"<answer you recommend>"} or "#,
+            r#"{"verdict":"flow-proposal","report":"steps/<file>"}."#,
             "\n"
         ));
         text
