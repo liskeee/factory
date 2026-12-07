@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::state::StopReason;
+use crate::state::{StartReason, StopReason};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkRepository {
@@ -84,11 +84,18 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         conflicts: Vec<Conflict>,
     },
+    // recorded when the engine sends the order of a session
+    SessionStarted {
+        work: String,
+        step: usize,
+        reason: StartReason,
+    },
+    // a session ended with no valid result; `known` reasons start the step fresh
     StepUnfinished {
         work: String,
         step: usize,
-        fresh_starts: u32,
         reason: String,
+        known: bool,
     },
     // an operation met a cause outside the change: the work stops for the owner
     StepStopped {

@@ -188,7 +188,13 @@ printf '{"verdict":"passed"}' > "$result"
         )
     };
     recorded("Plan visit 1", &base);
-    recorded("Build visit 1", &build);
+    assert!(
+        history_line(&show, "Build visit 1").ends_with(
+            "a session did not finish: the session exited with status 3 and no result file"
+        ),
+        "{show}"
+    );
+    recorded("Build visit 1: passed", &build);
     recorded("Build visit 2", &rebuilt);
     assert!(!history_line(&show, "Review visit 1").contains("recorded"));
     assert!(!history_line(&show, "Review visit 2").contains("recorded"));
@@ -578,6 +584,93 @@ printf '{"verdict":"passed"}' > "$result"
         ),
         "{fresh}"
     );
+}
+
+fn wait_for_file(factory: &Factory, name: &str) {
+    for _ in 0..500 {
+        if factory.path(&format!("scenes/{name}")).exists() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("no scenes/{name}");
+}
+
+#[test]
+fn a_session_lost_with_the_executor_or_the_engine_starts_fresh_counted_across_restarts() {
+    let Some(mut factory) = Factory::start_processes("executor-and-engine-lost") else {
+        return;
+    };
+    set_up(&factory);
+    scene(
+        &factory,
+        1,
+        r#"printf 'ready\n' > "$scenes/1.ready"
+sleep 30
+printf '{"verdict":"passed"}' > "$result"
+"#,
+    );
+    scene(
+        &factory,
+        2,
+        r#"printf 'ready\n' > "$scenes/2.ready"
+sleep 1
+exit 4
+"#,
+    );
+    scene(&factory, 3, "exit 4\n");
+
+    factory.note("The executor is killed while the first Plan session runs.");
+    let filing = factory.begin(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "build",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "--wait",
+        "Plan while the processes die.",
+    ]);
+    wait_for_file(&factory, "1.ready");
+    factory.kill("factory-executor");
+    let run = filing.finish(&factory);
+    assert_eq!(run.status, 12, "{}{}", run.stdout, run.stderr);
+
+    factory.note("The executor is back, and the engine starts again, which a work waiting for an executor needs.");
+    factory.start_again("factory-executor");
+    factory.kill("factory-engine");
+    factory.start_again("factory-engine");
+    wait_for_file(&factory, "2.ready");
+    assert!(
+        scene_file(&factory, "2.message")
+            .contains("This step was interrupted: the executor stopped during the session")
+    );
+
+    factory.note("The engine is killed while the fresh Plan session runs, and starts again.");
+    factory.kill("factory-engine");
+    factory.start_again("factory-engine");
+    let mut show = String::new();
+    for _ in 0..500 {
+        show = factory.ok(&["work", "show", "w1"]);
+        if show.contains("status: stopped") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        show.contains(
+            "stopped at Plan: the step did not finish after 2 fresh starts: the session exited with status 4 and no result file"
+        ),
+        "{show}"
+    );
+    assert!(
+        scene_file(&factory, "3.message")
+            .contains("This step was interrupted: the engine stopped during the session")
+    );
+    assert_eq!(scene_file(&factory, "sessions").trim(), "3");
 }
 
 #[test]

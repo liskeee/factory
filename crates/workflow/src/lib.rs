@@ -7,7 +7,8 @@ pub use operations::{
 
 use domain::{
     Command, Conflict, Entry, Event, FACTORY_PART, Flow, Operation, Project, REQUEST_FILE,
-    RecordedCommit, STEPS_PART, State, Status, StepKind, StopReason, Verdict, Work, WorkRepository,
+    RecordedCommit, STEPS_PART, StartReason, State, Status, StepKind, StopReason, Verdict, Work,
+    WorkRepository,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +39,7 @@ pub struct StepRequest {
     pub kind: StepKind,
     pub visit: u32,
     pub start: Start,
+    pub start_reason: StartReason,
     // the owner retried the stop at a closed pull request, so the operation opens it again
     pub reopen: bool,
     pub reason: Option<String>,
@@ -67,38 +69,16 @@ pub enum StepEnd {
 }
 
 pub trait Machine: Send {
-    fn run_step(&mut self, request: StepRequest) -> Result<StepEnd, String>;
+    // a session step calls `started` before it sends the order, and sends nothing if it fails
+    fn run_step(
+        &mut self,
+        request: StepRequest,
+        started: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<StepEnd, String>;
 
     // the built-in cleanup of a work that ended, either way
     fn end_work(&mut self, _work: &str, _repositories: &[StepRepository]) -> Result<(), String> {
         Ok(())
-    }
-}
-
-pub const FRESH_STARTS: u32 = 2;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Visit {
-    pub end: StepEnd,
-    pub fresh_starts: u32,
-}
-
-pub fn run_visit(machine: &mut impl Machine, request: &StepRequest) -> Result<Visit, String> {
-    let mut request = request.clone();
-    let mut fresh_starts = 0;
-    loop {
-        match machine.run_step(request.clone())? {
-            StepEnd::Unfinished {
-                reason,
-                known: true,
-            } if fresh_starts < FRESH_STARTS => {
-                fresh_starts += 1;
-                request.start = Start::Fresh {
-                    interrupted: reason,
-                };
-            }
-            end => return Ok(Visit { end, fresh_starts }),
-        }
     }
 }
 
@@ -721,6 +701,12 @@ impl<S: Store> Factory<S> {
             },
             _ => None,
         };
+        let start = match work.history.last() {
+            Some(Entry::Unfinished { reason, .. }) => Start::Fresh {
+                interrupted: reason.clone(),
+            },
+            _ => Start::First,
+        };
         Ok(Some(StepRequest {
             work: work.id.clone(),
             project: work.project.clone(),
@@ -728,7 +714,8 @@ impl<S: Store> Factory<S> {
             step: definition.name.clone(),
             kind: definition.kind.clone(),
             visit: work.visit(step),
-            start: Start::First,
+            start,
+            start_reason: work.start_reason(step),
             reopen: matches!(
                 work.history.as_slice(),
                 [
@@ -869,25 +856,62 @@ impl<S: Store> Factory<S> {
         self.record(&[], &[event], &message)
     }
 
+    pub fn record_start(&self, request: &StepRequest) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let step = running_step(known_work(&state, &request.work)?, request)?;
+        let event = Event::SessionStarted {
+            work: request.work.clone(),
+            step,
+            reason: request.start_reason,
+        };
+        let message = format!(
+            "{} {} visit {} session started",
+            request.work, request.step, request.visit
+        );
+        self.record(&[], &[event], &message)
+    }
+
     pub fn record_unfinished(
         &self,
         request: &StepRequest,
         reason: &str,
-        fresh_starts: u32,
+        known: bool,
     ) -> Result<(), Refusal> {
         let state = self.state()?;
         let step = running_step(known_work(&state, &request.work)?, request)?;
         let event = Event::StepUnfinished {
             work: request.work.clone(),
             step,
-            fresh_starts,
             reason: reason.to_string(),
+            known,
         };
         let message = format!(
             "{} {} visit {} did not finish",
             request.work, request.step, request.visit
         );
         self.record(&[], &[event], &message)
+    }
+
+    // At its start the engine ends each session whose start has no end: the engine stopped during it.
+    pub fn close_lost_sessions(&self) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let lost: Vec<Event> = state
+            .works
+            .iter()
+            .filter(|work| work.session_open)
+            .filter_map(|work| {
+                Some(Event::StepUnfinished {
+                    work: work.id.clone(),
+                    step: work.status.step()?,
+                    reason: "the engine stopped during the session".into(),
+                    known: true,
+                })
+            })
+            .collect();
+        if lost.is_empty() {
+            return Ok(());
+        }
+        self.record(&[], &lost, "sessions lost with the engine did not finish")
     }
 
     fn record(
@@ -902,13 +926,20 @@ impl<S: Store> Factory<S> {
 
 // The running visit of a step: the entry that began it and the answer files given in it, in order.
 fn visit(work: &Work, step: usize) -> (Option<&Entry>, Vec<&str>) {
-    let mut rest = work.history.as_slice();
+    // the sessions of a visit that did not finish began nothing
+    fn finished(mut rest: &[Entry]) -> &[Entry] {
+        while let [earlier @ .., Entry::Unfinished { .. }] = rest {
+            rest = earlier;
+        }
+        rest
+    }
+    let mut rest = finished(&work.history);
     let mut answers = Vec::new();
     while let [earlier @ .., Entry::Step(run), Entry::Answer { file }] = rest
         && run.step == work.flow.steps[step].name
     {
         answers.push(file.as_str());
-        rest = earlier;
+        rest = finished(earlier);
     }
     answers.reverse();
     // a stop and the retry that answered it began nothing: the visit began with what stopped
@@ -921,7 +952,7 @@ fn visit(work: &Work, step: usize) -> (Option<&Entry>, Vec<&str>) {
         },
     ] = rest
     {
-        rest = earlier;
+        rest = finished(earlier);
     }
     (rest.last(), answers)
 }
@@ -1022,81 +1053,4 @@ fn known_work<'a>(state: &'a State, work: &str) -> Result<&'a Work, Refusal> {
     state
         .work(work)
         .ok_or_else(|| Refusal::one("unknown-work", "work", format!("no work `{work}`")))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct NeverFinishes {
-        known: bool,
-        starts: Vec<Start>,
-    }
-
-    impl Machine for NeverFinishes {
-        fn run_step(&mut self, request: StepRequest) -> Result<StepEnd, String> {
-            self.starts.push(request.start);
-            Ok(StepEnd::Unfinished {
-                reason: format!("session {} wrote no result", self.starts.len()),
-                known: self.known,
-            })
-        }
-    }
-
-    fn request() -> StepRequest {
-        StepRequest {
-            work: "w1".into(),
-            project: "shop".into(),
-            harness: "harness".into(),
-            step: "Build".into(),
-            kind: StepKind::Session {
-                class: "standard".into(),
-                skill: None,
-            },
-            visit: 1,
-            start: Start::First,
-            reopen: false,
-            reason: None,
-            answered: Vec::new(),
-            repositories: Vec::new(),
-            folder: Vec::new(),
-            standing_answers: String::new(),
-            instructions: Vec::new(),
-            earlier: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn an_unfinished_step_starts_fresh_twice_and_then_gives_up() {
-        let mut machine = NeverFinishes {
-            known: true,
-            starts: Vec::new(),
-        };
-        let visit = run_visit(&mut machine, &request()).unwrap();
-        assert_eq!(visit.fresh_starts, 2);
-        assert_eq!(
-            machine.starts,
-            [
-                Start::First,
-                Start::Fresh {
-                    interrupted: "session 1 wrote no result".into()
-                },
-                Start::Fresh {
-                    interrupted: "session 2 wrote no result".into()
-                },
-            ]
-        );
-        assert!(matches!(visit.end, StepEnd::Unfinished { .. }));
-    }
-
-    #[test]
-    fn a_session_that_ended_with_no_known_reason_goes_to_the_owner_at_once() {
-        let mut machine = NeverFinishes {
-            known: false,
-            starts: Vec::new(),
-        };
-        let visit = run_visit(&mut machine, &request()).unwrap();
-        assert_eq!(visit.fresh_starts, 0);
-        assert_eq!(machine.starts, [Start::First]);
-    }
 }

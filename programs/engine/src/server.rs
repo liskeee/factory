@@ -92,12 +92,15 @@ fn walk(shared: &Shared, mut machine: impl Machine) {
         };
         match task {
             Task::Step(request) => {
-                let visit = workflow::run_visit(&mut machine, &request);
-                shared
-                    .core
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .finish(&request, visit);
+                let core = || {
+                    shared
+                        .core
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                };
+                let end =
+                    machine.run_step((*request).clone(), &mut || core().record_start(&request));
+                core().finish(&request, end);
             }
             Task::CleanUp { work, repositories } => {
                 if let Err(problem) = machine.end_work(&work, &repositories) {

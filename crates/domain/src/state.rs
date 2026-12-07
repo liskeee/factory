@@ -8,6 +8,8 @@ use crate::flow::{Flow, Operation, StepKind};
 pub const REQUEST_FILE: &str = "factory/request.md";
 pub const STEPS_PART: &str = "steps/";
 pub const FACTORY_PART: &str = "factory/";
+// sessions a visit may start again after one ended with a known reason
+pub const FRESH_STARTS: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Project {
@@ -145,6 +147,17 @@ impl StopReason {
     }
 }
 
+// why a session of a step starts; a command of the owner is `retry` or `back`, and its entry says which
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StartReason {
+    FirstRun,
+    Round,
+    FreshStart,
+    AfterAnswer,
+    OwnerCommand,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     Ready {
@@ -219,6 +232,10 @@ pub struct Work {
     // how many times the work arrived at each step, by its name
     pub visits: BTreeMap<String, u32>,
     pub rounds_used: u32,
+    // the fresh starts of the current visit, counted from the starts of its sessions
+    pub fresh_starts: u32,
+    // a session started and its end is not recorded
+    pub session_open: bool,
     pub commits: BTreeMap<String, String>,
     // the commit of the base branch each repository last conflicted with
     pub conflicts: BTreeMap<String, String>,
@@ -233,6 +250,31 @@ impl Work {
             .and_then(|step| self.visits.get(&step.name))
             .copied()
             .unwrap_or(0)
+    }
+
+    // why the next session of the step the work is ready at starts
+    pub fn start_reason(&self, step: usize) -> StartReason {
+        match self.history.as_slice() {
+            [.., Entry::Unfinished { .. }] => StartReason::FreshStart,
+            [.., Entry::Answer { .. }] => StartReason::AfterAnswer,
+            [
+                ..,
+                Entry::Command {
+                    command: Command::Retry,
+                    ..
+                },
+            ]
+            | [
+                ..,
+                Entry::Command {
+                    command: Command::Back,
+                    ..
+                },
+                Entry::Remark { .. },
+            ] => StartReason::OwnerCommand,
+            _ if self.visit(step) > 1 => StartReason::Round,
+            _ => StartReason::FirstRun,
+        }
     }
 
     fn name(&self, step: usize) -> String {
@@ -294,6 +336,7 @@ impl Work {
     }
 
     fn enter(&mut self, step: usize) {
+        self.fresh_starts = 0;
         if let Some(next) = self.flow.steps.get(step) {
             *self.visits.entry(next.name.clone()).or_default() += 1;
         }
@@ -508,6 +551,8 @@ impl State {
                     visits: BTreeMap::new(),
                     flow,
                     rounds_used: 0,
+                    fresh_starts: 0,
+                    session_open: false,
                     commits: BTreeMap::new(),
                     conflicts: BTreeMap::new(),
                     status: Status::Ended { by_owner: false },
@@ -525,6 +570,7 @@ impl State {
                 conflicts,
             } => {
                 if let Some(work) = self.work_mut(&work) {
+                    work.session_open = false;
                     work.end_step(
                         step,
                         StepRun {
@@ -540,24 +586,37 @@ impl State {
                     );
                 }
             }
+            Event::SessionStarted { work, reason, .. } => {
+                if let Some(work) = self.work_mut(&work) {
+                    work.session_open = true;
+                    if reason == StartReason::FreshStart {
+                        work.fresh_starts += 1;
+                    }
+                }
+            }
             Event::StepUnfinished {
                 work,
                 step,
-                fresh_starts,
                 reason,
+                known,
             } => {
                 if let Some(work) = self.work_mut(&work) {
+                    work.session_open = false;
                     work.history.push(Entry::Unfinished {
                         step: work.name(step),
                         visit: work.visit(step),
-                        fresh_starts,
+                        fresh_starts: work.fresh_starts,
                         reason,
                     });
-                    work.stop(step, StopReason::Unfinished);
+                    // with a known reason and a fresh start left the work stays ready at the step
+                    if !known || work.fresh_starts >= FRESH_STARTS {
+                        work.stop(step, StopReason::Unfinished);
+                    }
                 }
             }
             Event::StepStopped { work, step, reason } => {
                 if let Some(work) = self.work_mut(&work) {
+                    work.session_open = false;
                     work.stop(step, reason);
                 }
             }
@@ -616,6 +675,7 @@ impl State {
                     && let Some(step) = work.status.step()
                 {
                     work.command(Command::End, step, String::new());
+                    work.session_open = false;
                     work.status = Status::Ended { by_owner: true };
                 }
             }
@@ -1002,18 +1062,103 @@ mod tests {
         assert_eq!(work.rounds_used, 0);
     }
 
-    #[test]
-    fn an_unfinished_step_stops_the_work_without_using_a_round() {
-        let mut events = filed();
-        events.push(Event::StepUnfinished {
+    fn started(step: usize, reason: StartReason) -> Event {
+        Event::SessionStarted {
             work: "w1".into(),
-            step: 0,
-            fresh_starts: 2,
+            step,
+            reason,
+        }
+    }
+
+    fn unfinished(step: usize, known: bool) -> Event {
+        Event::StepUnfinished {
+            work: "w1".into(),
+            step,
             reason: "no result file".into(),
-        });
+            known,
+        }
+    }
+
+    #[test]
+    fn a_visit_starts_fresh_twice_from_its_recorded_starts_and_then_stops() {
+        let mut events = filed();
+        events.push(started(0, StartReason::FirstRun));
+        assert!(fold(&events).session_open);
+        for fresh in 0..FRESH_STARTS {
+            events.push(unfinished(0, true));
+            let work = fold(&events);
+            assert_eq!(work.status, Status::Ready { step: 0 });
+            assert!(!work.session_open);
+            assert_eq!(work.fresh_starts, fresh);
+            assert_eq!(work.start_reason(0), StartReason::FreshStart);
+            events.push(started(0, StartReason::FreshStart));
+        }
+        events.push(unfinished(0, true));
         let work = fold(&events);
         assert_eq!(work.status, stopped(0, StopReason::Unfinished));
         assert_eq!(work.rounds_used, 0);
+        assert_eq!(work.visit(0), 1, "fresh starts belong to the visit");
+
+        events.push(Event::WorkRetried {
+            work: "w1".into(),
+            rounds: None,
+        });
+        let work = fold(&events);
+        assert_eq!(work.fresh_starts, 0, "a new visit has its own fresh starts");
+        assert_eq!(work.start_reason(0), StartReason::OwnerCommand);
+    }
+
+    #[test]
+    fn a_session_ended_with_no_known_reason_stops_the_work_at_once() {
+        let mut events = filed();
+        events.push(started(0, StartReason::FirstRun));
+        events.push(unfinished(0, false));
+        assert_eq!(fold(&events).status, stopped(0, StopReason::Unfinished));
+    }
+
+    #[test]
+    fn a_session_after_an_answer_keeps_the_fresh_starts_of_its_visit() {
+        let mut events = filed();
+        events.push(started(0, StartReason::FirstRun));
+        events.push(unfinished(0, true));
+        events.push(started(0, StartReason::FreshStart));
+        events.push(ended(
+            0,
+            Verdict::Question {
+                question: "Which?".into(),
+                recommendation: None,
+            },
+        ));
+        events.push(Event::QuestionAnswered {
+            work: "w1".into(),
+            file: "factory/answers/1.md".into(),
+        });
+        let work = fold(&events);
+        assert_eq!(work.start_reason(0), StartReason::AfterAnswer);
+        assert_eq!(work.fresh_starts, 1);
+    }
+
+    #[test]
+    fn a_session_starts_for_a_first_run_a_round_or_a_command_of_the_owner() {
+        let mut events = filed();
+        assert_eq!(fold(&events).start_reason(0), StartReason::FirstRun);
+        events.push(ended(0, Verdict::Passed));
+        assert_eq!(fold(&events).start_reason(1), StartReason::FirstRun);
+        events.push(ended(1, not_passed()));
+        assert_eq!(fold(&events).start_reason(0), StartReason::Round);
+        events.push(ended(0, Verdict::Passed));
+        assert_eq!(fold(&events).start_reason(1), StartReason::Round);
+        events.push(Event::StepStopped {
+            work: "w1".into(),
+            step: 1,
+            reason: StopReason::NoWayBack,
+        });
+        events.push(Event::WorkSentBack {
+            work: "w1".into(),
+            to: 0,
+            remark: "factory/remarks/1.md".into(),
+        });
+        assert_eq!(fold(&events).start_reason(0), StartReason::OwnerCommand);
     }
 
     #[test]

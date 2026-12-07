@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::Duration;
 
-use domain::Verdict;
+use domain::{StepKind, Verdict};
 use workflow::{FileEntry, Machine, StepEnd, StepOutcome, StepRepository, StepRequest};
 
 #[derive(Clone, Default)]
@@ -70,7 +70,14 @@ impl StandIn {
 }
 
 impl Machine for StandIn {
-    fn run_step(&mut self, request: StepRequest) -> Result<StepEnd, String> {
+    fn run_step(
+        &mut self,
+        request: StepRequest,
+        started: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<StepEnd, String> {
+        if matches!(request.kind, StepKind::Session { .. }) {
+            started()?;
+        }
         self.seen.lock().unwrap().push(request.clone());
         while self.held.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(10));
@@ -198,14 +205,22 @@ pub struct Factory {
     pub root: PathBuf,
     pub stand_in: StandIn,
     transcript: Option<PathBuf>,
-    processes: Vec<Child>,
+    processes: Vec<Process>,
+}
+
+// a program the test runs, with what it takes to start it again
+struct Process {
+    name: String,
+    variables: Vec<(String, PathBuf)>,
+    channel: String,
+    child: Child,
 }
 
 impl Drop for Factory {
     fn drop(&mut self) {
         for process in &mut self.processes {
-            let _ = process.kill();
-            let _ = process.wait();
+            let _ = process.child.kill();
+            let _ = process.child.wait();
         }
     }
 }
@@ -308,6 +323,47 @@ impl Factory {
         settings: &[(&str, String)],
         channel: &str,
     ) {
+        let variables: Vec<(String, PathBuf)> = directories
+            .iter()
+            .map(|(variable, directory)| (variable.to_string(), self.root.join(directory)))
+            .chain(
+                settings
+                    .iter()
+                    .map(|(variable, value)| (variable.to_string(), PathBuf::from(value))),
+            )
+            .collect();
+        let child = self.launch(name, &variables, channel);
+        self.processes.push(Process {
+            name: name.into(),
+            variables,
+            channel: channel.into(),
+            child,
+        });
+    }
+
+    // kills the program at once, as a crash would
+    pub fn kill(&mut self, name: &str) {
+        let process = self.process(name);
+        process.child.kill().unwrap();
+        process.child.wait().unwrap();
+    }
+
+    pub fn start_again(&mut self, name: &str) {
+        let process = self.process(name);
+        let (variables, channel) = (process.variables.clone(), process.channel.clone());
+        let _ = fs::remove_file(self.root.join(&channel));
+        let child = self.launch(name, &variables, &channel);
+        self.process(name).child = child;
+    }
+
+    fn process(&mut self, name: &str) -> &mut Process {
+        self.processes
+            .iter_mut()
+            .find(|process| process.name == name)
+            .unwrap()
+    }
+
+    fn launch(&self, name: &str, variables: &[(String, PathBuf)], channel: &str) -> Child {
         let log = self.root.join(format!("{name}.log"));
         // the Git identity of the machine, which the commits of a session carry
         let identity = self.root.join("gitconfig");
@@ -328,15 +384,17 @@ impl Factory {
             .env_remove("FACTORY_INSTANCE")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(fs::File::create(&log).unwrap());
-        for (variable, directory) in directories {
-            command.env(variable, self.root.join(directory));
-        }
-        for (variable, value) in settings {
-            command.env(variable, value);
-        }
-        self.processes.push(command.spawn().unwrap());
+            .stderr(
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log)
+                    .unwrap(),
+            )
+            .envs(variables.iter().map(|(variable, value)| (variable, value)));
+        let child = command.spawn().unwrap();
         wait_for(&self.root.join(channel), &log);
+        child
     }
 
     pub fn git(&self, directory: &str, arguments: &[&str]) -> String {

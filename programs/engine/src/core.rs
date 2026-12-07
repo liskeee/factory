@@ -4,7 +4,7 @@ use contracts::{
     ExportedFile, Failure, FieldProblem, Reply, Request, Response, StandingAnswerView,
 };
 use domain::WorkRepository;
-use workflow::{Factory, Filing, Keep, Refusal, StepEnd, StepRepository, StepRequest, Visit};
+use workflow::{Factory, Filing, Keep, Refusal, StepEnd, StepRepository, StepRequest};
 
 use crate::store::GitStore;
 use crate::views;
@@ -27,11 +27,24 @@ pub struct Core {
 
 impl Core {
     pub fn new(store: workspace::Store) -> Core {
+        let factory = Factory::new(GitStore(store));
+        if let Err(refusal) = factory.close_lost_sessions() {
+            eprintln!(
+                "factory-engine: cannot end the sessions lost with the engine: {}",
+                failure(refusal).description
+            );
+        }
         Core {
-            factory: Factory::new(GitStore(store)),
+            factory,
             waiting: BTreeMap::new(),
             ended: VecDeque::new(),
         }
+    }
+
+    pub fn record_start(&self, request: &StepRequest) -> Result<(), String> {
+        self.factory
+            .record_start(request)
+            .map_err(|refusal| failure(refusal).description)
     }
 
     pub fn handle(&mut self, request: Request) -> Response {
@@ -73,17 +86,16 @@ impl Core {
         }
     }
 
-    pub fn finish(&mut self, request: &StepRequest, visit: Result<Visit, String>) {
+    pub fn finish(&mut self, request: &StepRequest, end: Result<StepEnd, String>) {
         // shortcut: the session of a work the owner ended runs to its end and its result is dropped here; the engine stops such a session with the slice that ends a running work.
         if self.has_ended(&request.work) {
             return;
         }
-        let handed = visit.and_then(|visit| {
-            match visit.end {
+        let handed = end.and_then(|end| {
+            match end {
                 StepEnd::Handed(outcome) => self.factory.hand_over(request, outcome),
-                StepEnd::Unfinished { reason, .. } => {
-                    self.factory
-                        .record_unfinished(request, &reason, visit.fresh_starts)
+                StepEnd::Unfinished { reason, known } => {
+                    self.factory.record_unfinished(request, &reason, known)
                 }
                 StepEnd::Stopped(reason) => self.factory.stop_step(request, reason),
             }

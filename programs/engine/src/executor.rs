@@ -118,7 +118,26 @@ impl LocalExecutor {
     }
 }
 
+struct Connection {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+}
+
 fn exchange<T: DeserializeOwned>(channel: &Path, order: &Order) -> Result<T, String> {
+    connect(channel)?.send(order).map_err(|error| {
+        format!("the connection to the executor was lost, the order may still run: {error}")
+    })
+}
+
+impl Connection {
+    fn send<T: DeserializeOwned>(mut self, order: &Order) -> Result<T, String> {
+        write_message(&mut self.writer, order).map_err(|error| error.to_string())?;
+        read_message::<T>(&mut self.reader).map_err(|error| error.to_string())
+    }
+}
+
+// nothing is ordered until the executor has welcomed the engine
+fn connect(channel: &Path) -> Result<Connection, String> {
     let stream = UnixStream::connect(channel)
         .map_err(|error| format!("no executor at {}: {error}", channel.display()))?;
     contracts::verify_peer(&stream).map_err(|error| error.to_string())?;
@@ -134,10 +153,7 @@ fn exchange<T: DeserializeOwned>(channel: &Path, order: &Order) -> Result<T, Str
         MachineGreeting::Welcome { .. } => {}
         MachineGreeting::Refused(failure) => return Err(failure.description),
     }
-    write_message(&mut writer, order).map_err(|error| error.to_string())?;
-    read_message::<T>(&mut reader).map_err(|error| {
-        format!("the connection to the executor was lost, the order may still run: {error}")
-    })
+    Ok(Connection { reader, writer })
 }
 
 struct SystemClock(Instant);
@@ -205,7 +221,11 @@ impl Machine for LocalExecutor {
         }
     }
 
-    fn run_step(&mut self, request: StepRequest) -> Result<StepEnd, String> {
+    fn run_step(
+        &mut self,
+        request: StepRequest,
+        started: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<StepEnd, String> {
         let (class, skill) = match &request.kind {
             StepKind::Session { class, skill } => (class, skill),
             StepKind::Operation(operation) => return self.operate(*operation, &request),
@@ -247,7 +267,23 @@ impl Machine for LocalExecutor {
             instructions: folder_files(&request.instructions),
             earlier: folder_files(&request.earlier),
         }));
-        match self.exchange::<SessionReport>(&order)? {
+        let connection = connect(&self.channel)?;
+        started()?;
+        let report = match connection.send::<SessionReport>(&order) {
+            Ok(report) => report,
+            // the executor ends a session it cannot report, so the step starts fresh
+            Err(error) => {
+                eprintln!(
+                    "factory-engine: {} {} visit {}: the connection to the executor was lost: {error}",
+                    request.work, request.step, request.visit
+                );
+                return Ok(StepEnd::Unfinished {
+                    reason: "the executor stopped during the session".into(),
+                    known: true,
+                });
+            }
+        };
+        match report {
             SessionReport::HandedOver {
                 result,
                 files,

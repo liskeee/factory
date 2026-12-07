@@ -159,12 +159,12 @@ fn entry_view(work: &Work, entry: &Entry) -> EntryView {
         Entry::Unfinished {
             step,
             visit,
-            fresh_starts,
             reason,
+            ..
         } => EntryView::Unfinished {
             step: step.clone(),
             visit: *visit,
-            description: unfinished(*fresh_starts, reason),
+            description: format!("a session did not finish: {reason}"),
         },
         Entry::Remark { file } => EntryView::Remark { file: file.clone() },
         Entry::Stop { step, reason } => EntryView::Stop {

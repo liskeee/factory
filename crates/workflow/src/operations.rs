@@ -466,7 +466,7 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
 
-    use domain::StepKind;
+    use domain::{StartReason, StepKind};
 
     use super::*;
     use crate::Start;
@@ -612,6 +612,7 @@ mod tests {
             kind: StepKind::Operation(operation),
             visit: 2,
             start: Start::First,
+            start_reason: StartReason::Round,
             reopen: false,
             reason: None,
             answered: Vec::new(),
