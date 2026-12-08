@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-use crate::messages::{Failure, ProtocolRange, RepositoryCommit};
+use crate::messages::{Asked, Failure, ProtocolRange, RepositoryCommit};
 
-pub const MACHINE_PROTOCOL_MIN: u32 = 8;
-pub const MACHINE_PROTOCOL_MAX: u32 = 8;
+pub const MACHINE_PROTOCOL_MIN: u32 = 9;
+pub const MACHINE_PROTOCOL_MAX: u32 = 9;
 pub const FILE_LIMIT: u64 = 20_000_000;
 pub const FOLDER_LIMIT: u64 = 200_000_000;
 
@@ -31,12 +31,23 @@ pub enum StepResult {
         report: Option<String>,
     },
     Question {
-        question: String,
-        recommendation: Option<String>,
+        #[serde(deserialize_with = "one_or_more")]
+        questions: Vec<Asked>,
     },
     FlowProposal {
         report: String,
     },
+}
+
+fn one_or_more<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Vec<Asked>, D::Error> {
+    let questions = Vec::<Asked>::deserialize(reader)?;
+    match questions.is_empty() {
+        true => Err(serde::de::Error::invalid_length(
+            0,
+            &"one or more questions",
+        )),
+        false => Ok(questions),
+    }
 }
 
 impl StepResult {
@@ -320,6 +331,21 @@ mod tests {
             fault(r#"{"verdict":"maybe"}"#)
                 .unwrap()
                 .starts_with("the result file is not valid: unknown variant `maybe`")
+        );
+        assert_eq!(
+            fault(
+                r#"{"verdict":"question","questions":[{"question":"a?"},{"question":"b?","recommendation":"b"}]}"#
+            ),
+            None
+        );
+        assert_eq!(
+            fault(r#"{"verdict":"question","questions":[]}"#).unwrap(),
+            "the result file is not valid: invalid length 0, expected one or more questions"
+        );
+        assert!(
+            fault(r#"{"verdict":"question","question":"a?","recommendation":"a"}"#)
+                .unwrap()
+                .starts_with("the result file is not valid: missing field `questions`")
         );
         assert_eq!(
             fault(r#"{"verdict":"flow-proposal","report":"factory/request.md"}"#).unwrap(),

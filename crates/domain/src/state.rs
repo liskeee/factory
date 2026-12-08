@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::event::{
-    Conflict, Event, ProjectData, ProjectRepository, RecordedCommit, Usage, Verdict, WorkRepository,
+    Asked, Conflict, Event, ProjectData, ProjectRepository, RecordedCommit, Usage, Verdict,
+    WorkRepository,
 };
 use crate::flow::{Flow, LIBRARY, Operation, StepKind};
 
@@ -203,29 +204,13 @@ pub enum StartReason {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
-    Ready {
-        step: usize,
-    },
-    WaitingAnswer {
-        step: usize,
-        question: String,
-        recommendation: Option<String>,
-    },
-    WaitingConsent {
-        step: usize,
-    },
+    Ready { step: usize },
+    WaitingAnswer { step: usize, questions: Vec<Asked> },
+    WaitingConsent { step: usize },
     // `proposal` is the report in which the step proposes a change of the flow
-    WaitingProposal {
-        step: usize,
-        proposal: String,
-    },
-    Stopped {
-        step: usize,
-        reason: StopReason,
-    },
-    Ended {
-        by_owner: bool,
-    },
+    WaitingProposal { step: usize, proposal: String },
+    Stopped { step: usize, reason: StopReason },
+    Ended { by_owner: bool },
 }
 
 impl Status {
@@ -444,15 +429,8 @@ impl Work {
         self.history.push(Entry::Step(run));
         match verdict {
             Verdict::Passed => self.enter(step + 1),
-            Verdict::Question {
-                question,
-                recommendation,
-            } => {
-                self.status = Status::WaitingAnswer {
-                    step,
-                    question,
-                    recommendation,
-                }
+            Verdict::Question { questions } => {
+                self.status = Status::WaitingAnswer { step, questions }
             }
             Verdict::FlowProposal { report } => {
                 self.status = Status::WaitingProposal {
@@ -1347,8 +1325,10 @@ mod tests {
         events.push(ended(
             0,
             Verdict::Question {
-                question: "Which?".into(),
-                recommendation: None,
+                questions: vec![Asked {
+                    question: "Which?".into(),
+                    recommendation: None,
+                }],
             },
         ));
         events.push(Event::QuestionAnswered {
@@ -1386,15 +1366,26 @@ mod tests {
     #[test]
     fn a_question_waits_and_an_answer_runs_the_step_again() {
         let mut events = filed();
-        let question = Verdict::Question {
-            question: "Which?".into(),
-            recommendation: Some("A".into()),
-        };
-        events.push(ended(0, question));
-        assert!(matches!(
-            fold(&events).status,
-            Status::WaitingAnswer { step: 0, .. }
+        let questions = vec![
+            Asked {
+                question: "Which?".into(),
+                recommendation: Some("A".into()),
+            },
+            Asked {
+                question: "Why?".into(),
+                recommendation: None,
+            },
+        ];
+        events.push(ended(
+            0,
+            Verdict::Question {
+                questions: questions.clone(),
+            },
         ));
+        assert_eq!(
+            fold(&events).status,
+            Status::WaitingAnswer { step: 0, questions }
+        );
         events.push(Event::QuestionAnswered {
             work: "w1".into(),
             file: "factory/answers/1.md".into(),

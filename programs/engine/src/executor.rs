@@ -12,8 +12,8 @@ use contracts::{
     SessionStart, SessionUsage, StepResult, read_message, write_message,
 };
 use domain::{
-    LimitWindow, Operation, REQUEST_FILE, RecordedCommit, STEPS_PART, StepKind, StopReason, Usage,
-    Verdict,
+    Asked, LimitWindow, Operation, REQUEST_FILE, RecordedCommit, STEPS_PART, StepKind, StopReason,
+    Usage, Verdict,
 };
 use integrations::GitHub;
 use serde::de::DeserializeOwned;
@@ -585,12 +585,14 @@ fn handed_over(
             Ok(report) => Verdict::FlowProposal { report },
             Err(problem) => return Ok(invalid(problem)),
         },
-        Ok(StepResult::Question {
-            question,
-            recommendation,
-        }) => Verdict::Question {
-            question: contracts::escaped_lines(&question),
-            recommendation: recommendation.as_deref().map(contracts::escaped),
+        Ok(StepResult::Question { questions }) => Verdict::Question {
+            questions: questions
+                .into_iter()
+                .map(|asked| Asked {
+                    question: contracts::escaped_lines(&asked.question),
+                    recommendation: asked.recommendation.as_deref().map(contracts::escaped),
+                })
+                .collect(),
         },
         Err(problem) => return Ok(invalid(problem)),
     };

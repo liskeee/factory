@@ -200,15 +200,18 @@ fn status(status: &StatusView) -> String {
         StatusView::WaitingForExecutor { step, reason } => {
             format!("waiting for an executor at {step}: {reason}")
         }
-        StatusView::WaitingAnswer {
-            step,
-            question,
-            recommendation,
-        } => {
-            let mut text =
-                format!("waiting for the owner's answer at {step}\nquestion: {question}");
-            if let Some(recommendation) = recommendation {
-                text.push_str(&format!("\nrecommendation: {recommendation}"));
+        StatusView::WaitingAnswer { step, questions } => {
+            let mut text = format!("waiting for the owner's answer at {step}");
+            for (index, asked) in questions.iter().enumerate() {
+                // one question stands unnumbered, several carry their number
+                let number = match questions.len() {
+                    1 => String::new(),
+                    _ => format!(" {}", index + 1),
+                };
+                text.push_str(&format!("\nquestion{number}: {}", asked.question));
+                if let Some(recommendation) = &asked.recommendation {
+                    text.push_str(&format!("\nrecommendation{number}: {recommendation}"));
+                }
             }
             text
         }

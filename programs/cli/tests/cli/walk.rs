@@ -1,7 +1,9 @@
 use domain::{Conflict, StopReason};
 use workflow::{StepEnd, StepOutcome};
 
-use crate::support::{Factory, file, holds, not_passed, passed, proposal, question, read};
+use crate::support::{
+    Factory, file, holds, not_passed, passed, proposal, question, questions, read,
+};
 
 const SPECIFICATION_FLOW: &str = "flow specification
 rounds 3
@@ -560,6 +562,75 @@ fn a_stop_refuses_the_commands_it_does_not_take_and_the_owner_ends_a_work_in_any
     assert_eq!(factory.ok(&["pending"]), "nothing waits for the owner\n");
     refused(&["answer", "w1", "The price page."], "no-question");
     assert!(stand_in.cleaned("w1"));
+    assert!(stand_in.script_is_spent());
+}
+
+#[test]
+fn a_step_asks_several_questions_and_one_answer_answers_them_all() {
+    let factory = Factory::start("questions");
+    set_up(&factory);
+    factory.write("fix.flow", FIX_FLOW);
+    factory.ok(&["flow", "add", "fix.flow"]);
+    let stand_in = &factory.stand_in;
+    stand_in
+        .then(
+            "Build",
+            questions(&[
+                ("hello.txt or hi.txt?", Some("hello.txt")),
+                ("Polish or English?", None),
+            ]),
+        )
+        .then("Build", passed(Vec::new()))
+        .then("Check", passed(Vec::new()));
+    factory.note("A step ends with two questions in one result, the first with a recommendation.");
+    let asked = factory.exits(
+        10,
+        &[
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "fix",
+            "--harness",
+            "stand-in",
+            "--repository",
+            "api",
+            "--wait",
+            "Greet the readers.",
+        ],
+    );
+    assert!(
+        asked.contains(
+            "waiting for the owner's answer at Build\n\
+             question 1: hello.txt or hi.txt?\n\
+             recommendation 1: hello.txt\n\
+             question 2: Polish or English?\n"
+        ),
+        "{asked}"
+    );
+    let shown = factory.ok(&["--json", "work", "show", "w1"]);
+    assert!(
+        shown.contains(
+            r#""questions":[{"question":"hello.txt or hi.txt?","recommendation":"hello.txt"},{"question":"Polish or English?","recommendation":null}]"#
+        ),
+        "{shown}"
+    );
+    let pending = factory.ok(&["pending"]);
+    assert!(
+        pending.contains(
+            "Build asks: 1. hello.txt or hi.txt? (recommended: hello.txt) 2. Polish or English?"
+        ),
+        "{pending}"
+    );
+
+    factory.note("One answer answers both, and the answer file numbers the questions.");
+    factory.exits(0, &["answer", "--wait", "w1", "hello.txt, in English."]);
+    assert_eq!(
+        holds(&stand_in.last_seen("Build").folder, "factory/answers/1.md").as_deref(),
+        Some(
+            "Question: 1. hello.txt or hi.txt?\n2. Polish or English?\n\nAnswer: hello.txt, in English.\n"
+        )
+    );
     assert!(stand_in.script_is_spent());
 }
 

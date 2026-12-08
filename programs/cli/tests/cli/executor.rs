@@ -504,7 +504,7 @@ fn a_step_that_asks_twice_keeps_its_clone_and_every_session_is_told_why_it_start
         2,
         r#"cd "$(repository api)"
 printf 'first\n' > draft.txt
-printf '{"verdict":"question","question":"hello.txt or hi.txt?","recommendation":"hello.txt"}' > "$result"
+printf '{"verdict":"question","questions":[{"question":"hello.txt or hi.txt?","recommendation":"hello.txt"}]}' > "$result"
 "#,
     );
     scene(
@@ -513,7 +513,7 @@ printf '{"verdict":"question","question":"hello.txt or hi.txt?","recommendation"
         r#"cd "$(repository api)"
 cat draft.txt > "$scenes/3.draft"
 printf 'second\n' >> draft.txt
-printf '{"verdict":"question","question":"hello or hi?","recommendation":"hi"}' > "$result"
+printf '{"verdict":"question","questions":[{"question":"hello or hi?","recommendation":"hi"},{"question":"Polish or English?"}]}' > "$result"
 "#,
     );
     scene(
@@ -580,7 +580,7 @@ printf '{"verdict":"passed"}' > "$result"
     assert_eq!(scene_file(&factory, "4.draft"), "first\nsecond\n");
     let remark = "Why this run of the step began: The owner did not pass the consent step Approve and remarked:\nName the greeting file.\n";
     let first = "Question: hello.txt or hi.txt?\n\nAnswer: hello.txt\n";
-    let second = "Question: hello or hi?\n\nAnswer: hello\n";
+    let second = "Question: 1. hello or hi?\n2. Polish or English?\n\nAnswer: hello\n";
     let settled = "They are settled: do not ask them again.\n";
     let asking = scene_file(&factory, "2.message");
     assert!(asking.contains(remark), "{asking}");

@@ -574,7 +574,9 @@ impl<S: Store> Factory<S> {
         let state = self.state()?;
         let work = known_work(&state, work_id)?;
         let asked = match &work.status {
-            Status::WaitingAnswer { question, .. } => format!("Question: {question}"),
+            Status::WaitingAnswer { questions, .. } => {
+                format!("Question: {}", domain::numbered(questions))
+            }
             // an answer at a proposal to change the flow declines it
             Status::WaitingProposal { proposal, .. } => format!("Proposal: {proposal}"),
             _ => {

@@ -850,45 +850,32 @@ impl Supervised<'_> {
 }
 
 // One question result for one call of the question tool: every question, each with its own recommended option.
+// shortcut: the questions share one limit of characters and not of their number, so a call of very many
+// short questions could still pass the limit of the result file; bound the number if a harness ever sends that.
 fn asked(questions: &[LiveQuestion]) -> Vec<u8> {
-    let bounded = |text: String, limit: usize| text.chars().take(limit).collect::<String>();
-    let numbered = |texts: Vec<&str>, between: &str| match texts.as_slice() {
-        [only] => only.to_string(),
-        several => several
-            .iter()
-            .enumerate()
-            .map(|(index, text)| format!("{}. {text}", index + 1))
-            .collect::<Vec<_>>()
-            .join(between),
+    let take = |text: &str, left: &mut usize| {
+        let taken: String = text.chars().take(*left).collect();
+        *left -= taken.chars().count();
+        taken
     };
-    let question = numbered(
-        questions
-            .iter()
-            .map(|asked| asked.question.as_str())
-            .collect(),
-        "\n",
-    );
-    let mut result = serde_json::json!({
-        "verdict": "question",
-        "question": contracts::escaped_lines(&bounded(question, ASKED_QUESTION_CHARS)),
-    });
-    if questions.iter().any(|asked| asked.recommendation.is_some()) {
-        let recommendation = numbered(
-            questions
-                .iter()
-                .map(|asked| {
-                    asked
-                        .recommendation
-                        .as_deref()
-                        .unwrap_or("no recommendation")
-                })
-                .collect(),
-            "; ",
-        );
-        result["recommendation"] =
-            contracts::escaped(&bounded(recommendation, ASKED_RECOMMENDATION_CHARS)).into();
-    }
-    result.to_string().into_bytes()
+    let (mut questions_left, mut recommendations_left) =
+        (ASKED_QUESTION_CHARS, ASKED_RECOMMENDATION_CHARS);
+    let questions: Vec<_> = questions
+        .iter()
+        .map(|asked| {
+            let mut entry = serde_json::json!({
+                "question": contracts::escaped_lines(&take(&asked.question, &mut questions_left)),
+            });
+            if let Some(recommendation) = &asked.recommendation {
+                entry["recommendation"] =
+                    contracts::escaped(&take(recommendation, &mut recommendations_left)).into();
+            }
+            entry
+        })
+        .collect();
+    serde_json::json!({ "verdict": "question", "questions": questions })
+        .to_string()
+        .into_bytes()
 }
 
 fn input_kind(path: &Path) -> &'static str {
@@ -1280,14 +1267,21 @@ mod tests {
 
     #[test]
     fn a_live_question_of_any_length_stays_within_the_result_limit() {
-        let question = LiveQuestion {
+        let question = || LiveQuestion {
             question: "\u{1b}".repeat(5_000_000),
             recommendation: Some("\u{7}".repeat(5_000_000)),
         };
-        let result = asked(&[question]);
+        let result = asked(&[question(), question()]);
         assert!(result.len() as u64 <= RESULT_LIMIT, "{}", result.len());
         let result: serde_json::Value = serde_json::from_slice(&result).unwrap();
-        assert!(result["question"].as_str().unwrap().starts_with("\\u{1b}"));
+        let first = &result["questions"][0];
+        assert!(first["question"].as_str().unwrap().starts_with("\\u{1b}"));
+        assert_eq!(
+            first["question"].as_str().unwrap().len(),
+            ASKED_QUESTION_CHARS * 6,
+            "the questions of one call share one limit"
+        );
+        assert_eq!(result["questions"][1]["question"], "");
     }
 
     #[test]
@@ -1296,20 +1290,24 @@ mod tests {
             question: text.into(),
             recommendation: recommendation.map(str::to_string),
         };
-        let one: serde_json::Value =
-            serde_json::from_slice(&asked(&[question("a or b?", Some("a"))])).unwrap();
-        assert_eq!(
-            one,
-            serde_json::json!({ "verdict": "question", "question": "a or b?", "recommendation": "a" })
-        );
         let three = asked(&[
             question("a or b?", Some("a")),
-            question("c or d?", None),
+            question("c\nor d?", None),
             question("e or f?", Some("f")),
         ]);
         let three: serde_json::Value = serde_json::from_slice(&three).unwrap();
-        assert_eq!(three["question"], "1. a or b?\n2. c or d?\n3. e or f?");
-        assert_eq!(three["recommendation"], "1. a; 2. no recommendation; 3. f");
+        assert_eq!(
+            three,
+            serde_json::json!({ "verdict": "question", "questions": [
+                { "question": "a or b?", "recommendation": "a" },
+                { "question": "c\nor d?" },
+                { "question": "e or f?", "recommendation": "f" },
+            ] })
+        );
+        assert_eq!(
+            contracts::result_fault(&asked(&[question("a?", None)]), &[]),
+            None
+        );
     }
 
     #[test]

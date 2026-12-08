@@ -7,7 +7,7 @@ use contracts::{
     WorkView,
 };
 use domain::{
-    Command, Cost, Entry, Origin, Project, Session, StartReason, State, Status, StepKind,
+    Asked, Command, Cost, Entry, Origin, Project, Session, StartReason, State, Status, StepKind,
     StopReason, Verdict, Work,
 };
 
@@ -50,14 +50,15 @@ pub fn work_view(
             },
             None => StatusView::Running { step: name(*step) },
         },
-        Status::WaitingAnswer {
-            step,
-            question,
-            recommendation,
-        } => StatusView::WaitingAnswer {
+        Status::WaitingAnswer { step, questions } => StatusView::WaitingAnswer {
             step: name(*step),
-            question: question.clone(),
-            recommendation: recommendation.clone(),
+            questions: questions
+                .iter()
+                .map(|asked| contracts::Asked {
+                    question: asked.question.clone(),
+                    recommendation: asked.recommendation.clone(),
+                })
+                .collect(),
         },
         Status::WaitingConsent { step } => StatusView::WaitingConsent { step: name(*step) },
         Status::WaitingProposal { step, proposal } => StatusView::WaitingProposal {
@@ -446,17 +447,26 @@ pub fn file_views(work: &Work) -> Vec<FileView> {
 pub fn pending(work: &Work) -> Option<PendingDecision> {
     let name = |step: usize| &work.flow.steps[step].name;
     let (description, commands) = match &work.status {
-        Status::WaitingAnswer {
-            step,
-            question,
-            recommendation,
-        } => {
-            let recommended = recommendation
-                .as_deref()
-                .map(|text| format!(" (recommended: {text})"))
-                .unwrap_or_default();
+        Status::WaitingAnswer { step, questions } => {
+            let recommended = |asked: &Asked| {
+                let recommendation = asked
+                    .recommendation
+                    .as_deref()
+                    .map(|text| format!(" (recommended: {text})"))
+                    .unwrap_or_default();
+                format!("{}{recommendation}", asked.question)
+            };
+            let asked = match questions.as_slice() {
+                [only] => recommended(only),
+                several => several
+                    .iter()
+                    .enumerate()
+                    .map(|(index, asked)| format!("{}. {}", index + 1, recommended(asked)))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            };
             (
-                format!("{} asks: {question}{recommended}", name(*step)),
+                format!("{} asks: {asked}", name(*step)),
                 vec![format!("factory answer {} <answer>", work.id)],
             )
         }

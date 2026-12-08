@@ -66,16 +66,29 @@ pub struct Usage {
 #[serde(tag = "verdict", rename_all = "kebab-case")]
 pub enum Verdict {
     Passed,
-    NotPassed {
-        report: Option<String>,
-    },
-    Question {
-        question: String,
-        recommendation: Option<String>,
-    },
-    FlowProposal {
-        report: String,
-    },
+    NotPassed { report: Option<String> },
+    Question { questions: Vec<Asked> },
+    FlowProposal { report: String },
+}
+
+// One question of a question result, with the answer the session recommends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Asked {
+    pub question: String,
+    pub recommendation: Option<String>,
+}
+
+// The questions of one result as one text: one stands as asked, several as numbered lines.
+pub fn numbered(questions: &[Asked]) -> String {
+    match questions {
+        [only] => only.question.clone(),
+        several => several
+            .iter()
+            .enumerate()
+            .map(|(index, asked)| format!("{}. {}", index + 1, asked.question))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

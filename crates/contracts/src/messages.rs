@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 8;
-pub const PROTOCOL_MAX: u32 = 8;
+pub const PROTOCOL_MIN: u32 = 9;
+pub const PROTOCOL_MAX: u32 = 9;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -434,8 +434,7 @@ pub enum StatusView {
     },
     WaitingAnswer {
         step: String,
-        question: String,
-        recommendation: Option<String>,
+        questions: Vec<Asked>,
     },
     WaitingConsent {
         step: String,
@@ -535,6 +534,13 @@ pub struct FileView {
 pub struct ExportedFile {
     pub path: String,
     pub content: Vec<u8>,
+}
+
+// One question of a question result, with the answer the session recommends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Asked {
+    pub question: String,
+    pub recommendation: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

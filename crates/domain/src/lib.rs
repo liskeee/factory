@@ -5,8 +5,8 @@ mod state;
 
 pub use cost::{COST_LEAST_WORKS, COST_WORKS, Cost, Outcome, Spread, WorkUsage};
 pub use event::{
-    Conflict, Event, LimitWindow, ProjectData, ProjectRepository, RecordedCommit, Usage, Verdict,
-    WorkRepository,
+    Asked, Conflict, Event, LimitWindow, ProjectData, ProjectRepository, RecordedCommit, Usage,
+    Verdict, WorkRepository, numbered,
 };
 pub use flow::{Flow, FlowError, LIBRARY, Operation, Step, StepKind};
 pub use state::{

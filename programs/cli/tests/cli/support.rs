@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::Duration;
 
-use domain::{StepKind, Usage, Verdict};
+use domain::{Asked, StepKind, Usage, Verdict};
 use workflow::{
     FileEntry, Machine, RunningTotal, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper,
 };
@@ -176,10 +176,19 @@ pub fn not_passed(report: &str, files: Vec<FileEntry>) -> StepOutcome {
 }
 
 pub fn question(text: &str, recommendation: &str) -> StepOutcome {
+    questions(&[(text, Some(recommendation))])
+}
+
+pub fn questions(asked: &[(&str, Option<&str>)]) -> StepOutcome {
     StepOutcome {
         verdict: Verdict::Question {
-            question: text.into(),
-            recommendation: Some(recommendation.into()),
+            questions: asked
+                .iter()
+                .map(|(question, recommendation)| Asked {
+                    question: question.to_string(),
+                    recommendation: recommendation.map(str::to_string),
+                })
+                .collect(),
         },
         files: Vec::new(),
         removed: Vec::new(),

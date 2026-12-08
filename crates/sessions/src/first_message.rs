@@ -93,7 +93,7 @@ impl FirstMessage<'_> {
             "Write the result file last, as one JSON object: ",
             r#"{"verdict":"passed"}, "#,
             r#"{"verdict":"not-passed","report":"steps/<file>"}, "#,
-            r#"{"verdict":"question","question":"<question>","recommendation":"<answer you recommend>"} or "#,
+            r#"{"verdict":"question","questions":[{"question":"<question>","recommendation":"<answer you recommend>"}]} or "#,
             r#"{"verdict":"flow-proposal","report":"steps/<file>"}."#,
             "\n"
         ));
