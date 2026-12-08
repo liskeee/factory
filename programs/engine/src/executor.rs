@@ -1,4 +1,3 @@
-use std::fs;
 use std::io::BufReader;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -25,13 +24,10 @@ use workflow::{
 
 use crate::server::VERSION;
 
-const SKILLS_LIMIT: u64 = 20_000_000;
-
 const HOSTING_HOST: &str = "github.com";
 
 pub struct LocalExecutor {
     channel: PathBuf,
-    skills: Option<PathBuf>,
     // the name of the instance in the branch of every work, `main` for the default one
     instance: String,
     github: GitHub,
@@ -48,11 +44,6 @@ struct RunningSession {
 
 impl LocalExecutor {
     pub fn from_env(channel: PathBuf) -> LocalExecutor {
-        let path = |name: &str| {
-            std::env::var_os(name)
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        };
         let seconds = |name: &str, default: u64| {
             Duration::from_secs(
                 std::env::var(name)
@@ -64,7 +55,6 @@ impl LocalExecutor {
         let credential = contracts::hosting_credential_path(HOSTING_HOST);
         LocalExecutor {
             channel,
-            skills: path("FACTORY_SKILLS"),
             // shortcut: any value of FACTORY_INSTANCE is taken; the check of its form comes with the lifecycle of instances
             instance: std::env::var("FACTORY_INSTANCE")
                 .ok()
@@ -118,14 +108,6 @@ impl LocalExecutor {
             self.waiting.interval.as_secs()
         );
         end
-    }
-
-    fn skills(&self) -> Result<Vec<FolderFile>, String> {
-        let mut files = Vec::new();
-        if let Some(skills) = &self.skills {
-            collect(skills, "", &mut files)?;
-        }
-        Ok(files)
     }
 
     fn exchange<T: DeserializeOwned>(&self, order: &Order) -> Result<T, String> {
@@ -346,7 +328,7 @@ impl Machine for LocalExecutor {
         started: &mut dyn FnMut(&[RecordedCommit]) -> Result<(), String>,
     ) -> Result<StepEnd, String> {
         let (class, skill) = match &request.kind {
-            StepKind::Session { class, skill } => (class, skill),
+            StepKind::Session { class, skill, .. } => (class, skill),
             StepKind::Operation(operation) => return self.operate(*operation, &request),
             StepKind::Consent => return Err("a consent step runs on no machine".into()),
         };
@@ -388,7 +370,7 @@ impl Machine for LocalExecutor {
             harness: request.harness.clone(),
             class: class.clone(),
             skill: skill.clone(),
-            skills: self.skills()?,
+            skills: folder_files(&request.skills),
             request: request
                 .folder
                 .iter()
@@ -471,39 +453,6 @@ impl Machine for LocalExecutor {
             SessionReport::Refused { failure } => Err(failure.description),
         }
     }
-}
-
-fn collect(directory: &Path, prefix: &str, files: &mut Vec<FolderFile>) -> Result<(), String> {
-    let mut entries: Vec<_> = fs::read_dir(directory)
-        .and_then(|entries| entries.collect::<Result<_, _>>())
-        .map_err(|error| format!("cannot read the skills at {}: {error}", directory.display()))?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let name = entry.file_name();
-        let name = name
-            .to_str()
-            .ok_or_else(|| format!("a skill file name in {} is not UTF-8", directory.display()))?;
-        let path = if prefix.is_empty() {
-            name.to_string()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        let metadata = entry
-            .path()
-            .symlink_metadata()
-            .map_err(|error| error.to_string())?;
-        if metadata.is_dir() {
-            collect(&entry.path(), &path, files)?;
-        } else if metadata.is_file() && metadata.len() <= SKILLS_LIMIT {
-            let content = fs::read(entry.path()).map_err(|error| error.to_string())?;
-            files.push(FolderFile { path, content });
-        } else {
-            return Err(format!(
-                "the skill file {path} is not a regular file within the limit"
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

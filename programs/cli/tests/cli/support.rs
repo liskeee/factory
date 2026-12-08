@@ -485,6 +485,16 @@ impl Factory {
         fs::write(self.root.join(name), content).unwrap();
     }
 
+    // adds a skill of one line to the owner's library for each name
+    pub fn add_skills(&self, skills: &[&str]) {
+        for skill in skills {
+            let directory = format!("skills/{skill}");
+            fs::create_dir_all(self.path(&directory)).unwrap();
+            self.write(&format!("{directory}/SKILL.md"), &format!("# {skill}\n"));
+            self.ok(&["skill", "add", &directory]);
+        }
+    }
+
     pub fn path(&self, name: &str) -> PathBuf {
         self.root.join(name)
     }

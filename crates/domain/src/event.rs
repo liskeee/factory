@@ -86,6 +86,15 @@ pub enum Event {
         project: Option<String>,
         text: String,
     },
+    // the owner's default flow, which a work of a project with none runs
+    DefaultFlowSet {
+        flow: String,
+    },
+    // the files of the skill rest in the store at its level, written with this record
+    SkillAdded {
+        project: Option<String>,
+        skill: String,
+    },
     InstructionsSet {
         project: String,
         repository: String,

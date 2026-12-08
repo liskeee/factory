@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use contracts::{
-    ExportedFile, Failure, FieldProblem, Reply, Request, Response, StandingAnswerView,
+    ExportedFile, Failure, FieldProblem, Reply, Request, Response, SkillView, StandingAnswerView,
 };
 use domain::{ProjectData, ProjectRepository, Status};
 use workflow::{
-    ChosenRepository, Factory, Filing, Keep, ProjectChange, Refusal, RunningTotal, StepEnd,
-    StepRepository, StepRequest, Stopper,
+    ChosenRepository, Factory, FileEntry, Filing, Keep, Problem, ProjectChange, Refusal,
+    RunningTotal, StepEnd, StepRepository, StepRequest, Stopper,
 };
 
 use crate::store::GitStore;
@@ -197,6 +197,66 @@ impl Core {
             Request::AddFlow { project, text } => Reply::FlowAdded {
                 flow: factory.add_flow(project.as_deref(), &text)?,
             },
+            Request::ShowFlow { flow, project } => {
+                let state = factory.state()?;
+                let defined = match &project {
+                    Some(project) => {
+                        workflow::known_project(&state, project)?;
+                        state.flow(project, &flow)
+                    }
+                    None => state.owner_flows.get(&flow),
+                };
+                let Some(defined) = defined else {
+                    return Err(Refusal::Problems(vec![Problem {
+                        code: "unknown-flow",
+                        field: Some("flow"),
+                        description: match &project {
+                            Some(project) => format!("no flow `{flow}` for project `{project}`"),
+                            None => format!("no flow `{flow}` in the owner's library"),
+                        },
+                    }]));
+                };
+                Reply::Flow {
+                    flow,
+                    project,
+                    text: defined.text.clone(),
+                }
+            }
+            Request::SetOwnerDefaultFlow { flow } => {
+                factory.set_default_flow(&flow)?;
+                Reply::Done
+            }
+            Request::AddSkill {
+                project,
+                skill,
+                files,
+            } => {
+                let files = files
+                    .into_iter()
+                    .map(|file| FileEntry {
+                        path: file.path,
+                        content: file.content,
+                    })
+                    .collect();
+                factory.add_skill(project.as_deref(), &skill, files)?;
+                Reply::SkillAdded { skill }
+            }
+            Request::ListSkills { project } => {
+                let state = factory.state()?;
+                if let Some(project) = &project {
+                    workflow::known_project(&state, project)?;
+                }
+                Reply::Skills {
+                    skills: state
+                        .skills
+                        .into_iter()
+                        .filter(|(level, _)| {
+                            project.is_none() || level.is_none() || *level == project
+                        })
+                        .map(|(project, skill)| SkillView { skill, project })
+                        .collect(),
+                }
+            }
             Request::SetInstructions {
                 project,
                 repository,

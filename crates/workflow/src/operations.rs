@@ -687,6 +687,7 @@ mod tests {
             standing_answers: String::new(),
             instructions: Vec::new(),
             earlier: Vec::new(),
+            skills: Vec::new(),
         }
     }
 

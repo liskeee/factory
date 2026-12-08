@@ -64,6 +64,7 @@ fn set_up(factory: &Factory) {
         "--base",
         "main",
     ]);
+    factory.add_skills(&["writing-plans", "executing-plans"]);
     factory.ok(&["flow", "add", "build.flow"]);
     factory.ok(&["instructions", "set", "bookshop", "api", "api.md"]);
 }

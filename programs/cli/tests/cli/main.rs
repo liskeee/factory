@@ -4,6 +4,7 @@ mod codex;
 mod commands;
 mod executor;
 mod hosting;
+mod library;
 mod opencode;
 mod projects;
 mod support;

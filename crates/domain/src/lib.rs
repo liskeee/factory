@@ -8,7 +8,7 @@ pub use event::{
     Conflict, Event, LimitWindow, ProjectData, ProjectRepository, RecordedCommit, Usage, Verdict,
     WorkRepository,
 };
-pub use flow::{Flow, FlowError, Operation, Step, StepKind};
+pub use flow::{Flow, FlowError, LIBRARY, Operation, Step, StepKind};
 pub use state::{
     Command, DefinedFlow, Entry, FACTORY_PART, FRESH_STARTS, Origin, Project, REQUEST_FILE,
     Running, STEPS_PART, Session, StandingAnswer, StartReason, State, Status, StepRun, StopReason,

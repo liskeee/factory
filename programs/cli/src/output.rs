@@ -17,6 +17,17 @@ pub fn reply(reply: &Reply, done: &str, as_json: bool) {
     match reply {
         Reply::Done => println!("{done}"),
         Reply::FlowAdded { flow } => println!("added flow {flow}"),
+        Reply::Flow { text, .. } => match text.ends_with('\n') {
+            true => print!("{text}"),
+            false => println!("{text}"),
+        },
+        Reply::SkillAdded { skill } => println!("added skill {skill}"),
+        Reply::Skills { skills } => {
+            for skill in skills {
+                let scope = skill.project.as_deref().unwrap_or("all projects");
+                println!("{} [{scope}]", skill.skill);
+            }
+        }
         Reply::StandingAnswerAdded { id } => println!("added standing answer {id}"),
         Reply::StandingAnswers { answers } => {
             for answer in answers {

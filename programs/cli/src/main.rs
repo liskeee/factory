@@ -9,7 +9,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use contracts::{
-    Failure, Keep, Reply, RepositoryChoice, RepositorySetting, Request, Response, StatusView,
+    Failure, Keep, Reply, RepositoryChoice, RepositorySetting, Request, Response, SkillFile,
+    StatusView,
 };
 
 use arguments::Arguments;
@@ -25,7 +26,11 @@ Entry points:
   factory project flow <project> [<flow>]
   factory project show <project>
   factory flow add <file> [--project <project>]
+  factory flow default <flow>
+  factory flow show <flow> [--project <project>]
   factory flow list [--project <project>] [--harness <harness>]
+  factory skill add <directory> [--project <project>]
+  factory skill list [--project <project>]
   factory instructions set <project> <repository> <file>
   factory answers add|list|remove ...      standing answers
   factory work file <project> [--flow <flow>] [--harness <harness>] <request>
@@ -103,18 +108,55 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, String> {
     let plan = match group.as_str() {
         "project" => project_plan(arguments)?,
         "flow" => {
-            let action = arguments.word("add or list")?;
+            let action = arguments.word("add, default, show or list")?;
             let project = arguments.option("--project");
             match action.as_str() {
                 "add" => {
                     let text = read_text(&arguments.word("a flow file")?)?;
                     send(Request::AddFlow { project, text }, String::new())
                 }
+                "default" => send(
+                    Request::SetOwnerDefaultFlow {
+                        flow: arguments.word("a flow")?,
+                    },
+                    "set the default flow".into(),
+                ),
+                "show" => {
+                    let flow = arguments.word("a flow")?;
+                    send(Request::ShowFlow { flow, project }, String::new())
+                }
                 "list" => {
                     let harness = arguments.option("--harness");
                     send(Request::ListFlows { project, harness }, String::new())
                 }
                 other => return Err(format!("unknown action `flow {other}`")),
+            }
+        }
+        "skill" => {
+            let action = arguments.word("add or list")?;
+            let project = arguments.option("--project");
+            match action.as_str() {
+                "add" => {
+                    let directory = arguments.word("a skill directory")?;
+                    let skill = fs::canonicalize(&directory)
+                        .map_err(|error| format!("{directory}: {error}"))?
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_string)
+                        .ok_or_else(|| format!("{directory} names no skill"))?;
+                    let mut files = Vec::new();
+                    skill_files(Path::new(&directory), "", &mut files)?;
+                    send(
+                        Request::AddSkill {
+                            project,
+                            skill,
+                            files,
+                        },
+                        String::new(),
+                    )
+                }
+                "list" => send(Request::ListSkills { project }, String::new()),
+                other => return Err(format!("unknown action `skill {other}`")),
             }
         }
         "instructions" => {
@@ -434,6 +476,33 @@ fn work_plan(arguments: &mut Arguments) -> Result<Plan, String> {
         },
         other => return Err(format!("unknown action `work {other}`")),
     })
+}
+
+// Every regular file under the directory of a skill, with its path inside it; links and special files stay behind.
+fn skill_files(directory: &Path, prefix: &str, files: &mut Vec<SkillFile>) -> Result<(), String> {
+    let failed = |error: std::io::Error| format!("{}: {error}", directory.display());
+    let mut entries: Vec<_> = fs::read_dir(directory)
+        .and_then(|entries| entries.collect::<Result<_, _>>())
+        .map_err(failed)?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name = name
+            .to_str()
+            .ok_or_else(|| format!("a file name in {} is not UTF-8", directory.display()))?;
+        let path = match prefix {
+            "" => name.to_string(),
+            _ => format!("{prefix}/{name}"),
+        };
+        let kind = entry.file_type().map_err(failed)?;
+        if kind.is_dir() {
+            skill_files(&entry.path(), &path, files)?;
+        } else if kind.is_file() {
+            let content = fs::read(entry.path()).map_err(failed)?;
+            files.push(SkillFile { path, content });
+        }
+    }
+    Ok(())
 }
 
 fn read_text(file: &str) -> Result<String, String> {

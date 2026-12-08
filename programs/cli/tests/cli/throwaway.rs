@@ -53,6 +53,7 @@ pub fn prepare(factory: &Factory, harness: &str) {
     for (skill, text) in [("tiny-plan", PLAN_SKILL), ("tiny-review", REVIEW_SKILL)] {
         fs::create_dir_all(factory.path(&format!("skills/{skill}"))).unwrap();
         factory.write(&format!("skills/{skill}/SKILL.md"), text);
+        factory.ok(&["skill", "add", &format!("skills/{skill}")]);
     }
     let origin = "state/factory/mirrors/github/owner/tiny.git";
     fs::create_dir_all(factory.path(origin)).unwrap();

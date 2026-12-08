@@ -58,6 +58,8 @@ pub struct StepRequest {
     pub standing_answers: String,
     pub instructions: Vec<FileEntry>,
     pub earlier: Vec<FileEntry>,
+    // the files of the skills the step delivers, each under `<skill>/`
+    pub skills: Vec<FileEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,6 +212,17 @@ pub fn instructions_path(project: &str, repository: &str) -> String {
     format!("projects/{project}/instructions/{repository}.md")
 }
 
+// The place of a skill in the store: in the owner's library, or with a project in the project's.
+pub fn skill_path(project: Option<&str>, skill: &str) -> String {
+    match project {
+        Some(project) => format!("projects/{project}/skills/{skill}"),
+        None => format!("skills/{skill}"),
+    }
+}
+
+// the largest file of a skill, which an order carries whole
+pub const SKILL_FILE_LIMIT: usize = 20_000_000;
+
 pub struct Factory<S> {
     store: S,
 }
@@ -284,6 +297,78 @@ impl<S: Store> Factory<S> {
         };
         self.record(&[], &[event], &format!("add flow {}", flow.name))?;
         Ok(flow.name)
+    }
+
+    pub fn set_default_flow(&self, flow: &str) -> Result<(), Refusal> {
+        if !self.state()?.owner_flows.contains_key(flow) {
+            return Err(Refusal::one(
+                "unknown-flow",
+                "flow",
+                format!("no flow `{flow}` in the owner's library"),
+            ));
+        }
+        let event = Event::DefaultFlowSet {
+            flow: flow.to_string(),
+        };
+        self.record(&[], &[event], &format!("set the default flow to {flow}"))
+    }
+
+    // Adds a skill whole: files of an earlier skill of that name at that level leave the store.
+    pub fn add_skill(
+        &self,
+        project: Option<&str>,
+        skill: &str,
+        files: Vec<FileEntry>,
+    ) -> Result<(), Refusal> {
+        let state = self.state()?;
+        if let Some(project) = project {
+            known_project(&state, project)?;
+        }
+        let invalid =
+            |description: String| Err(Refusal::one("skill-invalid", "skill", description));
+        let plain = |path: &str| {
+            !path.is_empty()
+                && path
+                    .split('/')
+                    .all(|part| !part.is_empty() && part != "." && part != "..")
+        };
+        if !plain(skill) || skill.contains('/') {
+            return invalid(format!("`{skill}` is not the name of a skill"));
+        }
+        if !files.iter().any(|file| file.path == "SKILL.md") {
+            return invalid(format!("skill `{skill}` has no SKILL.md at its top"));
+        }
+        if let Some(file) = files.iter().find(|file| !plain(&file.path)) {
+            return invalid(format!("`{}` is not a path inside the skill", file.path));
+        }
+        if let Some(file) = files
+            .iter()
+            .find(|file| file.content.len() > SKILL_FILE_LIMIT)
+        {
+            return invalid(format!(
+                "`{}` is over the limit of {SKILL_FILE_LIMIT} bytes",
+                file.path
+            ));
+        }
+        let root = skill_path(project, skill);
+        let removed: Vec<String> = self
+            .store
+            .list(&root)?
+            .into_iter()
+            .filter(|path| !files.iter().any(|file| &file.path == path))
+            .map(|path| format!("{root}/{path}"))
+            .collect();
+        let written: Vec<(String, Vec<u8>)> = files
+            .into_iter()
+            .map(|file| (format!("{root}/{}", file.path), file.content))
+            .collect();
+        let event = Event::SkillAdded {
+            project: project.map(str::to_string),
+            skill: skill.to_string(),
+        };
+        self.store
+            .record(&written, &removed, &[event], &format!("add skill {skill}"))?;
+        Ok(())
     }
 
     pub fn set_instructions(
@@ -368,10 +453,10 @@ impl<S: Store> Factory<S> {
                 format!("no project `{}`", filing.project),
             );
         }
-        // shortcut: the owner's default flow is not consulted until `factory flow default` exists (slice 11)
         let flow_name = filing
             .flow
-            .or_else(|| project.and_then(|project| project.data.default_flow.clone()));
+            .or_else(|| project.and_then(|project| project.data.default_flow.clone()))
+            .or_else(|| state.default_flow.clone());
         let flow = flow_name
             .as_deref()
             .and_then(|name| state.flow(&filing.project, name));
@@ -379,7 +464,8 @@ impl<S: Store> Factory<S> {
             None if project.is_some() => problem(
                 "no-flow",
                 "flow",
-                "the work names no flow and the project has no default flow".into(),
+                "the work names no flow, and neither the project nor the owner has a default flow"
+                    .into(),
             ),
             Some(name) if flow.is_none() => problem(
                 "unknown-flow",
@@ -458,10 +544,11 @@ impl<S: Store> Factory<S> {
                 }
             }
         }
-        if let (Some(project), Some(flow)) = (project, flow)
-            && let Err(Refusal::Problems(forbidden)) = forbids(project, &flow.flow, "flow")
-        {
-            problems.extend(forbidden);
+        if let (Some(project), Some(flow)) = (project, flow) {
+            if let Err(Refusal::Problems(forbidden)) = forbids(project, &flow.flow, "flow") {
+                problems.extend(forbidden);
+            }
+            problems.extend(unknown_skills(&state, project.name(), &flow.flow));
         }
         let (Some(flow), Some(harness), true) = (flow, harness, problems.is_empty()) else {
             return Err(Refusal::Problems(problems));
@@ -647,6 +734,10 @@ impl<S: Store> Factory<S> {
         };
         // shortcut: of the checks of a filing only the forbidden operations run, since flows name no child works and steps no capabilities yet; the other two come with those slices.
         forbids(known_project(&state, &work.project)?, &defined.flow, "flow")?;
+        let unknown = unknown_skills(&state, &work.project, &defined.flow);
+        if !unknown.is_empty() {
+            return Err(Refusal::Problems(unknown));
+        }
         let event = Event::FlowChanged {
             work: work_id.to_string(),
             flow: defined.text.clone(),
@@ -779,6 +870,24 @@ impl<S: Store> Factory<S> {
             None => Vec::new(),
         };
         let definition = &work.flow.steps[step];
+        let mut skills = Vec::new();
+        for skill in definition.delivered_skills() {
+            // a skill removed from the store since the filing reaches the session as none
+            let Some(level) = state.skill_level(&work.project, skill) else {
+                continue;
+            };
+            let root = skill_path(level, skill);
+            for path in self.store.list(&root)? {
+                let content = self
+                    .store
+                    .read(&format!("{root}/{path}"))?
+                    .unwrap_or_default();
+                skills.push(FileEntry {
+                    path: format!("{skill}/{path}"),
+                    content,
+                });
+            }
+        }
         let (began, answers) = visit(work, step);
         let mut answered = Vec::new();
         for file in answers {
@@ -872,6 +981,7 @@ impl<S: Store> Factory<S> {
             standing_answers,
             instructions,
             earlier,
+            skills,
         }))
     }
 
@@ -1164,6 +1274,26 @@ fn running_step(work: &Work, request: &StepRequest) -> Result<usize, Refusal> {
             format!("work `{}` is not running `{}`", request.work, request.step),
         )),
     }
+}
+
+// Each skill a step of the flow delivers that neither the project nor the owner's library holds.
+fn unknown_skills(state: &State, project: &str, flow: &Flow) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    for step in &flow.steps {
+        for skill in step.delivered_skills() {
+            if state.skill_level(project, skill).is_none() {
+                problems.push(Problem {
+                    code: "unknown-skill",
+                    field: Some("flow"),
+                    description: format!(
+                        "step `{}` names the skill `{skill}`, which project `{project}` does not know",
+                        step.name
+                    ),
+                });
+            }
+        }
+    }
+    problems
 }
 
 fn forbids(project: &Project, flow: &Flow, field: &'static str) -> Result<(), Refusal> {

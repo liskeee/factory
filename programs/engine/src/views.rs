@@ -187,6 +187,11 @@ pub fn flow_views(state: &State, project: Option<&str>, harness: Option<&str>) -
             }
         }
     }
+    // the flow a filing with no `--flow` takes
+    let default = project
+        .and_then(|project| state.projects.get(project))
+        .and_then(|project| project.data.default_flow.as_deref())
+        .or(state.default_flow.as_deref());
     levels
         .into_iter()
         .map(|(flow, level)| {
@@ -197,8 +202,7 @@ pub fn flow_views(state: &State, project: Option<&str>, harness: Option<&str>) -
             FlowView {
                 flow: flow.to_string(),
                 level: level.to_string(),
-                // shortcut: no default flow yet; `factory flow default` comes with slice 11
-                default: false,
+                default: default == Some(flow),
                 works: works as u64,
                 cost: cost.map(cost_view),
             }

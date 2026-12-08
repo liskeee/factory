@@ -30,7 +30,7 @@ fn start(name: &str) -> Option<Factory> {
     let factory = Factory::start_processes_with(
         name,
         &[("FACTORY_CLAUDE_CODE", harness.program.display().to_string())],
-        &[("FACTORY_SKILLS", "skills".into())],
+        &[],
     )?;
     prepare(&factory, "Claude Code");
     Some(factory)

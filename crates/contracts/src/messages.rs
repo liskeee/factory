@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 7;
-pub const PROTOCOL_MAX: u32 = 7;
+pub const PROTOCOL_MIN: u32 = 8;
+pub const PROTOCOL_MAX: u32 = 8;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -107,6 +107,22 @@ pub enum Request {
         project: Option<String>,
         text: String,
     },
+    ShowFlow {
+        flow: String,
+        project: Option<String>,
+    },
+    // the owner's default flow
+    SetOwnerDefaultFlow {
+        flow: String,
+    },
+    AddSkill {
+        project: Option<String>,
+        skill: String,
+        files: Vec<SkillFile>,
+    },
+    ListSkills {
+        project: Option<String>,
+    },
     SetInstructions {
         project: String,
         repository: String,
@@ -199,6 +215,20 @@ pub struct Failure {
     pub problems: Vec<FieldProblem>,
 }
 
+// shortcut: the content crosses as a JSON array of numbers like every content of this contract, until base64 in stage 3
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillFile {
+    pub path: String,
+    pub content: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillView {
+    pub skill: String,
+    // `None` for the owner's library
+    pub project: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FieldProblem {
     pub code: String,
@@ -212,6 +242,17 @@ pub enum Reply {
     Done,
     FlowAdded {
         flow: String,
+    },
+    Flow {
+        flow: String,
+        project: Option<String>,
+        text: String,
+    },
+    SkillAdded {
+        skill: String,
+    },
+    Skills {
+        skills: Vec<SkillView>,
     },
     StandingAnswerAdded {
         id: u32,

@@ -19,6 +19,7 @@ fn set_up(factory: &Factory) {
         "--base",
         "main",
     ]);
+    factory.add_skills(&["executing-plans"]);
     factory.ok(&["flow", "add", "quick.flow"]);
 }
 

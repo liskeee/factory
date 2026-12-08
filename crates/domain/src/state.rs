@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::event::{
     Conflict, Event, ProjectData, ProjectRepository, RecordedCommit, Usage, Verdict, WorkRepository,
 };
-use crate::flow::{Flow, Operation, StepKind};
+use crate::flow::{Flow, LIBRARY, Operation, StepKind};
 
 pub const REQUEST_FILE: &str = "factory/request.md";
 pub const STEPS_PART: &str = "steps/";
@@ -505,6 +505,9 @@ pub struct State {
     pub projects: BTreeMap<String, Project>,
     pub owner_flows: BTreeMap<String, DefinedFlow>,
     pub project_flows: BTreeMap<(String, String), DefinedFlow>,
+    pub default_flow: Option<String>,
+    // each skill with its level: `None` for the owner's library, or the project
+    pub skills: BTreeSet<(Option<String>, String)>,
     pub standing_answers: Vec<StandingAnswer>,
     pub works: Vec<Work>,
     // the time of the record being folded
@@ -515,6 +518,13 @@ impl State {
     // each record with its number and its time in seconds since the Unix epoch
     pub fn fold<'a>(records: impl IntoIterator<Item = (u64, u64, &'a Event)>) -> State {
         let mut state = State::default();
+        for text in LIBRARY {
+            let flow = Flow::parse(text).expect("a library flow parses");
+            let text = text.to_string();
+            state
+                .owner_flows
+                .insert(flow.name.clone(), DefinedFlow { flow, text });
+        }
         for (record, at, event) in records {
             state.at = at;
             state.apply(record, event);
@@ -526,6 +536,18 @@ impl State {
         self.project_flows
             .get(&(project.to_string(), name.to_string()))
             .or_else(|| self.owner_flows.get(name))
+    }
+
+    // the level a work of the project takes a skill from: the project's before the owner's
+    pub fn skill_level<'a>(&self, project: &'a str, skill: &str) -> Option<Option<&'a str>> {
+        let own = (Some(project.to_string()), skill.to_string());
+        if self.skills.contains(&own) {
+            Some(Some(project))
+        } else {
+            self.skills
+                .contains(&(None, skill.to_string()))
+                .then_some(None)
+        }
     }
 
     pub fn work(&self, id: &str) -> Option<&Work> {
@@ -603,6 +625,10 @@ impl State {
                         self.owner_flows.insert(name, defined);
                     }
                 }
+            }
+            Event::DefaultFlowSet { flow } => self.default_flow = Some(flow),
+            Event::SkillAdded { project, skill } => {
+                self.skills.insert((project, skill));
             }
             Event::InstructionsSet {
                 project,
@@ -1520,6 +1546,26 @@ mod tests {
         assert_eq!(project.repository("api").unwrap().base, "release");
         assert!(project.forbidden.is_empty());
         assert_eq!(project.instructions, ["api"]);
+    }
+
+    #[test]
+    fn a_work_takes_the_skill_of_its_project_before_the_owners_and_starts_with_the_library() {
+        let skill = |project: Option<&str>, skill: &str| Event::SkillAdded {
+            project: project.map(str::to_string),
+            skill: skill.into(),
+        };
+        let events = [
+            skill(None, "plan"),
+            skill(None, "review"),
+            skill(Some("client"), "plan"),
+        ];
+        let state = State::fold(events.iter().map(|e| (0, 0, e)));
+        assert_eq!(state.skill_level("client", "plan"), Some(Some("client")));
+        assert_eq!(state.skill_level("client", "review"), Some(None));
+        assert_eq!(state.skill_level("other", "plan"), Some(None));
+        assert_eq!(state.skill_level("client", "fix"), None);
+        let library: Vec<_> = state.owner_flows.keys().map(String::as_str).collect();
+        assert_eq!(library, ["build", "fix", "specification"]);
     }
 
     #[test]
