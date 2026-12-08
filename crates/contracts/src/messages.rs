@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 9;
-pub const PROTOCOL_MAX: u32 = 9;
+pub const PROTOCOL_MIN: u32 = 10;
+pub const PROTOCOL_MAX: u32 = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -198,6 +198,13 @@ pub enum Request {
         project: Option<String>,
         harness: Option<String>,
     },
+    AddHarness {
+        text: String,
+    },
+    ListHarnesses,
+    ShowHarness {
+        harness: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,6 +289,46 @@ pub enum Reply {
         flows: Vec<FlowView>,
     },
     Project(Box<ProjectView>),
+    HarnessAdded {
+        harness: String,
+    },
+    Harnesses {
+        harnesses: Vec<HarnessView>,
+    },
+    Harness(Box<HarnessView>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessView {
+    pub harness: String,
+    pub built_in: bool,
+    // `ready` or `held`, with the reason of a hold
+    pub state: String,
+    pub reason: Option<String>,
+    pub session_limit: u32,
+    pub session_limit_default: u32,
+    pub sessions_running: u32,
+    // empty where the sessions run on the default model of the harness
+    pub classes: Vec<ClassView>,
+    pub versions_run_against: Vec<String>,
+    pub version_installed: Option<String>,
+    // `None` where the limit state is unknown
+    pub limits: Option<LimitsView>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassView {
+    pub class: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub overridden: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitsView {
+    pub read_at: u64,
+    pub windows: Vec<crate::LimitWindow>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,6 +425,8 @@ pub struct WorkView {
     pub session: Option<RunningSessionView>,
     pub usage: UsageView,
     pub outcome: OutcomeView,
+    // such as a harness of another version than the adapter or the configuration was run against
+    pub warnings: Vec<String>,
 }
 
 // The running session of a work: `tokens` is the last running total the engine heard, if any.
@@ -414,6 +463,7 @@ pub struct OutcomeView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionView {
     pub harness: String,
+    pub harness_version: Option<String>,
     pub class: String,
     pub model: Option<String>,
     pub reason: String,

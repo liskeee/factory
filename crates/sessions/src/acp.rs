@@ -8,6 +8,7 @@ use sandbox::{Execution, Grant, SESSION_HOME};
 use serde_json::{Value, json};
 
 use crate::app_server::{ECHOED_ID_BYTES, REFUSAL, live_question};
+use crate::configuration::AcpConfiguration;
 use crate::harness::{Capability, HarnessSession, LiveQuestion, Observation, Usage, ended};
 use crate::json_lines::{CAPS, JsonLines};
 
@@ -24,43 +25,16 @@ const LOGIN_REQUIRED_SAID: &str =
     "says a login is required: log in with the harness itself on this machine";
 const BETWEEN_TURNS: &str = "the harness takes a remark only between turns";
 
-pub struct AcpConfiguration {
-    pub name: &'static str,
-    pub title: &'static str,
-    pub program: &'static str,
-    pub arguments: &'static [&'static str],
-    pub environment: &'static [(&'static str, &'static str)],
-    // paths under the home, each a file or a directory, seen in the session at the same path
-    pub login: &'static [&'static str],
-    pub files: &'static [(&'static str, &'static str)],
-    pub directories: &'static [&'static str],
-    pub skills: &'static str,
-    pub models: &'static [(&'static str, &'static str, Option<&'static str>)],
-    pub refused: &'static [&'static str],
-    // naming the tool is the only declaration of the capability live question
-    pub question_tool: Option<&'static str>,
-    pub capabilities: &'static [Capability],
-    pub versions: &'static [&'static str],
-}
-
-impl AcpConfiguration {
-    pub fn model(&self, class: &str) -> Option<(&'static str, Option<&'static str>)> {
-        self.models
-            .iter()
-            .find(|(known, ..)| *known == class)
-            .map(|(_, model, effort)| (*model, *effort))
-    }
-}
-
 pub struct Acp {
-    pub configuration: &'static AcpConfiguration,
+    pub configuration: AcpConfiguration,
     pub release: PathBuf,
     pub silence: Duration,
 }
 
 pub struct AcpLaunch<'a> {
     pub first_message: &'a str,
-    pub model: &'a str,
+    // none: the session runs on the default model of the harness
+    pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub owner_home: &'a Path,
     pub directory: &'a Path,
@@ -76,7 +50,7 @@ struct Agent {
     turns_ended: u32,
     login_refused: bool,
     tokens: Option<u64>,
-    question_tool: Option<&'static str>,
+    question_tool: Option<String>,
     question_call: Option<String>,
     question: Option<(String, Vec<LiveQuestion>)>,
     unreadable: Option<String>,
@@ -132,7 +106,7 @@ impl Agent {
     }
 
     fn update(&mut self, update: &Value) {
-        let Some(tool) = self.question_tool else {
+        let Some(tool) = self.question_tool.clone() else {
             return;
         };
         if !matches!(
@@ -147,7 +121,7 @@ impl Agent {
         else {
             return;
         };
-        if update["title"].as_str() == Some(tool) {
+        if update["title"].as_str() == Some(tool.as_str()) {
             self.question_call = Some(call.to_string());
         }
         if self.question.is_some() || self.question_call.as_deref() != Some(call) {
@@ -200,6 +174,14 @@ fn option(response: &Value, category: &str) -> Option<(String, Option<String>)> 
     ))
 }
 
+// the version the harness gives of itself at the start, bounded like an id
+fn harness_version(initialize: &Value) -> Option<String> {
+    initialize["result"]["agentInfo"]["version"]
+        .as_str()
+        .filter(|version| crate::harness::plain_version(version))
+        .map(str::to_string)
+}
+
 fn written(path: &Path, content: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -210,8 +192,9 @@ fn written(path: &Path, content: &[u8]) -> io::Result<()> {
 pub struct AcpSession {
     lines: JsonLines,
     agent: Agent,
-    title: &'static str,
-    model: String,
+    title: String,
+    model: Option<String>,
+    version: Option<String>,
     next_id: u64,
     turns_reported: u32,
     question_reported: Option<String>,
@@ -225,28 +208,28 @@ impl AcpSession {
         launch: &AcpLaunch,
         mut execution: Execution,
     ) -> io::Result<AcpSession> {
-        let configuration = harness.configuration;
-        for (file, content) in configuration.files {
+        let configuration = &harness.configuration;
+        for (file, content) in &configuration.files {
             written(&launch.home.join(file), content.as_bytes())?;
         }
-        for directory in configuration.directories {
+        for directory in &configuration.directories {
             fs::create_dir_all(launch.home.join(directory))?;
         }
-        for place in configuration.login {
+        for place in &configuration.login {
             execution.grants.push(Grant::writable(
                 launch.owner_home.join(place),
                 Path::new(SESSION_HOME).join(place),
             ));
         }
         fs::create_dir_all(launch.private)?;
-        let release = Path::new(HARNESS).join(configuration.name);
+        let release = Path::new(HARNESS).join(&configuration.name);
         execution
             .grants
             .push(Grant::read_only(&harness.release, &release));
-        if let Some(skills) = launch.skills {
+        if let (Some(skills), Some(place)) = (launch.skills, &configuration.skills) {
             execution.grants.push(Grant::read_only(
                 skills,
-                Path::new(SESSION_HOME).join(configuration.skills),
+                Path::new(SESSION_HOME).join(place),
             ));
         }
         execution.environment.extend(
@@ -260,30 +243,29 @@ impl AcpSession {
                 .refused
                 .extend(configuration.refused.iter().map(|host| host.to_string()));
         }
-        execution.program = release.join(configuration.program);
-        execution.arguments = configuration
-            .arguments
-            .iter()
-            .map(|argument| argument.to_string())
-            .collect();
+        execution.program = release.join(&configuration.program);
+        execution.arguments = configuration.arguments.clone();
         execution.directory = launch.directory.to_path_buf();
         let log = File::create(launch.private.join(format!("{}.log", configuration.name)))?;
         let session = AcpSession {
             lines: JsonLines::start(&execution, log, CAPS)?,
             agent: Agent {
-                question_tool: configuration.question_tool,
+                question_tool: configuration.question_tool.clone(),
                 tokens: configuration
-                    .capabilities
+                    .capabilities()
                     .contains(&Capability::TokenUsage)
                     .then_some(0),
                 ..Agent::default()
             },
-            title: configuration.title,
-            model: [Some(launch.model), launch.effort]
-                .into_iter()
-                .flatten()
-                .collect::<Vec<_>>()
-                .join(" "),
+            title: configuration.title.clone(),
+            model: launch.model.map(|model| {
+                [Some(model), launch.effort]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }),
+            version: None,
             next_id: 0,
             turns_reported: 0,
             question_reported: None,
@@ -309,6 +291,7 @@ impl AcpSession {
         if initialize["result"]["protocolVersion"].as_u64() != Some(PROTOCOL_VERSION) {
             return Err(self.said("speaks another version of the protocol"));
         }
+        self.version = harness_version(&initialize);
         let session = self.request(
             "session/new",
             json!({ "cwd": launch.directory, "mcpServers": [] }),
@@ -322,7 +305,7 @@ impl AcpSession {
         self.agent.session = Some(id.clone());
         let mut options = session;
         for (category, label, value) in [
-            ("model", "model", Some(launch.model)),
+            ("model", "model", launch.model),
             ("thought_level", "effort", launch.effort),
         ] {
             let Some(value) = value else {
@@ -507,7 +490,8 @@ impl HarnessSession for AcpSession {
             tokens: self.agent.tokens.filter(|_| started),
             // ACP reports no usage per model call, whatever `usage_update` carries (ticket 59)
             context_at_start: None,
-            model: started.then(|| self.model.clone()),
+            model: self.model.clone().filter(|_| started),
+            harness_version: self.version.clone(),
             seconds: self.started.elapsed().as_secs(),
             limits: Vec::new(),
         }
@@ -521,7 +505,7 @@ mod tests {
     fn agent() -> Agent {
         Agent {
             session: Some("ses_1".into()),
-            question_tool: Some("question"),
+            question_tool: Some("question".into()),
             tokens: Some(0),
             ..Agent::default()
         }
@@ -655,7 +639,7 @@ mod tests {
     #[test]
     fn a_question_outlives_the_end_of_its_turn_and_its_options_may_be_plain_text() {
         let mut agent = agent();
-        agent.question_tool = Some("Run ask_question");
+        agent.question_tool = Some("Run ask_question".into());
         agent.awaited.push(6);
         agent.prompt = Some(6);
         take(

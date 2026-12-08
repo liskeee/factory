@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use contracts::{
-    ConsentView, ContextSpread, CostView, EntryView, FileView, FlowView, OutcomeView,
-    PendingDecision, ProjectRepositoryView, ProjectView, ReportView, RepositoryChoice,
-    RepositoryCommit, RunningSessionView, SessionView, Spread, StatusView, TokensSpread, UsageView,
-    WorkView,
+    ClassView, ConsentView, ContextSpread, CostView, EntryView, FileView, FlowView, HarnessView,
+    LimitWindow, LimitsView, OutcomeView, PendingDecision, ProjectRepositoryView, ProjectView,
+    ReportView, RepositoryChoice, RepositoryCommit, RunningSessionView, SessionView, Spread,
+    StatusView, TokensSpread, UsageView, WorkView,
 };
 use domain::{
     Asked, Command, Cost, Entry, Origin, Project, Session, StartReason, State, Status, StepKind,
@@ -40,6 +40,7 @@ pub fn work_view(
     waiting: &BTreeMap<String, String>,
     tokens: Option<u64>,
     now: u64,
+    harnesses: &[sessions::Description],
 ) -> WorkView {
     let name = |step: usize| work.flow.steps[step].name.clone();
     let status = match &work.status {
@@ -135,7 +136,108 @@ pub fn work_view(
                 merged_without_fix: outcome.merged_without_fix,
             }
         },
+        warnings: harnesses
+            .iter()
+            .find(|harness| harness.name == work.harness)
+            .and_then(|harness| {
+                let installed = work
+                    .sessions()
+                    .filter_map(|s| s.usage.harness_version.as_deref())
+                    .last()?;
+                another_version(harness, installed)
+            })
+            .into_iter()
+            .collect(),
     }
+}
+
+// Every harness, built in first, then those the owner added, in the order of their names.
+pub fn harness_descriptions(state: &State) -> Vec<sessions::Description> {
+    let mut described = sessions::built_in();
+    described.extend(
+        state
+            .harnesses
+            .values()
+            .filter_map(|text| sessions::AcpConfiguration::read(text).ok())
+            .map(|configuration| configuration.describe(false)),
+    );
+    described
+}
+
+pub fn harness_view(state: &State, harness: &sessions::Description) -> HarnessView {
+    let works = || {
+        state
+            .works
+            .iter()
+            .filter(|work| work.harness == harness.name)
+    };
+    let mut sessions: Vec<&Session> = works().flat_map(|work| work.sessions()).collect();
+    sessions.sort_by_key(|session| session.ended);
+    let installed = sessions
+        .iter()
+        .rev()
+        .find_map(|session| session.usage.harness_version.clone());
+    let limits = sessions
+        .iter()
+        .rfind(|session| !session.usage.limits.is_empty())
+        .map(|session| LimitsView {
+            read_at: session.ended,
+            windows: session
+                .usage
+                .limits
+                .iter()
+                .map(|limit| LimitWindow {
+                    window: limit.window.clone(),
+                    used_percent: limit.used_percent,
+                    resets_at: limit.resets_at,
+                })
+                .collect(),
+        });
+    HarnessView {
+        harness: harness.name.clone(),
+        built_in: harness.built_in,
+        // shortcut: no harness is held until a login that does not work holds one
+        state: "ready".into(),
+        reason: None,
+        session_limit: harness.session_limit,
+        session_limit_default: harness.session_limit,
+        sessions_running: works().filter(|work| work.session.is_some()).count() as u32,
+        classes: harness
+            .models
+            .iter()
+            .flatten()
+            .map(|(class, entry)| ClassView {
+                class: class.clone(),
+                model: entry.model.clone(),
+                effort: entry.effort.clone(),
+                overridden: false,
+            })
+            .collect(),
+        versions_run_against: harness.versions.clone(),
+        warnings: installed
+            .as_deref()
+            .and_then(|installed| another_version(harness, installed))
+            .into_iter()
+            .collect(),
+        version_installed: installed,
+        limits,
+    }
+}
+
+// the warning for an installed version the adapter or the configuration was not run against
+fn another_version(harness: &sessions::Description, installed: &str) -> Option<String> {
+    if harness.versions.is_empty() || harness.versions.iter().any(|version| version == installed) {
+        return None;
+    }
+    let by = match harness.configured {
+        true => "the configuration",
+        false => "the adapter",
+    };
+    Some(format!(
+        "{} {installed} is installed and {by} was run against {}",
+        harness.name,
+        harness.versions.join(", ")
+    ))
 }
 
 fn running_session(work: &Work, tokens: Option<u64>, now: u64) -> Option<RunningSessionView> {
@@ -165,6 +267,7 @@ fn reason_id(reason: StartReason) -> String {
 fn session_view(session: &Option<Session>) -> Option<SessionView> {
     session.as_ref().map(|session| SessionView {
         harness: session.harness.clone(),
+        harness_version: session.usage.harness_version.clone(),
         class: session.class.clone(),
         model: session.usage.model.clone(),
         reason: reason_id(session.reason),
@@ -258,20 +361,28 @@ fn stop_reason(work: &Work, reason: &StopReason) -> String {
         StopReason::NoWayBack => {
             "a step did not pass and the flow names no step to go back to".into()
         }
-        StopReason::Unfinished => work
-            .history
-            .iter()
-            .rev()
-            .find_map(|entry| match entry {
-                Entry::Unfinished {
-                    fresh_starts,
-                    reason,
-                    ..
-                } => Some(unfinished(*fresh_starts, reason)),
-                _ => None,
-            })
+        StopReason::Unfinished => last_unfinished(work)
+            .map(|(fresh_starts, reason)| unfinished(fresh_starts, reason))
             .unwrap_or_else(|| "the step did not finish".into()),
+        // the entry of the session names the tool and shows the input that came
+        StopReason::UnreadableQuestion => match last_unfinished(work) {
+            Some((_, problem)) => format!("{UNREADABLE}: {problem}"),
+            None => UNREADABLE.into(),
+        },
     }
+}
+
+const UNREADABLE: &str = "the harness asked a question the adapter cannot read";
+
+fn last_unfinished(work: &Work) -> Option<(u32, &str)> {
+    work.history.iter().rev().find_map(|entry| match entry {
+        Entry::Unfinished {
+            fresh_starts,
+            reason,
+            ..
+        } => Some((*fresh_starts, reason.as_str())),
+        _ => None,
+    })
 }
 
 fn unfinished(fresh_starts: u32, reason: &str) -> String {
@@ -342,6 +453,7 @@ fn entry_view(work: &Work, entry: &Entry) -> EntryView {
             // the reason of an unfinished step stands in the entry before this one
             reason: match reason {
                 StopReason::Unfinished => "the step did not finish".into(),
+                StopReason::UnreadableQuestion => UNREADABLE.into(),
                 other => stop_reason(work, other),
             },
         },

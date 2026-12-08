@@ -4,6 +4,7 @@ mod app_server;
 mod beneath;
 mod claude_code;
 mod codex;
+mod configuration;
 mod first_message;
 mod harness;
 mod json_lines;
@@ -11,8 +12,8 @@ mod opencode;
 mod stand_in;
 mod transcript;
 
-pub use acp::{Acp, AcpConfiguration, AcpLaunch, AcpSession};
-pub use antigravity::ANTIGRAVITY;
+pub use acp::{Acp, AcpLaunch, AcpSession};
+pub use antigravity::antigravity;
 pub use claude_code::{
     CLAUDE_CODE_CAPABILITIES, CLAUDE_CODE_LOGIN, CLAUDE_CODE_VERSIONS, ClaudeCode,
     ClaudeCodeSession, ClaudeLaunch, class_model,
@@ -20,10 +21,13 @@ pub use claude_code::{
 pub use codex::{
     CODEX_CAPABILITIES, CODEX_LOGIN, CODEX_VERSIONS, Codex, CodexLaunch, CodexSession, codex_model,
 };
+pub use configuration::{
+    AcpConfiguration, BUILT_IN, CLASSES, ClassEntry, Description, Fault, SESSION_LIMIT, built_in,
+};
 pub use first_message::{FirstMessage, REMINDER, SessionRepository, SkillDelivery};
 pub use harness::{
     Capability, HarnessSession, Limit, LiveQuestion, Observation, OverLimit, SILENCE, Usage,
     over_limit,
 };
-pub use opencode::OPENCODE;
+pub use opencode::opencode;
 pub use stand_in::{STAND_IN_CAPABILITIES, StandInHarness, StandInSession};

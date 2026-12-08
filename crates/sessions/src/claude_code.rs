@@ -481,6 +481,7 @@ impl HarnessSession for ClaudeCodeSession {
             tokens: self.main.as_ref().map(|_| self.transcript.tokens()),
             context_at_start: self.transcript.context_at_start,
             model: self.transcript.model.clone(),
+            harness_version: self.transcript.version.clone(),
             seconds: self.started.elapsed().as_secs(),
             limits: self.limits.clone(),
         }

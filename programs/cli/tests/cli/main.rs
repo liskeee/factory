@@ -3,6 +3,7 @@ mod claude_code;
 mod codex;
 mod commands;
 mod executor;
+mod harnesses;
 mod hosting;
 mod library;
 mod opencode;

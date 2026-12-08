@@ -56,7 +56,7 @@ for line in sys.stdin:
     record("requests.jsonl", {"method": method, "params": message.get("params")})
     ident = message.get("id")
     if method == "initialize":
-        send({"id": ident, "result": {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": []}})
+        send({"id": ident, "result": {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": [], "agentInfo": {"name": "Fake", "version": "0.4.2"}}})
     elif method == "session/new":
         send({"id": ident, "result": {"sessionId": "ses_1", "configOptions": options()}})
     elif method == "session/set_config_option":

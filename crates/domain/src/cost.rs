@@ -187,6 +187,7 @@ mod tests {
         let usage = |tokens: Option<u64>| {
             Some(Usage {
                 model: Some("model".into()),
+                harness_version: None,
                 tokens,
                 context_at_start: tokens.map(|tokens| tokens / 10),
                 limits: Vec::new(),
@@ -230,6 +231,7 @@ mod tests {
                     reason: "no result file".into(),
                     known: true,
                     usage: usage(tokens[0]),
+                    stop: None,
                 },
             ),
             (at + 20, start(0, StartReason::FreshStart)),

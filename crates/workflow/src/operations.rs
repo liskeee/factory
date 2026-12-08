@@ -649,6 +649,7 @@ mod tests {
             work: "w1".into(),
             project: "shop".into(),
             harness: "harness".into(),
+            configuration: None,
             step: operation.id().into(),
             kind: StepKind::Operation(operation),
             visit: 2,

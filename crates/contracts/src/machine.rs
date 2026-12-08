@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::messages::{Asked, Failure, ProtocolRange, RepositoryCommit};
 
-pub const MACHINE_PROTOCOL_MIN: u32 = 9;
-pub const MACHINE_PROTOCOL_MAX: u32 = 9;
+pub const MACHINE_PROTOCOL_MIN: u32 = 10;
+pub const MACHINE_PROTOCOL_MAX: u32 = 10;
 pub const FILE_LIMIT: u64 = 20_000_000;
 pub const FOLDER_LIMIT: u64 = 200_000_000;
 
@@ -190,6 +190,8 @@ pub struct SessionOrder {
     pub step: String,
     pub visit: u32,
     pub harness: String,
+    // the text of a configuration the owner added; none for a harness built into the factory
+    pub configuration: Option<String>,
     pub class: String,
     pub skill: Option<String>,
     pub skills: Vec<FolderFile>,
@@ -216,6 +218,7 @@ pub struct SessionUsage {
     // the input tokens of the first model call of the main conversation, cache included
     pub context_at_start: Option<u64>,
     pub model: Option<String>,
+    pub harness_version: Option<String>,
     pub seconds: u64,
     pub limits: Vec<LimitWindow>,
 }
@@ -285,6 +288,11 @@ pub enum SessionReport {
         known: bool,
         usage: SessionUsage,
     },
+    // a call of the question tool the adapter cannot read: the work stops for the owner
+    UnreadableQuestion {
+        problem: String,
+        usage: SessionUsage,
+    },
     Refused {
         failure: Failure,
     },
@@ -296,7 +304,7 @@ mod tests {
 
     #[test]
     fn an_order_with_an_unknown_field_is_rejected() {
-        let order = r#"{"order":"run-session","work":"w1","step":"Build","visit":1,"harness":"stand-in","class":"fast","skill":null,"skills":[],"request":"","start":{"start":"first"},"branch":"factory/main/w1","toolchains":[],"reason":null,"answered":[],"repositories":[],"folder":[],"standing_answers":"","instructions":[],"earlier":[]}"#;
+        let order = r#"{"order":"run-session","work":"w1","step":"Build","visit":1,"harness":"stand-in","configuration":null,"class":"fast","skill":null,"skills":[],"request":"","start":{"start":"first"},"branch":"factory/main/w1","toolchains":[],"reason":null,"answered":[],"repositories":[],"folder":[],"standing_answers":"","instructions":[],"earlier":[]}"#;
         assert!(serde_json::from_str::<Order>(order).is_ok());
         let unknown = order.replace(r#""visit":1"#, r#""visit":1,"login":"any""#);
         assert!(serde_json::from_str::<Order>(&unknown).is_err());

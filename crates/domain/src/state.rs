@@ -74,6 +74,8 @@ pub struct Session {
     pub reason: StartReason,
     // from the start of the session to its end, as the engine recorded them
     pub seconds: u64,
+    // when the engine recorded its end, in seconds since the Unix epoch
+    pub ended: u64,
     pub usage: Usage,
 }
 
@@ -152,6 +154,8 @@ pub enum StopReason {
     NoCommitIdentity,
     ToolchainInstallFailed { toolchain: String, cause: String },
     HostToolMissing { tool: String },
+    // a call of the question tool the adapter cannot read; the entry of the session names the tool and the input
+    UnreadableQuestion,
 }
 
 impl StopReason {
@@ -167,6 +171,7 @@ impl StopReason {
             StopReason::NoCommitIdentity => "no-commit-identity",
             StopReason::ToolchainInstallFailed { .. } => "toolchain-install-failed",
             StopReason::HostToolMissing { .. } => "host-tool-missing",
+            StopReason::UnreadableQuestion => "unreadable-question",
         }
     }
 
@@ -179,9 +184,8 @@ impl StopReason {
             StopReason::NoWayBack
             | StopReason::Unfinished
             | StopReason::ConflictReturned { .. }
-            | StopReason::PullRequestClosed { .. } => {
-                &[Command::Retry, Command::Back, Command::End]
-            }
+            | StopReason::PullRequestClosed { .. }
+            | StopReason::UnreadableQuestion => &[Command::Retry, Command::Back, Command::End],
             StopReason::HostingRefused { .. }
             | StopReason::NoCommitIdentity
             | StopReason::ToolchainInstallFailed { .. }
@@ -384,6 +388,7 @@ impl Work {
             class: class.clone(),
             reason: running.reason,
             seconds: at.saturating_sub(running.at),
+            ended: at,
             usage: usage.unwrap_or_default(),
         })
     }
@@ -487,6 +492,8 @@ pub struct State {
     // each skill with its level: `None` for the owner's library, or the project
     pub skills: BTreeSet<(Option<String>, String)>,
     pub standing_answers: Vec<StandingAnswer>,
+    // the configurations the owner added, each by its name, as the text was added
+    pub harnesses: BTreeMap<String, String>,
     pub works: Vec<Work>,
     // the time of the record being folded
     at: u64,
@@ -605,6 +612,9 @@ impl State {
                 }
             }
             Event::DefaultFlowSet { flow } => self.default_flow = Some(flow),
+            Event::HarnessAdded { harness, text } => {
+                self.harnesses.insert(harness, text);
+            }
             Event::SkillAdded { project, skill } => {
                 self.skills.insert((project, skill));
             }
@@ -714,6 +724,7 @@ impl State {
                 reason,
                 known,
                 usage,
+                stop,
             } => {
                 let at = self.at;
                 if let Some(work) = self.work_mut(&work) {
@@ -726,7 +737,9 @@ impl State {
                         session,
                     });
                     // with a known reason and a fresh start left the work stays ready at the step
-                    if !known || work.fresh_starts >= FRESH_STARTS {
+                    if let Some(stop) = stop {
+                        work.stop(step, stop);
+                    } else if !known || work.fresh_starts >= FRESH_STARTS {
                         work.stop(step, StopReason::Unfinished);
                     }
                 }
@@ -1276,6 +1289,7 @@ mod tests {
             reason: "no result file".into(),
             known,
             usage: None,
+            stop: None,
         }
     }
 
@@ -1306,6 +1320,39 @@ mod tests {
         let work = fold(&events);
         assert_eq!(work.fresh_starts, 0, "a new visit has its own fresh starts");
         assert_eq!(work.start_reason(0), StartReason::OwnerCommand);
+    }
+
+    #[test]
+    fn a_question_the_adapter_cannot_read_stops_the_work_with_its_own_stop() {
+        let mut events = filed();
+        events.push(started(0, StartReason::FirstRun));
+        let mut event = unfinished(0, false);
+        if let Event::StepUnfinished { stop, .. } = &mut event {
+            *stop = Some(StopReason::UnreadableQuestion);
+        }
+        events.push(event);
+        let work = fold(&events);
+        assert_eq!(work.status, stopped(0, StopReason::UnreadableQuestion));
+        assert_eq!(work.fresh_starts, 0);
+        assert_eq!(
+            StopReason::UnreadableQuestion.takes(),
+            [Command::Retry, Command::Back, Command::End]
+        );
+    }
+
+    #[test]
+    fn an_added_harness_is_kept_by_its_name_and_a_second_replaces_it() {
+        let added = |text: &str| Event::HarnessAdded {
+            harness: "kilo".into(),
+            text: text.into(),
+        };
+        let state = State::fold(
+            [added("first"), added("second")]
+                .iter()
+                .enumerate()
+                .map(|(record, event)| (record as u64, 0, event)),
+        );
+        assert_eq!(state.harnesses["kilo"], "second");
     }
 
     #[test]

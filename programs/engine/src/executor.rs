@@ -368,6 +368,7 @@ impl Machine for LocalExecutor {
             step: request.step.clone(),
             visit: request.visit,
             harness: request.harness.clone(),
+            configuration: request.configuration.clone(),
             class: class.clone(),
             skill: skill.clone(),
             skills: folder_files(&request.skills),
@@ -424,6 +425,7 @@ impl Machine for LocalExecutor {
                     reason: "the executor stopped during the session".into(),
                     known: true,
                     usage: None,
+                    stop: None,
                 });
             }
         };
@@ -448,6 +450,16 @@ impl Machine for LocalExecutor {
                     reason,
                     known,
                     usage: Some(recorded(usage)),
+                    stop: None,
+                })
+            }
+            SessionReport::UnreadableQuestion { problem, usage } => {
+                log_usage(&request, &usage);
+                Ok(StepEnd::Unfinished {
+                    reason: problem,
+                    known: false,
+                    usage: Some(recorded(usage)),
+                    stop: Some(StopReason::UnreadableQuestion),
                 })
             }
             SessionReport::Refused { failure } => Err(failure.description),
@@ -465,6 +477,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn recorded(usage: SessionUsage) -> Usage {
     Usage {
         model: usage.model,
+        harness_version: usage.harness_version,
         tokens: usage.tokens,
         context_at_start: usage.context_at_start,
         limits: usage
@@ -483,10 +496,16 @@ fn with_usage(end: StepEnd, usage: SessionUsage) -> StepEnd {
     let usage = Some(recorded(usage));
     match end {
         StepEnd::Handed(outcome) => StepEnd::Handed(StepOutcome { usage, ..outcome }),
-        StepEnd::Unfinished { reason, known, .. } => StepEnd::Unfinished {
+        StepEnd::Unfinished {
+            reason,
+            known,
+            stop,
+            ..
+        } => StepEnd::Unfinished {
             reason,
             known,
             usage,
+            stop,
         },
         stopped @ StepEnd::Stopped(_) => stopped,
     }
@@ -620,5 +639,6 @@ fn invalid(problem: String) -> StepEnd {
         ),
         known: true,
         usage: None,
+        stop: None,
     }
 }

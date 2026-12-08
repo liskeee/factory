@@ -17,3 +17,4 @@ libc.workspace = true
 factory-engine.workspace = true
 workflow.workspace = true
 domain.workspace = true
+sessions.workspace = true

@@ -7,6 +7,8 @@ pub use operations::{
 
 use std::sync::Arc;
 
+use sessions::AcpConfiguration;
+
 use domain::{
     Command, Conflict, Entry, Event, FACTORY_PART, Flow, Operation, Project, ProjectData,
     ProjectRepository, REQUEST_FILE, RecordedCommit, STEPS_PART, StartReason, State, Status,
@@ -41,6 +43,8 @@ pub struct StepRequest {
     pub work: String,
     pub project: String,
     pub harness: String,
+    // the text of the configuration of a harness the owner added
+    pub configuration: Option<String>,
     pub step: String,
     pub kind: StepKind,
     pub visit: u32,
@@ -82,6 +86,8 @@ pub enum StepEnd {
         reason: String,
         known: bool,
         usage: Option<Usage>,
+        // a session the step cannot start again stops the work with this in place of `unfinished`
+        stop: Option<StopReason>,
     },
     // an operation met a cause outside the change
     Stopped(StopReason),
@@ -270,7 +276,12 @@ impl<S: Store> Factory<S> {
             ProjectChange::Forbidden(forbidden) => data.forbidden = forbidden,
             ProjectChange::Toolchains(toolchains) => data.toolchains = toolchains,
             ProjectChange::HostTools(tools) => data.host_tools = tools,
-            ProjectChange::Harness(harness) => data.harness = Some(harness),
+            ProjectChange::Harness(harness) => {
+                if !known_harness(&state, &harness) {
+                    return Err(unknown_harness(&harness));
+                }
+                data.harness = Some(harness)
+            }
             ProjectChange::DefaultFlow(flow) => data.default_flow = flow,
         }
         self.set_project(data, &format!("set project {project}"))
@@ -297,6 +308,36 @@ impl<S: Store> Factory<S> {
         };
         self.record(&[], &[event], &format!("add flow {}", flow.name))?;
         Ok(flow.name)
+    }
+
+    // A configuration of the owner, kept as its text; one of the same name is replaced as a whole.
+    pub fn add_harness(&self, text: &str) -> Result<String, Refusal> {
+        let configuration = AcpConfiguration::read(text).map_err(|faults| {
+            Refusal::Problems(
+                faults
+                    .into_iter()
+                    .map(|fault| Problem {
+                        code: "harness-invalid",
+                        field: Some(fault.field),
+                        description: fault.description,
+                    })
+                    .collect(),
+            )
+        })?;
+        let name = configuration.name;
+        if sessions::BUILT_IN.contains(&name.as_str()) {
+            return Err(Refusal::one(
+                "harness-exists",
+                "name",
+                format!("the name `{name}` belongs to a harness built into the factory"),
+            ));
+        }
+        let event = Event::HarnessAdded {
+            harness: name.clone(),
+            text: text.to_string(),
+        };
+        self.record(&[], &[event], &format!("add harness {name}"))?;
+        Ok(name)
     }
 
     pub fn set_default_flow(&self, flow: &str) -> Result<(), Refusal> {
@@ -478,8 +519,12 @@ impl<S: Store> Factory<S> {
             .harness
             .filter(|harness| !harness.trim().is_empty())
             .or_else(|| project.and_then(|project| project.data.harness.clone()));
-        if harness.is_none() {
-            problem("no-harness", "harness", "a work needs a harness".into());
+        match &harness {
+            None => problem("no-harness", "harness", "a work needs a harness".into()),
+            Some(name) if !known_harness(&state, name) => {
+                problem("unknown-harness", "harness", format!("no harness `{name}`"))
+            }
+            Some(_) => {}
         }
         if filing.request.trim().is_empty() {
             problem("empty-request", "request", "a work needs a request".into());
@@ -944,6 +989,7 @@ impl<S: Store> Factory<S> {
             work: work.id.clone(),
             project: work.project.clone(),
             harness: work.harness.clone(),
+            configuration: state.harnesses.get(&work.harness).cloned(),
             step: definition.name.clone(),
             kind: definition.kind.clone(),
             visit: work.visit(step),
@@ -1133,6 +1179,7 @@ impl<S: Store> Factory<S> {
         reason: &str,
         known: bool,
         usage: Option<Usage>,
+        stop: Option<StopReason>,
     ) -> Result<(), Refusal> {
         let state = self.state()?;
         let step = running_step(known_work(&state, &request.work)?, request)?;
@@ -1142,6 +1189,7 @@ impl<S: Store> Factory<S> {
             reason: reason.to_string(),
             known,
             usage,
+            stop,
         };
         let message = format!(
             "{} {} visit {} did not finish",
@@ -1164,6 +1212,7 @@ impl<S: Store> Factory<S> {
                     reason: "the engine stopped during the session".into(),
                     known: true,
                     usage: None,
+                    stop: None,
                 })
             })
             .collect();
@@ -1417,6 +1466,19 @@ fn project_problems(data: &ProjectData) -> Vec<Problem> {
         }
     }
     problems
+}
+
+// a harness built into the factory or one the owner added
+pub fn known_harness(state: &State, harness: &str) -> bool {
+    sessions::BUILT_IN.contains(&harness) || state.harnesses.contains_key(harness)
+}
+
+fn unknown_harness(harness: &str) -> Refusal {
+    Refusal::one(
+        "unknown-harness",
+        "harness",
+        format!("no harness `{harness}`"),
+    )
 }
 
 pub fn known_project<'a>(state: &'a State, project: &str) -> Result<&'a Project, Refusal> {

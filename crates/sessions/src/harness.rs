@@ -12,8 +12,6 @@ pub enum Capability {
     TokenUsage,
     LimitState,
     EndReason,
-    Transcript,
-    TerminalTakeover,
     SkillDiscovery,
 }
 
@@ -51,6 +49,8 @@ pub struct Usage {
     pub tokens: Option<u64>,
     pub context_at_start: Option<u64>,
     pub model: Option<String>,
+    // the version the harness gave of itself, where the adapter read one
+    pub harness_version: Option<String>,
     pub seconds: u64,
     pub limits: Vec<Limit>,
 }
@@ -77,6 +77,11 @@ pub fn over_limit(error: &io::Error) -> Option<&OverLimit> {
     error
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<OverLimit>())
+}
+
+// A version as a harness prints it: short, and nothing a log or a view must escape.
+pub(crate) fn plain_version(version: &str) -> bool {
+    !version.is_empty() && version.len() <= 64 && version.chars().all(|c| c.is_ascii_graphic())
 }
 
 pub(crate) fn exceeded(file: &str, limit: u64) -> io::Error {

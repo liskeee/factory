@@ -116,6 +116,7 @@ impl Machine for StandIn {
                 reason: "the session was stopped".into(),
                 known: true,
                 usage: None,
+                stop: None,
             });
         }
         match self.script.lock().unwrap().pop_front() {
@@ -216,6 +217,7 @@ pub fn used(outcome: StepOutcome, tokens: Option<u64>, context: Option<u64>) -> 
     StepOutcome {
         usage: Some(Usage {
             model: Some("claude-haiku-5-5".into()),
+            harness_version: None,
             tokens,
             context_at_start: context,
             limits: Vec::new(),

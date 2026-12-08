@@ -5,8 +5,7 @@ use std::time::Duration;
 use sandbox::{Execution, Grant, Mediation};
 use serde_json::{Value, json};
 use sessions::{
-    Acp, AcpConfiguration, AcpLaunch, AcpSession, Capability, HarnessSession, LiveQuestion,
-    Observation,
+    Acp, AcpConfiguration, AcpLaunch, AcpSession, HarnessSession, LiveQuestion, Observation,
 };
 
 const ROLES: &str = env!("CARGO_BIN_EXE_factory-executor");
@@ -14,22 +13,23 @@ const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-acp/agent");
 const FOLDER: &str = "/factory/folder";
 const LOGIN: &str = r#"{"token":"installed login"}"#;
 
-const FAKE_AGENT: AcpConfiguration = AcpConfiguration {
-    name: "fake",
-    title: "Fake",
-    program: "agent",
-    arguments: &[],
-    environment: &[("FAKE_SETTING", "1")],
-    login: &["login/auth.json", "data"],
-    files: &[("config/fake.json", "{\"written\": true}\n")],
-    directories: &["config/empty"],
-    skills: "config/skills",
-    models: &[("fast", "x/luna", None)],
-    refused: &["refresh.invalid"],
-    question_tool: Some("question"),
-    capabilities: &[Capability::ModelChoice, Capability::TokenUsage],
-    versions: &[],
-};
+// token usage is declared and the class table is that of the fake agent
+fn fake_agent() -> AcpConfiguration {
+    AcpConfiguration::read(
+        r#"{"name": "fake", "title": "Fake", "program": "agent",
+            "environment": {"FAKE_SETTING": "1"},
+            "login": ["login/auth.json", "data"],
+            "files": {"config/fake.json": "{\"written\": true}\n"},
+            "directories": ["config/empty"],
+            "skills": "config/skills",
+            "models": {"strong": {"model": "x/sol"}, "standard": {"model": "x/terra"}, "fast": {"model": "x/luna"}},
+            "refused": ["refresh.invalid"],
+            "question_tool": "question",
+            "token_usage": true,
+            "versions": ["0.4.2"]}"#,
+    )
+    .unwrap()
+}
 
 struct Root(PathBuf);
 
@@ -81,13 +81,13 @@ fn root(name: &str) -> Option<Root> {
     Some(root)
 }
 
-fn start(root: &Root, model: &str, effort: Option<&str>) -> std::io::Result<AcpSession> {
+fn start(root: &Root, model: Option<&str>, effort: Option<&str>) -> std::io::Result<AcpSession> {
     start_silent_after(root, model, effort, sessions::SILENCE)
 }
 
 fn start_silent_after(
     root: &Root,
-    model: &str,
+    model: Option<&str>,
     effort: Option<&str>,
     silence: Duration,
 ) -> std::io::Result<AcpSession> {
@@ -117,7 +117,7 @@ fn start_silent_after(
     };
     AcpSession::start(
         &Acp {
-            configuration: &FAKE_AGENT,
+            configuration: fake_agent(),
             release: root.path("release"),
             silence,
         },
@@ -127,16 +127,32 @@ fn start_silent_after(
 }
 
 #[test]
+fn a_harness_with_no_class_table_runs_on_its_default_model() {
+    let Some(root) = root("default-model") else {
+        return;
+    };
+    let mut session = start(&root, None, None).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    assert_eq!(session.usage().model, None);
+    session.stop().unwrap();
+    assert_eq!(
+        root.methods()[..3],
+        ["initialize", "session/new", "session/prompt"]
+    );
+}
+
+#[test]
 fn a_session_on_an_acp_agent_takes_its_model_ends_turns_asks_and_stops() {
     let Some(root) = root("session") else {
         return;
     };
-    let mut session = start(&root, "x/luna", Some("medium")).unwrap();
+    let mut session = start(&root, Some("x/luna"), Some("medium")).unwrap();
     assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
     let usage = session.usage();
     assert_eq!(usage.tokens, Some(100));
     assert_eq!(usage.context_at_start, None);
     assert_eq!(usage.model.as_deref(), Some("x/luna medium"));
+    assert_eq!(usage.harness_version.as_deref(), Some("0.4.2"));
     assert!(usage.limits.is_empty());
 
     session.remark("The result file is missing.").unwrap();
@@ -204,7 +220,7 @@ fn a_call_of_the_question_tool_in_another_shape_is_reported_and_not_waited_out()
     let Some(root) = root("unreadable") else {
         return;
     };
-    let mut session = start(&root, "x/luna", None).unwrap();
+    let mut session = start(&root, Some("x/luna"), None).unwrap();
     assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
     session.remark("Ask in another shape.").unwrap();
     assert_eq!(
@@ -222,7 +238,7 @@ fn a_model_the_agent_does_not_take_ends_the_start_before_any_prompt() {
     let Some(root) = root("refused") else {
         return;
     };
-    let refused = start(&root, "x/refused", None).err().unwrap();
+    let refused = start(&root, Some("x/refused"), None).err().unwrap();
     assert_eq!(refused.to_string(), "Fake did not take the model x/refused");
     assert!(!root.methods().contains(&"session/prompt".to_string()));
 }
@@ -232,7 +248,8 @@ fn an_acp_agent_that_sends_nothing_for_the_silence_limit_is_silent() {
     let Some(root) = root("silent") else {
         return;
     };
-    let mut session = start_silent_after(&root, "x/luna", None, Duration::from_secs(1)).unwrap();
+    let mut session =
+        start_silent_after(&root, Some("x/luna"), None, Duration::from_secs(1)).unwrap();
     assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
     // the fake waits for the next prompt and sends nothing meanwhile
     assert_eq!(session.observe().unwrap(), Observation::Silent);

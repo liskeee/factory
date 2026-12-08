@@ -43,6 +43,7 @@ dependencies = [
  "factory-engine",
  "libc",
  "serde_json",
+ "sessions",
  "workflow",
 ]
 
@@ -55,6 +56,7 @@ dependencies = [
  "integrations",
  "serde",
  "serde_json",
+ "sessions",
  "workflow",
  "workspace",
 ]
@@ -197,6 +199,7 @@ version = "0.1.0"
 dependencies = [
  "rustix",
  "sandbox",
+ "serde",
  "serde_json",
 ]
 
@@ -237,6 +240,7 @@ name = "workflow"
 version = "0.1.0"
 dependencies = [
  "domain",
+ "sessions",
 ]
 
 [[package]]

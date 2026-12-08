@@ -12,6 +12,8 @@ const SAID_CHARS: usize = 300;
 pub(crate) struct Transcript {
     pub(crate) turns_ended: u32,
     pub(crate) model: Option<String>,
+    // the version of Claude Code every entry names
+    pub(crate) version: Option<String>,
     // Claude Code's own sentence of a call its login was refused for
     pub(crate) login_refused: Option<String>,
     // the input of the first model call of the main conversation, cache included
@@ -26,6 +28,12 @@ impl Transcript {
         let Ok(record) = serde_json::from_str::<Value>(line) else {
             return;
         };
+        if self.version.is_none() {
+            self.version = record["version"]
+                .as_str()
+                .filter(|version| crate::harness::plain_version(version))
+                .map(str::to_string);
+        }
         match record["type"].as_str() {
             Some("system")
                 if record["subtype"] == "turn_duration"
@@ -251,5 +259,14 @@ mod tests {
             limits(r#"{"rate_limits":{"seven\n\u001b[31m":{"used_percentage":1,"resets_at":1}}}"#)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn the_version_is_that_of_the_first_entry_naming_one() {
+        let mut transcript = Transcript::default();
+        transcript.read_main(r#"{"type":"attachment"}"#);
+        transcript.read_main(r#"{"type":"attachment","version":"2.1.339"}"#);
+        transcript.read_main(r#"{"type":"user","version":"9.9.9"}"#);
+        assert_eq!(transcript.version.as_deref(), Some("2.1.339"));
     }
 }

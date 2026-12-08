@@ -132,6 +132,23 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, String> {
                 other => return Err(format!("unknown action `flow {other}`")),
             }
         }
+        "harness" => {
+            let action = arguments.word("add, list or show")?;
+            match action.as_str() {
+                "add" => {
+                    let text = read_text(&arguments.word("a harness configuration file")?)?;
+                    send(Request::AddHarness { text }, String::new())
+                }
+                "list" => send(Request::ListHarnesses, String::new()),
+                "show" => send(
+                    Request::ShowHarness {
+                        harness: arguments.word("a harness")?,
+                    },
+                    String::new(),
+                ),
+                other => return Err(format!("unknown action `harness {other}`")),
+            }
+        }
         "skill" => {
             let action = arguments.word("add or list")?;
             let project = arguments.option("--project");

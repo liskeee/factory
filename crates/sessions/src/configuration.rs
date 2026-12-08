@@ -1,0 +1,417 @@
+use std::collections::BTreeMap;
+use std::path::{Component, Path};
+
+use serde::Deserialize;
+
+use crate::harness::Capability;
+
+// The names of the harnesses built into the factory, which no added configuration takes.
+pub const BUILT_IN: &[&str] = &[
+    "claude-code",
+    "codex",
+    "opencode",
+    "antigravity",
+    "stand-in",
+];
+pub const CLASSES: [&str; 3] = ["strong", "standard", "fast"];
+pub const SESSION_LIMIT: u32 = 3;
+// written in the session home by the executor, which no configuration replaces
+const EXECUTOR_FILES: [&str; 2] = [".gitconfig", ".ssh/config"];
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassEntry {
+    pub model: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
+// A harness that speaks ACP, as one JSON text of the form of part 9.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpConfiguration {
+    pub name: String,
+    pub title: String,
+    pub program: String,
+    #[serde(default)]
+    pub arguments: Vec<String>,
+    #[serde(default)]
+    pub environment: BTreeMap<String, String>,
+    // paths under the home, each a file or a directory, seen in the session at the same path
+    pub login: Vec<String>,
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+    #[serde(default)]
+    pub directories: Vec<String>,
+    #[serde(default)]
+    pub skills: Option<String>,
+    // none: the sessions run on the default model of the harness
+    #[serde(default)]
+    pub models: Option<BTreeMap<String, ClassEntry>>,
+    #[serde(default = "session_limit")]
+    pub session_limit: u32,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub refused: Vec<String>,
+    #[serde(default)]
+    pub tools: Vec<String>,
+    // naming the tool is the only declaration of the capability live question
+    #[serde(default)]
+    pub question_tool: Option<String>,
+    #[serde(default)]
+    pub token_usage: bool,
+    pub versions: Vec<String>,
+}
+
+fn session_limit() -> u32 {
+    SESSION_LIMIT
+}
+
+// One fault of a configuration, as the owner is told it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fault {
+    pub field: &'static str,
+    pub description: String,
+}
+
+impl AcpConfiguration {
+    // Reads and checks a configuration; its name is not checked against the built-in harnesses.
+    pub fn read(text: &str) -> Result<AcpConfiguration, Vec<Fault>> {
+        let configuration: AcpConfiguration = serde_json::from_str(text).map_err(|error| {
+            vec![Fault {
+                field: "text",
+                description: error.to_string(),
+            }]
+        })?;
+        let faults = configuration.faults();
+        if faults.is_empty() {
+            Ok(configuration)
+        } else {
+            Err(faults)
+        }
+    }
+
+    fn faults(&self) -> Vec<Fault> {
+        let mut faults = Vec::new();
+        let mut fault = |field, description| faults.push(Fault { field, description });
+        let named = self.name.starts_with(|c: char| c.is_ascii_lowercase())
+            && self
+                .name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        if !named {
+            fault(
+                "name",
+                format!(
+                    "the name `{}` is not made of lower-case letters, digits and `-`",
+                    self.name
+                ),
+            );
+        }
+        let written: Vec<(&'static str, &str)> = self
+            .files
+            .keys()
+            .map(|path| ("files", path.as_str()))
+            .chain(
+                self.directories
+                    .iter()
+                    .map(|path| ("directories", path.as_str())),
+            )
+            .chain(self.skills.iter().map(|path| ("skills", path.as_str())))
+            .collect();
+        for (field, path) in &written {
+            if !inside(path) {
+                fault(
+                    field,
+                    format!("the path `{path}` is not a path inside the session home"),
+                );
+            } else if EXECUTOR_FILES.iter().any(|file| overlaps(path, file)) {
+                fault(
+                    field,
+                    format!("the path `{path}` replaces a file the executor writes"),
+                );
+            }
+        }
+        for path in &self.login {
+            if !inside(path) {
+                fault(
+                    "login",
+                    format!("the login path `{path}` is not a path inside the home directory"),
+                );
+                continue;
+            }
+            let others = EXECUTOR_FILES
+                .iter()
+                .copied()
+                .chain(written.iter().map(|(_, path)| *path));
+            if let Some(other) = others.into_iter().find(|other| overlaps(path, other)) {
+                fault(
+                    "login",
+                    format!(
+                        "the login path `{path}` overlaps `{other}`, which the factory writes in the session home"
+                    ),
+                );
+            }
+        }
+        if let Some(models) = &self.models
+            && !(models.len() == CLASSES.len() && CLASSES.iter().all(|c| models.contains_key(*c)))
+        {
+            fault(
+                "models",
+                "the class table names strong, standard and fast, or is left out".into(),
+            );
+        }
+        for host in self.hosts.iter().filter(|host| self.refused.contains(host)) {
+            fault("hosts", format!("the host `{host}` is needed and refused"));
+        }
+        for tool in self.tools.iter().filter(|tool| !name_at_version(tool)) {
+            fault("tools", format!("`{tool}` is no name@version"));
+        }
+        if self.session_limit == 0 {
+            fault(
+                "session_limit",
+                "the session limit is a whole number from 1".into(),
+            );
+        }
+        if self.versions.is_empty() {
+            fault(
+                "versions",
+                "a configuration names the versions it was run against".into(),
+            );
+        }
+        faults
+    }
+
+    pub fn model(&self, class: &str) -> Option<&ClassEntry> {
+        self.models.as_ref()?.get(class)
+    }
+
+    // The capabilities follow from the fields; a remark between turns comes from the generic adapter.
+    pub fn capabilities(&self) -> Vec<Capability> {
+        [
+            (self.models.is_some(), Capability::ModelChoice),
+            (self.question_tool.is_some(), Capability::LiveQuestion),
+            (true, Capability::Remark),
+            (self.token_usage, Capability::TokenUsage),
+            (self.skills.is_some(), Capability::SkillDiscovery),
+        ]
+        .into_iter()
+        .filter_map(|(declared, capability)| declared.then_some(capability))
+        .collect()
+    }
+}
+
+// What the engine knows of a harness: what its views show and what a session's version is checked against.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Description {
+    pub name: String,
+    pub title: String,
+    pub built_in: bool,
+    // a configuration of the generic adapter, not an adapter in code
+    pub configured: bool,
+    // none: the sessions run on the default model of the harness
+    pub models: Option<BTreeMap<String, ClassEntry>>,
+    pub session_limit: u32,
+    pub versions: Vec<String>,
+}
+
+impl AcpConfiguration {
+    pub fn describe(&self, built_in: bool) -> Description {
+        Description {
+            name: self.name.clone(),
+            title: self.title.clone(),
+            built_in,
+            configured: true,
+            models: self.models.clone(),
+            session_limit: self.session_limit,
+            versions: self.versions.clone(),
+        }
+    }
+}
+
+// The harnesses built into the factory, in the order of `BUILT_IN`.
+pub fn built_in() -> Vec<Description> {
+    let adapter =
+        |name: &str, title: &str, model: fn(&str) -> Option<&'static str>, versions: &[&str]| {
+            Description {
+                name: name.into(),
+                title: title.into(),
+                built_in: true,
+                configured: false,
+                models: Some(
+                    CLASSES
+                        .iter()
+                        .filter_map(|class| {
+                            let model = model(class)?.to_string();
+                            Some((
+                                class.to_string(),
+                                ClassEntry {
+                                    model,
+                                    effort: None,
+                                },
+                            ))
+                        })
+                        .collect(),
+                ),
+                session_limit: SESSION_LIMIT,
+                versions: versions.iter().map(|version| version.to_string()).collect(),
+            }
+        };
+    vec![
+        adapter(
+            "claude-code",
+            "Claude Code",
+            crate::class_model,
+            crate::CLAUDE_CODE_VERSIONS,
+        ),
+        adapter("codex", "Codex", crate::codex_model, crate::CODEX_VERSIONS),
+        crate::opencode().describe(true),
+        crate::antigravity().describe(true),
+        Description {
+            name: "stand-in".into(),
+            title: "the stand-in harness".into(),
+            built_in: true,
+            configured: false,
+            models: None,
+            session_limit: SESSION_LIMIT,
+            versions: Vec::new(),
+        },
+    ]
+}
+
+fn inside(path: &str) -> bool {
+    let components: Vec<_> = Path::new(path).components().collect();
+    components.iter().any(|c| matches!(c, Component::Normal(_)))
+        && components
+            .iter()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+// one is, holds or lies inside the other
+fn overlaps(one: &str, other: &str) -> bool {
+    let (one, other) = (Path::new(one), Path::new(other));
+    one.starts_with(other) || other.starts_with(one)
+}
+
+pub(crate) fn name_at_version(entry: &str) -> bool {
+    let plain = |word: &str| {
+        !word.is_empty()
+            && !word.starts_with('.')
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    };
+    matches!(entry.split_once('@'), Some((name, version)) if plain(name) && plain(version))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ADDED: &str = r#"{"name": "kilo", "title": "Kilo", "program": "kilo", "login": [".local/share/kilo"], "versions": ["1.0.0"]}"#;
+
+    fn with(field: &str) -> String {
+        ADDED.replacen('{', &format!("{{{field}, "), 1)
+    }
+
+    fn faults(text: &str) -> Vec<(&'static str, String)> {
+        AcpConfiguration::read(text)
+            .unwrap_err()
+            .into_iter()
+            .map(|fault| (fault.field, fault.description))
+            .collect()
+    }
+
+    #[test]
+    fn a_configuration_with_its_required_fields_alone_takes_the_defaults() {
+        let configuration = AcpConfiguration::read(ADDED).unwrap();
+        assert_eq!(configuration.session_limit, 3);
+        assert_eq!(configuration.models, None);
+        assert!(!configuration.token_usage);
+        assert_eq!(configuration.capabilities(), [Capability::Remark]);
+    }
+
+    #[test]
+    fn an_unknown_field_or_a_missing_one_is_the_sentence_of_the_reader() {
+        let unknown = faults(&with(r#""capabilities": []"#));
+        assert_eq!(unknown[0].0, "text");
+        assert!(
+            unknown[0].1.contains("unknown field `capabilities`"),
+            "{unknown:?}"
+        );
+        let missing = faults(&ADDED.replace(r#", "versions": ["1.0.0"]"#, ""));
+        assert!(
+            missing[0].1.contains("missing field `versions`"),
+            "{missing:?}"
+        );
+    }
+
+    #[test]
+    fn every_fault_of_the_form_is_named_at_once() {
+        let text = r#"{"name": "Kilo", "title": "Kilo", "program": "kilo",
+            "login": ["/etc/kilo", ".ssh", ".kilo/settings.json/../x", ".kilo"],
+            "files": {".kilo/settings.json": "{}", "../out": "", ".gitconfig": ""},
+            "skills": ".kilo/skills",
+            "models": {"strong": {"model": "a"}},
+            "hosts": ["kilo.dev"], "refused": ["kilo.dev"], "tools": ["ripgrep"],
+            "session_limit": 0, "versions": []}"#;
+        assert_eq!(
+            faults(text),
+            [
+                ("name", "the name `Kilo` is not made of lower-case letters, digits and `-`".to_string()),
+                ("files", "the path `../out` is not a path inside the session home".into()),
+                ("files", "the path `.gitconfig` replaces a file the executor writes".into()),
+                ("login", "the login path `/etc/kilo` is not a path inside the home directory".into()),
+                ("login", "the login path `.ssh` overlaps `.ssh/config`, which the factory writes in the session home".into()),
+                ("login", "the login path `.kilo/settings.json/../x` is not a path inside the home directory".into()),
+                ("login", "the login path `.kilo` overlaps `.kilo/settings.json`, which the factory writes in the session home".into()),
+                ("models", "the class table names strong, standard and fast, or is left out".into()),
+                ("hosts", "the host `kilo.dev` is needed and refused".into()),
+                ("tools", "`ripgrep` is no name@version".into()),
+                ("session_limit", "the session limit is a whole number from 1".into()),
+                ("versions", "a configuration names the versions it was run against".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_login_path_beside_a_written_file_is_taken() {
+        let text = with(r#""files": {".kilo/settings.json": "{}"}, "skills": ".kilo/skills""#)
+            .replace(".local/share/kilo", ".kilo/auth.json");
+        assert!(AcpConfiguration::read(&text).is_ok());
+    }
+
+    #[test]
+    fn the_built_in_harnesses_are_described_in_their_order() {
+        let names: Vec<String> = built_in().into_iter().map(|harness| harness.name).collect();
+        assert_eq!(names, BUILT_IN);
+        assert_eq!(
+            built_in()[1].models.as_ref().unwrap()["fast"].model,
+            "gpt-6-luna"
+        );
+    }
+
+    #[test]
+    fn the_capabilities_follow_from_the_fields() {
+        let text = with(
+            r#""models": {"strong": {"model": "a"}, "standard": {"model": "b", "effort": "low"}, "fast": {"model": "c"}},
+            "question_tool": "ask", "token_usage": true, "skills": ".kilo/skills""#,
+        );
+        let configuration = AcpConfiguration::read(&text).unwrap();
+        assert_eq!(
+            configuration.capabilities(),
+            [
+                Capability::ModelChoice,
+                Capability::LiveQuestion,
+                Capability::Remark,
+                Capability::TokenUsage,
+                Capability::SkillDiscovery,
+            ]
+        );
+        assert_eq!(
+            configuration.model("standard").unwrap().effort.as_deref(),
+            Some("low")
+        );
+    }
+}

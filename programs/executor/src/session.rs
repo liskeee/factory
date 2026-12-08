@@ -16,9 +16,10 @@ use contracts::{
 use repositories::{Handed, WorkClone};
 use sandbox::{Execution, Grant, Killer, Mediation, Role, SESSION_HOME};
 use sessions::{
-    Acp, AcpConfiguration, AcpLaunch, AcpSession, Capability, ClaudeCode, ClaudeCodeSession,
-    ClaudeLaunch, Codex, CodexLaunch, CodexSession, FirstMessage, HarnessSession, LiveQuestion,
-    Observation, REMINDER, SessionRepository, SkillDelivery, StandInHarness, StandInSession, Usage,
+    Acp, AcpConfiguration, AcpLaunch, AcpSession, Capability, ClassEntry, ClaudeCode,
+    ClaudeCodeSession, ClaudeLaunch, Codex, CodexLaunch, CodexSession, FirstMessage,
+    HarnessSession, LiveQuestion, Observation, REMINDER, SessionRepository, SkillDelivery,
+    StandInHarness, StandInSession, Usage,
 };
 
 use crate::Options;
@@ -209,21 +210,17 @@ enum Harness<'a> {
     StandIn(&'a Path),
     ClaudeCode(&'a Path, &'static str, PathBuf),
     Codex(&'a Path, &'static str, PathBuf),
-    Acp(
-        &'static AcpConfiguration,
-        &'a Path,
-        (&'static str, Option<&'static str>),
-        PathBuf,
-    ),
+    // with no class entry the session runs on the default model of the harness
+    Acp(Box<AcpConfiguration>, &'a Path, Option<ClassEntry>, PathBuf),
 }
 
 impl Harness<'_> {
-    fn capabilities(&self) -> &'static [Capability] {
+    fn capabilities(&self) -> Vec<Capability> {
         match self {
-            Harness::StandIn(_) => sessions::STAND_IN_CAPABILITIES,
-            Harness::ClaudeCode(..) => sessions::CLAUDE_CODE_CAPABILITIES,
-            Harness::Codex(..) => sessions::CODEX_CAPABILITIES,
-            Harness::Acp(configuration, ..) => configuration.capabilities,
+            Harness::StandIn(_) => sessions::STAND_IN_CAPABILITIES.to_vec(),
+            Harness::ClaudeCode(..) => sessions::CLAUDE_CODE_CAPABILITIES.to_vec(),
+            Harness::Codex(..) => sessions::CODEX_CAPABILITIES.to_vec(),
+            Harness::Acp(configuration, ..) => configuration.capabilities(),
         }
     }
 }
@@ -237,7 +234,7 @@ fn no_model(order: &SessionOrder) -> String {
     )
 }
 
-// shortcut: only the default place under HOME; honour CLAUDE_CONFIG_DIR and CODEX_HOME when an owner keeps a harness elsewhere.
+// Only the default place under HOME: a login kept elsewhere is a named limit of the first version (ticket 43).
 fn installed_login(options: &Options, title: &str, place: &str) -> Result<PathBuf, Failed> {
     let login = options.owner_home.as_deref().ok_or(NO_HOME)?.join(place);
     if !login.is_file() {
@@ -318,46 +315,70 @@ fn harness<'a>(options: &'a Options, order: &'a SessionOrder) -> Result<Harness<
             let login = codex_login(options.owner_home.as_deref().ok_or(NO_HOME)?)?;
             Ok(Harness::Codex(release, model, login))
         }
-        name if name == sessions::OPENCODE.name => acp_harness(
-            &sessions::OPENCODE,
-            options.opencode.as_deref(),
-            "FACTORY_OPENCODE",
+        "opencode" => acp_harness(
+            sessions::opencode(),
+            options
+                .opencode
+                .as_deref()
+                .ok_or("FACTORY_OPENCODE names no OpenCode release directory"),
             options,
             order,
         ),
-        name if name == sessions::ANTIGRAVITY.name => acp_harness(
-            &sessions::ANTIGRAVITY,
-            options.antigravity.as_deref(),
-            "FACTORY_ANTIGRAVITY",
+        "antigravity" => acp_harness(
+            sessions::antigravity(),
+            options
+                .antigravity
+                .as_deref()
+                .ok_or("FACTORY_ANTIGRAVITY names no Antigravity release directory"),
             options,
             order,
         ),
-        other => Err(format!("the executor has no adapter for the harness {other}").into()),
+        other => match &order.configuration {
+            Some(text) => {
+                let configuration = AcpConfiguration::read(text).map_err(|faults| {
+                    let faults: Vec<String> =
+                        faults.into_iter().map(|fault| fault.description).collect();
+                    contracts::escaped(&format!(
+                        "the configuration of the harness {other} is refused: {}",
+                        faults.join("; ")
+                    ))
+                })?;
+                // shortcut: no location of the program of an added harness is named until slice 12b brings `factory harness program`.
+                let none = "no location of its program is named on this machine";
+                acp_harness(configuration, Err(none), options, order)
+            }
+            None => Err(format!("the executor has no adapter for the harness {other}").into()),
+        },
     }
 }
 
 fn acp_harness<'a>(
-    configuration: &'static AcpConfiguration,
-    release: Option<&'a Path>,
-    setting: &str,
+    configuration: AcpConfiguration,
+    release: Result<&'a Path, &str>,
     options: &Options,
     order: &SessionOrder,
 ) -> Result<Harness<'a>, Failed> {
-    let release = release.ok_or_else(|| {
-        format!(
-            "{setting} names no {} release directory",
-            configuration.title
-        )
-    })?;
-    let model = configuration
-        .model(&order.class)
-        .ok_or_else(|| no_model(order))?;
+    let release = release.map_err(|missing| format!("{}: {missing}", configuration.title))?;
+    let model = match &configuration.models {
+        None => None,
+        Some(_) => Some(
+            configuration
+                .model(&order.class)
+                .cloned()
+                .ok_or_else(|| no_model(order))?,
+        ),
+    };
     let home = options.owner_home.as_deref().ok_or(NO_HOME)?;
-    let missing = |place: &&&str| !home.join(place).exists();
+    let missing = |place: &&String| !home.join(place).exists();
     if let Some(place) = configuration.login.iter().find(missing) {
-        return Err(no_login(configuration.title, &home.join(place)));
+        return Err(no_login(&configuration.title, &home.join(place)));
     }
-    Ok(Harness::Acp(configuration, release, model, home.into()))
+    Ok(Harness::Acp(
+        Box::new(configuration),
+        release,
+        model,
+        home.into(),
+    ))
 }
 
 // The global Git identity of the machine, read before every session and recorded nowhere.
@@ -616,11 +637,11 @@ fn run_session(
                     .map_err(|error| failed("cannot start Codex", error))?,
             )
         }
-        Harness::Acp(configuration, release, (model, effort), home) => {
+        Harness::Acp(configuration, release, model, home) => {
             let launch = AcpLaunch {
                 first_message: &message,
-                model,
-                effort,
+                model: model.as_ref().map(|entry| entry.model.as_str()),
+                effort: model.as_ref().and_then(|entry| entry.effort.as_deref()),
                 owner_home: &home,
                 directory: Path::new(FOLDER),
                 home: &layout.home,
@@ -628,13 +649,13 @@ fn run_session(
                 skills,
             };
             let acp = Acp {
-                configuration,
+                configuration: *configuration,
                 release: release.to_path_buf(),
                 silence: sessions::SILENCE,
             };
             Box::new(
                 AcpSession::start(&acp, &launch, execution).map_err(|error| {
-                    failed(&format!("cannot start {}", configuration.title), error)
+                    failed(&format!("cannot start {}", acp.configuration.title), error)
                 })?,
             )
         }
@@ -693,8 +714,11 @@ impl Supervised<'_> {
                 let problem = contracts::escaped(problem);
                 self.stop()?;
                 self.log(&format!("ended the session: {problem}"));
-                // not a known reason: a repeat does not mend it, so the owner is asked with no fresh start
-                return Ok(self.unfinished(problem, false));
+                // a repeat does not mend it, so the work stops for the owner with no fresh start
+                return Ok(SessionReport::UnreadableQuestion {
+                    problem,
+                    usage: self.usage(),
+                });
             }
             if self.layout.result_file.symlink_metadata().is_ok() {
                 if observation != Observation::TurnEnded {
@@ -814,6 +838,7 @@ impl Supervised<'_> {
             tokens,
             context_at_start,
             model,
+            harness_version,
             seconds,
             limits,
         } = self.session.usage();
@@ -821,6 +846,7 @@ impl Supervised<'_> {
             tokens,
             context_at_start,
             model,
+            harness_version,
             seconds,
             limits: limits
                 .into_iter()

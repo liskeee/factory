@@ -57,6 +57,9 @@ pub struct LimitWindow {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub model: Option<String>,
+    // the version the harness gave of itself, where the adapter read one
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_version: Option<String>,
     pub tokens: Option<u64>,
     pub context_at_start: Option<u64>,
     pub limits: Vec<LimitWindow>,
@@ -97,6 +100,11 @@ pub enum Event {
     ProjectSet(ProjectData),
     FlowAdded {
         project: Option<String>,
+        text: String,
+    },
+    // a harness configuration the owner added, kept as the text was added; one of the same name replaces it
+    HarnessAdded {
+        harness: String,
         text: String,
     },
     // the owner's default flow, which a work of a project with none runs
@@ -165,6 +173,9 @@ pub enum Event {
         // none where the session never reached its report
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
+        // the stop of a session the step cannot start again, in place of `unfinished`
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop: Option<StopReason>,
     },
     // an operation met a cause outside the change: the work stops for the owner
     StepStopped {

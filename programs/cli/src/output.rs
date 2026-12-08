@@ -1,8 +1,8 @@
 use std::io::{self, Write};
 
 use contracts::{
-    ConsentView, EntryView, FlowView, ProjectView, Reply, ReportView, Response, SessionView,
-    Spread, StatusView, WorkView,
+    ConsentView, EntryView, FlowView, HarnessView, LimitsView, ProjectView, Reply, ReportView,
+    Response, SessionView, Spread, StatusView, WorkView,
 };
 
 pub fn json(response: &Response) {
@@ -67,7 +67,156 @@ pub fn reply(reply: &Reply, done: &str, as_json: bool) {
             }
         }
         Reply::Project(view) => print!("{}", project(view)),
+        Reply::HarnessAdded { harness } => println!("added harness {harness}"),
+        Reply::Harnesses { harnesses } => print!("{}", harness_lines(harnesses)),
+        Reply::Harness(view) => print!("{}", harness(view)),
     }
+}
+
+// columns divided by two spaces: the name, the state, the sessions of the limit and the limit state
+fn harness_lines(harnesses: &[HarnessView]) -> String {
+    let rows: Vec<[String; 4]> = harnesses
+        .iter()
+        .map(|view| {
+            let limits = match &view.limits {
+                None => "limits unknown".to_string(),
+                Some(limits) => {
+                    let windows: Vec<String> = limits
+                        .windows
+                        .iter()
+                        .map(|window| format!("{} {} %", window.window, window.used_percent))
+                        .chain([format!("read {}", utc(limits.read_at))])
+                        .collect();
+                    windows.join(", ")
+                }
+            };
+            [
+                view.harness.clone(),
+                view.state.clone(),
+                format!("{} of {}", view.sessions_running, view.session_limit),
+                limits,
+            ]
+        })
+        .collect();
+    let width = |column: usize| rows.iter().map(|row| row[column].len()).max().unwrap_or(0);
+    let widths = [width(0), width(1), width(2)];
+    rows.iter()
+        .map(|row| {
+            format!(
+                "{:w0$}  {:w1$}  {:w2$}  {}\n",
+                row[0],
+                row[1],
+                row[2],
+                row[3],
+                w0 = widths[0],
+                w1 = widths[1],
+                w2 = widths[2]
+            )
+        })
+        .collect()
+}
+
+fn harness(view: &HarnessView) -> String {
+    let origin = if view.built_in {
+        "built in"
+    } else {
+        "added by the owner"
+    };
+    let mut text = format!("harness {} ({origin})\n", view.harness);
+    match &view.reason {
+        Some(reason) => text.push_str(&format!("state: held: {reason}\n")),
+        None => text.push_str(&format!("state: {}\n", view.state)),
+    }
+    text.push_str(&format!(
+        "sessions: {} of {}\nsession limit: {} (default {})\n",
+        view.sessions_running, view.session_limit, view.session_limit, view.session_limit_default
+    ));
+    if view.classes.is_empty() {
+        text.push_str("classes: the default model of the harness\n");
+    } else {
+        text.push_str("classes:\n");
+        let width = view
+            .classes
+            .iter()
+            .map(|class| class.class.len())
+            .max()
+            .unwrap_or(0);
+        for class in &view.classes {
+            let effort = class
+                .effort
+                .as_ref()
+                .map_or_else(String::new, |effort| format!(", effort {effort}"));
+            let overridden = if class.overridden {
+                " (overridden)"
+            } else {
+                ""
+            };
+            text.push_str(&format!(
+                "  {:width$}  {}{effort}{overridden}\n",
+                class.class, class.model
+            ));
+        }
+    }
+    let run_against = match view.versions_run_against.is_empty() {
+        true => "none".to_string(),
+        false => view.versions_run_against.join(", "),
+    };
+    text.push_str(&format!(
+        "versions: run against {run_against}, installed {}\n",
+        view.version_installed.as_deref().unwrap_or("unknown")
+    ));
+    text.push_str(&limits_block(view.limits.as_ref()));
+    for warning in &view.warnings {
+        text.push_str(&format!("warning: {warning}\n"));
+    }
+    text
+}
+
+fn limits_block(limits: Option<&LimitsView>) -> String {
+    let Some(limits) = limits else {
+        return "limits: unknown\n".into();
+    };
+    let width = limits
+        .windows
+        .iter()
+        .map(|window| window.window.len())
+        .max()
+        .unwrap_or(0);
+    let mut text = format!("limits, read {}:\n", utc(limits.read_at));
+    for window in &limits.windows {
+        text.push_str(&format!(
+            "  {:width$}  {} % used, resets {}\n",
+            window.window,
+            window.used_percent,
+            utc(window.resets_at)
+        ));
+    }
+    text
+}
+
+// seconds since the Unix epoch as `YYYY-MM-DDTHH:MM:SSZ`, by the civil calendar of Howard Hinnant
+fn utc(seconds: u64) -> String {
+    let (days, rest) = (seconds / 86_400, seconds % 86_400);
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
 }
 
 // a line whose value is absent says `none`
@@ -379,6 +528,9 @@ fn work(view: &WorkView) -> String {
     if let Some(consent) = &view.consent {
         text.push_str(&consent_text(consent));
     }
+    for warning in &view.warnings {
+        text.push_str(&format!("warning: {warning}\n"));
+    }
     text
 }
 
@@ -411,4 +563,16 @@ fn consent_text(consent: &ConsentView) -> String {
         text.push_str(&format!("    {file}\n"));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::utc;
+
+    #[test]
+    fn a_time_is_written_in_utc() {
+        assert_eq!(utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(utc(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(utc(1_796_114_412), "2026-12-01T08:40:12Z");
+    }
 }

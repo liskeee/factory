@@ -119,9 +119,10 @@ impl Core {
                     reason,
                     known,
                     usage,
+                    stop,
                 } => self
                     .factory
-                    .record_unfinished(request, &reason, known, usage),
+                    .record_unfinished(request, &reason, known, usage, stop),
                 StepEnd::Stopped(reason) => self.factory.stop_step(request, reason),
             }
             .map_err(|refusal| failure(refusal).description)
@@ -322,6 +323,7 @@ impl Core {
                     &self.waiting,
                     tokens,
                     now(),
+                    &views::harness_descriptions(&state),
                 )))
             }
             Request::ListFiles { work } => {
@@ -422,6 +424,30 @@ impl Core {
                     harness,
                     flows,
                 }
+            }
+            Request::AddHarness { text } => Reply::HarnessAdded {
+                harness: factory.add_harness(&text)?,
+            },
+            Request::ListHarnesses => {
+                let state = factory.state()?;
+                Reply::Harnesses {
+                    harnesses: views::harness_descriptions(&state)
+                        .iter()
+                        .map(|harness| views::harness_view(&state, harness))
+                        .collect(),
+                }
+            }
+            Request::ShowHarness { harness } => {
+                let state = factory.state()?;
+                let described = views::harness_descriptions(&state);
+                let Some(described) = described.iter().find(|known| known.name == harness) else {
+                    return Err(Refusal::Problems(vec![workflow::Problem {
+                        code: "unknown-harness",
+                        field: Some("harness"),
+                        description: format!("no harness `{harness}`"),
+                    }]));
+                };
+                Reply::Harness(Box::new(views::harness_view(&state, described)))
             }
         })
     }
