@@ -162,7 +162,9 @@ fn serve(options: &Options, stream: UnixStream) -> io::Result<Served> {
         },
     )?;
     let report = match read_message::<Order>(&mut reader) {
-        Ok(Order::RunSession(order)) => session::run(options, &order),
+        Ok(Order::RunSession(order)) => {
+            session::run(options, &order, &session::EngineWatch::start(&writer)?)
+        }
         Ok(Order::PushBranch(order)) => {
             let report = operation::push(options, &order);
             write_message(&mut writer, &report)?;

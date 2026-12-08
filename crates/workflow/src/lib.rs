@@ -5,6 +5,8 @@ pub use operations::{
     PULL_REQUESTS_FILE, Publisher, PullRequest, PullState, Waiting,
 };
 
+use std::sync::Arc;
+
 use domain::{
     Command, Conflict, Entry, Event, FACTORY_PART, Flow, Operation, Project, REQUEST_FILE,
     RecordedCommit, STEPS_PART, StartReason, State, Status, StepKind, StopReason, Verdict, Work,
@@ -76,11 +78,23 @@ pub trait Machine: Send {
         started: &mut dyn FnMut() -> Result<(), String>,
     ) -> Result<StepEnd, String>;
 
-    // the built-in cleanup of a work that ended, either way
-    fn end_work(&mut self, _work: &str, _repositories: &[StepRepository]) -> Result<(), String> {
-        Ok(())
+    // the built-in cleanup of a work that ended, either way; gives what stayed and why
+    fn end_work(
+        &mut self,
+        _work: &str,
+        _repositories: &[StepRepository],
+        _cancelled: bool,
+    ) -> Vec<String> {
+        Vec::new()
+    }
+
+    // stops the running session of a work from another thread; that step then ends with its end dropped
+    fn stopper(&self) -> Stopper {
+        Arc::new(|_| {})
     }
 }
+
+pub type Stopper = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub trait Store {
     fn records(&self) -> Result<Vec<(u64, Event)>, String>;
@@ -471,6 +485,14 @@ impl<S: Store> Factory<S> {
             &[event],
             &format!("pass the stopped step of {work_id}"),
         )
+    }
+
+    pub fn record_cleanup(&self, work_id: &str, left: Vec<String>) -> Result<(), Refusal> {
+        let event = Event::WorkCleanedUp {
+            work: work_id.to_string(),
+            left,
+        };
+        self.record(&[], &[event], &format!("{work_id} cleaned up"))
     }
 
     pub fn end(&self, work_id: &str) -> Result<(), Refusal> {

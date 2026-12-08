@@ -454,6 +454,10 @@ impl HarnessSession for ClaudeCodeSession {
         Ok(ended(self.isolated.wait()?))
     }
 
+    fn killer(&self) -> sandbox::Killer {
+        self.isolated.killer()
+    }
+
     fn usage(&mut self) -> Usage {
         let _ = self.read();
         Usage {

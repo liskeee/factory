@@ -38,6 +38,7 @@ pub fn work_view(work: &Work, waiting: &BTreeMap<String, String>) -> WorkView {
         },
         Status::Ended { by_owner } => StatusView::Ended {
             outcome: if *by_owner { "cancelled" } else { "walked" }.into(),
+            cleaned: work.cleanup.is_some(),
         },
     };
     let consent = match work.status {
@@ -75,6 +76,7 @@ pub fn work_view(work: &Work, waiting: &BTreeMap<String, String>) -> WorkView {
             .map(|entry| entry_view(work, entry))
             .collect(),
         consent,
+        cleanup_left: work.cleanup.clone().unwrap_or_default(),
     }
 }
 

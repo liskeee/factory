@@ -9,13 +9,15 @@ use std::thread;
 use std::time::Duration;
 
 use domain::{StepKind, Verdict};
-use workflow::{FileEntry, Machine, StepEnd, StepOutcome, StepRepository, StepRequest};
+use workflow::{FileEntry, Machine, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper};
 
 #[derive(Clone, Default)]
 pub struct StandIn {
     script: Arc<Mutex<VecDeque<(String, StepEnd)>>>,
     seen: Arc<Mutex<Vec<StepRequest>>>,
     cleaned: Arc<Mutex<Vec<String>>>,
+    left: Arc<Mutex<Vec<String>>>,
+    stopped: Arc<Mutex<Vec<String>>>,
     held: Arc<AtomicBool>,
 }
 
@@ -39,6 +41,25 @@ impl StandIn {
 
     pub fn release(&self) {
         self.held.store(false, Ordering::SeqCst);
+    }
+
+    // what the cleanup of every work leaves
+    pub fn leave(&self, sentence: &str) {
+        self.left.lock().unwrap().push(sentence.to_string());
+    }
+
+    pub fn stopped(&self, work: &str) -> bool {
+        self.stopped.lock().unwrap().iter().any(|w| w == work)
+    }
+
+    pub fn wait_running(&self, step: &str) {
+        for _ in 0..500 {
+            if self.seen().iter().any(|request| request.step == step) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{step} never ran");
     }
 
     pub fn seen(&self) -> Vec<StepRequest> {
@@ -79,8 +100,14 @@ impl Machine for StandIn {
             started()?;
         }
         self.seen.lock().unwrap().push(request.clone());
-        while self.held.load(Ordering::SeqCst) {
+        while self.held.load(Ordering::SeqCst) && !self.stopped(&request.work) {
             thread::sleep(Duration::from_millis(10));
+        }
+        if self.stopped(&request.work) {
+            return Ok(StepEnd::Unfinished {
+                reason: "the session was stopped".into(),
+                known: true,
+            });
         }
         match self.script.lock().unwrap().pop_front() {
             Some((step, end)) if step == request.step => Ok(end),
@@ -92,9 +119,14 @@ impl Machine for StandIn {
         }
     }
 
-    fn end_work(&mut self, work: &str, _: &[StepRepository]) -> Result<(), String> {
+    fn end_work(&mut self, work: &str, _: &[StepRepository], _: bool) -> Vec<String> {
         self.cleaned.lock().unwrap().push(work.to_string());
-        Ok(())
+        self.left.lock().unwrap().clone()
+    }
+
+    fn stopper(&self) -> Stopper {
+        let stopped = Arc::clone(&self.stopped);
+        Arc::new(move |work| stopped.lock().unwrap().push(work.to_string()))
     }
 }
 

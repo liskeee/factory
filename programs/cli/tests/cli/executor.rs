@@ -774,3 +774,58 @@ printf '{"verdict":"passed"}' > "$result"
             .exists()
     );
 }
+
+#[test]
+fn ending_a_work_stops_its_running_session_and_removes_its_files_on_the_executor() {
+    let Some(factory) = Factory::start_processes("executor-end-running") else {
+        return;
+    };
+    set_up(&factory);
+    scene(
+        &factory,
+        1,
+        r#"printf 'ready\n' > "$scenes/1.ready"
+sleep 30
+printf 'after\n' > "$scenes/1.after"
+printf '{"verdict":"passed"}' > "$result"
+"#,
+    );
+
+    factory.note(
+        "The owner ends a work with only a read-only repository while its Plan session runs.",
+    );
+    let filing = factory.begin(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "build",
+        "--harness",
+        "stand-in",
+        "--read-only",
+        "api",
+        "--wait",
+        "Plan, then be ended.",
+    ]);
+    wait_for_file(&factory, "1.ready");
+    assert!(factory.path("state/factory/works/w1").exists());
+    let started = std::time::Instant::now();
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "end --wait came back only after the session ended by itself"
+    );
+    assert!(ended.contains("status: ended by the owner\n"), "{ended}");
+    assert!(!ended.contains("cleanup left"), "{ended}");
+    assert!(
+        !factory.path("state/factory/works/w1").exists(),
+        "the cleanup left the files of the work on the executor"
+    );
+    let run = filing.finish(&factory);
+    assert_eq!(run.status, 13, "{}{}", run.stdout, run.stderr);
+    thread::sleep(Duration::from_secs(1));
+    assert!(
+        !factory.path("scenes/1.after").exists(),
+        "the session went on after the work ended"
+    );
+}

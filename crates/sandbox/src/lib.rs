@@ -8,7 +8,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output, Stdio};
 
-pub use bubblewrap::{Isolated, Ran, available, run, start, start_on_terminal, start_piped};
+pub use bubblewrap::{
+    Isolated, Killer, Ran, available, run, start, start_on_terminal, start_piped,
+};
 pub use environment::{PROXY, SESSION_HOME, session_environment};
 pub use mediator::{HostNetworks, permitted, refused_address};
 

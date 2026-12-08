@@ -309,6 +309,10 @@ impl HarnessSession for CodexSession {
         Ok(ended(self.lines.isolated.wait()?))
     }
 
+    fn killer(&self) -> sandbox::Killer {
+        self.lines.isolated.killer()
+    }
+
     fn usage(&mut self) -> Usage {
         let _ = self.pump_available();
         Usage {

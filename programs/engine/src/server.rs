@@ -54,7 +54,7 @@ impl Engine {
 pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<Engine> {
     let store = workspace::Store::open(&options.workspace)?;
     let shared = Arc::new(Shared {
-        core: Mutex::new(Core::new(store)),
+        core: Mutex::new(Core::new(store, machine.stopper())),
         work_arrived: Condvar::new(),
     });
     let listener = contracts::bind_private(&options.channel)?;
@@ -102,10 +102,17 @@ fn walk(shared: &Shared, mut machine: impl Machine) {
                     machine.run_step((*request).clone(), &mut || core().record_start(&request));
                 core().finish(&request, end);
             }
-            Task::CleanUp { work, repositories } => {
-                if let Err(problem) = machine.end_work(&work, &repositories) {
-                    eprintln!("factory-engine: the cleanup of {work} is incomplete: {problem}");
-                }
+            Task::CleanUp {
+                work,
+                repositories,
+                cancelled,
+            } => {
+                let left = machine.end_work(&work, &repositories, cancelled);
+                shared
+                    .core
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .cleaned(&work, left);
             }
         }
     }

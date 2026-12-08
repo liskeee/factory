@@ -140,3 +140,42 @@ fn ctrl_c_ends_only_the_waiting_and_a_lost_engine_ends_it_with_wait_lost() {
         run.stderr
     );
 }
+
+#[test]
+fn ending_a_running_work_stops_its_session_and_end_wait_returns_after_the_cleanup() {
+    let factory = Factory::start("end-running");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    stand_in.hold();
+    stand_in.leave("the branch factory/w1 of api stayed: the hosting answered 403");
+
+    factory.note(
+        "The owner ends a work while its session runs; the hosting refuses to delete its branch.",
+    );
+    let mut filing = factory.begin(&file_quick("Add price alerts."));
+    assert_eq!(filing.accepted(), "filed w1\n");
+    stand_in.wait_running("Build");
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    assert!(stand_in.stopped("w1"), "the running session is stopped");
+    assert!(
+        ended.contains(
+            "status: ended by the owner\ncleanup left: the branch factory/w1 of api stayed: the hosting answered 403\n"
+        ),
+        "end --wait returns once the cleanup is recorded: {ended}"
+    );
+    let run = filing.finish(&factory);
+    assert_eq!(run.status, 13, "{}{}", run.stdout, run.stderr);
+    let shown = factory.ok(&["--json", "work", "show", "w1"]);
+    assert!(
+        shown.contains(
+            r#""cleanup_left":["the branch factory/w1 of api stayed: the hosting answered 403"]"#
+        ),
+        "{shown}"
+    );
+    assert!(
+        !factory
+            .ok(&["work", "show", "w1"])
+            .contains("did not finish"),
+        "the end of the stopped session is dropped"
+    );
+}

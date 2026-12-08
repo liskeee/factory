@@ -421,7 +421,8 @@ fn exit_status(status: &StatusView, ending: bool) -> Option<u8> {
         | StatusView::WaitingProposal { .. } => 10,
         StatusView::Stopped { .. } => 11,
         StatusView::WaitingForExecutor { .. } => 12,
-        StatusView::Ended { outcome } if outcome == "cancelled" && !ending => 13,
+        StatusView::Ended { cleaned: false, .. } if ending => return None,
+        StatusView::Ended { outcome, .. } if outcome == "cancelled" && !ending => 13,
         StatusView::Ended { .. } => 0,
     })
 }

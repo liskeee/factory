@@ -75,7 +75,7 @@ fn status(status: &StatusView) -> String {
             )
         }
         StatusView::Stopped { step, reason, .. } => format!("stopped at {step}: {reason}"),
-        StatusView::Ended { outcome } if outcome == "cancelled" => "ended by the owner".into(),
+        StatusView::Ended { outcome, .. } if outcome == "cancelled" => "ended by the owner".into(),
         StatusView::Ended { .. } => "ended".into(),
     }
 }
@@ -168,6 +168,9 @@ fn work(view: &WorkView) -> String {
     text.push_str(&format!("status: {}\n", status(&view.status)));
     if let StatusView::Stopped { commands, .. } = &view.status {
         text.push_str(&format!("takes: {}\n", commands.join(", ")));
+    }
+    for left in &view.cleanup_left {
+        text.push_str(&format!("cleanup left: {left}\n"));
     }
     text.push_str(&format!(
         "rounds used: {} of {}\n",

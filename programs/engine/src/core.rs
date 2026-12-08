@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use contracts::{
     ExportedFile, Failure, FieldProblem, Reply, Request, Response, StandingAnswerView,
 };
-use domain::WorkRepository;
-use workflow::{Factory, Filing, Keep, Refusal, StepEnd, StepRepository, StepRequest};
+use domain::{Status, WorkRepository};
+use workflow::{Factory, Filing, Keep, Refusal, StepEnd, StepRepository, StepRequest, Stopper};
 
 use crate::store::GitStore;
 use crate::views;
@@ -15,18 +15,20 @@ pub enum Task {
     CleanUp {
         work: String,
         repositories: Vec<StepRepository>,
+        cancelled: bool,
     },
 }
 
 pub struct Core {
     factory: Factory<GitStore>,
     waiting: BTreeMap<String, String>,
-    // shortcut: the works whose cleanup is owed are kept in memory, so a restart of the engine drops them; the cleanup becomes an event of the store with the slice that records what it left.
-    ended: VecDeque<String>,
+    // cleanups that ran and could not be recorded; tried again when the engine starts again
+    unrecorded: BTreeSet<String>,
+    stop_session: Stopper,
 }
 
 impl Core {
-    pub fn new(store: workspace::Store) -> Core {
+    pub fn new(store: workspace::Store, stop_session: Stopper) -> Core {
         let factory = Factory::new(GitStore(store));
         if let Err(refusal) = factory.close_lost_sessions() {
             eprintln!(
@@ -37,7 +39,8 @@ impl Core {
         Core {
             factory,
             waiting: BTreeMap::new(),
-            ended: VecDeque::new(),
+            unrecorded: BTreeSet::new(),
+            stop_session,
         }
     }
 
@@ -55,23 +58,24 @@ impl Core {
     }
 
     pub fn next_task(&mut self) -> Option<Task> {
-        while let Some(work) = self.ended.pop_front() {
-            if let Ok(state) = self.factory.state()
-                && let Some(work) = state.work(&work)
-            {
-                return Some(Task::CleanUp {
-                    work: work.id.clone(),
-                    repositories: work
-                        .repositories
-                        .iter()
-                        .map(|repository| StepRepository {
-                            name: repository.name.clone(),
-                            writable: repository.writable,
-                            commit: work.commits.get(&repository.name).cloned(),
-                        })
-                        .collect(),
-                });
-            }
+        if let Ok(state) = self.factory.state()
+            && let Some(work) = state
+                .owed_cleanups()
+                .find(|work| !self.unrecorded.contains(&work.id))
+        {
+            return Some(Task::CleanUp {
+                work: work.id.clone(),
+                cancelled: work.status == Status::Ended { by_owner: true },
+                repositories: work
+                    .repositories
+                    .iter()
+                    .map(|repository| StepRepository {
+                        name: repository.name.clone(),
+                        writable: repository.writable,
+                        commit: work.commits.get(&repository.name).cloned(),
+                    })
+                    .collect(),
+            });
         }
         let skip: Vec<String> = self.waiting.keys().cloned().collect();
         match self.factory.next_request(&skip) {
@@ -87,7 +91,7 @@ impl Core {
     }
 
     pub fn finish(&mut self, request: &StepRequest, end: Result<StepEnd, String>) {
-        // shortcut: the session of a work the owner ended runs to its end and its result is dropped here; the engine stops such a session with the slice that ends a running work.
+        // the session of a work the owner ended was stopped, and its end is dropped
         if self.has_ended(&request.work) {
             return;
         }
@@ -101,11 +105,18 @@ impl Core {
             }
             .map_err(|refusal| failure(refusal).description)
         });
-        match handed {
-            Err(reason) => {
-                self.waiting.insert(request.work.clone(), reason);
-            }
-            Ok(()) => self.owe_cleanup(&request.work),
+        if let Err(reason) = handed {
+            self.waiting.insert(request.work.clone(), reason);
+        }
+    }
+
+    pub fn cleaned(&mut self, work: &str, left: Vec<String>) {
+        if let Err(refusal) = self.factory.record_cleanup(work, left) {
+            eprintln!(
+                "factory-engine: cannot record the cleanup of {work}: {}",
+                failure(refusal).description
+            );
+            self.unrecorded.insert(work.to_string());
         }
     }
 
@@ -113,13 +124,6 @@ impl Core {
         self.factory
             .state()
             .is_ok_and(|state| state.work(work).is_some_and(|work| work.status.is_ended()))
-    }
-
-    // A work ends at a step the walker ran, at a consent, at a `pass` or at an `end`.
-    fn owe_cleanup(&mut self, work: &str) {
-        if self.has_ended(work) {
-            self.ended.push_back(work.to_string());
-        }
     }
 
     fn reply(&mut self, request: Request) -> Result<Reply, Refusal> {
@@ -240,7 +244,6 @@ impl Core {
                 remark,
             } => {
                 factory.consent(&work, passed, remark.as_deref())?;
-                self.owe_cleanup(&work);
                 Reply::Done
             }
             Request::Retry { work, rounds } => {
@@ -253,12 +256,11 @@ impl Core {
             }
             Request::Pass { work } => {
                 factory.pass(&work)?;
-                self.owe_cleanup(&work);
                 Reply::Done
             }
             Request::End { work } => {
                 factory.end(&work)?;
-                self.owe_cleanup(&work);
+                (self.stop_session)(&work);
                 Reply::Done
             }
             Request::ChangeFlow { work, flow, at } => {

@@ -84,6 +84,10 @@ impl HarnessSession for StandInSession {
         Ok(ended(self.isolated.wait()?))
     }
 
+    fn killer(&self) -> sandbox::Killer {
+        self.isolated.killer()
+    }
+
     fn usage(&mut self) -> Usage {
         Usage {
             seconds: self.started.elapsed().as_secs(),

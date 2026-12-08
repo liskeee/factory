@@ -101,6 +101,13 @@ pub trait Hosting {
     fn base_commit(&self, repository: &HostedRepository) -> Result<String, HostingError>;
     fn checks(&self, repository: &HostedRepository, commit: &str) -> Result<Checks, HostingError>;
     fn delete_branch(&self, repository: &HostedRepository) -> Result<(), HostingError>;
+    // closes an open pull request with a comment that says why
+    fn close_pull_request(
+        &self,
+        repository: &HostedRepository,
+        number: u64,
+        comment: &str,
+    ) -> Result<(), HostingError>;
 }
 
 pub trait Publisher {
@@ -148,8 +155,14 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
         }
     }
 
-    pub fn clean_up(&self, work: &str, repositories: &[StepRepository]) -> Vec<String> {
-        let mut problems = Vec::new();
+    // what stayed on the hosting and why, one sentence each; a work the owner ended leaves nothing open
+    pub fn clean_up(
+        &self,
+        work: &str,
+        repositories: &[StepRepository],
+        cancelled: bool,
+    ) -> Vec<String> {
+        let mut left = Vec::new();
         for repository in repositories.iter().filter(|r| r.writable) {
             let Some(setting) = self
                 .settings
@@ -159,21 +172,43 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
                 continue;
             };
             let hosted = setting.for_work(work);
-            let merged = match self.hosting.find_pull_request(&hosted) {
-                Ok(pull) => pull.is_some_and(|pull| pull.state == PullState::Merged),
+            let branch_stayed = |problem: String| {
+                format!(
+                    "the branch {} of {} stayed: {problem}",
+                    hosted.branch, hosted.name
+                )
+            };
+            let pull = match self.hosting.find_pull_request(&hosted) {
+                Ok(pull) => pull,
                 Err(HostingError::Transient(problem) | HostingError::Refused(problem)) => {
-                    problems.push(format!("{}: {problem}", hosted.name));
+                    left.push(branch_stayed(problem));
                     continue;
                 }
             };
-            if merged
+            let merged = pull
+                .as_ref()
+                .is_some_and(|pull| pull.state == PullState::Merged);
+            if let Some(pull) = pull.filter(|pull| cancelled && pull.state == PullState::Open) {
+                let comment = format!("The work {work} was ended in the factory.");
+                if let Err(HostingError::Transient(problem) | HostingError::Refused(problem)) = self
+                    .hosting
+                    .close_pull_request(&hosted, pull.number, &comment)
+                {
+                    left.push(format!(
+                        "the pull request {} of {} stayed open: {problem}",
+                        pull.url, hosted.name
+                    ));
+                    continue;
+                }
+            }
+            if (merged || cancelled)
                 && let Err(HostingError::Transient(problem) | HostingError::Refused(problem)) =
                     self.hosting.delete_branch(&hosted)
             {
-                problems.push(format!("{}: {problem}", hosted.name));
+                left.push(branch_stayed(problem));
             }
         }
-        problems
+        left
     }
 
     fn targets(&self, request: &StepRequest) -> Result<Vec<Target>, String> {
@@ -482,6 +517,8 @@ mod tests {
         reopened: RefCell<Vec<u64>>,
         open_refusal: Option<String>,
         deleted: RefCell<Vec<String>>,
+        delete_refusal: Option<String>,
+        closed: RefCell<Vec<(u64, String)>>,
         requests: RefCell<u32>,
     }
 
@@ -546,7 +583,20 @@ mod tests {
         }
 
         fn delete_branch(&self, repository: &HostedRepository) -> Result<(), HostingError> {
+            if let Some(refusal) = &self.delete_refusal {
+                return Err(HostingError::Refused(refusal.clone()));
+            }
             self.deleted.borrow_mut().push(repository.branch.clone());
+            Ok(())
+        }
+
+        fn close_pull_request(
+            &self,
+            _: &HostedRepository,
+            number: u64,
+            comment: &str,
+        ) -> Result<(), HostingError> {
+            self.closed.borrow_mut().push((number, comment.into()));
             Ok(())
         }
     }
@@ -1077,9 +1127,64 @@ mod tests {
                 },
                 settings: &settings,
             }
-            .clean_up(&request.work, &request.repositories);
+            .clean_up(&request.work, &request.repositories, false);
             assert!(problems.is_empty());
             assert_eq!(hosting.deleted.borrow().len(), deleted);
+            assert!(hosting.closed.borrow().is_empty());
         }
+    }
+
+    #[test]
+    fn cleanup_of_a_work_the_owner_ended_closes_its_pull_request_and_deletes_its_branch() {
+        let settings = settings();
+        let request = request(Operation::WaitForChecks, None);
+        let clean_up = |hosting: &FakeHosting| {
+            Operations {
+                hosting,
+                publisher: &mut FakePublisher::default(),
+                clock: &mut FakeClock::default(),
+                waiting: Waiting {
+                    interval: Duration::from_secs(1),
+                    limit: Duration::from_secs(1),
+                },
+                settings: &settings,
+            }
+            .clean_up(&request.work, &request.repositories, true)
+        };
+        for (pull, closed) in [
+            (Some(open(COMMIT)), 1),
+            (Some(with(PullState::Closed)), 0),
+            (None, 0),
+        ] {
+            let hosting = FakeHosting {
+                existing: RefCell::new(pull),
+                ..FakeHosting::default()
+            };
+            assert_eq!(clean_up(&hosting), Vec::<String>::new());
+            assert_eq!(hosting.closed.borrow().len(), closed);
+            assert_eq!(
+                *hosting.deleted.borrow(),
+                ["factory/w1"],
+                "only the writable api"
+            );
+        }
+        let hosting = FakeHosting {
+            existing: RefCell::new(Some(open(COMMIT))),
+            ..FakeHosting::default()
+        };
+        clean_up(&hosting);
+        assert_eq!(
+            hosting.closed.borrow()[0],
+            (7, "The work w1 was ended in the factory.".into())
+        );
+
+        let refusing = FakeHosting {
+            delete_refusal: Some("the hosting answered 403".into()),
+            ..FakeHosting::default()
+        };
+        assert_eq!(
+            clean_up(&refusing),
+            ["the branch factory/w1 of api stayed: the hosting answered 403"]
+        );
     }
 }

@@ -85,6 +85,7 @@ pub trait HarnessSession {
     fn remark(&mut self, text: &str) -> io::Result<()>;
     fn stop(&mut self) -> io::Result<Observation>;
     fn usage(&mut self) -> Usage;
+    fn killer(&self) -> sandbox::Killer;
 }
 
 pub(crate) fn ended(ended: Ended) -> Observation {

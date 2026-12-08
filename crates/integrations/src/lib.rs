@@ -256,6 +256,26 @@ impl Hosting for GitHub {
         Ok(Checks::Red { log })
     }
 
+    fn close_pull_request(
+        &self,
+        repository: &HostedRepository,
+        number: u64,
+        comment: &str,
+    ) -> Result<(), HostingError> {
+        let slug = checked(repository)?.slug;
+        self.call(
+            "POST",
+            &format!("/repos/{slug}/issues/{number}/comments"),
+            Some(json!({"body": comment})),
+        )?;
+        self.call(
+            "PATCH",
+            &format!("/repos/{slug}/pulls/{number}"),
+            Some(json!({"state": "closed"})),
+        )
+        .map(|_| ())
+    }
+
     fn delete_branch(&self, repository: &HostedRepository) -> Result<(), HostingError> {
         let Checked { slug, branch, .. } = checked(repository)?;
         let path = format!("/repos/{slug}/git/refs/heads/{branch}");

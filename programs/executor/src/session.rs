@@ -2,15 +2,18 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use contracts::{
     FILE_LIMIT, FOLDER_LIMIT, Failure, FolderFile, LimitWindow, RepositoryCommit, SessionOrder,
     SessionReport, SessionStart, SessionUsage,
 };
 use repositories::{Handed, WorkClone};
-use sandbox::{Execution, Grant, Mediation, Role, SESSION_HOME};
+use sandbox::{Execution, Grant, Killer, Mediation, Role, SESSION_HOME};
 use sessions::{
     Acp, AcpConfiguration, AcpLaunch, AcpSession, Capability, ClaudeCode, ClaudeCodeSession,
     ClaudeLaunch, Codex, CodexLaunch, CodexSession, FirstMessage, HarnessSession, LiveQuestion,
@@ -64,8 +67,44 @@ struct HeldClone {
     clone: WorkClone,
 }
 
-pub fn run(options: &Options, order: &SessionOrder) -> SessionReport {
-    match run_session(options, order) {
+// The engine closes the connection of a session to stop it, as when the owner ends the work; a gone engine does the same.
+#[derive(Clone, Default)]
+pub struct EngineWatch(Arc<Mutex<(bool, Option<Killer>)>>);
+
+impl EngineWatch {
+    pub fn start(connection: &UnixStream) -> io::Result<EngineWatch> {
+        let watch = EngineWatch::default();
+        let mut connection = connection.try_clone()?;
+        let gone = watch.clone();
+        thread::spawn(move || {
+            // the engine sends nothing after the order, so a read returns only when it closes
+            let _ = connection.read(&mut [0]);
+            let mut held = gone
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            held.0 = true;
+            if let Some(killer) = &held.1 {
+                let _ = killer.kill();
+            }
+        });
+        Ok(watch)
+    }
+
+    fn session_started(&self, killer: Killer) {
+        let mut held = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if held.0 {
+            let _ = killer.kill();
+        }
+        held.1 = Some(killer);
+    }
+}
+
+pub fn run(options: &Options, order: &SessionOrder, engine: &EngineWatch) -> SessionReport {
+    match run_session(options, order, engine) {
         Ok(report) => report,
         Err(failed) => SessionReport::Refused {
             failure: Failure {
@@ -315,7 +354,11 @@ fn toolchains(options: &Options) -> Result<Vec<(&str, PathBuf)>, Failed> {
     Ok(installed)
 }
 
-fn run_session(options: &Options, order: &SessionOrder) -> Result<SessionReport, Failed> {
+fn run_session(
+    options: &Options,
+    order: &SessionOrder,
+    engine: &EngineWatch,
+) -> Result<SessionReport, Failed> {
     let harness = harness(options, order)?;
     let identity = identity()?;
     let toolchains = toolchains(options)?;
@@ -526,6 +569,7 @@ fn run_session(options: &Options, order: &SessionOrder) -> Result<SessionReport,
             )
         }
     };
+    engine.session_started(session.killer());
     let mut supervised = Supervised {
         session: session.as_mut(),
         order,

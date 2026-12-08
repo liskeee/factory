@@ -123,6 +123,11 @@ pub enum Event {
     WorkEnded {
         work: String,
     },
+    // the built-in cleanup of an ended work ran; `left` says what stayed and why
+    WorkCleanedUp {
+        work: String,
+        left: Vec<String>,
+    },
     // the owner changed the flow of a waiting work; it goes on at `at` of the new flow
     FlowChanged {
         work: String,

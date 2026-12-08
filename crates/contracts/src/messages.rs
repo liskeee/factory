@@ -200,6 +200,8 @@ pub struct WorkView {
     pub commits: Vec<RepositoryCommit>,
     pub history: Vec<EntryView>,
     pub consent: Option<ConsentView>,
+    // what the hosting or the executor did not let the cleanup finish
+    pub cleanup_left: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,9 +233,10 @@ pub enum StatusView {
         reason: String,
         commands: Vec<String>,
     },
-    // `walked` or `cancelled`
+    // `walked` or `cancelled`; `cleaned` once the built-in cleanup ran
     Ended {
         outcome: String,
+        cleaned: bool,
     },
 }
 

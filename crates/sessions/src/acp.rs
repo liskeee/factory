@@ -490,6 +490,10 @@ impl HarnessSession for AcpSession {
         Ok(ended(self.lines.isolated.wait()?))
     }
 
+    fn killer(&self) -> sandbox::Killer {
+        self.lines.isolated.killer()
+    }
+
     fn usage(&mut self) -> Usage {
         let _ = self.pump_available();
         let started = self.agent.session.is_some();

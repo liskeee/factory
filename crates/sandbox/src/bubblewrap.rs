@@ -53,6 +53,16 @@ pub fn available() -> bool {
     Path::new(BUBBLEWRAP).is_file()
 }
 
+// kills the execution from any thread; an execution that already ended is left as it is
+#[derive(Clone)]
+pub struct Killer(Arc<OwnedFd>);
+
+impl Killer {
+    pub fn kill(&self) -> io::Result<()> {
+        signal(&self.0)
+    }
+}
+
 pub struct Ran {
     pub ended: Ended,
     pub stdout: Vec<u8>,
@@ -177,6 +187,10 @@ impl Isolated {
 
     pub fn kill(&self) -> io::Result<()> {
         signal(&self.init)
+    }
+
+    pub fn killer(&self) -> Killer {
+        Killer(Arc::clone(&self.init))
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<Ended>> {

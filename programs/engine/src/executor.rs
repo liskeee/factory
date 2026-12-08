@@ -1,11 +1,13 @@
 use std::fs;
 use std::io::BufReader;
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use contracts::{
-    EndOrder, EndReport, FILE_LIMIT, FolderFile, Hello, MachineGreeting, Order, PushOrder,
+    EndOrder, EndReport, FILE_LIMIT, Failure, FolderFile, Hello, MachineGreeting, Order, PushOrder,
     PushReport, RepositoryAtStep, SessionOrder, SessionReport, SessionStart, SessionUsage,
     read_message, write_message,
 };
@@ -14,7 +16,7 @@ use integrations::GitHub;
 use serde::de::DeserializeOwned;
 use workflow::{
     Clock, FileEntry, HostedRepository, HostingError, HostingSetting, Machine, Operations,
-    Publisher, Start, StepEnd, StepOutcome, StepRepository, StepRequest, Waiting,
+    Publisher, Start, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper, Waiting,
 };
 
 use crate::server::VERSION;
@@ -29,6 +31,8 @@ pub struct LocalExecutor {
     hosting: Option<PathBuf>,
     github: GitHub,
     waiting: Waiting,
+    // the work of the running session and its connection, which closing stops the session
+    running: Arc<Mutex<Option<(String, UnixStream)>>>,
 }
 
 impl LocalExecutor {
@@ -58,6 +62,7 @@ impl LocalExecutor {
                 interval: seconds("FACTORY_POLL_SECONDS", 30),
                 limit: seconds("FACTORY_CHECKS_SECONDS", 3600),
             },
+            running: Arc::default(),
         }
     }
 
@@ -199,26 +204,60 @@ impl Publisher for ExecutorPublisher<'_> {
 }
 
 impl Machine for LocalExecutor {
-    fn end_work(&mut self, work: &str, repositories: &[StepRepository]) -> Result<(), String> {
+    fn stopper(&self) -> Stopper {
+        let running = Arc::clone(&self.running);
+        Arc::new(move |work| {
+            if let Some((_, connection)) = running
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .filter(|(running, _)| running == work)
+            {
+                let _ = connection.shutdown(Shutdown::Both);
+            }
+        })
+    }
+
+    fn end_work(
+        &mut self,
+        work: &str,
+        repositories: &[StepRepository],
+        cancelled: bool,
+    ) -> Vec<String> {
+        let mut left = Vec::new();
         let order = Order::EndWork(EndOrder { work: work.into() });
-        if let EndReport::Refused { failure } = self.exchange::<EndReport>(&order)? {
-            return Err(failure.description);
+        match self.exchange::<EndReport>(&order) {
+            Ok(EndReport::Removed) => {}
+            Ok(EndReport::Refused {
+                failure: Failure { description, .. },
+            })
+            | Err(description) => left.push(format!(
+                "the files of the work stayed on the executor: {description}"
+            )),
         }
-        let settings = self.hosting_settings()?;
-        let problems = Operations {
-            hosting: &self.github,
-            publisher: &mut ExecutorPublisher {
-                channel: &self.channel,
-            },
-            clock: &mut SystemClock(Instant::now()),
-            waiting: self.waiting,
-            settings: &settings,
-        }
-        .clean_up(work, repositories);
-        match problems.is_empty() {
-            true => Ok(()),
-            false => Err(problems.join("; ")),
-        }
+        let settings = match self.hosting_settings() {
+            Ok(settings) => settings,
+            Err(problem) => {
+                left.push(format!("the pull requests and branches stayed: {problem}"));
+                return left;
+            }
+        };
+        left.extend(
+            Operations {
+                hosting: &self.github,
+                publisher: &mut ExecutorPublisher {
+                    channel: &self.channel,
+                },
+                clock: &mut SystemClock(Instant::now()),
+                waiting: self.waiting,
+                settings: &settings,
+            }
+            .clean_up(work, repositories, cancelled)
+            .iter()
+            // the hosting's answers reach the owner's terminal
+            .map(|sentence| contracts::escaped(sentence)),
+        );
+        left
     }
 
     fn run_step(
@@ -268,8 +307,21 @@ impl Machine for LocalExecutor {
             earlier: folder_files(&request.earlier),
         }));
         let connection = connect(&self.channel)?;
-        started()?;
-        let report = match connection.send::<SessionReport>(&order) {
+        let stream = connection
+            .writer
+            .try_clone()
+            .map_err(|error| error.to_string())?;
+        *self
+            .running
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((request.work.clone(), stream));
+        let sent = started().map(|()| connection.send::<SessionReport>(&order));
+        self.running
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let report = match sent? {
             Ok(report) => report,
             // the executor ends a session it cannot report, so the step starts fresh
             Err(error) => {

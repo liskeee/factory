@@ -240,6 +240,8 @@ pub struct Work {
     // the commit of the base branch each repository last conflicted with
     pub conflicts: BTreeMap<String, String>,
     pub status: Status,
+    // what the cleanup of the ended work left, once it ran
+    pub cleanup: Option<Vec<String>>,
 }
 
 impl Work {
@@ -474,6 +476,13 @@ impl State {
             .collect()
     }
 
+    // ended works whose cleanup has not run, in the order of filing
+    pub fn owed_cleanups(&self) -> impl Iterator<Item = &Work> {
+        self.works
+            .iter()
+            .filter(|work| work.status.is_ended() && work.cleanup.is_none())
+    }
+
     fn work_mut(&mut self, id: &str) -> Option<&mut Work> {
         self.works.iter_mut().find(|work| work.id == id)
     }
@@ -556,6 +565,7 @@ impl State {
                     commits: BTreeMap::new(),
                     conflicts: BTreeMap::new(),
                     status: Status::Ended { by_owner: false },
+                    cleanup: None,
                 };
                 work.enter(0);
                 self.works.push(work);
@@ -677,6 +687,13 @@ impl State {
                     work.command(Command::End, step, String::new());
                     work.session_open = false;
                     work.status = Status::Ended { by_owner: true };
+                }
+            }
+            Event::WorkCleanedUp { work, left } => {
+                if let Some(work) = self.work_mut(&work)
+                    && work.status.is_ended()
+                {
+                    work.cleanup = Some(left);
                 }
             }
             Event::FlowChanged { work, flow, at } => {
@@ -898,6 +915,25 @@ mod tests {
             assert_eq!(work.status, Status::Ended { by_owner: true });
             assert_eq!(commands(&work).last().unwrap().0, Command::End);
         }
+    }
+
+    #[test]
+    fn an_ended_work_owes_its_cleanup_until_the_cleanup_is_recorded_with_what_it_left() {
+        let mut events = filed();
+        events.push(Event::WorkEnded { work: "w1".into() });
+        let state = State::fold(events.iter().enumerate().map(|(i, e)| (i as u64, e)));
+        let owed: Vec<&str> = state.owed_cleanups().map(|work| work.id.as_str()).collect();
+        assert_eq!(owed, ["w1"]);
+        events.push(Event::WorkCleanedUp {
+            work: "w1".into(),
+            left: vec!["the branch factory/w1 of api stayed: refused".into()],
+        });
+        let state = State::fold(events.iter().enumerate().map(|(i, e)| (i as u64, e)));
+        assert_eq!(state.owed_cleanups().count(), 0);
+        assert_eq!(
+            state.work("w1").unwrap().cleanup.as_deref(),
+            Some(&["the branch factory/w1 of api stayed: refused".to_string()][..])
+        );
     }
 
     #[test]
