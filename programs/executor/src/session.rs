@@ -595,7 +595,7 @@ struct Supervised<'a> {
 impl Supervised<'_> {
     fn run(&mut self) -> Result<SessionReport, Failed> {
         let mut reminded = false;
-        let mut remarked = false;
+        let mut remarked = Vec::new();
         loop {
             let observation = match self.session.observe() {
                 Ok(observation) => observation,
@@ -625,15 +625,26 @@ impl Supervised<'_> {
                 return Ok(self.unfinished(problem, false));
             }
             if self.layout.result_file.symlink_metadata().is_ok() {
-                match handed_back(self.layout, &self.order.folder, None) {
-                    Ok(_) => return self.hand_over(None),
-                    Err(problem) if !remarked && observation == Observation::TurnEnded => {
-                        remarked = true;
-                        self.log("remarked on the handover");
+                if observation != Observation::TurnEnded {
+                    return self.hand_over(None);
+                }
+                // checked while the session lives, so that it may put a fault right; the check after its end counts alone
+                let fault = match handed_back(self.layout, &self.order.folder, None) {
+                    Ok(_) => match commits(self.order, self.clones, self.identity)? {
+                        Commits::Descending(_) => None,
+                        Commits::Refused(fault) => Some(fault),
+                    },
+                    Err(fault) => Some(fault),
+                };
+                match fault {
+                    None => return self.hand_over(None),
+                    Some((kind, problem)) if !remarked.contains(&kind) => {
+                        remarked.push(kind);
+                        self.log(&format!("remarked on the {}", kind.name()));
                         self.session.remark(&problem).ok();
                         continue;
                     }
-                    Err(problem) => {
+                    Some((_, problem)) => {
                         self.stop()?;
                         return Ok(
                             self.unfinished(format!("the handover was refused: {problem}"), true)
@@ -676,9 +687,9 @@ impl Supervised<'_> {
         if let Observation::RoleLost(role) = self.stop()? {
             return Ok(self.lost(role));
         }
-        let (result, files) = match handed_back(self.layout, &self.order.folder, asked) {
+        let (result, files, removed) = match handed_back(self.layout, &self.order.folder, asked) {
             Ok(handed) => handed,
-            Err(problem) => {
+            Err((_, problem)) => {
                 return Ok(self.unfinished(format!("the handover was refused: {problem}"), true));
             }
         };
@@ -686,10 +697,11 @@ impl Supervised<'_> {
             Commits::Descending(commits) => SessionReport::HandedOver {
                 result,
                 files,
+                removed,
                 commits,
                 usage: self.usage(),
             },
-            Commits::Refused(problem) => {
+            Commits::Refused((_, problem)) => {
                 self.unfinished(format!("the handover was refused: {problem}"), true)
             }
         })
@@ -827,9 +839,29 @@ fn factory_kind(path: &str) -> &'static str {
     }
 }
 
+// The kinds of remark a session may get once each at the end of a turn, besides the reminder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    BadResult,
+    Size,
+    History,
+    Identity,
+}
+
+impl Fault {
+    fn name(self) -> &'static str {
+        match self {
+            Fault::BadResult => "bad result file",
+            Fault::Size => "size",
+            Fault::History => "history",
+            Fault::Identity => "commit identity",
+        }
+    }
+}
+
 enum Commits {
     Descending(Vec<RepositoryCommit>),
-    Refused(String),
+    Refused((Fault, String)),
 }
 
 fn commits(
@@ -847,23 +879,22 @@ fn commits(
         {
             Handed::Descends(commit) => commit,
             Handed::Refused(problem) => {
-                return Ok(Commits::Refused(format!(
-                    "repository {}: {problem}",
-                    clone.name
+                return Ok(Commits::Refused((
+                    Fault::History,
+                    format!("repository {}: {problem}", clone.name),
                 )));
             }
         };
-        // shortcut: refused after the session ended, like a rewritten history; the decision gives one remark in the session first.
         if let Some(foreign) = clone
             .clone
             .foreign_commit(&commit, &clone.start, identity)
             .map_err(in_repository)?
         {
             let foreign: String = foreign.chars().take(500).collect();
-            return Ok(Commits::Refused(contracts::escaped(&format!(
-                "repository {}: {foreign}",
-                clone.name
-            ))));
+            return Ok(Commits::Refused((
+                Fault::Identity,
+                contracts::escaped(&format!("repository {}: {foreign}", clone.name)),
+            )));
         }
         commits.push(RepositoryCommit {
             repository: clone.name.clone(),
@@ -990,15 +1021,22 @@ fn remove_file(path: &Path) -> Result<(), String> {
     }
 }
 
+type Handover = (Vec<u8>, Vec<FolderFile>, Vec<String>);
+
+// The result, the files of steps that changed and those of the order the session deleted.
 fn handed_back(
     layout: &Layout,
     sent: &[FolderFile],
     asked: Option<Vec<u8>>,
-) -> Result<(Vec<u8>, Vec<FolderFile>), String> {
-    let result = match asked {
-        Some(result) => result,
-        None => read_regular(&layout.result_file, RESULT_LIMIT)
-            .map_err(|problem| format!("the result file {problem}"))?,
+) -> Result<Handover, (Fault, String)> {
+    let size = |problem: String| (Fault::Size, problem);
+    let (result, written) = match asked {
+        Some(result) => (result, false),
+        None => (
+            read_regular(&layout.result_file, RESULT_LIMIT)
+                .map_err(|problem| (Fault::BadResult, format!("the result file {problem}")))?,
+            true,
+        ),
     };
     let folder = &layout.folder;
     let steps = folder.join(STEPS);
@@ -1006,13 +1044,23 @@ fn handed_back(
     for directory in [folder, &steps] {
         match directory.symlink_metadata() {
             Ok(metadata) if metadata.is_dir() => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound && directory == &steps => {
-                return Ok((result, Vec::new()));
-            }
-            _ => return Err(format!("{} is not a directory", directory.display())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && directory == &steps => {}
+            _ => return Err(size(format!("{} is not a directory", directory.display()))),
         }
     }
-    list(&steps, STEPS, &mut found)?;
+    list(&steps, STEPS, &mut found).map_err(size)?;
+    if let Some(problem) = written
+        .then(|| contracts::result_fault(&result, &found))
+        .flatten()
+    {
+        return Err((Fault::BadResult, problem));
+    }
+    let removed = sent
+        .iter()
+        .map(|file| &file.path)
+        .filter(|path| path.starts_with(contracts::STEPS_PART) && !found.contains(path))
+        .cloned()
+        .collect();
     let sent: BTreeMap<&str, &[u8]> = sent
         .iter()
         .map(|file| (file.path.as_str(), file.content.as_slice()))
@@ -1021,18 +1069,18 @@ fn handed_back(
     let mut changed = Vec::new();
     for path in found {
         let content = read_regular(&folder.join(&path), FILE_LIMIT)
-            .map_err(|problem| format!("{path} {problem}"))?;
+            .map_err(|problem| size(format!("{path} {problem}")))?;
         total += content.len() as u64;
         if total > FOLDER_LIMIT {
-            return Err(format!(
+            return Err(size(format!(
                 "the files of steps hold more than the limit of {FOLDER_LIMIT} bytes a folder"
-            ));
+            )));
         }
         if sent.get(path.as_str()) != Some(&content.as_slice()) {
             changed.push(FolderFile { path, content });
         }
     }
-    Ok((result, changed))
+    Ok((result, changed, removed))
 }
 
 fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>, String> {

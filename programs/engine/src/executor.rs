@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use contracts::{
     EndOrder, EndReport, FILE_LIMIT, Failure, FolderFile, Hello, MachineGreeting, Order, PushOrder,
     PushReport, RepositoryAtStep, SessionOrder, SessionReport, SessionStart, SessionUsage,
-    read_message, write_message,
+    StepResult, read_message, write_message,
 };
 use domain::{Operation, REQUEST_FILE, RecordedCommit, STEPS_PART, StepKind, Verdict};
 use integrations::GitHub;
@@ -339,11 +339,12 @@ impl Machine for LocalExecutor {
             SessionReport::HandedOver {
                 result,
                 files,
+                removed,
                 commits,
                 usage,
             } => {
                 log_usage(&request, &usage);
-                handed_over(&result, files, commits)
+                handed_over(&result, files, removed, commits)
             }
             SessionReport::Unfinished {
                 reason,
@@ -465,6 +466,7 @@ fn folder_files(files: &[FileEntry]) -> Vec<FolderFile> {
 fn handed_over(
     result: &[u8],
     files: Vec<FolderFile>,
+    removed: Vec<String>,
     commits: Vec<contracts::RepositoryCommit>,
 ) -> Result<StepEnd, String> {
     let mut entries = Vec::new();
@@ -486,44 +488,46 @@ fn handed_over(
             content: file.content,
         });
     }
-    let verdict = match serde_json::from_slice::<Verdict>(result) {
-        Ok(Verdict::NotPassed {
-            report: Some(report),
-        }) => match report.strip_prefix(STEPS_PART) {
-            Some(report) => Verdict::NotPassed {
-                report: Some(contracts::escaped(report)),
-            },
-            None => {
-                return Ok(invalid(format!(
-                    "the report `{}` is not a file of steps",
-                    contracts::escaped(&report)
-                )));
-            }
+    let removed = removed
+        .into_iter()
+        .map(|path| match path.strip_prefix(STEPS_PART) {
+            Some(path) => Ok(path.to_string()),
+            None => Err(format!(
+                "the executor removed `{}`, not a file of steps",
+                contracts::escaped(&path)
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let in_steps = |report: String| match report.strip_prefix(STEPS_PART) {
+        Some(report) => Ok(contracts::escaped(report)),
+        None => Err(format!(
+            "the report `{}` is not a file of steps",
+            contracts::escaped(&report)
+        )),
+    };
+    let verdict = match StepResult::read(result) {
+        Ok(StepResult::Passed) => Verdict::Passed,
+        Ok(StepResult::NotPassed { report }) => match report.map(in_steps).transpose() {
+            Ok(report) => Verdict::NotPassed { report },
+            Err(problem) => return Ok(invalid(problem)),
         },
-        Ok(Verdict::FlowProposal { report }) => match report.strip_prefix(STEPS_PART) {
-            Some(report) => Verdict::FlowProposal {
-                report: contracts::escaped(report),
-            },
-            None => {
-                return Ok(invalid(format!(
-                    "the report `{}` is not a file of steps",
-                    contracts::escaped(&report)
-                )));
-            }
+        Ok(StepResult::FlowProposal { report }) => match in_steps(report) {
+            Ok(report) => Verdict::FlowProposal { report },
+            Err(problem) => return Ok(invalid(problem)),
         },
-        Ok(Verdict::Question {
+        Ok(StepResult::Question {
             question,
             recommendation,
         }) => Verdict::Question {
             question: contracts::escaped_lines(&question),
             recommendation: recommendation.as_deref().map(contracts::escaped),
         },
-        Ok(verdict) => verdict,
-        Err(error) => return Ok(invalid(error.to_string())),
+        Err(problem) => return Ok(invalid(problem)),
     };
     Ok(StepEnd::Handed(StepOutcome {
         verdict,
         files: entries,
+        removed,
         commits: commits
             .into_iter()
             .map(|recorded| RecordedCommit {

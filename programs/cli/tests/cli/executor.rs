@@ -361,6 +361,86 @@ printf 'a plan\n' > "$folder/steps/plan.md"
 }
 
 #[test]
+fn a_session_mends_a_bad_result_and_a_rewritten_history_after_one_remark_each() {
+    let Some(factory) = Factory::start_processes("executor-remarks") else {
+        return;
+    };
+    set_up(&factory);
+    scene(
+        &factory,
+        1,
+        r#"printf 'a plan\n' > "$folder/steps/plan.md"
+printf 'scratch\n' > "$folder/steps/notes.md"
+printf '{"verdict":"not-passed","report":"steps/review.md"}' > "$result"
+"#,
+    );
+    after_remark(
+        &factory,
+        1,
+        r#"printf '{"verdict":"maybe"}' > "$result"
+"#,
+    );
+    scene(
+        &factory,
+        2,
+        r#"printf 'a plan\n' > "$folder/steps/plan.md"
+printf 'scratch\n' > "$folder/steps/notes.md"
+printf '{"verdict":"passed"}' > "$result"
+"#,
+    );
+    scene(
+        &factory,
+        3,
+        r#"rm "$folder/steps/notes.md"
+cd "$(repository api)"
+git commit --quiet --amend --message 'rewritten base'
+printf '{"verdict":"passed"}' > "$result"
+"#,
+    );
+    after_remark(
+        &factory,
+        3,
+        r#"git reset --quiet --hard 'HEAD@{1}'
+printf 'fn alert() {}\n' > alert.rs
+git commit --quiet --all --message 'add the alert'
+"#,
+    );
+    scene(&factory, 4, PASSED);
+
+    factory.note("Plan hands over a bad result twice over, Build rewrites the base and deletes a file of steps.");
+    let run = file_build_work(&factory, "Plan and build with faults.");
+    assert_eq!(run.status, 12, "{}{}", run.stdout, run.stderr);
+    assert_eq!(scene_file(&factory, "sessions").trim(), "4");
+    let plan = scene_file(&factory, "1.remarks");
+    assert_eq!(
+        plan, "the report `steps/review.md` is not among the files of steps\n",
+        "the same kind of fault a second time gets no remark"
+    );
+    let show = factory.ok(&["work", "show", "w1"]);
+    assert!(
+        history_line(&show, "Plan visit 1").contains(
+            "a session did not finish: the handover was refused: the result file is not valid"
+        ),
+        "{show}"
+    );
+    let build = scene_file(&factory, "3.remarks");
+    assert!(
+        build.starts_with("repository api: the branch factory/w1 does not descend from commit "),
+        "{build}"
+    );
+    assert_eq!(
+        factory.git(
+            "state/factory/works/w1/repositories/api",
+            &["log", "--format=%s", "factory/w1"]
+        ),
+        "add the alert\nbase\n"
+    );
+    let files = factory.ok(&["work", "files", "w1"]);
+    assert!(files.contains("steps/plan.md"), "{files}");
+    assert!(!files.contains("steps/notes.md"), "{files}");
+}
+
+#[test]
 fn a_process_left_behind_by_a_session_never_writes_the_handed_back_folder() {
     let Some(factory) = Factory::start_processes("executor-left-behind") else {
         return;
@@ -716,18 +796,18 @@ printf '{"verdict":"passed"}' > "$result"
     scene(&factory, 4, PASSED);
 
     factory
-        .note("The first Plan session commits under another author, the fresh one puts it right.");
+        .note("The first Plan session commits under another author and keeps it after the remark, the fresh one puts it right.");
     file_build_work(&factory, "Plan with a toolchain.");
     assert_eq!(
         scene_file(&factory, "1.session"),
         "fake 1.0\n/factory/toolchains/fake/bin:/usr/local/bin:/usr/bin:/bin\nowner\n"
     );
     assert_eq!(scene_file(&factory, "2.cache"), "kept\n");
+    let foreign = "has the author other <owner@localhost> and the committer owner <owner@localhost>, and a session commits only as owner <owner@localhost>";
+    let remarked = scene_file(&factory, "1.remarks");
+    assert!(remarked.contains(foreign), "{remarked}");
     let fresh = scene_file(&factory, "2.message");
-    assert!(
-        fresh.contains("has the author other <owner@localhost> and the committer owner <owner@localhost>, and a session commits only as owner <owner@localhost>"),
-        "{fresh}"
-    );
+    assert!(fresh.contains(foreign), "{fresh}");
     let authors = factory.git(
         "state/factory/works/w1/repositories/api",
         &["log", "--format=%an <%ae>", "factory/w1"],

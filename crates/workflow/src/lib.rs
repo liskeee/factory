@@ -57,6 +57,8 @@ pub struct StepRequest {
 pub struct StepOutcome {
     pub verdict: Verdict,
     pub files: Vec<FileEntry>,
+    // files of steps the session deleted: the files of steps it hands back are their whole new state
+    pub removed: Vec<String>,
     pub commits: Vec<RecordedCommit>,
     // an operation that did not pass for a conflict alone names each one
     pub conflicts: Vec<Conflict>,
@@ -814,13 +816,18 @@ impl<S: Store> Factory<S> {
             StepKind::Operation(operation) => operations::report_places(operation),
             _ => &[],
         };
+        let deleted: Vec<String> = outcome
+            .removed
+            .iter()
+            .map(|path| format!("{part}{path}"))
+            .collect();
         let mut removed = Vec::new();
-        if !places.is_empty() {
+        if !places.is_empty() || !deleted.is_empty() {
             for path in self.store.list(&format!("works/{}", request.work))? {
                 let report = path
                     .strip_prefix(FACTORY_PART)
                     .is_some_and(|rest| places.iter().any(|place| rest.starts_with(place)));
-                if report && !changed.contains(&path) {
+                if (report || deleted.contains(&path)) && !changed.contains(&path) {
                     removed.push(path);
                 }
             }

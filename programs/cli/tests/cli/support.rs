@@ -141,6 +141,7 @@ pub fn passed(files: Vec<FileEntry>) -> StepOutcome {
     StepOutcome {
         verdict: Verdict::Passed,
         files,
+        removed: Vec::new(),
         commits: Vec::new(),
         conflicts: Vec::new(),
     }
@@ -152,6 +153,7 @@ pub fn not_passed(report: &str, files: Vec<FileEntry>) -> StepOutcome {
             report: Some(report.into()),
         },
         files,
+        removed: Vec::new(),
         commits: Vec::new(),
         conflicts: Vec::new(),
     }
@@ -164,6 +166,7 @@ pub fn question(text: &str, recommendation: &str) -> StepOutcome {
             recommendation: Some(recommendation.into()),
         },
         files: Vec::new(),
+        removed: Vec::new(),
         commits: Vec::new(),
         conflicts: Vec::new(),
     }
@@ -175,6 +178,7 @@ pub fn proposal(report: &str, files: Vec<FileEntry>) -> StepOutcome {
             report: report.into(),
         },
         files,
+        removed: Vec::new(),
         commits: Vec::new(),
         conflicts: Vec::new(),
     }

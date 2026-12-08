@@ -20,6 +20,61 @@ pub fn escaped_lines(text: &str) -> String {
     text.split('\n').map(escaped).collect::<Vec<_>>().join("\n")
 }
 
+pub const STEPS_PART: &str = "steps/";
+
+// The result file of a session step, in the one form the executor checks and the engine reads.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "verdict", rename_all = "kebab-case")]
+pub enum StepResult {
+    Passed,
+    NotPassed {
+        report: Option<String>,
+    },
+    Question {
+        question: String,
+        recommendation: Option<String>,
+    },
+    FlowProposal {
+        report: String,
+    },
+}
+
+impl StepResult {
+    pub fn read(result: &[u8]) -> Result<StepResult, String> {
+        serde_json::from_slice(result).map_err(|error| escaped(&error.to_string()))
+    }
+
+    pub fn report(&self) -> Option<&str> {
+        match self {
+            StepResult::NotPassed { report } => report.as_deref(),
+            StepResult::FlowProposal { report } => Some(report),
+            _ => None,
+        }
+    }
+}
+
+// What makes a result file bad at the handover, given the files of steps the folder holds then.
+pub fn result_fault(result: &[u8], files_of_steps: &[String]) -> Option<String> {
+    let result = match StepResult::read(result) {
+        Ok(result) => result,
+        Err(problem) => return Some(format!("the result file is not valid: {problem}")),
+    };
+    let report = result.report()?;
+    if !report.starts_with(STEPS_PART) {
+        Some(format!(
+            "the report `{}` is not a file of steps",
+            escaped(report)
+        ))
+    } else if !files_of_steps.iter().any(|file| file == report) {
+        Some(format!(
+            "the report `{}` is not among the files of steps",
+            escaped(report)
+        ))
+    } else {
+        None
+    }
+}
+
 pub fn machine_protocol() -> ProtocolRange {
     ProtocolRange {
         min: MACHINE_PROTOCOL_MIN,
@@ -146,6 +201,8 @@ pub enum SessionReport {
     HandedOver {
         result: Vec<u8>,
         files: Vec<FolderFile>,
+        // the files of steps the order carried that the session deleted
+        removed: Vec<String>,
         commits: Vec<RepositoryCommit>,
         usage: SessionUsage,
     },
@@ -169,6 +226,30 @@ mod tests {
         assert!(serde_json::from_str::<Order>(order).is_ok());
         let unknown = order.replace(r#""visit":1"#, r#""visit":1,"login":"any""#);
         assert!(serde_json::from_str::<Order>(&unknown).is_err());
+    }
+
+    #[test]
+    fn a_result_is_bad_when_it_is_no_result_or_names_a_report_outside_the_files_of_steps() {
+        let files = ["steps/review.md".to_string()];
+        let fault = |result: &str| result_fault(result.as_bytes(), &files);
+        assert_eq!(fault(r#"{"verdict":"passed"}"#), None);
+        assert_eq!(
+            fault(r#"{"verdict":"not-passed","report":"steps/review.md"}"#),
+            None
+        );
+        assert!(
+            fault(r#"{"verdict":"maybe"}"#)
+                .unwrap()
+                .starts_with("the result file is not valid: unknown variant `maybe`")
+        );
+        assert_eq!(
+            fault(r#"{"verdict":"flow-proposal","report":"factory/request.md"}"#).unwrap(),
+            "the report `factory/request.md` is not a file of steps"
+        );
+        assert_eq!(
+            fault(r#"{"verdict":"not-passed","report":"steps/gone.md"}"#).unwrap(),
+            "the report `steps/gone.md` is not among the files of steps"
+        );
     }
 
     #[test]

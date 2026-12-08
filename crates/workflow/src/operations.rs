@@ -330,6 +330,7 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
                 path: PULL_REQUESTS_FILE.into(),
                 content: lines.into_bytes(),
             }],
+            removed: Vec::new(),
             commits: Vec::new(),
             conflicts: Vec::new(),
         }))
@@ -463,6 +464,7 @@ fn passed() -> StepEnd {
     StepEnd::Handed(StepOutcome {
         verdict: Verdict::Passed,
         files: Vec::new(),
+        removed: Vec::new(),
         commits: Vec::new(),
         conflicts: Vec::new(),
     })
@@ -475,6 +477,7 @@ fn not_passed(files: Vec<FileEntry>, conflicts: Vec<Conflict>) -> StepEnd {
             report: files.first().map(|file| file.path.clone()),
         },
         files,
+        removed: Vec::new(),
         commits: Vec::new(),
         conflicts,
     })
