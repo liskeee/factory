@@ -3,7 +3,7 @@ use domain::Event;
 pub struct GitStore(pub workspace::Store);
 
 impl workflow::Store for GitStore {
-    fn records(&self) -> Result<Vec<(u64, Event)>, String> {
+    fn records(&self) -> Result<Vec<(u64, u64, Event)>, String> {
         self.0.records().map_err(|error| error.to_string())
     }
 

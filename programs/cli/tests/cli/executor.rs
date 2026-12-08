@@ -183,14 +183,14 @@ printf '{"verdict":"passed"}' > "$result"
     let show = factory.ok(&["work", "show", "w1"]);
     let recorded = |step: &str, commit: &str| {
         assert!(
-            history_line(&show, step).ends_with(&format!("recorded api {commit}")),
+            history_line(&show, step).contains(&format!("recorded api {commit}; session ")),
             "{step} in {show}"
         )
     };
     recorded("Plan visit 1", &base);
     assert!(
-        history_line(&show, "Build visit 1").ends_with(
-            "a session did not finish: the session exited with status 3 and no result file"
+        history_line(&show, "Build visit 1").contains(
+            "a session did not finish: the session exited with status 3 and no result file; session standard, first, "
         ),
         "{show}"
     );
@@ -943,4 +943,73 @@ printf '{"verdict":"passed"}' > "$result"
         !factory.path("scenes/1.after").exists(),
         "the session went on after the work ended"
     );
+}
+
+fn show_until(factory: &Factory, wanted: &str) -> String {
+    for _ in 0..500 {
+        let show = factory.ok(&["work", "show", "w1"]);
+        if show.contains(wanted) {
+            return show;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("work show never held {wanted}");
+}
+
+#[test]
+fn the_running_total_reaches_the_state_of_the_work_and_the_usage_its_history() {
+    let Some(factory) = Factory::start_processes("executor-usage") else {
+        return;
+    };
+    set_up(&factory);
+    scene(&factory, 1, "echo tokens 1500 >&3\n");
+    after_remark(
+        &factory,
+        1,
+        &format!(
+            "while [ ! -f \"$scenes/go\" ]; do sleep 0.1; done\necho tokens 2500 >&3\n{PASSED}\n"
+        ),
+    );
+    scene(&factory, 2, "sleep 30\n");
+
+    factory.note(
+        "The Plan session reports 1500 tokens at its first turn end, which leaves no result, and waits after the reminder.",
+    );
+    let filing = factory.begin(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "build",
+        "--harness",
+        "stand-in",
+        "--read-only",
+        "api",
+        "--wait",
+        "Plan with a running total.",
+    ]);
+    let show = show_until(&factory, "tokens so far");
+    let running = show
+        .lines()
+        .find(|line| line.starts_with("session: "))
+        .unwrap();
+    assert!(
+        running.starts_with("session: Plan visit 1, strong, first, ")
+            && running.ends_with(" s, 1500 tokens so far"),
+        "{show}"
+    );
+
+    factory.note("The session goes on, reports 2500 tokens and hands its result over.");
+    factory.write("scenes/go", "");
+    let show = show_until(&factory, "Plan visit 1: passed");
+    assert!(
+        history_line(&show, "Plan visit 1").ends_with(" s, 2500 tokens"),
+        "{show}"
+    );
+    assert!(
+        show.contains("tokens: 2500, repeated sessions 0\n"),
+        "{show}"
+    );
+    factory.exits(0, &["work", "end", "--wait", "w1"]);
+    assert_eq!(filing.finish(&factory).status, 13);
 }

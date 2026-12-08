@@ -7,16 +7,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use contracts::{
-    EndOrder, EndReport, FILE_LIMIT, Failure, FolderFile, Hello, MachineGreeting, Order, PushOrder,
-    PushReport, RepositoryAtStep, SessionOrder, SessionReport, SessionStart, SessionUsage,
-    StepResult, read_message, write_message,
+    EndOrder, EndReport, FILE_LIMIT, Failure, FolderFile, Hello, MachineGreeting, Order, Progress,
+    PushOrder, PushReport, RepositoryAtStep, SessionMessage, SessionOrder, SessionReport,
+    SessionStart, SessionUsage, StepResult, read_message, write_message,
 };
-use domain::{Operation, REQUEST_FILE, RecordedCommit, STEPS_PART, StepKind, Verdict};
+use domain::{
+    LimitWindow, Operation, REQUEST_FILE, RecordedCommit, STEPS_PART, StepKind, Usage, Verdict,
+};
 use integrations::GitHub;
 use serde::de::DeserializeOwned;
 use workflow::{
     Clock, FileEntry, HostedRepository, HostingError, HostingSetting, Machine, Operations,
-    Publisher, Start, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper, Waiting,
+    Publisher, RunningTotal, Start, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper,
+    Waiting,
 };
 
 use crate::server::VERSION;
@@ -31,8 +34,14 @@ pub struct LocalExecutor {
     hosting: Option<PathBuf>,
     github: GitHub,
     waiting: Waiting,
-    // the work of the running session and its connection, which closing stops the session
-    running: Arc<Mutex<Option<(String, UnixStream)>>>,
+    running: Arc<Mutex<Option<RunningSession>>>,
+}
+
+// The running session: its work, the connection whose closing stops it, and its last running total.
+struct RunningSession {
+    work: String,
+    connection: UnixStream,
+    tokens: Option<u64>,
 }
 
 impl LocalExecutor {
@@ -139,6 +148,23 @@ impl Connection {
         write_message(&mut self.writer, order).map_err(|error| error.to_string())?;
         read_message::<T>(&mut self.reader).map_err(|error| error.to_string())
     }
+
+    // a session order: any progress the executor sends goes to `progress`, until the report
+    fn run_session(
+        mut self,
+        order: &Order,
+        progress: impl Fn(u64),
+    ) -> Result<SessionReport, String> {
+        write_message(&mut self.writer, order).map_err(|error| error.to_string())?;
+        loop {
+            match read_message::<SessionMessage>(&mut self.reader)
+                .map_err(|error| error.to_string())?
+            {
+                SessionMessage::Progress(Progress { tokens }) => progress(tokens),
+                SessionMessage::Report(report) => return Ok(report),
+            }
+        }
+    }
 }
 
 // nothing is ordered until the executor has welcomed the engine
@@ -207,14 +233,22 @@ impl Machine for LocalExecutor {
     fn stopper(&self) -> Stopper {
         let running = Arc::clone(&self.running);
         Arc::new(move |work| {
-            if let Some((_, connection)) = running
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            if let Some(session) = lock(&running)
                 .as_ref()
-                .filter(|(running, _)| running == work)
+                .filter(|session| session.work == work)
             {
-                let _ = connection.shutdown(Shutdown::Both);
+                let _ = session.connection.shutdown(Shutdown::Both);
             }
+        })
+    }
+
+    fn running_total(&self) -> RunningTotal {
+        let running = Arc::clone(&self.running);
+        Arc::new(move |work| {
+            lock(&running)
+                .as_ref()
+                .filter(|session| session.work == work)
+                .and_then(|session| session.tokens)
         })
     }
 
@@ -311,16 +345,20 @@ impl Machine for LocalExecutor {
             .writer
             .try_clone()
             .map_err(|error| error.to_string())?;
-        *self
-            .running
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some((request.work.clone(), stream));
-        let sent = started().map(|()| connection.send::<SessionReport>(&order));
-        self.running
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
+        *lock(&self.running) = Some(RunningSession {
+            work: request.work.clone(),
+            connection: stream,
+            tokens: None,
+        });
+        let running = Arc::clone(&self.running);
+        let sent = started().map(|()| {
+            connection.run_session(&order, |tokens| {
+                if let Some(session) = lock(&running).as_mut() {
+                    session.tokens = Some(tokens);
+                }
+            })
+        });
+        lock(&self.running).take();
         let report = match sent? {
             Ok(report) => report,
             // the executor ends a session it cannot report, so the step starts fresh
@@ -332,6 +370,7 @@ impl Machine for LocalExecutor {
                 return Ok(StepEnd::Unfinished {
                     reason: "the executor stopped during the session".into(),
                     known: true,
+                    usage: None,
                 });
             }
         };
@@ -344,7 +383,7 @@ impl Machine for LocalExecutor {
                 usage,
             } => {
                 log_usage(&request, &usage);
-                handed_over(&result, files, removed, commits)
+                handed_over(&result, files, removed, commits).map(|end| with_usage(end, usage))
             }
             SessionReport::Unfinished {
                 reason,
@@ -352,7 +391,11 @@ impl Machine for LocalExecutor {
                 usage,
             } => {
                 log_usage(&request, &usage);
-                Ok(StepEnd::Unfinished { reason, known })
+                Ok(StepEnd::Unfinished {
+                    reason,
+                    known,
+                    usage: Some(recorded(usage)),
+                })
             }
             SessionReport::Refused { failure } => Err(failure.description),
         }
@@ -420,6 +463,43 @@ fn collect(directory: &Path, prefix: &str, files: &mut Vec<FolderFile>) -> Resul
         }
     }
     Ok(())
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// The duration stays out: the engine counts it from the records of the start and of the end.
+fn recorded(usage: SessionUsage) -> Usage {
+    Usage {
+        model: usage.model,
+        tokens: usage.tokens,
+        context_at_start: usage.context_at_start,
+        limits: usage
+            .limits
+            .into_iter()
+            .map(|limit| LimitWindow {
+                window: limit.window,
+                used_percent: limit.used_percent,
+                resets_at: limit.resets_at,
+            })
+            .collect(),
+    }
+}
+
+fn with_usage(end: StepEnd, usage: SessionUsage) -> StepEnd {
+    let usage = Some(recorded(usage));
+    match end {
+        StepEnd::Handed(outcome) => StepEnd::Handed(StepOutcome { usage, ..outcome }),
+        StepEnd::Unfinished { reason, known, .. } => StepEnd::Unfinished {
+            reason,
+            known,
+            usage,
+        },
+        stopped @ StepEnd::Stopped(_) => stopped,
+    }
 }
 
 fn log_usage(request: &StepRequest, usage: &SessionUsage) {
@@ -536,6 +616,7 @@ fn handed_over(
             })
             .collect(),
         conflicts: Vec::new(),
+        usage: None,
     }))
 }
 
@@ -546,6 +627,7 @@ fn invalid(problem: String) -> StepEnd {
             contracts::escaped(&problem)
         ),
         known: true,
+        usage: None,
     }
 }
 

@@ -439,7 +439,7 @@ fn a_limit_of_three_rounds_stops_at_the_fourth_red_and_the_owner_answers_the_sto
     );
     assert!(run.stdout.contains("rounds used: 4 of 4"), "{}", run.stdout);
     assert!(
-        run.stdout.contains("  owner: back at wait-for-checks\n  owner's remark factory/remarks/1.md\n  Plan visit 2: passed\n"),
+        run.stdout.contains("  owner: back at wait-for-checks\n  owner's remark factory/remarks/1.md\n  Plan visit 2: passed; session strong, owner command, "),
         "{}",
         run.stdout
     );
@@ -644,7 +644,7 @@ fn a_step_proposes_a_change_of_the_flow_the_owner_declines_it_and_then_changes_t
     assert!(run.contains("status: ended\n"), "{run}");
     assert!(
         run.contains(
-            "  owner: changed the flow at Plan to fix at Build\n  Build visit 1: passed\n"
+            "  owner: changed the flow at Plan to fix at Build\n  Build visit 1: passed; session "
         ),
         "{run}"
     );

@@ -1,10 +1,13 @@
+mod cost;
 mod event;
 mod flow;
 mod state;
 
-pub use event::{Conflict, Event, RecordedCommit, Verdict, WorkRepository};
+pub use cost::{COST_LEAST_WORKS, COST_WORKS, Cost, Outcome, Spread, WorkUsage};
+pub use event::{Conflict, Event, LimitWindow, RecordedCommit, Usage, Verdict, WorkRepository};
 pub use flow::{Flow, FlowError, Operation, Step, StepKind};
 pub use state::{
     Command, DefinedFlow, Entry, FACTORY_PART, FRESH_STARTS, Origin, Project, REQUEST_FILE,
-    STEPS_PART, StandingAnswer, StartReason, State, Status, StepRun, StopReason, Work,
+    Running, STEPS_PART, Session, StandingAnswer, StartReason, State, Status, StepRun, StopReason,
+    Work,
 };

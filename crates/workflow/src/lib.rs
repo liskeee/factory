@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use domain::{
     Command, Conflict, Entry, Event, FACTORY_PART, Flow, Operation, Project, REQUEST_FILE,
-    RecordedCommit, STEPS_PART, StartReason, State, Status, StepKind, StopReason, Verdict, Work,
-    WorkRepository,
+    RecordedCommit, STEPS_PART, StartReason, State, Status, StepKind, StopReason, Usage, Verdict,
+    Work, WorkRepository,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,12 +62,18 @@ pub struct StepOutcome {
     pub commits: Vec<RecordedCommit>,
     // an operation that did not pass for a conflict alone names each one
     pub conflicts: Vec<Conflict>,
+    // what the report of a session carried; none for an operation
+    pub usage: Option<Usage>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StepEnd {
     Handed(StepOutcome),
-    Unfinished { reason: String, known: bool },
+    Unfinished {
+        reason: String,
+        known: bool,
+        usage: Option<Usage>,
+    },
     // an operation met a cause outside the change
     Stopped(StopReason),
 }
@@ -94,12 +100,19 @@ pub trait Machine: Send {
     fn stopper(&self) -> Stopper {
         Arc::new(|_| {})
     }
+
+    fn running_total(&self) -> RunningTotal {
+        Arc::new(|_| None)
+    }
 }
 
 pub type Stopper = Arc<dyn Fn(&str) + Send + Sync>;
+// the last running total of tokens of the running session of a work, as the machine last heard it
+pub type RunningTotal = Arc<dyn Fn(&str) -> Option<u64> + Send + Sync>;
 
 pub trait Store {
-    fn records(&self) -> Result<Vec<(u64, Event)>, String>;
+    // each event with the number and the time of its record
+    fn records(&self) -> Result<Vec<(u64, u64, Event)>, String>;
     fn read(&self, path: &str) -> Result<Option<Vec<u8>>, String>;
     fn read_at(&self, record: u64, path: &str) -> Result<Option<Vec<u8>>, String>;
     fn list(&self, directory: &str) -> Result<Vec<String>, String>;
@@ -176,7 +189,9 @@ impl<S: Store> Factory<S> {
     pub fn state(&self) -> Result<State, Refusal> {
         let records = self.store.records()?;
         Ok(State::fold(
-            records.iter().map(|(record, event)| (*record, event)),
+            records
+                .iter()
+                .map(|(record, at, event)| (*record, *at, event)),
         ))
     }
 
@@ -863,6 +878,7 @@ impl<S: Store> Factory<S> {
             removed,
             commits,
             conflicts: outcome.conflicts,
+            usage: outcome.usage,
         };
         Ok(self.store.record(&files, &stored, &[event], &message)?)
     }
@@ -905,6 +921,7 @@ impl<S: Store> Factory<S> {
         request: &StepRequest,
         reason: &str,
         known: bool,
+        usage: Option<Usage>,
     ) -> Result<(), Refusal> {
         let state = self.state()?;
         let step = running_step(known_work(&state, &request.work)?, request)?;
@@ -913,6 +930,7 @@ impl<S: Store> Factory<S> {
             step,
             reason: reason.to_string(),
             known,
+            usage,
         };
         let message = format!(
             "{} {} visit {} did not finish",
@@ -927,13 +945,14 @@ impl<S: Store> Factory<S> {
         let lost: Vec<Event> = state
             .works
             .iter()
-            .filter(|work| work.session_open)
+            .filter(|work| work.session.is_some())
             .filter_map(|work| {
                 Some(Event::StepUnfinished {
                     work: work.id.clone(),
                     step: work.status.step()?,
                     reason: "the engine stopped during the session".into(),
                     known: true,
+                    usage: None,
                 })
             })
             .collect();
@@ -1068,7 +1087,7 @@ fn count(work: &Work, wanted: impl Fn(&Entry) -> bool) -> usize {
     work.history.iter().filter(|entry| wanted(entry)).count()
 }
 
-fn known_project<'a>(state: &'a State, project: &str) -> Result<&'a Project, Refusal> {
+pub fn known_project<'a>(state: &'a State, project: &str) -> Result<&'a Project, Refusal> {
     state.projects.get(project).ok_or_else(|| {
         Refusal::one(
             "unknown-project",

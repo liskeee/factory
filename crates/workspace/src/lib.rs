@@ -2,6 +2,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use domain::Event;
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,8 @@ const LOCK_FILE: &str = "factory.lock";
 #[derive(Serialize, Deserialize)]
 struct Record {
     record: u64,
+    // seconds since the Unix epoch, by the engine's clock
+    at: u64,
     events: Vec<Event>,
 }
 
@@ -88,9 +91,14 @@ impl Store {
             }
             fs::write(target, content)?;
         }
-        let record = self.records()?.last().map_or(0, |(record, _)| *record) + 1;
+        let record = self.records()?.last().map_or(0, |(record, ..)| *record) + 1;
+        let at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_secs();
         let line = serde_json::to_string(&Record {
             record,
+            at,
             events: events.to_vec(),
         })?;
         let mut log = OpenOptions::new()
@@ -111,7 +119,8 @@ impl Store {
         Ok(git(&self.root, &["rev-parse", "HEAD"])?.trim().to_string())
     }
 
-    pub fn records(&self) -> io::Result<Vec<(u64, Event)>> {
+    // each event with the number and the time of its record
+    pub fn records(&self) -> io::Result<Vec<(u64, u64, Event)>> {
         let file = match File::open(self.root.join(EVENTS_FILE)) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -124,7 +133,7 @@ impl Store {
                 record
                     .events
                     .into_iter()
-                    .map(|event| (record.record, event)),
+                    .map(|event| (record.record, record.at, event)),
             );
         }
         Ok(records)
@@ -247,8 +256,19 @@ mod tests {
                 "second",
             )
             .unwrap();
-        let records = store.records().unwrap();
+        let records: Vec<(u64, Event)> = store
+            .records()
+            .unwrap()
+            .into_iter()
+            .map(|(record, _, event)| (record, event))
+            .collect();
         assert_eq!(records, vec![(1, removed(1)), (2, removed(2))]);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let at = store.records().unwrap()[1].1;
+        assert!(now - 5 <= at && at <= now, "{at} is no time of now");
         assert_eq!(
             store.read("works/w1/steps/plan.md").unwrap().unwrap(),
             b"two"

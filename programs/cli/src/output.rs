@@ -1,6 +1,9 @@
 use std::io::{self, Write};
 
-use contracts::{ConsentView, EntryView, Reply, ReportView, Response, StatusView, WorkView};
+use contracts::{
+    ConsentView, EntryView, FlowView, Reply, ReportView, Response, SessionView, Spread, StatusView,
+    WorkView,
+};
 
 pub fn json(response: &Response) {
     println!("{}", serde_json::to_string(response).unwrap_or_default());
@@ -47,7 +50,102 @@ pub fn reply(reply: &Reply, done: &str, as_json: bool) {
                 }
             }
         }
+        Reply::Flows { harness, flows, .. } => {
+            for flow in flows {
+                print!("{}", flow_text(flow, harness.as_deref()));
+            }
+        }
     }
+}
+
+// a flow with its usual cost where the request named a project and a harness
+fn flow_text(flow: &FlowView, harness: Option<&str>) -> String {
+    let default = if flow.default { ", default" } else { "" };
+    let mut text = format!("{} ({}{default})\n", flow.flow, flow.level);
+    let Some(harness) = harness else {
+        return text;
+    };
+    let Some(cost) = &flow.cost else {
+        text.push_str("  no data\n");
+        return text;
+    };
+    let range = |spread: &Spread, unit: &str| {
+        format!(
+            "median {}{unit}, range {}{unit} to {}{unit}",
+            spread.median, spread.min, spread.max
+        )
+    };
+    let unknown = |count: u64, what: &str| {
+        if count == 0 {
+            String::new()
+        } else {
+            format!(", {count} {what} unknown")
+        }
+    };
+    text.push_str(&format!("  {} works on {harness}\n", flow.works));
+    let tokens = match (cost.tokens.median, cost.tokens.min, cost.tokens.max) {
+        (Some(median), Some(min), Some(max)) => format!("median {median}, range {min} to {max}"),
+        _ => "unknown".into(),
+    };
+    let lines = [
+        format!(
+            "tokens: {tokens}{}",
+            unknown(cost.tokens.unknown_works, "works")
+        ),
+        format!("session time: {}", range(&cost.session_seconds, " s")),
+        format!("work time: {}", range(&cost.work_seconds, " s")),
+        format!("rounds sent back: {}", range(&cost.rounds_back, "")),
+        format!(
+            "consents not passed: {}",
+            range(&cost.consents_not_passed, "")
+        ),
+        format!("red checks: {}", range(&cost.red_checks, "")),
+        format!(
+            "pull requests merged without a fix: {}",
+            range(&cost.merged_without_fix, "")
+        ),
+        format!(
+            "context at start: {}{}",
+            match (
+                cost.context_at_start.median,
+                cost.context_at_start.min,
+                cost.context_at_start.max
+            ) {
+                (Some(median), Some(min), Some(max)) =>
+                    format!("median {median}, range {min} to {max}"),
+                _ => "unknown".into(),
+            },
+            unknown(cost.context_at_start.unknown_sessions, "sessions")
+        ),
+    ];
+    for line in lines {
+        text.push_str(&format!("  {line}\n"));
+    }
+    text
+}
+
+// the record of a session at the end of its line of the history
+fn session_text(session: &Option<SessionView>) -> String {
+    let Some(session) = session else {
+        return String::new();
+    };
+    let model = session
+        .model
+        .as_ref()
+        .map_or_else(String::new, |model| format!(" {model}"));
+    let tokens = session.tokens.map_or_else(
+        || "tokens unknown".into(),
+        |tokens| format!("{tokens} tokens"),
+    );
+    let context = session
+        .context_at_start
+        .map_or_else(String::new, |context| format!(", context {context}"));
+    format!(
+        "; session {}{model}, {}, {} s, {tokens}{context}",
+        session.class,
+        session.reason.replace('-', " "),
+        session.seconds
+    )
 }
 
 fn status(status: &StatusView) -> String {
@@ -89,6 +187,7 @@ fn entry(entry: &EntryView) -> String {
             report,
             files,
             commits,
+            session,
         } => {
             let mut text = format!("{step} visit {visit}: {verdict}");
             if let Some(report) = report {
@@ -103,6 +202,7 @@ fn entry(entry: &EntryView) -> String {
                     recorded.repository, recorded.commit
                 ));
             }
+            text.push_str(&session_text(session));
             text
         }
         EntryView::Consent {
@@ -121,7 +221,11 @@ fn entry(entry: &EntryView) -> String {
             step,
             visit,
             description,
-        } => format!("{step} visit {visit}: {description}"),
+            session,
+        } => format!(
+            "{step} visit {visit}: {description}{}",
+            session_text(session)
+        ),
         EntryView::Remark { file } => format!("owner's remark {file}"),
         EntryView::Stop { step, reason, .. } => format!("stopped at {step}: {reason}"),
         EntryView::Command { command, step, .. } if command == "pass" => {
@@ -172,9 +276,46 @@ fn work(view: &WorkView) -> String {
     for left in &view.cleanup_left {
         text.push_str(&format!("cleanup left: {left}\n"));
     }
+    if let Some(session) = &view.session {
+        let mut line = format!(
+            "session: {} visit {}, {}, {}, {} s",
+            session.step,
+            session.visit,
+            session.class,
+            session.reason.replace('-', " "),
+            session.seconds
+        );
+        if let Some(tokens) = session.tokens {
+            line.push_str(&format!(", {tokens} tokens so far"));
+        }
+        text.push_str(&format!("{line}\n"));
+    }
     text.push_str(&format!(
         "rounds used: {} of {}\n",
         view.rounds_used, view.round_limit
+    ));
+    let usage = &view.usage;
+    let total = match usage.unknown_sessions {
+        0 => usage.tokens.to_string(),
+        1 => format!("at least {} (1 session unknown)", usage.tokens),
+        unknown => format!("at least {} ({unknown} sessions unknown)", usage.tokens),
+    };
+    text.push_str(&format!(
+        "tokens: {total}, repeated sessions {}\n",
+        usage.repeated_tokens
+    ));
+    if let Some(with_children) = usage.tokens_with_children {
+        text.push_str(&format!("tokens with child works: {with_children}\n"));
+    }
+    text.push_str(&format!("session time: {} s\n", usage.session_seconds));
+    text.push_str(&format!("work time: {} s\n", usage.work_seconds));
+    let outcome = &view.outcome;
+    text.push_str(&format!(
+        "outcome: {} rounds sent back, {} consents not passed, {} red checks, {} pull requests merged without a fix\n",
+        outcome.rounds_back,
+        outcome.consents_not_passed,
+        outcome.red_checks,
+        outcome.merged_without_fix
     ));
     for recorded in &view.commits {
         text.push_str(&format!(

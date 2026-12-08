@@ -7,5 +7,6 @@ mod hosting;
 mod opencode;
 mod support;
 mod throwaway;
+mod usage;
 mod wait;
 mod walk;

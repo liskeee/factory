@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::messages::{Failure, ProtocolRange, RepositoryCommit};
 
-pub const MACHINE_PROTOCOL_MIN: u32 = 5;
-pub const MACHINE_PROTOCOL_MAX: u32 = 5;
+pub const MACHINE_PROTOCOL_MIN: u32 = 6;
+pub const MACHINE_PROTOCOL_MAX: u32 = 6;
 pub const FILE_LIMIT: u64 = 20_000_000;
 pub const FOLDER_LIMIT: u64 = 200_000_000;
 
@@ -195,6 +195,20 @@ pub struct FolderFile {
     pub content: Vec<u8>,
 }
 
+// The running total of tokens of a session, sent between the order and the report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Progress {
+    pub tokens: u64,
+}
+
+// A line the executor writes on the connection of a session order: progress, then one report.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SessionMessage {
+    Report(SessionReport),
+    Progress(Progress),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "session", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SessionReport {
@@ -250,6 +264,21 @@ mod tests {
             fault(r#"{"verdict":"not-passed","report":"steps/gone.md"}"#).unwrap(),
             "the report `steps/gone.md` is not among the files of steps"
         );
+    }
+
+    #[test]
+    fn a_line_of_a_session_order_is_progress_or_the_report() {
+        let line = |text: &str| serde_json::from_str::<SessionMessage>(text).unwrap();
+        assert_eq!(
+            line(r#"{"tokens":1204551}"#),
+            SessionMessage::Progress(Progress { tokens: 1204551 })
+        );
+        assert!(matches!(
+            line(
+                r#"{"session":"unfinished","reason":"gone","known":true,"usage":{"tokens":null,"context_at_start":null,"model":null,"seconds":4,"limits":[]}}"#
+            ),
+            SessionMessage::Report(SessionReport::Unfinished { .. })
+        ));
     }
 
     #[test]

@@ -8,8 +8,10 @@ use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::Duration;
 
-use domain::{StepKind, Verdict};
-use workflow::{FileEntry, Machine, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper};
+use domain::{StepKind, Usage, Verdict};
+use workflow::{
+    FileEntry, Machine, RunningTotal, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper,
+};
 
 #[derive(Clone, Default)]
 pub struct StandIn {
@@ -19,6 +21,7 @@ pub struct StandIn {
     left: Arc<Mutex<Vec<String>>>,
     stopped: Arc<Mutex<Vec<String>>>,
     held: Arc<AtomicBool>,
+    running_total: Arc<Mutex<Option<u64>>>,
 }
 
 impl StandIn {
@@ -37,6 +40,11 @@ impl StandIn {
     // a step that starts while the stand-in is held runs until it is released
     pub fn hold(&self) {
         self.held.store(true, Ordering::SeqCst);
+    }
+
+    // the running total the held session reports
+    pub fn progress(&self, tokens: u64) {
+        *self.running_total.lock().unwrap() = Some(tokens);
     }
 
     pub fn release(&self) {
@@ -107,6 +115,7 @@ impl Machine for StandIn {
             return Ok(StepEnd::Unfinished {
                 reason: "the session was stopped".into(),
                 known: true,
+                usage: None,
             });
         }
         match self.script.lock().unwrap().pop_front() {
@@ -122,6 +131,11 @@ impl Machine for StandIn {
     fn end_work(&mut self, work: &str, _: &[StepRepository], _: bool) -> Vec<String> {
         self.cleaned.lock().unwrap().push(work.to_string());
         self.left.lock().unwrap().clone()
+    }
+
+    fn running_total(&self) -> RunningTotal {
+        let total = Arc::clone(&self.running_total);
+        Arc::new(move |_| *total.lock().unwrap())
     }
 
     fn stopper(&self) -> Stopper {
@@ -144,6 +158,7 @@ pub fn passed(files: Vec<FileEntry>) -> StepOutcome {
         removed: Vec::new(),
         commits: Vec::new(),
         conflicts: Vec::new(),
+        usage: None,
     }
 }
 
@@ -156,6 +171,7 @@ pub fn not_passed(report: &str, files: Vec<FileEntry>) -> StepOutcome {
         removed: Vec::new(),
         commits: Vec::new(),
         conflicts: Vec::new(),
+        usage: None,
     }
 }
 
@@ -169,6 +185,7 @@ pub fn question(text: &str, recommendation: &str) -> StepOutcome {
         removed: Vec::new(),
         commits: Vec::new(),
         conflicts: Vec::new(),
+        usage: None,
     }
 }
 
@@ -181,6 +198,20 @@ pub fn proposal(report: &str, files: Vec<FileEntry>) -> StepOutcome {
         removed: Vec::new(),
         commits: Vec::new(),
         conflicts: Vec::new(),
+        usage: None,
+    }
+}
+
+// the outcome of a session whose report carried this usage
+pub fn used(outcome: StepOutcome, tokens: Option<u64>, context: Option<u64>) -> StepOutcome {
+    StepOutcome {
+        usage: Some(Usage {
+            model: Some("claude-haiku-5-5".into()),
+            tokens,
+            context_at_start: context,
+            limits: Vec::new(),
+        }),
+        ..outcome
     }
 }
 

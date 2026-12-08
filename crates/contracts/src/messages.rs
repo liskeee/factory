@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 5;
-pub const PROTOCOL_MAX: u32 = 5;
+pub const PROTOCOL_MIN: u32 = 6;
+pub const PROTOCOL_MAX: u32 = 6;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,6 +140,10 @@ pub enum Request {
     Pending {
         project: Option<String>,
     },
+    ListFlows {
+        project: Option<String>,
+        harness: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,15 +172,83 @@ pub struct FieldProblem {
 #[serde(tag = "reply", rename_all = "kebab-case")]
 pub enum Reply {
     Done,
-    FlowAdded { flow: String },
-    StandingAnswerAdded { id: u32 },
-    StandingAnswers { answers: Vec<StandingAnswerView> },
-    WorkFiled { work: String },
+    FlowAdded {
+        flow: String,
+    },
+    StandingAnswerAdded {
+        id: u32,
+    },
+    StandingAnswers {
+        answers: Vec<StandingAnswerView>,
+    },
+    WorkFiled {
+        work: String,
+    },
     Work(Box<WorkView>),
-    Files { files: Vec<FileView> },
-    Content { content: Vec<u8> },
-    Export { files: Vec<ExportedFile> },
-    Pending { decisions: Vec<PendingDecision> },
+    Files {
+        files: Vec<FileView>,
+    },
+    Content {
+        content: Vec<u8>,
+    },
+    Export {
+        files: Vec<ExportedFile>,
+    },
+    Pending {
+        decisions: Vec<PendingDecision>,
+    },
+    Flows {
+        project: Option<String>,
+        harness: Option<String>,
+        flows: Vec<FlowView>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowView {
+    pub flow: String,
+    // `owner` or `project`
+    pub level: String,
+    pub default: bool,
+    pub works: u64,
+    // `None` below three works, and where no project and harness name whose works count
+    pub cost: Option<CostView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CostView {
+    pub tokens: TokensSpread,
+    pub session_seconds: Spread,
+    pub work_seconds: Spread,
+    pub rounds_back: Spread,
+    pub consents_not_passed: Spread,
+    pub red_checks: Spread,
+    pub merged_without_fix: Spread,
+    pub context_at_start: ContextSpread,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Spread {
+    pub median: u64,
+    pub min: u64,
+    pub max: u64,
+}
+
+// the figures are `None` where no work has a known usage
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokensSpread {
+    pub median: Option<u64>,
+    pub min: Option<u64>,
+    pub max: Option<u64>,
+    pub unknown_works: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextSpread {
+    pub median: Option<u64>,
+    pub min: Option<u64>,
+    pub max: Option<u64>,
+    pub unknown_sessions: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +274,51 @@ pub struct WorkView {
     pub consent: Option<ConsentView>,
     // what the hosting or the executor did not let the cleanup finish
     pub cleanup_left: Vec<String>,
+    pub session: Option<RunningSessionView>,
+    pub usage: UsageView,
+    pub outcome: OutcomeView,
+}
+
+// The running session of a work: `tokens` is the last running total the engine heard, if any.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningSessionView {
+    pub step: String,
+    pub visit: u32,
+    pub harness: String,
+    pub class: String,
+    pub reason: String,
+    pub seconds: u64,
+    pub tokens: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageView {
+    pub tokens: u64,
+    pub unknown_sessions: u64,
+    pub repeated_tokens: u64,
+    pub session_seconds: u64,
+    pub work_seconds: u64,
+    pub tokens_with_children: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutcomeView {
+    pub rounds_back: u64,
+    pub consents_not_passed: u64,
+    pub red_checks: u64,
+    pub merged_without_fix: u64,
+}
+
+// The record of an ended session; `model`, `tokens` and `context_at_start` are `None` when unknown.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionView {
+    pub harness: String,
+    pub class: String,
+    pub model: Option<String>,
+    pub reason: String,
+    pub seconds: u64,
+    pub tokens: Option<u64>,
+    pub context_at_start: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +374,7 @@ pub enum EntryView {
         report: Option<String>,
         files: Vec<String>,
         commits: Vec<RepositoryCommit>,
+        session: Option<SessionView>,
     },
     Consent {
         step: String,
@@ -270,6 +388,7 @@ pub enum EntryView {
         step: String,
         visit: u32,
         description: String,
+        session: Option<SessionView>,
     },
     Remark {
         file: String,

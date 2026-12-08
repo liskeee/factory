@@ -1,10 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use contracts::{
     ExportedFile, Failure, FieldProblem, Reply, Request, Response, StandingAnswerView,
 };
 use domain::{Status, WorkRepository};
-use workflow::{Factory, Filing, Keep, Refusal, StepEnd, StepRepository, StepRequest, Stopper};
+use workflow::{
+    Factory, Filing, Keep, Refusal, RunningTotal, StepEnd, StepRepository, StepRequest, Stopper,
+};
 
 use crate::store::GitStore;
 use crate::views;
@@ -25,10 +28,15 @@ pub struct Core {
     // cleanups that ran and could not be recorded; tried again when the engine starts again
     unrecorded: BTreeSet<String>,
     stop_session: Stopper,
+    running_total: RunningTotal,
 }
 
 impl Core {
-    pub fn new(store: workspace::Store, stop_session: Stopper) -> Core {
+    pub fn new(
+        store: workspace::Store,
+        stop_session: Stopper,
+        running_total: RunningTotal,
+    ) -> Core {
         let factory = Factory::new(GitStore(store));
         if let Err(refusal) = factory.close_lost_sessions() {
             eprintln!(
@@ -41,6 +49,7 @@ impl Core {
             waiting: BTreeMap::new(),
             unrecorded: BTreeSet::new(),
             stop_session,
+            running_total,
         }
     }
 
@@ -98,9 +107,13 @@ impl Core {
         let handed = end.and_then(|end| {
             match end {
                 StepEnd::Handed(outcome) => self.factory.hand_over(request, outcome),
-                StepEnd::Unfinished { reason, known } => {
-                    self.factory.record_unfinished(request, &reason, known)
-                }
+                StepEnd::Unfinished {
+                    reason,
+                    known,
+                    usage,
+                } => self
+                    .factory
+                    .record_unfinished(request, &reason, known, usage),
                 StepEnd::Stopped(reason) => self.factory.stop_step(request, reason),
             }
             .map_err(|refusal| failure(refusal).description)
@@ -198,7 +211,13 @@ impl Core {
             Request::ShowWork { work } => {
                 let state = factory.state()?;
                 let work = state.work(&work).ok_or_else(|| unknown_work(&work))?;
-                Reply::Work(Box::new(views::work_view(work, &self.waiting)))
+                let tokens = (self.running_total)(&work.id);
+                Reply::Work(Box::new(views::work_view(
+                    work,
+                    &self.waiting,
+                    tokens,
+                    now(),
+                )))
             }
             Request::ListFiles { work } => {
                 let state = factory.state()?;
@@ -280,8 +299,26 @@ impl Core {
                     .filter_map(views::pending)
                     .collect(),
             },
+            Request::ListFlows { project, harness } => {
+                let state = factory.state()?;
+                if let Some(project) = &project {
+                    workflow::known_project(&state, project)?;
+                }
+                let flows = views::flow_views(&state, project.as_deref(), harness.as_deref());
+                Reply::Flows {
+                    project,
+                    harness,
+                    flows,
+                }
+            }
         })
     }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 fn unknown_work(work: &str) -> Refusal {

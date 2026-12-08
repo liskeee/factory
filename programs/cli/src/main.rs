@@ -18,6 +18,7 @@ const HELP: &str = "factory - the native Software Factory
 Entry points:
   factory project add <project> --repository <name>... [--forbid <operation>]
   factory flow add <file> [--project <project>]
+  factory flow list [--project <project>] [--harness <harness>]
   factory instructions set <project> <repository> <file>
   factory answers add|list|remove ...      standing answers
   factory work file <project> --flow <flow> --harness <harness> <request>
@@ -109,10 +110,19 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, String> {
             )
         }
         "flow" => {
-            arguments.expect("add")?;
+            let action = arguments.word("add or list")?;
             let project = arguments.option("--project");
-            let text = read_text(&arguments.word("a flow file")?)?;
-            send(Request::AddFlow { project, text }, String::new())
+            match action.as_str() {
+                "add" => {
+                    let text = read_text(&arguments.word("a flow file")?)?;
+                    send(Request::AddFlow { project, text }, String::new())
+                }
+                "list" => {
+                    let harness = arguments.option("--harness");
+                    send(Request::ListFlows { project, harness }, String::new())
+                }
+                other => return Err(format!("unknown action `flow {other}`")),
+            }
         }
         "instructions" => {
             arguments.expect("set")?;

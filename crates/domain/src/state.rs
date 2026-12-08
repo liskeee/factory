@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::event::{Conflict, Event, RecordedCommit, Verdict, WorkRepository};
+use crate::event::{Conflict, Event, RecordedCommit, Usage, Verdict, WorkRepository};
 use crate::flow::{Flow, Operation, StepKind};
 
 pub const REQUEST_FILE: &str = "factory/request.md";
@@ -50,6 +50,25 @@ pub struct StepRun {
     pub commits: Vec<RecordedCommit>,
     pub conflicts: Vec<Conflict>,
     pub record: u64,
+    pub session: Option<Session>,
+}
+
+// The record of one session: what its report carried and what the engine knew when it ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Session {
+    pub harness: String,
+    pub class: String,
+    pub reason: StartReason,
+    // from the start of the session to its end, as the engine recorded them
+    pub seconds: u64,
+    pub usage: Usage,
+}
+
+// A session whose start is recorded and its end is not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Running {
+    pub reason: StartReason,
+    pub at: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +101,7 @@ pub enum Entry {
         visit: u32,
         fresh_starts: u32,
         reason: String,
+        session: Option<Session>,
     },
     Consent {
         step: String,
@@ -151,6 +171,7 @@ impl StopReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum StartReason {
+    #[serde(rename = "first")]
     FirstRun,
     Round,
     FreshStart,
@@ -234,14 +255,18 @@ pub struct Work {
     pub rounds_used: u32,
     // the fresh starts of the current visit, counted from the starts of its sessions
     pub fresh_starts: u32,
-    // a session started and its end is not recorded
-    pub session_open: bool,
+    pub session: Option<Running>,
     pub commits: BTreeMap<String, String>,
     // the commit of the base branch each repository last conflicted with
     pub conflicts: BTreeMap<String, String>,
     pub status: Status,
     // what the cleanup of the ended work left, once it ran
     pub cleanup: Option<Vec<String>>,
+    // the checks of a pull request that came back red
+    pub red_checks: u32,
+    pub filed_at: u64,
+    // the time of the last event of the work before it ended
+    pub last_at: u64,
 }
 
 impl Work {
@@ -337,6 +362,21 @@ impl Work {
         })
     }
 
+    // ends the running session of the step with what its report carried
+    fn end_session(&mut self, step: usize, usage: Option<Usage>, at: u64) -> Option<Session> {
+        let running = self.session.take()?;
+        let StepKind::Session { class, .. } = &self.flow.steps.get(step)?.kind else {
+            return None;
+        };
+        Some(Session {
+            harness: self.harness.clone(),
+            class: class.clone(),
+            reason: running.reason,
+            seconds: at.saturating_sub(running.at),
+            usage: usage.unwrap_or_default(),
+        })
+    }
+
     fn enter(&mut self, step: usize) {
         self.fresh_starts = 0;
         if let Some(next) = self.flow.steps.get(step) {
@@ -352,6 +392,12 @@ impl Work {
     fn end_step(&mut self, step: usize, run: StepRun) {
         let verdict = run.verdict.clone();
         let conflict = !run.conflicts.is_empty();
+        if !conflict
+            && matches!(verdict, Verdict::NotPassed { .. })
+            && self.flow.steps[step].kind == StepKind::Operation(Operation::WaitForChecks)
+        {
+            self.red_checks += 1;
+        }
         // the same commit of the base again: the session did not resolve the conflict
         let returned = run
             .conflicts
@@ -435,12 +481,16 @@ pub struct State {
     pub project_flows: BTreeMap<(String, String), DefinedFlow>,
     pub standing_answers: Vec<StandingAnswer>,
     pub works: Vec<Work>,
+    // the time of the record being folded
+    at: u64,
 }
 
 impl State {
-    pub fn fold<'a>(records: impl IntoIterator<Item = (u64, &'a Event)>) -> State {
+    // each record with its number and its time in seconds since the Unix epoch
+    pub fn fold<'a>(records: impl IntoIterator<Item = (u64, u64, &'a Event)>) -> State {
         let mut state = State::default();
-        for (record, event) in records {
+        for (record, at, event) in records {
+            state.at = at;
             state.apply(record, event);
         }
         state
@@ -484,7 +534,12 @@ impl State {
     }
 
     fn work_mut(&mut self, id: &str) -> Option<&mut Work> {
-        self.works.iter_mut().find(|work| work.id == id)
+        let at = self.at;
+        let work = self.works.iter_mut().find(|work| work.id == id)?;
+        if !work.status.is_ended() {
+            work.last_at = at;
+        }
+        Some(work)
     }
 
     fn apply(&mut self, record: u64, event: &Event) {
@@ -561,11 +616,14 @@ impl State {
                     flow,
                     rounds_used: 0,
                     fresh_starts: 0,
-                    session_open: false,
+                    session: None,
                     commits: BTreeMap::new(),
                     conflicts: BTreeMap::new(),
                     status: Status::Ended { by_owner: false },
                     cleanup: None,
+                    red_checks: 0,
+                    filed_at: self.at,
+                    last_at: self.at,
                 };
                 work.enter(0);
                 self.works.push(work);
@@ -578,9 +636,11 @@ impl State {
                 removed,
                 commits,
                 conflicts,
+                usage,
             } => {
+                let at = self.at;
                 if let Some(work) = self.work_mut(&work) {
-                    work.session_open = false;
+                    let session = work.end_session(step, usage, at);
                     work.end_step(
                         step,
                         StepRun {
@@ -592,13 +652,15 @@ impl State {
                             commits,
                             conflicts,
                             record,
+                            session,
                         },
                     );
                 }
             }
             Event::SessionStarted { work, reason, .. } => {
+                let at = self.at;
                 if let Some(work) = self.work_mut(&work) {
-                    work.session_open = true;
+                    work.session = Some(Running { reason, at });
                     if reason == StartReason::FreshStart {
                         work.fresh_starts += 1;
                     }
@@ -609,14 +671,17 @@ impl State {
                 step,
                 reason,
                 known,
+                usage,
             } => {
+                let at = self.at;
                 if let Some(work) = self.work_mut(&work) {
-                    work.session_open = false;
+                    let session = work.end_session(step, usage, at);
                     work.history.push(Entry::Unfinished {
                         step: work.name(step),
                         visit: work.visit(step),
                         fresh_starts: work.fresh_starts,
                         reason,
+                        session,
                     });
                     // with a known reason and a fresh start left the work stays ready at the step
                     if !known || work.fresh_starts >= FRESH_STARTS {
@@ -626,7 +691,7 @@ impl State {
             }
             Event::StepStopped { work, step, reason } => {
                 if let Some(work) = self.work_mut(&work) {
-                    work.session_open = false;
+                    work.session = None;
                     work.stop(step, reason);
                 }
             }
@@ -685,7 +750,7 @@ impl State {
                     && let Some(step) = work.status.step()
                 {
                     work.command(Command::End, step, String::new());
-                    work.session_open = false;
+                    work.session = None;
                     work.status = Status::Ended { by_owner: true };
                 }
             }
@@ -764,6 +829,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             conflicts: Vec::new(),
+            usage: None,
         }
     }
 
@@ -796,9 +862,14 @@ mod tests {
     }
 
     fn fold(events: &[Event]) -> Work {
-        State::fold(events.iter().enumerate().map(|(i, e)| (i as u64, e)))
-            .works
-            .remove(0)
+        State::fold(
+            events
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (i as u64, 10 * i as u64, e)),
+        )
+        .works
+        .remove(0)
     }
 
     fn not_passed() -> Verdict {
@@ -921,14 +992,14 @@ mod tests {
     fn an_ended_work_owes_its_cleanup_until_the_cleanup_is_recorded_with_what_it_left() {
         let mut events = filed();
         events.push(Event::WorkEnded { work: "w1".into() });
-        let state = State::fold(events.iter().enumerate().map(|(i, e)| (i as u64, e)));
+        let state = State::fold(events.iter().enumerate().map(|(i, e)| (i as u64, 0, e)));
         let owed: Vec<&str> = state.owed_cleanups().map(|work| work.id.as_str()).collect();
         assert_eq!(owed, ["w1"]);
         events.push(Event::WorkCleanedUp {
             work: "w1".into(),
             left: vec!["the branch factory/w1 of api stayed: refused".into()],
         });
-        let state = State::fold(events.iter().enumerate().map(|(i, e)| (i as u64, e)));
+        let state = State::fold(events.iter().enumerate().map(|(i, e)| (i as u64, 0, e)));
         assert_eq!(state.owed_cleanups().count(), 0);
         assert_eq!(
             state.work("w1").unwrap().cleanup.as_deref(),
@@ -963,6 +1034,7 @@ mod tests {
                     base: "main".into(),
                     commit: commit.into(),
                 }],
+                usage: None,
             },
         ]
     }
@@ -988,6 +1060,7 @@ mod tests {
             removed: Vec::new(),
             commits: Vec::new(),
             conflicts: Vec::new(),
+            usage: None,
         });
         assert!(fold(&red).files().contains_key("factory/checks/api.md"));
         red.extend(conflict_with("base-1"));
@@ -1112,6 +1185,7 @@ mod tests {
             step,
             reason: "no result file".into(),
             known,
+            usage: None,
         }
     }
 
@@ -1119,12 +1193,12 @@ mod tests {
     fn a_visit_starts_fresh_twice_from_its_recorded_starts_and_then_stops() {
         let mut events = filed();
         events.push(started(0, StartReason::FirstRun));
-        assert!(fold(&events).session_open);
+        assert!(fold(&events).session.is_some());
         for fresh in 0..FRESH_STARTS {
             events.push(unfinished(0, true));
             let work = fold(&events);
             assert_eq!(work.status, Status::Ready { step: 0 });
-            assert!(!work.session_open);
+            assert!(work.session.is_none());
             assert_eq!(work.fresh_starts, fresh);
             assert_eq!(work.start_reason(0), StartReason::FreshStart);
             events.push(started(0, StartReason::FreshStart));
@@ -1340,7 +1414,7 @@ mod tests {
             repositories: vec!["api".into()],
             forbidden: vec!["merge".into()],
         }];
-        let state = State::fold(events.iter().map(|e| (0, e)));
+        let state = State::fold(events.iter().map(|e| (0, 0, e)));
         let project = &state.projects["client"];
         let merging =
             Flow::parse("flow f\nrounds 1\noperation open-pull-request\noperation merge\n")
@@ -1362,7 +1436,7 @@ mod tests {
                 text: "flow build\nrounds 5\nsession Build class=fast\n".into(),
             },
         ];
-        let state = State::fold(events.iter().map(|e| (0, e)));
+        let state = State::fold(events.iter().map(|e| (0, 0, e)));
         assert_eq!(state.flow("shop", "build").unwrap().flow.rounds, 5);
         assert_eq!(state.flow("other", "build").unwrap().flow.rounds, 2);
     }

@@ -10,6 +10,8 @@ use sandbox::{Execution, Grant, Isolated};
 use crate::harness::{Capability, HarnessSession, Observation, Usage, ended};
 
 const TURN_ENDED: &str = "turn-ended";
+// a line `tokens <n>` gives the running total of the session; with none its usage is unknown
+const TOKENS: &str = "tokens ";
 const HARNESS: &str = "/factory/harness/stand-in";
 const SCENES: &str = "/factory/scenes";
 
@@ -27,6 +29,7 @@ pub struct StandInSession {
     lines: Receiver<io::Result<String>>,
     started: Instant,
     silence: Duration,
+    tokens: Option<u64>,
 }
 
 impl StandInSession {
@@ -65,6 +68,7 @@ impl StandInSession {
             lines,
             started: Instant::now(),
             silence: harness.silence,
+            tokens: None,
         })
     }
 }
@@ -76,7 +80,11 @@ impl HarnessSession for StandInSession {
                 Ok(Ok(line)) if line.trim_end() == TURN_ENDED => {
                     return Ok(Observation::TurnEnded);
                 }
-                Ok(Ok(_)) => {}
+                Ok(Ok(line)) => {
+                    if let Some(tokens) = line.trim_end().strip_prefix(TOKENS) {
+                        self.tokens = tokens.parse().ok();
+                    }
+                }
                 Ok(Err(error)) => return Err(error),
                 Err(RecvTimeoutError::Timeout) => return Ok(Observation::Silent),
                 Err(RecvTimeoutError::Disconnected) => return Ok(ended(self.isolated.wait()?)),
@@ -105,6 +113,7 @@ impl HarnessSession for StandInSession {
     fn usage(&mut self) -> Usage {
         Usage {
             seconds: self.started.elapsed().as_secs(),
+            tokens: self.tokens,
             ..Usage::default()
         }
     }

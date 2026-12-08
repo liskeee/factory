@@ -1,0 +1,321 @@
+use crate::state::{Entry, Session, StartReason, State, Status, Work};
+
+// the usual cost of a flow counts this many of its last works, and says nothing below the least
+pub const COST_WORKS: usize = 20;
+pub const COST_LEAST_WORKS: usize = 3;
+
+// The tokens and the time of a work; tokens only of the sessions whose usage is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkUsage {
+    pub tokens: u64,
+    pub unknown_sessions: usize,
+    // the part of `tokens` spent on sessions that were not a first run
+    pub repeated_tokens: u64,
+    pub session_seconds: u64,
+    pub work_seconds: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub rounds_back: u64,
+    pub consents_not_passed: u64,
+    pub red_checks: u64,
+    pub merged_without_fix: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spread {
+    pub median: u64,
+    pub min: u64,
+    pub max: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cost {
+    // `None` where no work behind the figures has a known usage
+    pub tokens: Option<Spread>,
+    pub unknown_works: usize,
+    pub session_seconds: Spread,
+    pub work_seconds: Spread,
+    pub rounds_back: Spread,
+    pub consents_not_passed: Spread,
+    pub red_checks: Spread,
+    pub merged_without_fix: Spread,
+    pub context_at_start: Option<Spread>,
+    pub unknown_sessions: usize,
+}
+
+impl Work {
+    pub fn sessions(&self) -> impl Iterator<Item = &Session> {
+        self.history.iter().filter_map(|entry| match entry {
+            Entry::Step(run) => run.session.as_ref(),
+            Entry::Unfinished { session, .. } => session.as_ref(),
+            _ => None,
+        })
+    }
+
+    // `now` counts the work time of a work that has not ended
+    pub fn usage(&self, now: u64) -> WorkUsage {
+        let mut usage = WorkUsage {
+            tokens: 0,
+            unknown_sessions: 0,
+            repeated_tokens: 0,
+            session_seconds: 0,
+            work_seconds: if self.status.is_ended() {
+                self.last_at
+            } else {
+                now
+            }
+            .saturating_sub(self.filed_at),
+        };
+        for session in self.sessions() {
+            usage.session_seconds += session.seconds;
+            match session.usage.tokens {
+                None => usage.unknown_sessions += 1,
+                Some(tokens) => {
+                    usage.tokens += tokens;
+                    if session.reason != StartReason::FirstRun {
+                        usage.repeated_tokens += tokens;
+                    }
+                }
+            }
+        }
+        usage
+    }
+
+    pub fn outcome(&self) -> Outcome {
+        let consents_not_passed = self
+            .history
+            .iter()
+            .filter(|entry| matches!(entry, Entry::Consent { passed: false, .. }))
+            .count();
+        Outcome {
+            rounds_back: self.rounds_used.into(),
+            consents_not_passed: consents_not_passed as u64,
+            red_checks: self.red_checks.into(),
+            // shortcut: no operation merges yet, so no pull request was merged; counted with Merge in slice 14
+            merged_without_fix: 0,
+        }
+    }
+}
+
+impl State {
+    // The works behind the usual cost of a flow for one project and one harness, and the cost from three of them.
+    pub fn usual_cost(&self, project: &str, harness: &str, flow: &str) -> (usize, Option<Cost>) {
+        let mut walked: Vec<&Work> = self
+            .works
+            .iter()
+            .filter(|work| {
+                work.status == Status::Ended { by_owner: false }
+                    && work.project == project
+                    && work.harness == harness
+                    && work.flow.name == flow
+            })
+            .collect();
+        walked.sort_by_key(|work| work.last_at);
+        let works = &walked[walked.len().saturating_sub(COST_WORKS)..];
+        if works.len() < COST_LEAST_WORKS {
+            return (works.len(), None);
+        }
+        let usages: Vec<WorkUsage> = works.iter().map(|work| work.usage(0)).collect();
+        let outcomes: Vec<Outcome> = works.iter().map(|work| work.outcome()).collect();
+        let of = |figure: &dyn Fn(&Outcome) -> u64| {
+            spread(outcomes.iter().map(figure).collect()).unwrap_or(ZERO)
+        };
+        let contexts: Vec<Option<u64>> = works
+            .iter()
+            .flat_map(|work| work.sessions())
+            .map(|session| session.usage.context_at_start)
+            .collect();
+        let cost = Cost {
+            tokens: spread(
+                usages
+                    .iter()
+                    .filter(|usage| usage.unknown_sessions == 0)
+                    .map(|usage| usage.tokens)
+                    .collect(),
+            ),
+            unknown_works: usages
+                .iter()
+                .filter(|usage| usage.unknown_sessions > 0)
+                .count(),
+            session_seconds: spread(usages.iter().map(|usage| usage.session_seconds).collect())
+                .unwrap_or(ZERO),
+            work_seconds: spread(usages.iter().map(|usage| usage.work_seconds).collect())
+                .unwrap_or(ZERO),
+            rounds_back: of(&|outcome| outcome.rounds_back),
+            consents_not_passed: of(&|outcome| outcome.consents_not_passed),
+            red_checks: of(&|outcome| outcome.red_checks),
+            merged_without_fix: of(&|outcome| outcome.merged_without_fix),
+            context_at_start: spread(contexts.iter().flatten().copied().collect()),
+            unknown_sessions: contexts.iter().filter(|context| context.is_none()).count(),
+        };
+        (works.len(), Some(cost))
+    }
+}
+
+const ZERO: Spread = Spread {
+    median: 0,
+    min: 0,
+    max: 0,
+};
+
+// the median of an even count is the mean of the two middle values, rounded down
+fn spread(mut values: Vec<u64>) -> Option<Spread> {
+    values.sort_unstable();
+    let (min, max) = (*values.first()?, *values.last()?);
+    let middle = values.len() / 2;
+    let median = if values.len().is_multiple_of(2) {
+        let (low, high) = (values[middle - 1], values[middle]);
+        (low & high) + ((low ^ high) >> 1)
+    } else {
+        values[middle]
+    };
+    Some(Spread { median, min, max })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{Event, Usage, Verdict};
+
+    const FLOW: &str = "flow build\nrounds 2\nsession Build class=standard\nsession Review class=strong back=Build\n";
+
+    // a work filed at `at` whose Build starts fresh once and Review runs once, each session 10 s long
+    fn work(id: &str, at: u64, tokens: [Option<u64>; 3]) -> Vec<(u64, Event)> {
+        let w = || id.to_string();
+        let usage = |tokens: Option<u64>| {
+            Some(Usage {
+                model: Some("model".into()),
+                tokens,
+                context_at_start: tokens.map(|tokens| tokens / 10),
+                limits: Vec::new(),
+            })
+        };
+        let start = |step, reason| Event::SessionStarted {
+            work: w(),
+            step,
+            reason,
+        };
+        let end = |step, verdict, tokens| Event::StepEnded {
+            work: w(),
+            step,
+            verdict,
+            files: Vec::new(),
+            removed: Vec::new(),
+            commits: Vec::new(),
+            conflicts: Vec::new(),
+            usage: usage(tokens),
+        };
+        vec![
+            (
+                at,
+                Event::WorkFiled {
+                    work: w(),
+                    project: "shop".into(),
+                    flow: FLOW.into(),
+                    harness: "claude-code".into(),
+                    earlier: None,
+                    repositories: Vec::new(),
+                },
+            ),
+            (at + 5, start(0, StartReason::FirstRun)),
+            (
+                at + 15,
+                Event::StepUnfinished {
+                    work: w(),
+                    step: 0,
+                    reason: "no result file".into(),
+                    known: true,
+                    usage: usage(tokens[0]),
+                },
+            ),
+            (at + 20, start(0, StartReason::FreshStart)),
+            (at + 30, end(0, Verdict::Passed, tokens[1])),
+            (at + 40, start(1, StartReason::FirstRun)),
+            (at + 50, end(1, Verdict::Passed, tokens[2])),
+        ]
+    }
+
+    fn fold(records: &[(u64, Event)]) -> State {
+        State::fold(
+            records
+                .iter()
+                .enumerate()
+                .map(|(i, (at, event))| (i as u64, *at, event)),
+        )
+    }
+
+    #[test]
+    fn a_work_counts_its_tokens_its_repeated_sessions_and_both_times() {
+        let mut records = work("w1", 100, [Some(30), Some(50), Some(70)]);
+        records.truncate(5);
+        let state = fold(&records);
+        let usage = state.works[0].usage(200);
+        assert_eq!(usage.tokens, 80);
+        assert_eq!(usage.repeated_tokens, 50);
+        assert_eq!(usage.session_seconds, 20);
+        assert_eq!(
+            usage.work_seconds, 100,
+            "a work that has not ended runs until now"
+        );
+
+        let state = fold(&work("w1", 100, [Some(30), None, Some(70)]));
+        let ended = &state.works[0];
+        assert!(ended.status.is_ended());
+        let usage = ended.usage(10_000);
+        assert_eq!((usage.tokens, usage.unknown_sessions), (100, 1));
+        assert_eq!(usage.session_seconds, 30);
+        assert_eq!(usage.work_seconds, 50, "an ended work stops counting");
+        let session = ended.sessions().next().unwrap();
+        assert_eq!(session.class, "standard");
+        assert_eq!(session.harness, "claude-code");
+        assert_eq!(session.usage.context_at_start, Some(3));
+    }
+
+    #[test]
+    fn the_usual_cost_needs_three_walked_works_and_keeps_unknown_tokens_out_of_the_median() {
+        let mut records = work("w1", 0, [Some(10), Some(10), Some(10)]);
+        records.extend(work("w2", 100, [Some(100), Some(100), Some(100)]));
+        let state = fold(&records);
+        assert_eq!(state.usual_cost("shop", "claude-code", "build"), (2, None));
+        assert_eq!(state.usual_cost("shop", "codex", "build"), (0, None));
+
+        records.extend(work("w3", 200, [Some(1000), None, Some(1000)]));
+        records.extend(work("w4", 300, [Some(40), Some(40), Some(40)]));
+        let (works, cost) = fold(&records).usual_cost("shop", "claude-code", "build");
+        let cost = cost.unwrap();
+        assert_eq!(works, 4);
+        assert_eq!(
+            cost.tokens,
+            Some(Spread {
+                median: 120,
+                min: 30,
+                max: 300
+            })
+        );
+        assert_eq!(cost.unknown_works, 1);
+        assert_eq!(cost.work_seconds.median, 50);
+        assert_eq!(cost.rounds_back.max, 0);
+        assert_eq!(cost.unknown_sessions, 1);
+        assert_eq!(cost.context_at_start.unwrap().max, 100);
+    }
+
+    #[test]
+    fn the_usual_cost_counts_the_last_twenty_works_that_walked_the_flow() {
+        let mut records = Vec::new();
+        for n in 0..25 {
+            records.extend(work(&format!("w{n}"), n * 100, [Some(n); 3]));
+        }
+        let (works, cost) = fold(&records).usual_cost("shop", "claude-code", "build");
+        assert_eq!(works, 20);
+        assert_eq!(cost.unwrap().tokens.unwrap().min, 15);
+    }
+
+    #[test]
+    fn a_median_of_an_even_count_is_the_mean_of_the_middle_two() {
+        assert_eq!(spread(vec![4, 1, 3, 2]).unwrap().median, 2);
+        assert_eq!(spread(vec![u64::MAX, u64::MAX]).unwrap().median, u64::MAX);
+        assert_eq!(spread(Vec::new()), None);
+    }
+}

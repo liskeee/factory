@@ -1,12 +1,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use contracts::{
-    ConsentView, EntryView, FileView, PendingDecision, ReportView, RepositoryChoice,
-    RepositoryCommit, StatusView, WorkView,
+    ConsentView, ContextSpread, CostView, EntryView, FileView, FlowView, OutcomeView,
+    PendingDecision, ReportView, RepositoryChoice, RepositoryCommit, RunningSessionView,
+    SessionView, Spread, StatusView, TokensSpread, UsageView, WorkView,
 };
-use domain::{Command, Entry, Origin, Status, StepKind, StopReason, Verdict, Work};
+use domain::{
+    Command, Cost, Entry, Origin, Session, StartReason, State, Status, StepKind, StopReason,
+    Verdict, Work,
+};
 
-pub fn work_view(work: &Work, waiting: &BTreeMap<String, String>) -> WorkView {
+// `tokens` is the running total of the running session, `now` the engine's time in seconds
+pub fn work_view(
+    work: &Work,
+    waiting: &BTreeMap<String, String>,
+    tokens: Option<u64>,
+    now: u64,
+) -> WorkView {
     let name = |step: usize| work.flow.steps[step].name.clone();
     let status = match &work.status {
         Status::Ready { step } => match waiting.get(&work.id) {
@@ -77,6 +87,125 @@ pub fn work_view(work: &Work, waiting: &BTreeMap<String, String>) -> WorkView {
             .collect(),
         consent,
         cleanup_left: work.cleanup.clone().unwrap_or_default(),
+        session: running_session(work, tokens, now),
+        usage: {
+            let usage = work.usage(now);
+            UsageView {
+                tokens: usage.tokens,
+                unknown_sessions: usage.unknown_sessions as u64,
+                repeated_tokens: usage.repeated_tokens,
+                session_seconds: usage.session_seconds,
+                work_seconds: usage.work_seconds,
+                // shortcut: no child works yet; they come with stage 4
+                tokens_with_children: None,
+            }
+        },
+        outcome: {
+            let outcome = work.outcome();
+            OutcomeView {
+                rounds_back: outcome.rounds_back,
+                consents_not_passed: outcome.consents_not_passed,
+                red_checks: outcome.red_checks,
+                merged_without_fix: outcome.merged_without_fix,
+            }
+        },
+    }
+}
+
+fn running_session(work: &Work, tokens: Option<u64>, now: u64) -> Option<RunningSessionView> {
+    let running = work.session?;
+    let step = work.flow.steps.get(work.status.step()?)?;
+    let StepKind::Session { class, .. } = &step.kind else {
+        return None;
+    };
+    Some(RunningSessionView {
+        step: step.name.clone(),
+        visit: work.visits.get(&step.name).copied().unwrap_or(0),
+        harness: work.harness.clone(),
+        class: class.clone(),
+        reason: reason_id(running.reason),
+        seconds: now.saturating_sub(running.at),
+        tokens,
+    })
+}
+
+fn reason_id(reason: StartReason) -> String {
+    serde_json::to_value(reason)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn session_view(session: &Option<Session>) -> Option<SessionView> {
+    session.as_ref().map(|session| SessionView {
+        harness: session.harness.clone(),
+        class: session.class.clone(),
+        model: session.usage.model.clone(),
+        reason: reason_id(session.reason),
+        seconds: session.seconds,
+        tokens: session.usage.tokens,
+        context_at_start: session.usage.context_at_start,
+    })
+}
+
+// The flows of the owner's library, or with a project those its works can name; the cost needs a project and a harness.
+pub fn flow_views(state: &State, project: Option<&str>, harness: Option<&str>) -> Vec<FlowView> {
+    let mut levels: BTreeMap<&str, &str> = state
+        .owner_flows
+        .keys()
+        .map(|flow| (flow.as_str(), "owner"))
+        .collect();
+    if let Some(project) = project {
+        for (owner, flow) in state.project_flows.keys() {
+            if owner == project {
+                levels.insert(flow, "project");
+            }
+        }
+    }
+    levels
+        .into_iter()
+        .map(|(flow, level)| {
+            let (works, cost) = match (project, harness) {
+                (Some(project), Some(harness)) => state.usual_cost(project, harness, flow),
+                _ => (0, None),
+            };
+            FlowView {
+                flow: flow.to_string(),
+                level: level.to_string(),
+                // shortcut: no default flow yet; `factory flow default` comes with slice 11
+                default: false,
+                works: works as u64,
+                cost: cost.map(cost_view),
+            }
+        })
+        .collect()
+}
+
+fn cost_view(cost: Cost) -> CostView {
+    let spread = |spread: domain::Spread| Spread {
+        median: spread.median,
+        min: spread.min,
+        max: spread.max,
+    };
+    CostView {
+        tokens: TokensSpread {
+            median: cost.tokens.map(|tokens| tokens.median),
+            min: cost.tokens.map(|tokens| tokens.min),
+            max: cost.tokens.map(|tokens| tokens.max),
+            unknown_works: cost.unknown_works as u64,
+        },
+        session_seconds: spread(cost.session_seconds),
+        work_seconds: spread(cost.work_seconds),
+        rounds_back: spread(cost.rounds_back),
+        consents_not_passed: spread(cost.consents_not_passed),
+        red_checks: spread(cost.red_checks),
+        merged_without_fix: spread(cost.merged_without_fix),
+        context_at_start: ContextSpread {
+            median: cost.context_at_start.map(|context| context.median),
+            min: cost.context_at_start.map(|context| context.min),
+            max: cost.context_at_start.map(|context| context.max),
+            unknown_sessions: cost.unknown_sessions as u64,
+        },
     }
 }
 
@@ -147,6 +276,7 @@ fn entry_view(work: &Work, entry: &Entry) -> EntryView {
                     commit: recorded.commit.clone(),
                 })
                 .collect(),
+            session: session_view(&run.session),
         },
         Entry::Consent {
             step,
@@ -162,11 +292,13 @@ fn entry_view(work: &Work, entry: &Entry) -> EntryView {
             step,
             visit,
             reason,
+            session,
             ..
         } => EntryView::Unfinished {
             step: step.clone(),
             visit: *visit,
             description: format!("a session did not finish: {reason}"),
+            session: session_view(session),
         },
         Entry::Remark { file } => EntryView::Remark { file: file.clone() },
         Entry::Stop { step, reason } => EntryView::Stop {

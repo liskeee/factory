@@ -22,6 +22,23 @@ pub struct Conflict {
     pub commit: String,
 }
 
+// One window of the limit state of a harness: its share used and its reset time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitWindow {
+    pub window: String,
+    pub used_percent: u32,
+    pub resets_at: u64,
+}
+
+// What the adapter reported of a session with its report; a figure it does not know is `None`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    pub model: Option<String>,
+    pub tokens: Option<u64>,
+    pub context_at_start: Option<u64>,
+    pub limits: Vec<LimitWindow>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "kebab-case")]
 pub enum Verdict {
@@ -83,6 +100,9 @@ pub enum Event {
         // an operation that did not pass for a conflict alone, which uses no round
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         conflicts: Vec<Conflict>,
+        // the usage the report of the session carried; none for an operation
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
     },
     // recorded when the engine sends the order of a session
     SessionStarted {
@@ -96,6 +116,9 @@ pub enum Event {
         step: usize,
         reason: String,
         known: bool,
+        // none where the session never reached its report
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
     },
     // an operation met a cause outside the change: the work stops for the owner
     StepStopped {

@@ -333,6 +333,7 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
             removed: Vec::new(),
             commits: Vec::new(),
             conflicts: Vec::new(),
+            usage: None,
         }))
     }
 
@@ -467,6 +468,7 @@ fn passed() -> StepEnd {
         removed: Vec::new(),
         commits: Vec::new(),
         conflicts: Vec::new(),
+        usage: None,
     })
 }
 
@@ -480,6 +482,7 @@ fn not_passed(files: Vec<FileEntry>, conflicts: Vec<Conflict>) -> StepEnd {
         removed: Vec::new(),
         commits: Vec::new(),
         conflicts,
+        usage: None,
     })
 }
 

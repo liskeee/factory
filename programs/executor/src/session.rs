@@ -7,10 +7,11 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use contracts::{
-    FILE_LIMIT, FOLDER_LIMIT, Failure, FolderFile, LimitWindow, RepositoryCommit, SessionOrder,
-    SessionReport, SessionStart, SessionUsage,
+    FILE_LIMIT, FOLDER_LIMIT, Failure, FolderFile, LimitWindow, Progress, RepositoryCommit,
+    SessionOrder, SessionReport, SessionStart, SessionUsage, write_message,
 };
 use repositories::{Handed, WorkClone};
 use sandbox::{Execution, Grant, Killer, Mediation, Role, SESSION_HOME};
@@ -28,6 +29,8 @@ const STEPS: &str = "steps";
 const FACTORY_FILES: &str = "factory";
 const REQUEST: &str = "factory/request.md";
 const RESULT_LIMIT: u64 = 1_000_000;
+// the running total goes to the engine when it changed, at most once in this time
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 const ASKED_QUESTION_CHARS: usize = 100_000;
 const ASKED_RECOMMENDATION_CHARS: usize = 10_000;
 const FOLDER: &str = "/factory/folder";
@@ -69,19 +72,31 @@ struct HeldClone {
 }
 
 // The engine closes the connection of a session to stop it, as when the owner ends the work; a gone engine does the same.
+// The connection also carries the running total of the session to the engine.
 #[derive(Clone, Default)]
-pub struct EngineWatch(Arc<Mutex<(bool, Option<Killer>)>>);
+pub struct EngineWatch {
+    held: Arc<Mutex<(bool, Option<Killer>)>>,
+    // the connection of the order and the running total last sent on it, with its time
+    progress: Option<Arc<Mutex<ToEngine>>>,
+}
+
+// a running total sent to the engine, and when
+type Sent = (u64, Instant);
+type ToEngine = (UnixStream, Option<Sent>);
 
 impl EngineWatch {
     pub fn start(connection: &UnixStream) -> io::Result<EngineWatch> {
-        let watch = EngineWatch::default();
+        let watch = EngineWatch {
+            held: Arc::default(),
+            progress: Some(Arc::new(Mutex::new((connection.try_clone()?, None)))),
+        };
         let mut connection = connection.try_clone()?;
         let gone = watch.clone();
         thread::spawn(move || {
             // the engine sends nothing after the order, so a read returns only when it closes
             let _ = connection.read(&mut [0]);
             let mut held = gone
-                .0
+                .held
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             held.0 = true;
@@ -92,9 +107,25 @@ impl EngineWatch {
         Ok(watch)
     }
 
+    // a lost engine reads nothing, and the watch ends the session
+    fn progress(&self, tokens: u64) {
+        let Some(progress) = &self.progress else {
+            return;
+        };
+        let mut progress = progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        if due(progress.1, tokens, now)
+            && write_message(&mut progress.0, &Progress { tokens }).is_ok()
+        {
+            progress.1 = Some((tokens, now));
+        }
+    }
+
     fn session_started(&self, killer: Killer) {
         let mut held = self
-            .0
+            .held
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if held.0 {
@@ -102,6 +133,10 @@ impl EngineWatch {
         }
         held.1 = Some(killer);
     }
+}
+
+fn due(last: Option<Sent>, tokens: u64, now: Instant) -> bool {
+    last.is_none_or(|(sent, at)| sent != tokens && now.duration_since(at) >= PROGRESS_INTERVAL)
 }
 
 pub fn run(options: &Options, order: &SessionOrder, engine: &EngineWatch) -> SessionReport {
@@ -602,6 +637,7 @@ fn run_session(
         layout: &layout,
         clones: &clones,
         identity: &identity,
+        engine,
     };
     let report = supervised.run();
     if report.is_err() {
@@ -616,6 +652,7 @@ struct Supervised<'a> {
     layout: &'a Layout,
     clones: &'a [HeldClone],
     identity: &'a (String, String),
+    engine: &'a EngineWatch,
 }
 
 impl Supervised<'_> {
@@ -752,6 +789,7 @@ impl Supervised<'_> {
         };
         if let Some(tokens) = self.session.usage().tokens {
             self.log(&format!("{event}, running total {tokens} tokens"));
+            self.engine.progress(tokens);
         }
     }
 
@@ -1238,6 +1276,15 @@ mod tests {
             "{problem}"
         );
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_running_total_goes_when_it_changed_and_at_most_once_in_ten_seconds() {
+        let start = Instant::now();
+        assert!(due(None, 5, start));
+        assert!(!due(Some((5, start)), 7, start + Duration::from_secs(9)));
+        assert!(due(Some((5, start)), 7, start + PROGRESS_INTERVAL));
+        assert!(!due(Some((7, start)), 7, start + Duration::from_secs(60)));
     }
 
     #[test]
