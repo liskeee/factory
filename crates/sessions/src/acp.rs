@@ -55,6 +55,7 @@ impl AcpConfiguration {
 pub struct Acp {
     pub configuration: &'static AcpConfiguration,
     pub release: PathBuf,
+    pub silence: Duration,
 }
 
 pub struct AcpLaunch<'a> {
@@ -215,6 +216,7 @@ pub struct AcpSession {
     turns_reported: u32,
     question_reported: Option<String>,
     started: Instant,
+    silence: Duration,
 }
 
 impl AcpSession {
@@ -286,6 +288,7 @@ impl AcpSession {
             turns_reported: 0,
             question_reported: None,
             started: Instant::now(),
+            silence: harness.silence,
         };
         session.begin(launch)
     }
@@ -460,6 +463,9 @@ impl HarnessSession for AcpSession {
             if let Some(end) = self.lines.isolated.try_wait()? {
                 self.pump_until_closed()?;
                 return Ok(ended(end));
+            }
+            if self.lines.quiet() > self.silence {
+                return Ok(Observation::Silent);
             }
             self.pump(POLL)?;
         }

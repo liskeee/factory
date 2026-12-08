@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use sandbox::{Execution, Grant, Mediation};
 use serde_json::Value;
@@ -51,6 +52,10 @@ fn root(name: &str, refused: Option<&str>) -> Option<Root> {
 }
 
 fn start(root: &Root) -> std::io::Result<CodexSession> {
+    start_silent_after(root, sessions::SILENCE)
+}
+
+fn start_silent_after(root: &Root, silence: Duration) -> std::io::Result<CodexSession> {
     let login = root.path("owner/login/auth.json");
     fs::write(
         &login,
@@ -81,6 +86,7 @@ fn start(root: &Root) -> std::io::Result<CodexSession> {
     CodexSession::start(
         &Codex {
             release: root.path("release"),
+            silence,
         },
         &launch,
         execution,
@@ -203,5 +209,17 @@ fn a_turn_failed_as_unauthorized_ends_the_session_as_a_login_that_does_not_work(
         refused.to_string(),
         format!("Codex has no working login on this machine: {SENTENCE}")
     );
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
+}
+
+#[test]
+fn an_app_server_that_sends_nothing_for_the_silence_limit_is_silent() {
+    let Some(root) = root("silent", None) else {
+        return;
+    };
+    let mut session = start_silent_after(&root, Duration::from_secs(1)).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    // the fake waits for the next turn and sends nothing meanwhile
+    assert_eq!(session.observe().unwrap(), Observation::Silent);
     assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
 }

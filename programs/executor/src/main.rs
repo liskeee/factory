@@ -6,12 +6,15 @@ use std::io::{self, BufReader};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use contracts::{
     Failure, Hello, MachineGreeting, Order, SessionReport, read_message, write_message,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+// the status of an end the executor could not confirm, which its service never restarts
+const UNCONFIRMED: u8 = 10;
 
 pub struct Options {
     pub channel: PathBuf,
@@ -19,6 +22,8 @@ pub struct Options {
     pub origins: Option<PathBuf>,
     pub harness: Option<PathBuf>,
     pub scenes: Option<PathBuf>,
+    // the stand-in harness of the tests may shorten the silence limit; no real harness can
+    pub stand_in_silence: Duration,
     pub claude_code: Option<PathBuf>,
     pub codex: Option<PathBuf>,
     pub opencode: Option<PathBuf>,
@@ -70,6 +75,12 @@ impl Options {
             origins: path("FACTORY_ORIGINS").map(PathBuf::from),
             harness: path("FACTORY_STAND_IN_HARNESS").map(PathBuf::from),
             scenes: path("STAND_IN_SCENES").map(PathBuf::from),
+            stand_in_silence: match std::env::var("FACTORY_STAND_IN_SILENCE_SECONDS") {
+                Ok(seconds) => Duration::from_secs(seconds.parse().map_err(|_| {
+                    format!("FACTORY_STAND_IN_SILENCE_SECONDS is `{seconds}`, which is no number of seconds")
+                })?),
+                Err(_) => sessions::SILENCE,
+            },
             claude_code: path("FACTORY_CLAUDE_CODE").map(PathBuf::from),
             codex: path("FACTORY_CODEX").map(PathBuf::from),
             opencode: path("FACTORY_OPENCODE").map(PathBuf::from),
@@ -88,7 +99,7 @@ fn main() -> ExitCode {
         return code;
     }
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("factory-executor: {error}");
             ExitCode::FAILURE
@@ -96,7 +107,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<ExitCode, String> {
     let options = Options::from_env()?;
     fs::create_dir_all(&options.state).map_err(|error| error.to_string())?;
     let lock =
@@ -112,17 +123,17 @@ fn run() -> Result<(), String> {
         match stream.and_then(|stream| serve(&options, stream)) {
             Ok(Served::Resolved) => {}
             Ok(Served::Unresolved) => {
-                return Err(
-                    "an execution could not be confirmed as ended; the executor takes no more work"
-                        .into(),
+                eprintln!(
+                    "factory-executor: an execution could not be confirmed as ended; the executor takes no more work"
                 );
+                return Ok(ExitCode::from(UNCONFIRMED));
             }
             Err(error) => {
                 eprintln!("factory-executor: a connection of the engine failed: {error}")
             }
         }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 enum Served {

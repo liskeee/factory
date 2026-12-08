@@ -22,7 +22,8 @@ pub use codex::{
 };
 pub use first_message::{FirstMessage, REMINDER, SessionRepository, SkillDelivery};
 pub use harness::{
-    Capability, HarnessSession, Limit, LiveQuestion, Observation, OverLimit, Usage, over_limit,
+    Capability, HarnessSession, Limit, LiveQuestion, Observation, OverLimit, SILENCE, Usage,
+    over_limit,
 };
 pub use opencode::OPENCODE;
 pub use stand_in::{STAND_IN_CAPABILITIES, StandInHarness, StandInSession};

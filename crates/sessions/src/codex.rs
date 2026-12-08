@@ -53,6 +53,7 @@ const THREADS: usize = 256;
 
 pub struct Codex {
     pub release: PathBuf,
+    pub silence: Duration,
 }
 
 pub struct CodexLaunch<'a> {
@@ -81,6 +82,7 @@ pub struct CodexSession {
     turns_reported: u32,
     question_reported: Option<Value>,
     started: Instant,
+    silence: Duration,
 }
 
 impl CodexSession {
@@ -124,6 +126,7 @@ impl CodexSession {
             turns_reported: 0,
             question_reported: None,
             started: Instant::now(),
+            silence: harness.silence,
         };
         session.begin(launch)
     }
@@ -281,6 +284,9 @@ impl HarnessSession for CodexSession {
             if let Some(end) = self.lines.isolated.try_wait()? {
                 self.pump_until_closed()?;
                 return Ok(ended(end));
+            }
+            if self.lines.quiet() > self.silence {
+                return Ok(Observation::Silent);
             }
             self.pump(POLL)?;
         }

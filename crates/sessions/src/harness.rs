@@ -1,5 +1,6 @@
 use std::fmt;
 use std::io;
+use std::time::Duration;
 
 use sandbox::{Ended, Exit, Role};
 
@@ -31,7 +32,12 @@ pub enum Observation {
     Unreadable(String),
     Exited(Option<i32>),
     RoleLost(Role),
+    // the harness sent no event at all for the silence limit
+    Silent,
 }
+
+// The silence limit of part 2: fixed, set by no flow; a harness struct carries it only so a test can shorten it.
+pub const SILENCE: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limit {

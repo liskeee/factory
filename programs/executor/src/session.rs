@@ -23,6 +23,7 @@ use sessions::{
 use crate::Options;
 
 pub const UNRESOLVED: &str = "unresolved-execution";
+const SILENT: &str = "the session showed no sign of life for 30 minutes";
 const STEPS: &str = "steps";
 const FACTORY_FILES: &str = "factory";
 const REQUEST: &str = "factory/request.md";
@@ -106,15 +107,32 @@ impl EngineWatch {
 pub fn run(options: &Options, order: &SessionOrder, engine: &EngineWatch) -> SessionReport {
     match run_session(options, order, engine) {
         Ok(report) => report,
-        Err(failed) => SessionReport::Refused {
+        // a known reason, as when the role is lost during a session, so the step starts fresh
+        Err(Failed::NotReady(role, said)) => {
+            eprintln!(
+                "factory-executor: {} {} visit {}: no session started: {said}",
+                order.work, order.step, order.visit
+            );
+            SessionReport::Unfinished {
+                reason: format!(
+                    "the {role} of the session was not ready, so the session did not start"
+                ),
+                known: true,
+                usage: SessionUsage::default(),
+            }
+        }
+        Err(Failed::Unresolved(description)) => SessionReport::Refused {
             failure: Failure {
-                code: match failed {
-                    Failed::Unresolved(_) => UNRESOLVED.into(),
-                    Failed::Other(_) => "executor-failed".into(),
-                },
-                description: match failed {
-                    Failed::Unresolved(description) | Failed::Other(description) => description,
-                },
+                code: UNRESOLVED.into(),
+                description: format!("work {}: {description}", order.work),
+                retry_safe: false,
+                problems: Vec::new(),
+            },
+        },
+        Err(Failed::Other(description)) => SessionReport::Refused {
+            failure: Failure {
+                code: "executor-failed".into(),
+                description,
                 retry_safe: false,
                 problems: Vec::new(),
             },
@@ -128,6 +146,7 @@ pub fn branch(work: &str) -> String {
 
 enum Failed {
     Unresolved(String),
+    NotReady(Role, String),
     Other(String),
 }
 
@@ -145,6 +164,9 @@ impl From<&str> for Failed {
 
 fn failed(context: &str, error: io::Error) -> Failed {
     let description = contracts::escaped(&format!("{context}: {error}"));
+    if let Some(role) = sandbox::not_ready(&error) {
+        return Failed::NotReady(role, description);
+    }
     match sandbox::unresolved(&error) {
         Some(_) => Failed::Unresolved(description),
         None => Failed::Other(description),
@@ -496,6 +518,7 @@ fn run_session(
             let stand_in = StandInHarness {
                 program: program.to_path_buf(),
                 scenes: options.scenes.clone(),
+                silence: options.stand_in_silence,
             };
             if let Some(skills) = skills {
                 execution.grants.push(Grant::read_only(skills, SKILLS));
@@ -523,6 +546,7 @@ fn run_session(
             };
             let claude_code = ClaudeCode {
                 program: program.to_path_buf(),
+                silence: sessions::SILENCE,
             };
             Box::new(
                 ClaudeCodeSession::start(&claude_code, &launch, execution)
@@ -541,6 +565,7 @@ fn run_session(
             };
             let codex = Codex {
                 release: release.to_path_buf(),
+                silence: sessions::SILENCE,
             };
             Box::new(
                 CodexSession::start(&codex, &launch, execution)
@@ -561,6 +586,7 @@ fn run_session(
             let acp = Acp {
                 configuration,
                 release: release.to_path_buf(),
+                silence: sessions::SILENCE,
             };
             Box::new(
                 AcpSession::start(&acp, &launch, execution).map_err(|error| {
@@ -676,6 +702,11 @@ impl Supervised<'_> {
                         "the session ended with no known reason and no result file".into(),
                         false,
                     ));
+                }
+                Observation::Silent => {
+                    self.stop()?;
+                    self.log(&format!("ended the session: {SILENT}"));
+                    return Ok(self.unfinished(SILENT.into(), true));
                 }
                 Observation::RoleLost(role) => return Ok(self.lost(role)),
                 Observation::Question(_) | Observation::Unreadable(_) => {}
@@ -1256,6 +1287,14 @@ mod tests {
         assert!(matches!(
             failed("the session", typed),
             Failed::Unresolved(_)
+        ));
+        let not_ready = io::Error::other(sandbox::NotReady {
+            role: Role::Mediator,
+            said: "the network mediator did not become ready".into(),
+        });
+        assert!(matches!(
+            failed("cannot start the stand-in harness", not_ready),
+            Failed::NotReady(Role::Mediator, _)
         ));
     }
 }

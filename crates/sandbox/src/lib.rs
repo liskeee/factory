@@ -102,6 +102,28 @@ impl fmt::Display for Unresolved {
 
 impl std::error::Error for Unresolved {}
 
+// A role of the execution that was not ready when it was to start, so the execution never started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotReady {
+    pub role: Role,
+    pub said: String,
+}
+
+impl fmt::Display for NotReady {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.said)
+    }
+}
+
+impl std::error::Error for NotReady {}
+
+pub fn not_ready(error: &io::Error) -> Option<Role> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<NotReady>())
+        .map(|not_ready| not_ready.role)
+}
+
 pub fn unresolved(error: &io::Error) -> Option<Unresolved> {
     error
         .get_ref()

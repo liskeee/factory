@@ -121,6 +121,7 @@ pub(crate) struct JsonLines {
     errors_over: Arc<AtomicBool>,
     failure: Option<Broken>,
     closed_since: Option<Instant>,
+    heard: Instant,
     caps: Caps,
 }
 
@@ -149,6 +150,7 @@ impl JsonLines {
             errors_over,
             failure: None,
             closed_since: None,
+            heard: Instant::now(),
             caps,
         })
     }
@@ -190,7 +192,13 @@ impl JsonLines {
         self.caps.per_poll
     }
 
+    // how long the harness has written no line: the silence of part 2
+    pub fn quiet(&self) -> Duration {
+        self.heard.elapsed()
+    }
+
     fn take(&mut self, line: Line) -> io::Result<Value> {
+        self.heard = Instant::now();
         let broken = match line {
             Line::Read(line) => return Ok(serde_json::from_slice(&line).unwrap_or(Value::Null)),
             Line::Over(over) => Broken::Over(over),

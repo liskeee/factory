@@ -46,6 +46,7 @@ const SWITCHES: [(&str, &str); 3] = [
 
 pub struct ClaudeCode {
     pub program: PathBuf,
+    pub silence: Duration,
 }
 
 pub struct ClaudeLaunch<'a> {
@@ -252,6 +253,9 @@ pub struct ClaudeCodeSession {
     turns_reported: u32,
     question_reported: Option<String>,
     started: Instant,
+    silence: Duration,
+    // when a transcript last grew: the sign of life of a Claude Code session
+    heard: Instant,
 }
 
 impl ClaudeCodeSession {
@@ -347,6 +351,8 @@ impl ClaudeCodeSession {
             turns_reported: 0,
             question_reported: None,
             started: Instant::now(),
+            silence: harness.silence,
+            heard: Instant::now(),
         })
     }
 
@@ -354,7 +360,15 @@ impl ClaudeCodeSession {
         if let Some(failure) = &self.failure {
             return Err(io::Error::other(failure.clone()));
         }
+        let held = |session: &Self| {
+            session.main.as_ref().map_or(0, Tail::held)
+                + session.subagents.values().map(Tail::held).sum::<u64>()
+        };
+        let before = held(self);
         let read = self.read_files();
+        if held(self) != before {
+            self.heard = Instant::now();
+        }
         if let Err(error) = &read
             && let Some(failure) = over_limit(error)
         {
@@ -430,6 +444,9 @@ impl HarnessSession for ClaudeCodeSession {
                 return Err(io::Error::other(
                     "Claude Code wrote no transcript within two minutes of its start",
                 ));
+            }
+            if self.heard.elapsed() > self.silence {
+                return Ok(Observation::Silent);
             }
             thread::sleep(POLL);
         }

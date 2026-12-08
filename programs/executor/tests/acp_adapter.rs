@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use sandbox::{Execution, Grant, Mediation};
 use serde_json::{Value, json};
@@ -81,6 +82,15 @@ fn root(name: &str) -> Option<Root> {
 }
 
 fn start(root: &Root, model: &str, effort: Option<&str>) -> std::io::Result<AcpSession> {
+    start_silent_after(root, model, effort, sessions::SILENCE)
+}
+
+fn start_silent_after(
+    root: &Root,
+    model: &str,
+    effort: Option<&str>,
+    silence: Duration,
+) -> std::io::Result<AcpSession> {
     let home = root.path("home");
     let private = root.path("private");
     let owner = root.path("owner");
@@ -109,6 +119,7 @@ fn start(root: &Root, model: &str, effort: Option<&str>) -> std::io::Result<AcpS
         &Acp {
             configuration: &FAKE_AGENT,
             release: root.path("release"),
+            silence,
         },
         &launch,
         execution,
@@ -214,4 +225,16 @@ fn a_model_the_agent_does_not_take_ends_the_start_before_any_prompt() {
     let refused = start(&root, "x/refused", None).err().unwrap();
     assert_eq!(refused.to_string(), "Fake did not take the model x/refused");
     assert!(!root.methods().contains(&"session/prompt".to_string()));
+}
+
+#[test]
+fn an_acp_agent_that_sends_nothing_for_the_silence_limit_is_silent() {
+    let Some(root) = root("silent") else {
+        return;
+    };
+    let mut session = start_silent_after(&root, "x/luna", None, Duration::from_secs(1)).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    // the fake waits for the next prompt and sends nothing meanwhile
+    assert_eq!(session.observe().unwrap(), Observation::Silent);
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
 }

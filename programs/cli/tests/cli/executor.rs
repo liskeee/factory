@@ -666,6 +666,39 @@ printf '{"verdict":"passed"}' > "$result"
     );
 }
 
+#[test]
+fn a_session_silent_for_the_silence_limit_is_ended_and_the_step_starts_fresh() {
+    let Some(factory) = Factory::start_processes_with(
+        "executor-silence",
+        &[("FACTORY_STAND_IN_SILENCE_SECONDS", "1".into())],
+        &[],
+    ) else {
+        return;
+    };
+    set_up(&factory);
+    scene(&factory, 1, "sleep 4\n");
+    scene(&factory, 2, PASSED);
+    scene(&factory, 3, PASSED);
+    scene(&factory, 4, PASSED);
+
+    factory.note(
+        "The first Plan session sends nothing for longer than the silence limit, which the stand-in harness of the tests holds at one second.",
+    );
+    file_build_work(&factory, "Plan in silence.");
+    let fresh = scene_file(&factory, "2.message");
+    assert!(
+        fresh.contains(
+            "This step was interrupted: the session showed no sign of life for 30 minutes."
+        ),
+        "{fresh}"
+    );
+    let history = factory.ok(&["work", "show", "w1"]);
+    assert!(
+        history.contains("the session showed no sign of life for 30 minutes"),
+        "{history}"
+    );
+}
+
 fn wait_for_file(factory: &Factory, name: &str) {
     for _ in 0..500 {
         if factory.path(&format!("scenes/{name}")).exists() {
@@ -694,7 +727,7 @@ printf '{"verdict":"passed"}' > "$result"
         &factory,
         2,
         r#"printf 'ready\n' > "$scenes/2.ready"
-sleep 1
+sleep 30
 exit 4
 "#,
     );
@@ -729,7 +762,9 @@ exit 4
             .contains("This step was interrupted: the executor stopped during the session")
     );
 
-    factory.note("The engine is killed while the fresh Plan session runs, and starts again.");
+    factory.note(
+        "The engine is killed while the fresh Plan session runs, and starts again; the executor ends that session at once, so the next start does not wait out its 30 seconds.",
+    );
     factory.kill("factory-engine");
     factory.start_again("factory-engine");
     let mut show = String::new();

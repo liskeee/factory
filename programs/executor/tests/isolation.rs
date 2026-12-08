@@ -431,6 +431,20 @@ fn losing_the_mediator_ends_the_session() {
 }
 
 #[test]
+fn a_mediator_that_is_not_ready_starts_no_session_and_says_so_by_its_type() {
+    let Some(root) = root("mediator-not-ready") else {
+        return;
+    };
+    let mut execution = session(&root, "touch /factory/work/ran");
+    // a mediator that ends before it takes a connection
+    execution.mediation.as_mut().unwrap().roles = "/usr/bin/false".into();
+    let error = sandbox::start(&execution).err().unwrap();
+    assert_eq!(sandbox::not_ready(&error), Some(Role::Mediator), "{error}");
+    assert!(sandbox::not_ready(&std::io::Error::other(error.to_string())).is_none());
+    assert!(!root.path("work/ran").exists());
+}
+
+#[test]
 fn a_session_cannot_start_when_a_grant_is_missing() {
     let Some(root) = root("missing-grant") else {
         return;

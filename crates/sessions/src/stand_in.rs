@@ -1,7 +1,9 @@
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{ChildStdin, ChildStdout};
-use std::time::Instant;
+use std::process::ChildStdin;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use sandbox::{Execution, Grant, Isolated};
 
@@ -16,13 +18,15 @@ pub const STAND_IN_CAPABILITIES: &[Capability] = &[Capability::Remark];
 pub struct StandInHarness {
     pub program: PathBuf,
     pub scenes: Option<PathBuf>,
+    pub silence: Duration,
 }
 
 pub struct StandInSession {
     isolated: Isolated,
     stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    lines: Receiver<io::Result<String>>,
     started: Instant,
+    silence: Duration,
 }
 
 impl StandInSession {
@@ -47,25 +51,35 @@ impl StandInSession {
         let stdout = isolated
             .take_stdout()
             .ok_or_else(|| io::Error::other("the stand-in harness has no output"))?;
+        let (sender, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if sender.send(line).is_err() {
+                    return;
+                }
+            }
+        });
         Ok(StandInSession {
             isolated,
             stdin,
-            stdout: BufReader::new(stdout),
+            lines,
             started: Instant::now(),
+            silence: harness.silence,
         })
     }
 }
 
 impl HarnessSession for StandInSession {
     fn observe(&mut self) -> io::Result<Observation> {
-        let mut line = String::new();
         loop {
-            line.clear();
-            if self.stdout.read_line(&mut line)? == 0 {
-                return Ok(ended(self.isolated.wait()?));
-            }
-            if line.trim_end() == TURN_ENDED {
-                return Ok(Observation::TurnEnded);
+            match self.lines.recv_timeout(self.silence) {
+                Ok(Ok(line)) if line.trim_end() == TURN_ENDED => {
+                    return Ok(Observation::TurnEnded);
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(RecvTimeoutError::Timeout) => return Ok(Observation::Silent),
+                Err(RecvTimeoutError::Disconnected) => return Ok(ended(self.isolated.wait()?)),
             }
         }
     }

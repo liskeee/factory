@@ -21,8 +21,8 @@ use rustix::termios::Winsize;
 
 use crate::environment::{self, SESSION_HOME};
 use crate::{
-    BUBBLEWRAP, Ended, Execution, Exit, MEDIATOR_LOG, MEDIATOR_SOCKET, Mediation, ROLES_PROGRAM,
-    Role, Unresolved,
+    BUBBLEWRAP, Ended, Execution, Exit, MEDIATOR_LOG, MEDIATOR_SOCKET, Mediation, NotReady,
+    ROLES_PROGRAM, Role, Unresolved,
 };
 
 const SYSTEM_READ_ONLY: [&str; 4] = [
@@ -484,6 +484,13 @@ fn exit_of(status: ExitStatus) -> Exit {
     }
 }
 
+fn not_ready(said: String) -> io::Error {
+    io::Error::other(NotReady {
+        role: Role::Mediator,
+        said,
+    })
+}
+
 struct MediatorProcess {
     child: Option<Child>,
     pidfd: OwnedFd,
@@ -529,14 +536,14 @@ impl MediatorProcess {
             if let Some(child) = process.child.as_mut()
                 && let Some(status) = child.try_wait()?
             {
-                return Err(io::Error::other(format!(
+                return Err(not_ready(format!(
                     "the network mediator ended before it was ready: {status}"
                 )));
             }
             thread::sleep(POLL);
         }
-        Err(io::Error::other(
-            "the network mediator did not become ready",
+        Err(not_ready(
+            "the network mediator did not become ready".into(),
         ))
     }
 
