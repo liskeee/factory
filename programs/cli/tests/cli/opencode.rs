@@ -38,7 +38,11 @@ fn start(name: &str) -> Option<Factory> {
 fn signatures(factory: &Factory) -> String {
     factory.git(
         "state/factory/works/w1/repositories/tiny",
-        &["log", "--format=%an <%ae> | %cn <%ce> | %s", "factory/w1"],
+        &[
+            "log",
+            "--format=%an <%ae> | %cn <%ce> | %s",
+            "factory/main/w1",
+        ],
     )
 }
 
@@ -64,7 +68,7 @@ fn the_build_flow_runs_on_opencode_inside_the_isolation() {
     );
     let names = factory.git(
         "state/factory/works/w1/repositories/tiny",
-        &["show", "factory/w1:names.txt"],
+        &["show", "factory/main/w1:names.txt"],
     );
     assert_eq!(names, "Ada\nGrace\nLinus\nMargaret\n");
     factory.attach("commits of the work's branch", &branch_log(&factory));

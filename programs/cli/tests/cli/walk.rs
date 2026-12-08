@@ -34,9 +34,13 @@ fn set_up(factory: &Factory) {
         "add",
         "bookshop",
         "--repository",
-        "api",
+        "api=github:owner/api",
+        "--base",
+        "main",
         "--repository",
-        "web",
+        "web=github:owner/web",
+        "--base",
+        "main",
     ]);
     factory.ok(&["flow", "add", "specification.flow"]);
     factory.ok(&["flow", "add", "build.flow"]);

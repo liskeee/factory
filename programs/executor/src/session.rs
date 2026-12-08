@@ -175,10 +175,6 @@ pub fn run(options: &Options, order: &SessionOrder, engine: &EngineWatch) -> Ses
     }
 }
 
-pub fn branch(work: &str) -> String {
-    format!("factory/{work}")
-}
-
 enum Failed {
     Unresolved(String),
     NotReady(Role, String),
@@ -416,6 +412,9 @@ fn run_session(
     order: &SessionOrder,
     engine: &EngineWatch,
 ) -> Result<SessionReport, Failed> {
+    if !crate::operation::branch(&order.branch) {
+        return Err(format!("refused the branch {}", contracts::escaped(&order.branch)).into());
+    }
     let harness = harness(options, order)?;
     let identity = identity()?;
     let toolchains = toolchains(options)?;
@@ -943,7 +942,7 @@ fn commits(
         let in_repository = |error: io::Error| failed(&format!("repository {}", clone.name), error);
         let commit = match clone
             .clone
-            .handed_back(&branch(&order.work), &clone.start)
+            .handed_back(&order.branch, &clone.start)
             .map_err(in_repository)?
         {
             Handed::Descends(commit) => commit,
@@ -1014,7 +1013,7 @@ fn prepare_clones(
         };
         if first && !left {
             if repository.writable {
-                clone.put_back(&branch(&order.work), &start)
+                clone.put_back(&order.branch, &start)
             } else {
                 clone.put_back_read_only(&start)
             }

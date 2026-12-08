@@ -37,7 +37,15 @@ fn an_absent_engine_is_one_json_failure() {
 #[test]
 fn a_refused_filing_names_every_problem_at_once() {
     let factory = Factory::start("refusal");
-    factory.ok(&["project", "add", "bookshop", "--repository", "api"]);
+    factory.ok(&[
+        "project",
+        "add",
+        "bookshop",
+        "--repository",
+        "api=github:owner/api",
+        "--base",
+        "main",
+    ]);
     let run = factory.run(&[
         "--json",
         "work",
@@ -71,7 +79,15 @@ fn a_work_cannot_name_an_earlier_work_that_has_not_ended() {
         "one.flow",
         "flow one\nrounds 1\nsession Build class=standard\n",
     );
-    factory.ok(&["project", "add", "bookshop", "--repository", "api"]);
+    factory.ok(&[
+        "project",
+        "add",
+        "bookshop",
+        "--repository",
+        "api=github:owner/api",
+        "--base",
+        "main",
+    ]);
     factory.ok(&["flow", "add", "--project", "bookshop", "one.flow"]);
     factory
         .stand_in
@@ -134,7 +150,9 @@ fn a_project_that_forbids_merge_refuses_a_flow_that_merges_and_keeps_the_waiting
         "add",
         "client",
         "--repository",
-        "api",
+        "api=github:owner/api",
+        "--base",
+        "main",
         "--forbid",
         "merge",
     ]);
@@ -143,7 +161,9 @@ fn a_project_that_forbids_merge_refuses_a_flow_that_merges_and_keeps_the_waiting
         "add",
         "other",
         "--repository",
-        "api",
+        "api=github:owner/api",
+        "--base",
+        "main",
         "--forbid",
         "deploy",
     ]);

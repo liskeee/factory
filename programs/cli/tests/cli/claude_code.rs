@@ -58,7 +58,7 @@ fn the_build_flow_runs_on_claude_code_inside_the_isolation() {
     );
     let names = factory.git(
         "state/factory/works/w1/repositories/tiny",
-        &["show", "factory/w1:names.txt"],
+        &["show", "factory/main/w1:names.txt"],
     );
     assert_eq!(names, "Ada\nGrace\nLinus\nMargaret\n");
     let history = branch_log(&factory);

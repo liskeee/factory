@@ -51,8 +51,9 @@ impl Sandbox {
         format!("{}-base", self.run)
     }
 
+    // shortcut: every run takes the branch of the default instance, so two runs at once on one sandbox collide; a run of its own instance waits for the lifecycle of instances
     fn branch(&self) -> String {
-        format!("factory/{}-w1", self.run)
+        "factory/main/w1".into()
     }
 
     fn gh(&self, arguments: &[&str]) -> String {
@@ -98,7 +99,7 @@ impl Sandbox {
             .lines()
             .filter_map(|line| line.split_once("refs/heads/"))
             .map(|(_, branch)| branch.to_string())
-            .filter(|branch| branch.contains(&self.run))
+            .filter(|branch| branch.contains(&self.run) || *branch == self.branch())
             .collect()
     }
 }
@@ -145,7 +146,6 @@ fn start(scenario: &str, limit: &str, base: Option<&str>) -> Option<Run25> {
         &format!("hosting-{scenario}"),
         &[],
         &[
-            ("FACTORY_HOSTING", "hosting".into()),
             ("FACTORY_POLL_SECONDS", "10".into()),
             ("FACTORY_CHECKS_SECONDS", limit.into()),
         ],
@@ -203,15 +203,16 @@ fn start(scenario: &str, limit: &str, base: Option<&str>) -> Option<Run25> {
             &format!("master:refs/heads/{}", run.sandbox.base()),
         ],
     );
-    factory.write(
-        "hosting",
-        &format!(
-            "repository tiny github={slug} base={base_branch} branches=factory/{}-\n",
-            run.sandbox.run
-        ),
-    );
     factory.write("build.flow", BUILD_FLOW);
-    factory.ok(&["project", "add", "sandbox", "--repository", "tiny"]);
+    factory.ok(&[
+        "project",
+        "add",
+        "sandbox",
+        "--repository",
+        &format!("tiny=github:{slug}"),
+        "--base",
+        &base_branch,
+    ]);
     factory.ok(&["flow", "add", "build.flow"]);
     Some(run)
 }

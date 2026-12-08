@@ -4,9 +4,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use contracts::{
     ExportedFile, Failure, FieldProblem, Reply, Request, Response, StandingAnswerView,
 };
-use domain::{Status, WorkRepository};
+use domain::{ProjectData, ProjectRepository, Status};
 use workflow::{
-    Factory, Filing, Keep, Refusal, RunningTotal, StepEnd, StepRepository, StepRequest, Stopper,
+    ChosenRepository, Factory, Filing, Keep, ProjectChange, Refusal, RunningTotal, StepEnd,
+    StepRepository, StepRequest, Stopper,
 };
 
 use crate::store::GitStore;
@@ -81,6 +82,8 @@ impl Core {
                     .map(|repository| StepRepository {
                         name: repository.name.clone(),
                         writable: repository.writable,
+                        address: repository.address.clone(),
+                        base: repository.base.clone(),
                         commit: work.commits.get(&repository.name).cloned(),
                     })
                     .collect(),
@@ -147,8 +150,44 @@ impl Core {
                 repositories,
                 forbidden,
             } => {
-                factory.add_project(&project, repositories, forbidden)?;
+                factory.add_project(ProjectData {
+                    project,
+                    repositories: repositories.into_iter().map(repository).collect(),
+                    forbidden,
+                    ..ProjectData::default()
+                })?;
                 Reply::Done
+            }
+            Request::SetRepository {
+                project,
+                repository: setting,
+            } => change(
+                factory,
+                &project,
+                ProjectChange::Repository(repository(setting)),
+            )?,
+            Request::SetForbidden { project, forbidden } => {
+                change(factory, &project, ProjectChange::Forbidden(forbidden))?
+            }
+            Request::SetToolchains {
+                project,
+                toolchains,
+            } => change(factory, &project, ProjectChange::Toolchains(toolchains))?,
+            Request::SetHostTools {
+                project,
+                host_tools,
+            } => change(factory, &project, ProjectChange::HostTools(host_tools))?,
+            Request::SetHarness { project, harness } => {
+                change(factory, &project, ProjectChange::Harness(harness))?
+            }
+            Request::SetDefaultFlow { project, flow } => {
+                change(factory, &project, ProjectChange::DefaultFlow(flow))?
+            }
+            Request::ShowProject { project } => {
+                let state = factory.state()?;
+                Reply::Project(Box::new(views::project_view(workflow::known_project(
+                    &state, &project,
+                )?)))
             }
             Request::AddFlow { project, text } => Reply::FlowAdded {
                 flow: factory.add_flow(project.as_deref(), &text)?,
@@ -193,9 +232,10 @@ impl Core {
             } => {
                 let repositories = repositories
                     .into_iter()
-                    .map(|choice| WorkRepository {
+                    .map(|choice| ChosenRepository {
                         name: choice.name,
                         writable: choice.writable,
+                        base: choice.base,
                     })
                     .collect();
                 let work = factory.file_work(Filing {
@@ -304,6 +344,13 @@ impl Core {
                 if let Some(project) = &project {
                     workflow::known_project(&state, project)?;
                 }
+                // the cost is counted for the harness named, or else the active harness of the project
+                let harness = harness.or_else(|| {
+                    project
+                        .as_ref()
+                        .and_then(|project| state.projects.get(project))
+                        .and_then(|project| project.data.harness.clone())
+                });
                 let flows = views::flow_views(&state, project.as_deref(), harness.as_deref());
                 Reply::Flows {
                     project,
@@ -359,4 +406,21 @@ pub fn failure(refusal: Refusal) -> Failure {
             problems: Vec::new(),
         },
     }
+}
+
+fn repository(setting: contracts::RepositorySetting) -> ProjectRepository {
+    ProjectRepository {
+        name: setting.name,
+        address: setting.address,
+        base: setting.base,
+    }
+}
+
+fn change(
+    factory: &Factory<GitStore>,
+    project: &str,
+    change: ProjectChange,
+) -> Result<Reply, Refusal> {
+    factory.change_project(project, change)?;
+    Ok(Reply::Done)
 }

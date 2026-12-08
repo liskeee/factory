@@ -42,6 +42,15 @@ impl Arguments {
         }
     }
 
+    // every word left, for a command that states a whole list
+    pub fn words(&mut self) -> Vec<String> {
+        let mut words = Vec::new();
+        while let Ok(word) = self.word("") {
+            words.push(word);
+        }
+        words
+    }
+
     pub fn number(&mut self, what: &str) -> Result<u32, String> {
         let word = self.word(what)?;
         word.parse()

@@ -21,14 +21,6 @@ fn description_file(repository: &str) -> String {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HostingSetting {
-    pub repository: String,
-    pub slug: String,
-    pub base: String,
-    pub branches: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostedRepository {
     pub name: String,
     pub slug: String,
@@ -36,14 +28,15 @@ pub struct HostedRepository {
     pub branch: String,
 }
 
-impl HostingSetting {
-    pub fn for_work(&self, work: &str) -> HostedRepository {
-        HostedRepository {
-            name: self.repository.clone(),
-            slug: self.slug.clone(),
-            base: self.base.clone(),
-            branch: format!("{}{work}", self.branches),
-        }
+impl HostedRepository {
+    // `None` for an address that names no repository on GitHub, which the engine refuses when it records it
+    pub fn of(repository: &StepRepository, branch: &str) -> Option<HostedRepository> {
+        Some(HostedRepository {
+            name: repository.name.clone(),
+            slug: repository.address.strip_prefix("github:")?.to_string(),
+            base: repository.base.clone(),
+            branch: branch.to_string(),
+        })
     }
 }
 
@@ -135,7 +128,8 @@ pub struct Operations<'a, H, P, C> {
     pub publisher: &'a mut P,
     pub clock: &'a mut C,
     pub waiting: Waiting,
-    pub settings: &'a [HostingSetting],
+    // the name of the work branch, `factory/<instance>/<work>`
+    pub branch: &'a str,
 }
 
 struct Target {
@@ -164,14 +158,9 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
     ) -> Vec<String> {
         let mut left = Vec::new();
         for repository in repositories.iter().filter(|r| r.writable) {
-            let Some(setting) = self
-                .settings
-                .iter()
-                .find(|setting| setting.repository == repository.name)
-            else {
+            let Some(hosted) = HostedRepository::of(repository, self.branch) else {
                 continue;
             };
-            let hosted = setting.for_work(work);
             let branch_stayed = |problem: String| {
                 format!(
                     "the branch {} of {} stayed: {problem}",
@@ -217,18 +206,14 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
             let Some(commit) = &repository.commit else {
                 continue;
             };
-            let setting = self
-                .settings
-                .iter()
-                .find(|setting| setting.repository == repository.name)
-                .ok_or_else(|| {
-                    format!(
-                        "the repository {} has no hosting configured",
-                        repository.name
-                    )
-                })?;
+            let hosted = HostedRepository::of(repository, self.branch).ok_or_else(|| {
+                format!(
+                    "the repository {} has no address on GitHub",
+                    repository.name
+                )
+            })?;
             targets.push(Target {
-                hosted: setting.for_work(&request.work),
+                hosted,
                 commit: commit.clone(),
             });
         }
@@ -676,11 +661,15 @@ mod tests {
                 StepRepository {
                     name: "api".into(),
                     writable: true,
+                    address: "github:owner/api".into(),
+                    base: "main".into(),
                     commit: Some(COMMIT.into()),
                 },
                 StepRepository {
                     name: "web".into(),
                     writable: false,
+                    address: "github:owner/web".into(),
+                    base: "main".into(),
                     commit: None,
                 },
             ],
@@ -697,14 +686,7 @@ mod tests {
         }
     }
 
-    fn settings() -> Vec<HostingSetting> {
-        vec![HostingSetting {
-            repository: "api".into(),
-            slug: "owner/api".into(),
-            base: "main".into(),
-            branches: "factory/".into(),
-        }]
-    }
+    const BRANCH: &str = "factory/main/w1";
 
     fn run(
         hosting: &FakeHosting,
@@ -712,7 +694,6 @@ mod tests {
         clock: &mut FakeClock,
         request: &StepRequest,
     ) -> StepEnd {
-        let settings = settings();
         let StepKind::Operation(operation) = request.kind else {
             unreachable!()
         };
@@ -724,7 +705,7 @@ mod tests {
                 interval: Duration::from_secs(10),
                 limit: Duration::from_secs(60),
             },
-            settings: &settings,
+            branch: BRANCH,
         }
         .run(operation, request)
         .unwrap()
@@ -773,7 +754,10 @@ mod tests {
             ),
         );
         assert_eq!(verdict(&end), &Verdict::Passed);
-        assert_eq!(publisher.pushed, [("factory/w1".into(), COMMIT.into())]);
+        assert_eq!(
+            publisher.pushed,
+            [("factory/main/w1".into(), COMMIT.into())]
+        );
         assert_eq!(
             *hosting.opened.borrow(),
             [("Add price alerts".into(), "Readers get an email.".into())]
@@ -1053,7 +1037,7 @@ mod tests {
         assert_eq!(
             stop(&end),
             &StopReason::ChecksWithoutResult {
-                cause: "the hosting lists no pull request of api from factory/w1".into()
+                cause: "the hosting lists no pull request of api from factory/main/w1".into()
             }
         );
     }
@@ -1093,10 +1077,9 @@ mod tests {
     }
 
     #[test]
-    fn a_repository_without_hosting_leaves_the_work_waiting() {
+    fn a_repository_with_no_address_on_github_leaves_the_work_waiting() {
         let mut request = request(Operation::OpenPullRequest, Some("Title\n"));
-        request.repositories[0].name = "mobile".into();
-        let settings = settings();
+        request.repositories[0].address = "gitlab:owner/api".into();
         let outcome = Operations {
             hosting: &FakeHosting::default(),
             publisher: &mut FakePublisher::default(),
@@ -1105,18 +1088,17 @@ mod tests {
                 interval: Duration::from_secs(1),
                 limit: Duration::from_secs(1),
             },
-            settings: &settings,
+            branch: BRANCH,
         }
         .run(Operation::OpenPullRequest, &request);
         assert_eq!(
             outcome.unwrap_err(),
-            "the repository mobile has no hosting configured"
+            "the repository api has no address on GitHub"
         );
     }
 
     #[test]
     fn cleanup_deletes_the_remote_branch_only_where_the_pull_request_was_merged() {
-        let settings = settings();
         let request = request(Operation::WaitForChecks, None);
         for (state, deleted) in [(PullState::Merged, 1), (PullState::Open, 0)] {
             let hosting = FakeHosting {
@@ -1131,7 +1113,7 @@ mod tests {
                     interval: Duration::from_secs(1),
                     limit: Duration::from_secs(1),
                 },
-                settings: &settings,
+                branch: BRANCH,
             }
             .clean_up(&request.work, &request.repositories, false);
             assert!(problems.is_empty());
@@ -1142,7 +1124,6 @@ mod tests {
 
     #[test]
     fn cleanup_of_a_work_the_owner_ended_closes_its_pull_request_and_deletes_its_branch() {
-        let settings = settings();
         let request = request(Operation::WaitForChecks, None);
         let clean_up = |hosting: &FakeHosting| {
             Operations {
@@ -1153,7 +1134,7 @@ mod tests {
                     interval: Duration::from_secs(1),
                     limit: Duration::from_secs(1),
                 },
-                settings: &settings,
+                branch: BRANCH,
             }
             .clean_up(&request.work, &request.repositories, true)
         };
@@ -1170,7 +1151,7 @@ mod tests {
             assert_eq!(hosting.closed.borrow().len(), closed);
             assert_eq!(
                 *hosting.deleted.borrow(),
-                ["factory/w1"],
+                ["factory/main/w1"],
                 "only the writable api"
             );
         }
@@ -1190,7 +1171,7 @@ mod tests {
         };
         assert_eq!(
             clean_up(&refusing),
-            ["the branch factory/w1 of api stayed: the hosting answered 403"]
+            ["the branch factory/main/w1 of api stayed: the hosting answered 403"]
         );
     }
 }

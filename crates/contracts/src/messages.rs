@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 6;
-pub const PROTOCOL_MAX: u32 = 6;
+pub const PROTOCOL_MIN: u32 = 7;
+pub const PROTOCOL_MAX: u32 = 7;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +47,17 @@ pub enum Greeting {
 pub struct RepositoryChoice {
     pub name: String,
     pub writable: bool,
+    // the base branch for this work in place of the project's default
+    #[serde(default)]
+    pub base: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositorySetting {
+    pub name: String,
+    pub address: String,
+    pub base: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,9 +72,36 @@ pub enum Keep {
 pub enum Request {
     AddProject {
         project: String,
-        repositories: Vec<String>,
+        repositories: Vec<RepositorySetting>,
         #[serde(default)]
         forbidden: Vec<String>,
+    },
+    SetRepository {
+        project: String,
+        repository: RepositorySetting,
+    },
+    SetForbidden {
+        project: String,
+        forbidden: Vec<String>,
+    },
+    SetToolchains {
+        project: String,
+        toolchains: Vec<String>,
+    },
+    SetHostTools {
+        project: String,
+        host_tools: Vec<String>,
+    },
+    SetHarness {
+        project: String,
+        harness: String,
+    },
+    SetDefaultFlow {
+        project: String,
+        flow: Option<String>,
+    },
+    ShowProject {
+        project: String,
     },
     AddFlow {
         project: Option<String>,
@@ -86,8 +124,8 @@ pub enum Request {
     },
     FileWork {
         project: String,
-        flow: String,
-        harness: String,
+        flow: Option<String>,
+        harness: Option<String>,
         earlier: Option<String>,
         repositories: Vec<RepositoryChoice>,
         request: String,
@@ -202,6 +240,28 @@ pub enum Reply {
         harness: Option<String>,
         flows: Vec<FlowView>,
     },
+    Project(Box<ProjectView>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectView {
+    pub project: String,
+    pub repositories: Vec<ProjectRepositoryView>,
+    pub forbidden: Vec<String>,
+    pub toolchains: Vec<String>,
+    pub host_tools: Vec<String>,
+    pub harness: Option<String>,
+    pub checking_harness: Option<String>,
+    pub default_flow: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRepositoryView {
+    pub name: String,
+    pub address: String,
+    pub base: String,
+    // the project has instructions for the repository
+    pub instructions: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

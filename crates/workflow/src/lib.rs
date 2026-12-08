@@ -1,16 +1,16 @@
 mod operations;
 
 pub use operations::{
-    Checks, Clock, HostedRepository, Hosting, HostingError, HostingSetting, Operations,
-    PULL_REQUESTS_FILE, Publisher, PullRequest, PullState, Waiting,
+    Checks, Clock, HostedRepository, Hosting, HostingError, Operations, PULL_REQUESTS_FILE,
+    Publisher, PullRequest, PullState, Waiting,
 };
 
 use std::sync::Arc;
 
 use domain::{
-    Command, Conflict, Entry, Event, FACTORY_PART, Flow, Operation, Project, REQUEST_FILE,
-    RecordedCommit, STEPS_PART, StartReason, State, Status, StepKind, StopReason, Usage, Verdict,
-    Work, WorkRepository,
+    Command, Conflict, Entry, Event, FACTORY_PART, Flow, Operation, Project, ProjectData,
+    ProjectRepository, REQUEST_FILE, RecordedCommit, STEPS_PART, StartReason, State, Status,
+    StepKind, StopReason, Usage, Verdict, Work, WorkRepository,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +23,8 @@ pub struct FileEntry {
 pub struct StepRepository {
     pub name: String,
     pub writable: bool,
+    pub address: String,
+    pub base: String,
     pub commit: Option<String>,
 }
 
@@ -160,13 +162,38 @@ pub enum Keep {
     All,
 }
 
+// A filing names no flow and no harness where the project's defaults are to apply.
 pub struct Filing {
     pub project: String,
-    pub flow: String,
-    pub harness: String,
+    pub flow: Option<String>,
+    pub harness: Option<String>,
     pub earlier: Option<String>,
-    pub repositories: Vec<WorkRepository>,
+    pub repositories: Vec<ChosenRepository>,
     pub request: String,
+}
+
+// A repository a filing names, with the base branch that replaces the project's default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChosenRepository {
+    pub name: String,
+    pub writable: bool,
+    pub base: Option<String>,
+}
+
+// One command that states a part of the data of a project; the engine records the data whole.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectChange {
+    Repository(ProjectRepository),
+    Forbidden(Vec<String>),
+    Toolchains(Vec<String>),
+    HostTools(Vec<String>),
+    Harness(String),
+    DefaultFlow(Option<String>),
+}
+
+// The branch of a work in every repository it writes to, apart for each instance of the factory.
+pub fn work_branch(instance: &str, work: &str) -> String {
+    format!("factory/{instance}/{work}")
 }
 
 pub fn work_path(work: &str, path: &str) -> String {
@@ -195,39 +222,47 @@ impl<S: Store> Factory<S> {
         ))
     }
 
-    pub fn add_project(
-        &self,
-        project: &str,
-        repositories: Vec<String>,
-        forbidden: Vec<String>,
-    ) -> Result<(), Refusal> {
-        if self.state()?.projects.contains_key(project) {
+    pub fn add_project(&self, data: ProjectData) -> Result<(), Refusal> {
+        if self.state()?.projects.contains_key(&data.project) {
             return Err(Refusal::one(
                 "project-exists",
                 "project",
-                format!("project `{project}` exists"),
+                format!("project `{}` exists", data.project),
             ));
         }
-        if repositories.is_empty() {
-            return Err(Refusal::one(
-                "no-repository",
-                "repositories",
-                "a project needs a repository".into(),
-            ));
+        let message = format!("add project {}", data.project);
+        self.set_project(data, &message)
+    }
+
+    pub fn change_project(&self, project: &str, change: ProjectChange) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let mut data = known_project(&state, project)?.data.clone();
+        match change {
+            ProjectChange::Repository(repository) => {
+                match data
+                    .repositories
+                    .iter_mut()
+                    .find(|kept| kept.name == repository.name)
+                {
+                    Some(kept) => *kept = repository,
+                    None => data.repositories.push(repository),
+                }
+            }
+            ProjectChange::Forbidden(forbidden) => data.forbidden = forbidden,
+            ProjectChange::Toolchains(toolchains) => data.toolchains = toolchains,
+            ProjectChange::HostTools(tools) => data.host_tools = tools,
+            ProjectChange::Harness(harness) => data.harness = Some(harness),
+            ProjectChange::DefaultFlow(flow) => data.default_flow = flow,
         }
-        if let Some(unknown) = forbidden.iter().find(|id| Operation::from_id(id).is_none()) {
-            return Err(Refusal::one(
-                "unknown-operation",
-                "forbidden",
-                format!("`{unknown}` is not an operation of the factory"),
-            ));
+        self.set_project(data, &format!("set project {project}"))
+    }
+
+    fn set_project(&self, data: ProjectData, message: &str) -> Result<(), Refusal> {
+        let problems = project_problems(&data);
+        if !problems.is_empty() {
+            return Err(Refusal::Problems(problems));
         }
-        let event = Event::ProjectAdded {
-            project: project.to_string(),
-            repositories,
-            forbidden,
-        };
-        self.record(&[], &[event], &format!("add project {project}"))
+        self.record(&[], &[Event::ProjectSet(data)], message)
     }
 
     pub fn add_flow(&self, project: Option<&str>, text: &str) -> Result<String, Refusal> {
@@ -252,10 +287,9 @@ impl<S: Store> Factory<S> {
         content: Vec<u8>,
     ) -> Result<(), Refusal> {
         let state = self.state()?;
-        if !known_project(&state, project)?
-            .repositories
-            .iter()
-            .any(|name| name == repository)
+        if known_project(&state, project)?
+            .repository(repository)
+            .is_none()
         {
             return Err(Refusal::one(
                 "unknown-repository",
@@ -328,15 +362,31 @@ impl<S: Store> Factory<S> {
                 format!("no project `{}`", filing.project),
             );
         }
-        let flow = state.flow(&filing.project, &filing.flow);
-        if flow.is_none() {
-            problem(
+        // shortcut: the owner's default flow is not consulted until `factory flow default` exists (slice 11)
+        let flow_name = filing
+            .flow
+            .or_else(|| project.and_then(|project| project.data.default_flow.clone()));
+        let flow = flow_name
+            .as_deref()
+            .and_then(|name| state.flow(&filing.project, name));
+        match &flow_name {
+            None if project.is_some() => problem(
+                "no-flow",
+                "flow",
+                "the work names no flow and the project has no default flow".into(),
+            ),
+            Some(name) if flow.is_none() => problem(
                 "unknown-flow",
                 "flow",
-                format!("no flow `{}` for project `{}`", filing.flow, filing.project),
-            );
+                format!("no flow `{name}` for project `{}`", filing.project),
+            ),
+            _ => {}
         }
-        if filing.harness.trim().is_empty() {
+        let harness = filing
+            .harness
+            .filter(|harness| !harness.trim().is_empty())
+            .or_else(|| project.and_then(|project| project.data.harness.clone()));
+        if harness.is_none() {
             problem("no-harness", "harness", "a work needs a harness".into());
         }
         if filing.request.trim().is_empty() {
@@ -353,29 +403,53 @@ impl<S: Store> Factory<S> {
                 Some(_) => {}
             }
         }
-        let mut repositories = filing.repositories;
+        let mut repositories = Vec::new();
         if let Some(project) = project {
-            for repository in &repositories {
-                if !project.repositories.contains(&repository.name) {
+            let mut chosen = filing.repositories;
+            if chosen.is_empty() {
+                chosen = project
+                    .data
+                    .repositories
+                    .iter()
+                    .map(|repository| ChosenRepository {
+                        name: repository.name.clone(),
+                        writable: true,
+                        base: None,
+                    })
+                    .collect();
+            }
+            for (at, choice) in chosen.iter().enumerate() {
+                if chosen[..at]
+                    .iter()
+                    .any(|earlier| earlier.name == choice.name)
+                {
                     problem(
+                        "repository-twice",
+                        "repositories",
+                        format!("repository `{}` is named twice", choice.name),
+                    );
+                    continue;
+                }
+                match project.repository(&choice.name) {
+                    Some(repository) => repositories.push(WorkRepository {
+                        name: choice.name.clone(),
+                        writable: choice.writable,
+                        address: repository.address.clone(),
+                        base: choice
+                            .base
+                            .clone()
+                            .unwrap_or_else(|| repository.base.clone()),
+                    }),
+                    None => problem(
                         "unknown-repository",
                         "repositories",
                         format!(
                             "project `{}` has no repository `{}`",
-                            project.name, repository.name
+                            project.name(),
+                            choice.name
                         ),
-                    );
+                    ),
                 }
-            }
-            if repositories.is_empty() {
-                repositories = project
-                    .repositories
-                    .iter()
-                    .map(|name| WorkRepository {
-                        name: name.clone(),
-                        writable: true,
-                    })
-                    .collect();
             }
         }
         if let (Some(project), Some(flow)) = (project, flow)
@@ -383,7 +457,7 @@ impl<S: Store> Factory<S> {
         {
             problems.extend(forbidden);
         }
-        let (Some(flow), true) = (flow, problems.is_empty()) else {
+        let (Some(flow), Some(harness), true) = (flow, harness, problems.is_empty()) else {
             return Err(Refusal::Problems(problems));
         };
         let work = state.next_work_id();
@@ -391,7 +465,7 @@ impl<S: Store> Factory<S> {
             work: work.clone(),
             project: filing.project,
             flow: flow.text.clone(),
-            harness: filing.harness,
+            harness,
             earlier: filing.earlier,
             repositories,
         };
@@ -777,6 +851,8 @@ impl<S: Store> Factory<S> {
                 .map(|repository| StepRepository {
                     name: repository.name.clone(),
                     writable: repository.writable,
+                    address: repository.address.clone(),
+                    base: repository.base.clone(),
                     commit: work.commits.get(&repository.name).cloned(),
                 })
                 .collect(),
@@ -1075,7 +1151,7 @@ fn forbids(project: &Project, flow: &Flow, field: &'static str) -> Result<(), Re
             field,
             format!(
                 "project `{}` forbids `{}`, which flow `{}` holds",
-                project.name,
+                project.name(),
                 operation.id(),
                 flow.name
             ),
@@ -1085,6 +1161,107 @@ fn forbids(project: &Project, flow: &Flow, field: &'static str) -> Result<(), Re
 
 fn count(work: &Work, wanted: impl Fn(&Entry) -> bool) -> usize {
     work.history.iter().filter(|entry| wanted(entry)).count()
+}
+
+// Every fault of the data of a project at once, as the engine refuses them.
+fn project_problems(data: &ProjectData) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    let mut problem = |code, field, description: String| {
+        problems.push(Problem {
+            code,
+            field: Some(field),
+            description,
+        })
+    };
+    // ASCII letters, digits, `.`, `_` and `-`, not `.` or `..`
+    let part = |word: &str| {
+        !word.is_empty()
+            && word != "."
+            && word != ".."
+            && word
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    };
+    if data.repositories.is_empty() {
+        problem(
+            "no-repository",
+            "repositories",
+            "a project needs a repository".into(),
+        );
+    }
+    for (at, repository) in data.repositories.iter().enumerate() {
+        if data.repositories[..at]
+            .iter()
+            .any(|earlier| earlier.name == repository.name)
+        {
+            problem(
+                "repository-twice",
+                "repositories",
+                format!("repository `{}` is named twice", repository.name),
+            );
+        }
+        let valid = repository
+            .address
+            .strip_prefix("github:")
+            .and_then(|slug| slug.split_once('/'))
+            .is_some_and(|(owner, name)| part(owner) && part(name));
+        if !valid {
+            problem(
+                "address-invalid",
+                "repositories",
+                format!(
+                    "`{}` is no address of the form github:<owner>/<repository>",
+                    repository.address
+                ),
+            );
+        }
+    }
+    for word in &data.forbidden {
+        if Operation::from_id(word).is_none() {
+            problem(
+                "unknown-operation",
+                "forbidden",
+                format!("`{word}` is not an operation of the factory"),
+            );
+        }
+    }
+    for (at, entry) in data.toolchains.iter().enumerate() {
+        let plain = |word: &str| part(word) && !word.starts_with('.');
+        match entry.split_once('@') {
+            Some((name, version)) if plain(name) && plain(version) => {
+                if data.toolchains[..at]
+                    .iter()
+                    .any(|earlier| earlier.split_once('@').map(|(n, _)| n) == Some(name))
+                {
+                    problem(
+                        "toolchain-invalid",
+                        "toolchains",
+                        format!("`{name}` is named twice"),
+                    );
+                }
+            }
+            _ => problem(
+                "toolchain-invalid",
+                "toolchains",
+                format!("`{entry}` is no name@version"),
+            ),
+        }
+    }
+    for tool in &data.host_tools {
+        let plain = !tool.is_empty()
+            && tool != "."
+            && tool != ".."
+            && !tool.contains('/')
+            && !tool.contains(char::is_control);
+        if !plain {
+            problem(
+                "host-tool-invalid",
+                "host_tools",
+                format!("`{}` is no file name of a program", tool.escape_default()),
+            );
+        }
+    }
+    problems
 }
 
 pub fn known_project<'a>(state: &'a State, project: &str) -> Result<&'a Project, Refusal> {

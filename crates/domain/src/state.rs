@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::event::{Conflict, Event, RecordedCommit, Usage, Verdict, WorkRepository};
+use crate::event::{
+    Conflict, Event, ProjectData, ProjectRepository, RecordedCommit, Usage, Verdict, WorkRepository,
+};
 use crate::flow::{Flow, Operation, StepKind};
 
 pub const REQUEST_FILE: &str = "factory/request.md";
@@ -13,13 +15,23 @@ pub const FRESH_STARTS: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Project {
-    pub name: String,
-    pub repositories: Vec<String>,
+    pub data: ProjectData,
     pub instructions: Vec<String>,
     pub forbidden: Vec<Operation>,
 }
 
 impl Project {
+    pub fn name(&self) -> &str {
+        &self.data.project
+    }
+
+    pub fn repository(&self, name: &str) -> Option<&ProjectRepository> {
+        self.data
+            .repositories
+            .iter()
+            .find(|repository| repository.name == name)
+    }
+
     pub fn forbidden_in(&self, flow: &Flow) -> Vec<Operation> {
         self.forbidden
             .iter()
@@ -544,21 +556,22 @@ impl State {
 
     fn apply(&mut self, record: u64, event: &Event) {
         match event.clone() {
-            Event::ProjectAdded {
-                project,
-                repositories,
-                forbidden,
-            } => {
+            Event::ProjectSet(data) => {
+                let instructions = self
+                    .projects
+                    .remove(&data.project)
+                    .map(|project| project.instructions)
+                    .unwrap_or_default();
                 self.projects.insert(
-                    project.clone(),
+                    data.project.clone(),
                     Project {
-                        name: project,
-                        repositories,
-                        instructions: Vec::new(),
-                        forbidden: forbidden
+                        forbidden: data
+                            .forbidden
                             .iter()
                             .filter_map(|id| Operation::from_id(id))
                             .collect(),
+                        instructions,
+                        data,
                     },
                 );
             }
@@ -1408,12 +1421,41 @@ mod tests {
     }
 
     #[test]
+    fn a_later_project_set_replaces_the_data_whole_and_keeps_the_instructions() {
+        let data = |base: &str, forbidden: Vec<String>| {
+            Event::ProjectSet(ProjectData {
+                project: "client".into(),
+                repositories: vec![ProjectRepository {
+                    name: "api".into(),
+                    address: "github:owner/api".into(),
+                    base: base.into(),
+                }],
+                forbidden,
+                ..ProjectData::default()
+            })
+        };
+        let events = [
+            data("main", vec!["merge".into()]),
+            Event::InstructionsSet {
+                project: "client".into(),
+                repository: "api".into(),
+            },
+            data("release", Vec::new()),
+        ];
+        let state = State::fold(events.iter().map(|e| (0, 0, e)));
+        let project = &state.projects["client"];
+        assert_eq!(project.repository("api").unwrap().base, "release");
+        assert!(project.forbidden.is_empty());
+        assert_eq!(project.instructions, ["api"]);
+    }
+
+    #[test]
     fn a_project_names_the_forbidden_operations_a_flow_holds() {
-        let events = [Event::ProjectAdded {
+        let events = [Event::ProjectSet(ProjectData {
             project: "client".into(),
-            repositories: vec!["api".into()],
             forbidden: vec!["merge".into()],
-        }];
+            ..ProjectData::default()
+        })];
         let state = State::fold(events.iter().map(|e| (0, 0, e)));
         let project = &state.projects["client"];
         let merging =

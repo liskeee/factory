@@ -51,9 +51,13 @@ fn set_up(factory: &Factory) {
         "add",
         "bookshop",
         "--repository",
-        "api",
+        "api=github:owner/api",
+        "--base",
+        "main",
         "--repository",
-        "web",
+        "web=github:owner/web",
+        "--base",
+        "main",
     ]);
     factory.ok(&["flow", "add", "build.flow"]);
     factory.ok(&["instructions", "set", "bookshop", "api", "api.md"]);
@@ -161,10 +165,10 @@ printf '{"verdict":"passed"}' > "$result"
 
     factory.note("The owner files a build work that writes api and reads web.");
     let run = file_build_work(&factory, REQUEST);
-    assert_eq!(run.status, 12, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
     assert!(
         run.stdout.contains(
-            "waiting for an executor at open-pull-request: the repository api has no hosting configured"
+            "stopped at open-pull-request: the hosting refused: this machine has no hosting credential"
         ),
         "{}",
         run.stdout
@@ -173,8 +177,8 @@ printf '{"verdict":"passed"}' > "$result"
 
     let clone = "state/factory/works/w1/repositories/api";
     let base = trimmed(factory.git("origins/api", &["rev-parse", "HEAD"]));
-    let build = trimmed(factory.git(clone, &["rev-parse", "factory/w1~1"]));
-    let rebuilt = trimmed(factory.git(clone, &["rev-parse", "factory/w1"]));
+    let build = trimmed(factory.git(clone, &["rev-parse", "factory/main/w1~1"]));
+    let rebuilt = trimmed(factory.git(clone, &["rev-parse", "factory/main/w1"]));
     let review = trimmed(scene_file(&factory, "review-commit"));
 
     factory.note(
@@ -206,7 +210,7 @@ printf '{"verdict":"passed"}' > "$result"
     assert_ne!(base, build);
     assert_ne!(review, build);
     assert_eq!(
-        factory.git(clone, &["log", "--format=%s", "factory/w1"]),
+        factory.git(clone, &["log", "--format=%s", "factory/main/w1"]),
         "add the unsubscribe link\nadd the alert\nbase\n"
     );
 
@@ -409,7 +413,7 @@ git commit --quiet --all --message 'add the alert'
 
     factory.note("Plan hands over a bad result twice over, Build rewrites the base and deletes a file of steps.");
     let run = file_build_work(&factory, "Plan and build with faults.");
-    assert_eq!(run.status, 12, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
     assert_eq!(scene_file(&factory, "sessions").trim(), "4");
     let plan = scene_file(&factory, "1.remarks");
     assert_eq!(
@@ -425,13 +429,15 @@ git commit --quiet --all --message 'add the alert'
     );
     let build = scene_file(&factory, "3.remarks");
     assert!(
-        build.starts_with("repository api: the branch factory/w1 does not descend from commit "),
+        build.starts_with(
+            "repository api: the branch factory/main/w1 does not descend from commit "
+        ),
         "{build}"
     );
     assert_eq!(
         factory.git(
             "state/factory/works/w1/repositories/api",
-            &["log", "--format=%s", "factory/w1"]
+            &["log", "--format=%s", "factory/main/w1"]
         ),
         "add the alert\nbase\n"
     );
@@ -845,7 +851,7 @@ printf '{"verdict":"passed"}' > "$result"
     assert!(fresh.contains(foreign), "{fresh}");
     let authors = factory.git(
         "state/factory/works/w1/repositories/api",
-        &["log", "--format=%an <%ae>", "factory/w1"],
+        &["log", "--format=%an <%ae>", "factory/main/w1"],
     );
     assert_eq!(
         authors,
@@ -947,9 +953,10 @@ printf '{"verdict":"passed"}' > "$result"
 
 fn show_until(factory: &Factory, wanted: &str) -> String {
     for _ in 0..500 {
-        let show = factory.ok(&["work", "show", "w1"]);
-        if show.contains(wanted) {
-            return show;
+        // the filing that `begin` started may not have reached the engine yet
+        let show = factory.run(&["work", "show", "w1"]);
+        if show.status == 0 && show.stdout.contains(wanted) {
+            return show.stdout;
         }
         thread::sleep(Duration::from_millis(20));
     }

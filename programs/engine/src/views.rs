@@ -2,13 +2,37 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use contracts::{
     ConsentView, ContextSpread, CostView, EntryView, FileView, FlowView, OutcomeView,
-    PendingDecision, ReportView, RepositoryChoice, RepositoryCommit, RunningSessionView,
-    SessionView, Spread, StatusView, TokensSpread, UsageView, WorkView,
+    PendingDecision, ProjectRepositoryView, ProjectView, ReportView, RepositoryChoice,
+    RepositoryCommit, RunningSessionView, SessionView, Spread, StatusView, TokensSpread, UsageView,
+    WorkView,
 };
 use domain::{
-    Command, Cost, Entry, Origin, Session, StartReason, State, Status, StepKind, StopReason,
-    Verdict, Work,
+    Command, Cost, Entry, Origin, Project, Session, StartReason, State, Status, StepKind,
+    StopReason, Verdict, Work,
 };
+
+pub fn project_view(project: &Project) -> ProjectView {
+    let data = &project.data;
+    ProjectView {
+        project: data.project.clone(),
+        repositories: data
+            .repositories
+            .iter()
+            .map(|repository| ProjectRepositoryView {
+                name: repository.name.clone(),
+                address: repository.address.clone(),
+                base: repository.base.clone(),
+                instructions: project.instructions.contains(&repository.name),
+            })
+            .collect(),
+        forbidden: data.forbidden.clone(),
+        toolchains: data.toolchains.clone(),
+        host_tools: data.host_tools.clone(),
+        harness: data.harness.clone(),
+        checking_harness: data.checking_harness.clone(),
+        default_flow: data.default_flow.clone(),
+    }
+}
 
 // `tokens` is the running total of the running session, `now` the engine's time in seconds
 pub fn work_view(
@@ -67,6 +91,7 @@ pub fn work_view(
             .map(|repository| RepositoryChoice {
                 name: repository.name.clone(),
                 writable: repository.writable,
+                base: Some(repository.base.clone()),
             })
             .collect(),
         status,

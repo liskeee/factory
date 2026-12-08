@@ -128,7 +128,7 @@ fn slug(text: &str) -> bool {
     matches!((parts.next(), parts.next(), parts.next()), (Some(owner), Some(name), None) if single(owner).is_ok() && single(name).is_ok())
 }
 
-fn branch(text: &str) -> bool {
+pub fn branch(text: &str) -> bool {
     !text.is_empty()
         && !text.starts_with(['/', '-', '.'])
         && !text.ends_with(['/', '.'])
@@ -148,7 +148,7 @@ mod tests {
         assert!(slug("owner/repo.name"));
         assert!(!slug("owner/repo/extra"));
         assert!(!slug("../repo"));
-        assert!(branch("factory/run-1-w1"));
+        assert!(branch("factory/main/w1"));
         assert!(!branch("factory/../main"));
         assert!(!branch("-f"));
         assert!(!branch("a b"));

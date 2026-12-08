@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::messages::{Failure, ProtocolRange, RepositoryCommit};
 
-pub const MACHINE_PROTOCOL_MIN: u32 = 6;
-pub const MACHINE_PROTOCOL_MAX: u32 = 6;
+pub const MACHINE_PROTOCOL_MIN: u32 = 7;
+pub const MACHINE_PROTOCOL_MAX: u32 = 7;
 pub const FILE_LIMIT: u64 = 20_000_000;
 pub const FOLDER_LIMIT: u64 = 200_000_000;
 
@@ -144,6 +144,8 @@ pub struct SessionOrder {
     pub skills: Vec<FolderFile>,
     pub request: String,
     pub start: SessionStart,
+    // the work branch, `factory/<instance>/<work>`, which the engine forms and the executor never does
+    pub branch: String,
     // why the visit of the step began, and each question of that visit with its answer, in order
     pub reason: Option<String>,
     pub answered: Vec<String>,
@@ -236,7 +238,7 @@ mod tests {
 
     #[test]
     fn an_order_with_an_unknown_field_is_rejected() {
-        let order = r#"{"order":"run-session","work":"w1","step":"Build","visit":1,"harness":"stand-in","class":"fast","skill":null,"skills":[],"request":"","start":{"start":"first"},"reason":null,"answered":[],"repositories":[],"folder":[],"standing_answers":"","instructions":[],"earlier":[]}"#;
+        let order = r#"{"order":"run-session","work":"w1","step":"Build","visit":1,"harness":"stand-in","class":"fast","skill":null,"skills":[],"request":"","start":{"start":"first"},"branch":"factory/main/w1","reason":null,"answered":[],"repositories":[],"folder":[],"standing_answers":"","instructions":[],"earlier":[]}"#;
         assert!(serde_json::from_str::<Order>(order).is_ok());
         let unknown = order.replace(r#""visit":1"#, r#""visit":1,"login":"any""#);
         assert!(serde_json::from_str::<Order>(&unknown).is_err());

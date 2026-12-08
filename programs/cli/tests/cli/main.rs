@@ -5,6 +5,7 @@ mod commands;
 mod executor;
 mod hosting;
 mod opencode;
+mod projects;
 mod support;
 mod throwaway;
 mod usage;

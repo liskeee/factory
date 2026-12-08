@@ -17,9 +17,8 @@ use domain::{
 use integrations::GitHub;
 use serde::de::DeserializeOwned;
 use workflow::{
-    Clock, FileEntry, HostedRepository, HostingError, HostingSetting, Machine, Operations,
-    Publisher, RunningTotal, Start, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper,
-    Waiting,
+    Clock, FileEntry, HostedRepository, HostingError, Machine, Operations, Publisher, RunningTotal,
+    Start, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper, Waiting,
 };
 
 use crate::server::VERSION;
@@ -31,7 +30,8 @@ const HOSTING_HOST: &str = "github.com";
 pub struct LocalExecutor {
     channel: PathBuf,
     skills: Option<PathBuf>,
-    hosting: Option<PathBuf>,
+    // the name of the instance in the branch of every work, `main` for the default one
+    instance: String,
     github: GitHub,
     waiting: Waiting,
     running: Arc<Mutex<Option<RunningSession>>>,
@@ -63,7 +63,11 @@ impl LocalExecutor {
         LocalExecutor {
             channel,
             skills: path("FACTORY_SKILLS"),
-            hosting: path("FACTORY_HOSTING"),
+            // shortcut: any value of FACTORY_INSTANCE is taken; the check of its form comes with the lifecycle of instances
+            instance: std::env::var("FACTORY_INSTANCE")
+                .ok()
+                .filter(|instance| !instance.is_empty())
+                .unwrap_or_else(|| "main".into()),
             github: GitHub::new(Box::new(move || {
                 contracts::read_hosting_credential(&credential.clone()?)
             })),
@@ -75,17 +79,12 @@ impl LocalExecutor {
         }
     }
 
-    fn hosting_settings(&self) -> Result<Vec<HostingSetting>, String> {
-        match &self.hosting {
-            None => Ok(Vec::new()),
-            Some(path) => parse_hosting(&fs::read_to_string(path).map_err(|error| {
-                format!("cannot read the hosting at {}: {error}", path.display())
-            })?),
-        }
+    fn branch(&self, work: &str) -> String {
+        workflow::work_branch(&self.instance, work)
     }
 
     fn operate(&mut self, operation: Operation, request: &StepRequest) -> Result<StepEnd, String> {
-        let settings = self.hosting_settings()?;
+        let branch = self.branch(&request.work);
         let requests = self.github.requests();
         let mut clock = SystemClock(Instant::now());
         let end = Operations {
@@ -95,7 +94,7 @@ impl LocalExecutor {
             },
             clock: &mut clock,
             waiting: self.waiting,
-            settings: &settings,
+            branch: &branch,
         }
         .run(operation, request);
         let rate = self.github.rate_limit().map_or_else(
@@ -269,13 +268,7 @@ impl Machine for LocalExecutor {
                 "the files of the work stayed on the executor: {description}"
             )),
         }
-        let settings = match self.hosting_settings() {
-            Ok(settings) => settings,
-            Err(problem) => {
-                left.push(format!("the pull requests and branches stayed: {problem}"));
-                return left;
-            }
-        };
+        let branch = self.branch(work);
         left.extend(
             Operations {
                 hosting: &self.github,
@@ -284,7 +277,7 @@ impl Machine for LocalExecutor {
                 },
                 clock: &mut SystemClock(Instant::now()),
                 waiting: self.waiting,
-                settings: &settings,
+                branch: &branch,
             }
             .clean_up(work, repositories, cancelled)
             .iter()
@@ -324,6 +317,7 @@ impl Machine for LocalExecutor {
                     interrupted: interrupted.clone(),
                 },
             },
+            branch: self.branch(&request.work),
             reason: request.reason.clone(),
             answered: request.answered.clone(),
             repositories: request
@@ -400,36 +394,6 @@ impl Machine for LocalExecutor {
             SessionReport::Refused { failure } => Err(failure.description),
         }
     }
-}
-
-fn parse_hosting(text: &str) -> Result<Vec<HostingSetting>, String> {
-    let mut settings = Vec::new();
-    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let mut words = line.split_whitespace();
-        let (Some("repository"), Some(name)) = (words.next(), words.next()) else {
-            return Err(format!("not a repository line: {line}"));
-        };
-        let (mut slug, mut base, mut branches) = (None, None, "factory/".to_string());
-        for word in words {
-            match word.split_once('=') {
-                Some(("github", value)) => slug = Some(value.to_string()),
-                Some(("base", value)) => base = Some(value.to_string()),
-                Some(("branches", value)) => branches = value.to_string(),
-                _ => {
-                    return Err(format!(
-                        "the repository {name} has an unknown setting {word}"
-                    ));
-                }
-            }
-        }
-        settings.push(HostingSetting {
-            repository: name.into(),
-            slug: slug.ok_or_else(|| format!("the repository {name} names no github address"))?,
-            base: base.ok_or_else(|| format!("the repository {name} names no base branch"))?,
-            branches,
-        });
-    }
-    Ok(settings)
 }
 
 fn collect(directory: &Path, prefix: &str, files: &mut Vec<FolderFile>) -> Result<(), String> {
@@ -628,22 +592,5 @@ fn invalid(problem: String) -> StepEnd {
         ),
         known: true,
         usage: None,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_hosting_line_names_the_address_the_base_and_the_branch_prefix() {
-        let settings = parse_hosting(
-            "repository api github=owner/api base=main branches=factory/run-1-\nrepository web github=owner/web base=dev\n",
-        )
-        .unwrap();
-        assert_eq!(settings[0].for_work("w1").branch, "factory/run-1-w1");
-        assert_eq!(settings[1].for_work("w2").branch, "factory/w2");
-        assert!(parse_hosting("repository api base=main\n").is_err());
-        assert!(parse_hosting("repository api github=a/b base=main token=x\n").is_err());
     }
 }

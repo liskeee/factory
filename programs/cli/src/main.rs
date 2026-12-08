@@ -8,7 +8,9 @@ use std::path::{Component, Path};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use contracts::{Failure, Keep, Reply, RepositoryChoice, Request, Response, StatusView};
+use contracts::{
+    Failure, Keep, Reply, RepositoryChoice, RepositorySetting, Request, Response, StatusView,
+};
 
 use arguments::Arguments;
 use interrupt::Interrupt;
@@ -16,12 +18,17 @@ use interrupt::Interrupt;
 const HELP: &str = "factory - the native Software Factory
 
 Entry points:
-  factory project add <project> --repository <name>... [--forbid <operation>]
+  factory project add <project> --repository <name>=github:<owner>/<repository> --base <branch>... [--forbid <operation>]...
+  factory project repository <project> <name>=github:<owner>/<repository> --base <branch>
+  factory project forbid|toolchains|host-tools <project> [<word>]...
+  factory project harness <project> <harness>
+  factory project flow <project> [<flow>]
+  factory project show <project>
   factory flow add <file> [--project <project>]
   factory flow list [--project <project>] [--harness <harness>]
   factory instructions set <project> <repository> <file>
   factory answers add|list|remove ...      standing answers
-  factory work file <project> --flow <flow> --harness <harness> <request>
+  factory work file <project> [--flow <flow>] [--harness <harness>] <request>
   factory work show|files|read|export <work> ...
   factory pending                          decisions waiting for the owner
   factory answer <work> <text>             answer a question or decline a flow proposal
@@ -94,21 +101,7 @@ fn send(request: Request, done: String) -> Plan {
 fn plan(arguments: &mut Arguments) -> Result<Plan, String> {
     let group = arguments.word("a command")?;
     let plan = match group.as_str() {
-        "project" => {
-            arguments.expect("add")?;
-            let repositories = arguments.all("--repository");
-            let forbidden = arguments.all("--forbid");
-            let project = arguments.word("a project")?;
-            let done = format!("added project {project}");
-            send(
-                Request::AddProject {
-                    project,
-                    repositories,
-                    forbidden,
-                },
-                done,
-            )
-        }
+        "project" => project_plan(arguments)?,
         "flow" => {
             let action = arguments.word("add or list")?;
             let project = arguments.option("--project");
@@ -203,16 +196,112 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, String> {
     Ok(plan)
 }
 
+// `<name>=<address>` of a repository, with the base branch `--base` gave for it
+fn repository_setting(word: &str, base: String) -> Result<RepositorySetting, String> {
+    let (name, address) = word
+        .split_once('=')
+        .ok_or_else(|| format!("`{word}` is no <name>=github:<owner>/<repository>"))?;
+    Ok(RepositorySetting {
+        name: name.into(),
+        address: address.into(),
+        base,
+    })
+}
+
+fn project_plan(arguments: &mut Arguments) -> Result<Plan, String> {
+    let action =
+        arguments.word("add, repository, forbid, toolchains, host-tools, harness, flow or show")?;
+    if action == "add" {
+        let repositories = arguments.all("--repository");
+        let bases = arguments.all("--base");
+        if repositories.len() != bases.len() {
+            return Err("project add takes one --base for each --repository".into());
+        }
+        let forbidden = arguments.all("--forbid");
+        let project = arguments.word("a project")?;
+        let repositories = repositories
+            .iter()
+            .zip(bases)
+            .map(|(word, base)| repository_setting(word, base))
+            .collect::<Result<_, _>>()?;
+        let done = format!("added project {project}");
+        return Ok(send(
+            Request::AddProject {
+                project,
+                repositories,
+                forbidden,
+            },
+            done,
+        ));
+    }
+    let base = arguments.option("--base");
+    if base.is_some() && action != "repository" {
+        return Err("--base goes with project add and project repository".into());
+    }
+    let project = arguments.word("a project")?;
+    let (request, done) = match action.as_str() {
+        "repository" => {
+            let word = arguments.word("<name>=github:<owner>/<repository>")?;
+            let repository =
+                repository_setting(&word, base.ok_or("project repository needs --base")?)?;
+            let done = format!("set repository {} of {project}", repository.name);
+            (
+                Request::SetRepository {
+                    project: project.clone(),
+                    repository,
+                },
+                done,
+            )
+        }
+        "forbid" => (
+            Request::SetForbidden {
+                project: project.clone(),
+                forbidden: arguments.words(),
+            },
+            format!("set the forbidden operations of {project}"),
+        ),
+        "toolchains" => (
+            Request::SetToolchains {
+                project: project.clone(),
+                toolchains: arguments.words(),
+            },
+            format!("set the toolchains of {project}"),
+        ),
+        "host-tools" => (
+            Request::SetHostTools {
+                project: project.clone(),
+                host_tools: arguments.words(),
+            },
+            format!("set the host tools of {project}"),
+        ),
+        "harness" => (
+            Request::SetHarness {
+                project: project.clone(),
+                harness: arguments.word("a harness")?,
+            },
+            format!("set the harness of {project}"),
+        ),
+        "flow" => (
+            Request::SetDefaultFlow {
+                project: project.clone(),
+                flow: arguments.word("a flow").ok(),
+            },
+            format!("set the default flow of {project}"),
+        ),
+        "show" => (Request::ShowProject { project }, String::new()),
+        other => return Err(format!("unknown command `project {other}`")),
+    };
+    Ok(send(request, done))
+}
+
 fn work_plan(arguments: &mut Arguments) -> Result<Plan, String> {
     let action =
         arguments.word("file, show, files, read, export, retry, back, pass, end or flow")?;
     Ok(match action.as_str() {
         "file" => {
             let wait = arguments.flag("--wait");
-            let flow = arguments.option("--flow").ok_or("work file needs --flow")?;
-            let harness = arguments
-                .option("--harness")
-                .ok_or("work file needs --harness")?;
+            let flow = arguments.option("--flow");
+            let harness = arguments.option("--harness");
             let earlier = arguments.option("--earlier");
             let writable = arguments.all("--repository");
             let read_only = arguments.all("--read-only");
@@ -220,7 +309,18 @@ fn work_plan(arguments: &mut Arguments) -> Result<Plan, String> {
                 .into_iter()
                 .map(|name| (name, true))
                 .chain(read_only.into_iter().map(|name| (name, false)))
-                .map(|(name, writable)| RepositoryChoice { name, writable })
+                .map(|(word, writable)| match word.split_once('=') {
+                    Some((name, base)) => RepositoryChoice {
+                        name: name.into(),
+                        writable,
+                        base: Some(base.into()),
+                    },
+                    None => RepositoryChoice {
+                        name: word,
+                        writable,
+                        base: None,
+                    },
+                })
                 .collect();
             let project = arguments.word("a project")?;
             let request = arguments.word("a request")?;

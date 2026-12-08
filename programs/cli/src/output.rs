@@ -1,8 +1,8 @@
 use std::io::{self, Write};
 
 use contracts::{
-    ConsentView, EntryView, FlowView, Reply, ReportView, Response, SessionView, Spread, StatusView,
-    WorkView,
+    ConsentView, EntryView, FlowView, ProjectView, Reply, ReportView, Response, SessionView,
+    Spread, StatusView, WorkView,
 };
 
 pub fn json(response: &Response) {
@@ -55,7 +55,42 @@ pub fn reply(reply: &Reply, done: &str, as_json: bool) {
                 print!("{}", flow_text(flow, harness.as_deref()));
             }
         }
+        Reply::Project(view) => print!("{}", project(view)),
     }
+}
+
+// a line whose value is absent says `none`
+fn project(view: &ProjectView) -> String {
+    let list = |words: &[String]| match words.is_empty() {
+        true => "none".to_string(),
+        false => words.join(", "),
+    };
+    let one = |word: &Option<String>| word.clone().unwrap_or_else(|| "none".into());
+    let mut text = format!("project {}\nrepositories:\n", view.project);
+    for (at, repository) in view.repositories.iter().enumerate() {
+        text.push_str(&format!(
+            "  {}. {} {}, base {}, instructions {}\n",
+            at + 1,
+            repository.name,
+            repository.address,
+            repository.base,
+            if repository.instructions {
+                "set"
+            } else {
+                "none"
+            }
+        ));
+    }
+    text.push_str(&format!(
+        "forbidden operations: {}\ntoolchains: {}\nhost tools: {}\nharness: {}\nchecking harness: {}\ndefault flow: {}\n",
+        list(&view.forbidden),
+        list(&view.toolchains),
+        list(&view.host_tools),
+        one(&view.harness),
+        one(&view.checking_harness),
+        one(&view.default_flow),
+    ));
+    text
 }
 
 // a flow with its usual cost where the request named a project and a harness

@@ -10,7 +10,15 @@ consent Approve back=Build
 
 fn set_up(factory: &Factory) {
     factory.write("quick.flow", QUICK_FLOW);
-    factory.ok(&["project", "add", "bookshop", "--repository", "api"]);
+    factory.ok(&[
+        "project",
+        "add",
+        "bookshop",
+        "--repository",
+        "api=github:owner/api",
+        "--base",
+        "main",
+    ]);
     factory.ok(&["flow", "add", "quick.flow"]);
 }
 
@@ -147,7 +155,7 @@ fn ending_a_running_work_stops_its_session_and_end_wait_returns_after_the_cleanu
     set_up(&factory);
     let stand_in = &factory.stand_in;
     stand_in.hold();
-    stand_in.leave("the branch factory/w1 of api stayed: the hosting answered 403");
+    stand_in.leave("the branch factory/main/w1 of api stayed: the hosting answered 403");
 
     factory.note(
         "The owner ends a work while its session runs; the hosting refuses to delete its branch.",
@@ -159,7 +167,7 @@ fn ending_a_running_work_stops_its_session_and_end_wait_returns_after_the_cleanu
     assert!(stand_in.stopped("w1"), "the running session is stopped");
     assert!(
         ended.contains(
-            "status: ended by the owner\ncleanup left: the branch factory/w1 of api stayed: the hosting answered 403\n"
+            "status: ended by the owner\ncleanup left: the branch factory/main/w1 of api stayed: the hosting answered 403\n"
         ),
         "end --wait returns once the cleanup is recorded: {ended}"
     );
@@ -168,7 +176,7 @@ fn ending_a_running_work_stops_its_session_and_end_wait_returns_after_the_cleanu
     let shown = factory.ok(&["--json", "work", "show", "w1"]);
     assert!(
         shown.contains(
-            r#""cleanup_left":["the branch factory/w1 of api stayed: the hosting answered 403"]"#
+            r#""cleanup_left":["the branch factory/main/w1 of api stayed: the hosting answered 403"]"#
         ),
         "{shown}"
     );

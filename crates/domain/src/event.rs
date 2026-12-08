@@ -2,10 +2,33 @@ use serde::{Deserialize, Serialize};
 
 use crate::state::{StartReason, StopReason};
 
+// A repository of a work, with the address and the base branch it recorded when it was filed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkRepository {
     pub name: String,
     pub writable: bool,
+    pub address: String,
+    pub base: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRepository {
+    pub name: String,
+    pub address: String,
+    pub base: String,
+}
+
+// The data of a project, recorded whole at every change; the order of `repositories` is the project's.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectData {
+    pub project: String,
+    pub repositories: Vec<ProjectRepository>,
+    pub forbidden: Vec<String>,
+    pub toolchains: Vec<String>,
+    pub host_tools: Vec<String>,
+    pub harness: Option<String>,
+    pub checking_harness: Option<String>,
+    pub default_flow: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,12 +81,7 @@ pub enum Verdict {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
 pub enum Event {
-    ProjectAdded {
-        project: String,
-        repositories: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        forbidden: Vec<String>,
-    },
+    ProjectSet(ProjectData),
     FlowAdded {
         project: Option<String>,
         text: String,

@@ -18,7 +18,15 @@ fn set_up(factory: &Factory) {
     factory.write("draft.flow", DRAFT_FLOW);
     factory.write("note.flow", NOTE_FLOW);
     factory.note("The owner sets up the project and two flows.");
-    factory.ok(&["project", "add", "bookshop", "--repository", "api"]);
+    factory.ok(&[
+        "project",
+        "add",
+        "bookshop",
+        "--repository",
+        "api=github:owner/api",
+        "--base",
+        "main",
+    ]);
     factory.ok(&["flow", "add", "draft.flow"]);
     factory.ok(&["flow", "add", "note.flow"]);
 }
