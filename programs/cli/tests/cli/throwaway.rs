@@ -54,7 +54,7 @@ pub fn prepare(factory: &Factory, harness: &str) {
         fs::create_dir_all(factory.path(&format!("skills/{skill}"))).unwrap();
         factory.write(&format!("skills/{skill}/SKILL.md"), text);
     }
-    let origin = "origins/tiny";
+    let origin = "state/factory/mirrors/github/owner/tiny.git";
     fs::create_dir_all(factory.path(origin)).unwrap();
     factory.git(origin, &["init", "--quiet", "--initial-branch=main"]);
     factory.write(&format!("{origin}/names.txt"), "Ada\nLinus\nMargaret\n");

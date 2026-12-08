@@ -19,13 +19,18 @@ const REQUEST: &str = "Readers get an email when a book they follow drops in pri
 
 const PASSED: &str = r#"printf '{"verdict":"passed"}' > "$result""#;
 
+// the mirror of github:owner/<name> with no remote, which the executor takes as it is
 fn origin(factory: &Factory, name: &str, file: &str) {
-    let directory = format!("origins/{name}");
+    let directory = mirror(name);
     fs::create_dir_all(factory.path(&directory)).unwrap();
     factory.git(&directory, &["init", "--quiet", "--initial-branch=main"]);
     fs::write(factory.path(&format!("{directory}/{file}")), "base\n").unwrap();
     factory.git(&directory, &["add", "--all"]);
     factory.git(&directory, &["commit", "--quiet", "--message", "base"]);
+}
+
+fn mirror(name: &str) -> String {
+    format!("state/factory/mirrors/github/owner/{name}.git")
 }
 
 fn scene(factory: &Factory, session: u32, script: &str) {
@@ -176,7 +181,7 @@ printf '{"verdict":"passed"}' > "$result"
     assert_eq!(scene_file(&factory, "sessions").trim(), "6");
 
     let clone = "state/factory/works/w1/repositories/api";
-    let base = trimmed(factory.git("origins/api", &["rev-parse", "HEAD"]));
+    let base = trimmed(factory.git(&mirror("api"), &["rev-parse", "HEAD"]));
     let build = trimmed(factory.git(clone, &["rev-parse", "factory/main/w1~1"]));
     let rebuilt = trimmed(factory.git(clone, &["rev-parse", "factory/main/w1"]));
     let review = trimmed(scene_file(&factory, "review-commit"));
@@ -796,14 +801,11 @@ exit 4
 
 #[test]
 fn a_session_gets_its_toolchains_and_kept_cache_and_commits_only_as_the_machine() {
-    let Some(factory) = Factory::start_processes_with(
-        "executor-toolchains",
-        &[("FACTORY_TOOLCHAINS", "fake@1.0".into())],
-        &[],
-    ) else {
+    let Some(factory) = Factory::start_processes("executor-toolchains") else {
         return;
     };
     set_up(&factory);
+    factory.ok(&["project", "toolchains", "bookshop", "fake@1.0"]);
     // an installed toolchain, so that mise is not asked
     let bin = factory.path("state/factory/toolchains/installs/fake/1.0/bin");
     fs::create_dir_all(&bin).unwrap();
@@ -816,7 +818,7 @@ fn a_session_gets_its_toolchains_and_kept_cache_and_commits_only_as_the_machine(
     scene(
         &factory,
         1,
-        r#"{ fake-tool; echo "$PATH"; git config user.name; } > "$scenes/1.session"
+        r#"{ fake-tool; echo "$PATH"; echo "$CARGO_HOME"; git config user.name; } > "$scenes/1.session"
 mkdir -p "$COREPACK_HOME" && printf 'kept\n' > "$COREPACK_HOME/probe"
 cd "$(repository api)"
 printf 'fn alert() {}\n' > alert.rs
@@ -841,7 +843,7 @@ printf '{"verdict":"passed"}' > "$result"
     file_build_work(&factory, "Plan with a toolchain.");
     assert_eq!(
         scene_file(&factory, "1.session"),
-        "fake 1.0\n/factory/toolchains/fake/bin:/usr/local/bin:/usr/bin:/bin\nowner\n"
+        "fake 1.0\n/factory/toolchains/fake/bin:/usr/local/bin:/usr/bin:/bin\n/factory/cache/cargo\nowner\n"
     );
     assert_eq!(scene_file(&factory, "2.cache"), "kept\n");
     let foreign = "has the author other <owner@localhost> and the committer owner <owner@localhost>, and a session commits only as owner <owner@localhost>";
@@ -860,19 +862,96 @@ printf '{"verdict":"passed"}' > "$result"
 }
 
 #[test]
+fn the_machine_stops_a_work_for_its_identity_a_host_tool_and_a_toolchain_until_the_owner_retries() {
+    // the executor reads its identity from a file the test writes later, and finds git and no mise
+    let root =
+        std::env::temp_dir().join(format!("factory-executor-machine-{}", std::process::id()));
+    let Some(factory) = Factory::start_processes_with(
+        "executor-machine",
+        &[
+            (
+                "GIT_CONFIG_GLOBAL",
+                root.join("identity").display().to_string(),
+            ),
+            ("PATH", root.join("bin").display().to_string()),
+        ],
+        &[],
+    ) else {
+        return;
+    };
+    fs::create_dir_all(factory.path("bin")).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/git", factory.path("bin/git")).unwrap();
+    set_up(&factory);
+    factory.ok(&["project", "toolchains", "bookshop", "fake@1.0"]);
+    factory.ok(&["project", "host-tools", "bookshop", "sh", "no-such-tool"]);
+    scene(&factory, 1, PASSED);
+    scene(&factory, 2, PASSED);
+    scene(&factory, 3, PASSED);
+
+    let stopped = |run: Run, reason: &str| {
+        assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+        assert!(
+            run.stdout.contains(&format!(
+                "status: stopped at Plan: {reason}\ntakes: retry, end\n"
+            )),
+            "{}",
+            run.stdout
+        );
+    };
+    factory.note("The machine has no commit identity, so no session starts.");
+    stopped(
+        file_build_work(&factory, "Plan on a machine being set up."),
+        "the machine has no commit identity: set user.name and user.email in the global Git configuration",
+    );
+    assert!(!factory.path("scenes/sessions").exists());
+
+    factory.note("The owner sets the identity; the machine lacks a tool of the host.");
+    factory.write(
+        "identity",
+        "[user]\n\tname = owner\n\temail = owner@localhost\n",
+    );
+    stopped(
+        factory.run(&["work", "retry", "w1", "--wait"]),
+        "the machine has no no-such-tool in /usr/bin",
+    );
+
+    factory.note("The project names the tool no more; mise is not on the machine.");
+    factory.ok(&["project", "host-tools", "bookshop", "sh"]);
+    let run = factory.run(&["work", "retry", "w1", "--wait"]);
+    stopped(
+        run,
+        "the install of fake@1.0 failed: cannot run mise: No such file or directory (os error 2)",
+    );
+
+    factory.note("The toolchain is installed by hand, and the work walks to its operation.");
+    let bin = factory.path("state/factory/toolchains/installs/fake/1.0/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let run = factory.run(&["work", "retry", "w1", "--wait"]);
+    assert!(
+        run.stdout.contains("stopped at open-pull-request"),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    let show = factory.ok(&["work", "show", "w1"]);
+    let base = trimmed(factory.git(&mirror("api"), &["rev-parse", "HEAD"]));
+    assert!(
+        history_line(&show, "Plan visit 4").contains(&format!("recorded api {base}")),
+        "{show}"
+    );
+}
+
+#[test]
 fn a_session_runs_the_node_mise_installed_and_the_pnpm_of_its_repository() {
     if std::env::var_os("FACTORY_MISE").is_none_or(|value| value.is_empty()) {
         eprintln!("skipped: FACTORY_MISE must be set; the executor downloads Node with mise");
         return;
     }
-    let Some(factory) = Factory::start_processes_with(
-        "executor-mise",
-        &[("FACTORY_TOOLCHAINS", "node@22.23.5".into())],
-        &[],
-    ) else {
+    let Some(factory) = Factory::start_processes("executor-mise") else {
         return;
     };
     set_up(&factory);
+    factory.ok(&["project", "toolchains", "bookshop", "node@22.23.5"]);
     scene(
         &factory,
         1,

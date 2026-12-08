@@ -19,7 +19,6 @@ const UNCONFIRMED: u8 = 10;
 pub struct Options {
     pub channel: PathBuf,
     pub state: PathBuf,
-    pub origins: Option<PathBuf>,
     pub harness: Option<PathBuf>,
     pub scenes: Option<PathBuf>,
     // the stand-in harness of the tests may shorten the silence limit; no real harness can
@@ -29,8 +28,6 @@ pub struct Options {
     pub opencode: Option<PathBuf>,
     pub antigravity: Option<PathBuf>,
     pub owner_home: Option<PathBuf>,
-    // each a name and an exact version, in the order of PATH
-    pub toolchains: Vec<(String, String)>,
     pub roles: PathBuf,
     pub hosting_credential: PathBuf,
 }
@@ -47,32 +44,9 @@ impl Options {
             _ => "factory".to_string(),
         };
         let path = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
-        // shortcut: one list for every work, as `node@22.23.5 rust@1.100.0`; the data of a project names its toolchains and a work records them, built with the specification.
-        let toolchains = std::env::var("FACTORY_TOOLCHAINS")
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(|toolchain| {
-                let plain = |word: &str| {
-                    !word.is_empty()
-                        && !word.starts_with('.')
-                        && word
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-                };
-                match toolchain.split_once('@') {
-                    Some((name, version)) if plain(name) && plain(version) => {
-                        Ok((name.to_string(), version.to_string()))
-                    }
-                    _ => Err(format!(
-                        "FACTORY_TOOLCHAINS names `{toolchain}`, which is no name@version"
-                    )),
-                }
-            })
-            .collect::<Result<_, _>>()?;
         Ok(Options {
             channel: contracts::executor_channel_path()?,
             state: state.join(directory),
-            origins: path("FACTORY_ORIGINS").map(PathBuf::from),
             harness: path("FACTORY_STAND_IN_HARNESS").map(PathBuf::from),
             scenes: path("STAND_IN_SCENES").map(PathBuf::from),
             stand_in_silence: match std::env::var("FACTORY_STAND_IN_SILENCE_SECONDS") {
@@ -86,7 +60,6 @@ impl Options {
             opencode: path("FACTORY_OPENCODE").map(PathBuf::from),
             antigravity: path("FACTORY_ANTIGRAVITY").map(PathBuf::from),
             owner_home: path("HOME").map(PathBuf::from),
-            toolchains,
             roles: std::env::current_exe().map_err(|error| error.to_string())?,
             hosting_credential: contracts::hosting_credential_path(operation::HOST)?,
         })
@@ -175,6 +148,18 @@ fn serve(options: &Options, stream: UnixStream) -> io::Result<Served> {
     let report = match read_message::<Order>(&mut reader) {
         Ok(Order::RunSession(order)) => {
             session::run(options, &order, &session::EngineWatch::start(&writer)?)
+        }
+        Ok(Order::PrepareWork(order)) => {
+            let report = operation::prepare(options, &order);
+            write_message(&mut writer, &report)?;
+            return Ok(match report {
+                contracts::PrepareReport::Refused { failure }
+                    if failure.code == session::UNRESOLVED =>
+                {
+                    Served::Unresolved
+                }
+                _ => Served::Resolved,
+            });
         }
         Ok(Order::PushBranch(order)) => {
             let report = operation::push(options, &order);

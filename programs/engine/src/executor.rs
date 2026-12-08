@@ -7,12 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use contracts::{
-    EndOrder, EndReport, FILE_LIMIT, Failure, FolderFile, Hello, MachineGreeting, Order, Progress,
-    PushOrder, PushReport, RepositoryAtStep, SessionMessage, SessionOrder, SessionReport,
+    EndOrder, EndReport, FILE_LIMIT, Failure, FolderFile, Hello, MachineGreeting, MachineStop,
+    Order, PrepareOrder, PrepareReport, Progress, PushOrder, PushReport, RepositoryAtStep,
+    RepositoryCommit, RepositoryToPrepare, SessionMessage, SessionOrder, SessionReport,
     SessionStart, SessionUsage, StepResult, read_message, write_message,
 };
 use domain::{
-    LimitWindow, Operation, REQUEST_FILE, RecordedCommit, STEPS_PART, StepKind, Usage, Verdict,
+    LimitWindow, Operation, REQUEST_FILE, RecordedCommit, STEPS_PART, StepKind, StopReason, Usage,
+    Verdict,
 };
 use integrations::GitHub;
 use serde::de::DeserializeOwned;
@@ -128,6 +130,57 @@ impl LocalExecutor {
 
     fn exchange<T: DeserializeOwned>(&self, order: &Order) -> Result<T, String> {
         exchange(&self.channel, order)
+    }
+
+    // The checks of the machine and the refresh of the mirrors before a session, with the heads
+    // of the base branches, or the stop of the work.
+    // shortcut: a transient failure of a refresh is ordered again within the visit and holds the
+    // engine's only walker, as the operations do; works side by side end that
+    fn prepare(
+        &self,
+        request: &StepRequest,
+    ) -> Result<Result<Vec<RepositoryCommit>, StopReason>, String> {
+        let order = Order::PrepareWork(PrepareOrder {
+            work: request.work.clone(),
+            repositories: request
+                .repositories
+                .iter()
+                .map(|repository| RepositoryToPrepare {
+                    name: repository.name.clone(),
+                    address: repository.address.clone(),
+                    base: repository.base.clone(),
+                })
+                .collect(),
+            toolchains: request.toolchains.clone(),
+            host_tools: request.host_tools.clone(),
+        });
+        loop {
+            match self.exchange::<PrepareReport>(&order)? {
+                PrepareReport::Prepared { heads } => return Ok(Ok(heads)),
+                PrepareReport::Stopped { stop } => {
+                    return Ok(Err(match stop {
+                        MachineStop::NoCommitIdentity => StopReason::NoCommitIdentity,
+                        MachineStop::ToolchainInstallFailed { toolchain, cause } => {
+                            StopReason::ToolchainInstallFailed { toolchain, cause }
+                        }
+                        MachineStop::HostToolMissing { tool } => {
+                            StopReason::HostToolMissing { tool }
+                        }
+                        MachineStop::HostingRefused { cause } => {
+                            StopReason::HostingRefused { cause }
+                        }
+                    }));
+                }
+                PrepareReport::Failed { reason } => {
+                    eprintln!(
+                        "factory-engine: {}: the refresh of a mirror failed for a while, retrying: {reason}",
+                        request.work
+                    );
+                    std::thread::sleep(self.waiting.interval);
+                }
+                PrepareReport::Refused { failure } => return Err(failure.description),
+            }
+        }
     }
 }
 
@@ -290,13 +343,44 @@ impl Machine for LocalExecutor {
     fn run_step(
         &mut self,
         request: StepRequest,
-        started: &mut dyn FnMut() -> Result<(), String>,
+        started: &mut dyn FnMut(&[RecordedCommit]) -> Result<(), String>,
     ) -> Result<StepEnd, String> {
         let (class, skill) = match &request.kind {
             StepKind::Session { class, skill } => (class, skill),
             StepKind::Operation(operation) => return self.operate(*operation, &request),
             StepKind::Consent => return Err("a consent step runs on no machine".into()),
         };
+        let heads = match self.prepare(&request)? {
+            Ok(heads) => heads,
+            Err(stop) => return Ok(StepEnd::Stopped(stop)),
+        };
+        let mut starts = Vec::new();
+        let mut repositories = Vec::new();
+        for repository in &request.repositories {
+            let start = match &repository.start {
+                Some(start) => start.clone(),
+                None => {
+                    let head = heads
+                        .iter()
+                        .find(|head| head.repository == repository.name)
+                        .ok_or_else(|| {
+                            format!("the executor gave no head of {}", repository.name)
+                        })?;
+                    starts.push(RecordedCommit {
+                        repository: head.repository.clone(),
+                        commit: head.commit.clone(),
+                    });
+                    head.commit.clone()
+                }
+            };
+            repositories.push(RepositoryAtStep {
+                name: repository.name.clone(),
+                writable: repository.writable,
+                address: repository.address.clone(),
+                start,
+                commit: repository.commit.clone(),
+            });
+        }
         let order = Order::RunSession(Box::new(SessionOrder {
             work: request.work.clone(),
             step: request.step.clone(),
@@ -318,17 +402,10 @@ impl Machine for LocalExecutor {
                 },
             },
             branch: self.branch(&request.work),
+            toolchains: request.toolchains.clone(),
             reason: request.reason.clone(),
             answered: request.answered.clone(),
-            repositories: request
-                .repositories
-                .iter()
-                .map(|repository| RepositoryAtStep {
-                    name: repository.name.clone(),
-                    writable: repository.writable,
-                    commit: repository.commit.clone(),
-                })
-                .collect(),
+            repositories,
             folder: folder_files(&request.folder),
             standing_answers: request.standing_answers.clone(),
             instructions: folder_files(&request.instructions),
@@ -345,7 +422,7 @@ impl Machine for LocalExecutor {
             tokens: None,
         });
         let running = Arc::clone(&self.running);
-        let sent = started().map(|()| {
+        let sent = started(&starts).map(|()| {
             connection.run_session(&order, |tokens| {
                 if let Some(session) = lock(&running).as_mut() {
                     session.tokens = Some(tokens);

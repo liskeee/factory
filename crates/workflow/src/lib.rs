@@ -25,6 +25,8 @@ pub struct StepRepository {
     pub writable: bool,
     pub address: String,
     pub base: String,
+    // the start commit, once the first session of the work started
+    pub start: Option<String>,
     pub commit: Option<String>,
 }
 
@@ -49,6 +51,9 @@ pub struct StepRequest {
     pub reason: Option<String>,
     pub answered: Vec<String>,
     pub repositories: Vec<StepRepository>,
+    // the toolchains the work recorded, and the tools of the host its project names now
+    pub toolchains: Vec<String>,
+    pub host_tools: Vec<String>,
     pub folder: Vec<FileEntry>,
     pub standing_answers: String,
     pub instructions: Vec<FileEntry>,
@@ -81,11 +86,12 @@ pub enum StepEnd {
 }
 
 pub trait Machine: Send {
-    // a session step calls `started` before it sends the order, and sends nothing if it fails
+    // a session step calls `started` with the start commits it read, if the request had none,
+    // before it sends the order, and sends nothing if it fails
     fn run_step(
         &mut self,
         request: StepRequest,
-        started: &mut dyn FnMut() -> Result<(), String>,
+        started: &mut dyn FnMut(&[RecordedCommit]) -> Result<(), String>,
     ) -> Result<StepEnd, String>;
 
     // the built-in cleanup of a work that ended, either way; gives what stayed and why
@@ -468,6 +474,9 @@ impl<S: Store> Factory<S> {
             harness,
             earlier: filing.earlier,
             repositories,
+            toolchains: project
+                .map(|project| project.data.toolchains.clone())
+                .unwrap_or_default(),
         };
         let request = (work_path(&work, REQUEST_FILE), filing.request.into_bytes());
         self.record(&[request], &[event], &format!("file {work}"))?;
@@ -853,9 +862,12 @@ impl<S: Store> Factory<S> {
                     writable: repository.writable,
                     address: repository.address.clone(),
                     base: repository.base.clone(),
+                    start: work.starts.get(&repository.name).cloned(),
                     commit: work.commits.get(&repository.name).cloned(),
                 })
                 .collect(),
+            toolchains: work.toolchains.clone(),
+            host_tools: project.data.host_tools.clone(),
             folder: self.folder(&work.id)?,
             standing_answers,
             instructions,
@@ -977,13 +989,24 @@ impl<S: Store> Factory<S> {
         self.record(&[], &[event], &message)
     }
 
-    pub fn record_start(&self, request: &StepRequest) -> Result<(), Refusal> {
+    pub fn record_start(
+        &self,
+        request: &StepRequest,
+        starts: &[RecordedCommit],
+    ) -> Result<(), Refusal> {
         let state = self.state()?;
-        let step = running_step(known_work(&state, &request.work)?, request)?;
+        let work = known_work(&state, &request.work)?;
+        let step = running_step(work, request)?;
         let event = Event::SessionStarted {
             work: request.work.clone(),
             step,
             reason: request.start_reason,
+            // a start commit does not move
+            starts: starts
+                .iter()
+                .filter(|start| !work.starts.contains_key(&start.repository))
+                .cloned()
+                .collect(),
         };
         let message = format!(
             "{} {} visit {} session started",

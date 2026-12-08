@@ -177,7 +177,7 @@ fn start(scenario: &str, limit: &str, base: Option<&str>) -> Option<Run25> {
     let slug = &run.sandbox.slug;
     let base_branch = base.map_or_else(|| run.sandbox.base(), str::to_string);
     factory.note(&format!(
-        "Run {} against {slug}: the test makes the base branch {} from master and a local origin from it.",
+        "Run {} against {slug}: the test makes the base branch {} from master and a working copy of its own to move it; the executor makes the mirror.",
         run.sandbox.run,
         run.sandbox.base()
     ));
@@ -188,14 +188,14 @@ fn start(scenario: &str, limit: &str, base: Option<&str>) -> Option<Run25> {
             "--branch",
             "master",
             &format!("git@github.com:{slug}.git"),
-            "origins/tiny",
+            "hand/tiny",
         ])
         .current_dir(&factory.root)
         .status()
         .unwrap();
     assert!(clone.success());
     factory.git(
-        "origins/tiny",
+        "hand/tiny",
         &[
             "push",
             "--quiet",
@@ -321,28 +321,35 @@ fn a_conflict_with_the_base_branch_uses_no_round_and_stops_the_work_when_it_retu
     let factory = &run.factory;
     let base = run.sandbox.base();
     factory.git(
-        "origins/tiny",
+        "hand/tiny",
         &["checkout", "--quiet", "-b", "moved", "master"],
     );
     factory.write(
-        "origins/tiny/README.md",
+        "hand/tiny/README.md",
         "# software-factory-sandbox\nThe base branch moved under the work.\n",
     );
     factory.git(
-        "origins/tiny",
+        "hand/tiny",
         &["commit", "--quiet", "--all", "--message", "move the base"],
     );
-    factory.git(
-        "origins/tiny",
-        &[
-            "push",
-            "--quiet",
-            "origin",
-            &format!("moved:refs/heads/{base}"),
-        ],
+    factory.note(
+        "The base branch on the hosting moves while Plan runs, after the start commit was read.",
     );
-    factory.git("origins/tiny", &["checkout", "--quiet", "master"]);
-    factory.note("The base branch on the hosting moved after the local origin was taken.");
+    let hand = factory.path("hand/tiny");
+    let scenes = factory.path("scenes");
+    let moved = format!("moved:refs/heads/{base}");
+    let mover = thread::spawn(move || {
+        while !scenes.join("plan-running").exists() {
+            thread::sleep(Duration::from_millis(200));
+        }
+        let pushed = Command::new("git")
+            .args(["push", "--quiet", "origin", &moved])
+            .current_dir(&hand)
+            .status()
+            .unwrap();
+        fs::write(scenes.join("base-moved"), "").unwrap();
+        assert!(pushed.success());
+    });
     let conflicting = format!(
         r#"cd "$(repository tiny)"
 printf '# software-factory-sandbox\nThe work changed this line too, in session %s.\n' "$(cat "$scenes/sessions")" > README.md
@@ -350,7 +357,15 @@ git commit --quiet --all --message 'change the readme'
 {DESCRIPTION}
 {PASSED}"#
     );
-    scene(factory, 1, PLAN);
+    scene(
+        factory,
+        1,
+        &format!(
+            r#"touch "$scenes/plan-running"
+while [ ! -e "$scenes/base-moved" ]; do sleep 1; done
+{PLAN}"#
+        ),
+    );
     scene(factory, 2, &conflicting);
     scene(factory, 3, PASSED);
     factory.note("Build comes back for the conflict and commits again without merging the base.");
@@ -364,6 +379,7 @@ git commit --quiet --all --message 'change the readme'
     );
     scene(factory, 5, PASSED);
     let filed = file(factory);
+    mover.join().unwrap();
     let show = factory.ok(&["work", "show", "w1"]);
     logs(factory);
     assert_eq!(filed.status, 11, "{}{}", filed.stdout, filed.stderr);

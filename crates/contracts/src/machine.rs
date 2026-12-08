@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::messages::{Failure, ProtocolRange, RepositoryCommit};
 
-pub const MACHINE_PROTOCOL_MIN: u32 = 7;
-pub const MACHINE_PROTOCOL_MAX: u32 = 7;
+pub const MACHINE_PROTOCOL_MIN: u32 = 8;
+pub const MACHINE_PROTOCOL_MAX: u32 = 8;
 pub const FILE_LIMIT: u64 = 20_000_000;
 pub const FOLDER_LIMIT: u64 = 200_000_000;
 
@@ -95,9 +95,49 @@ pub enum MachineGreeting {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "order", rename_all = "kebab-case")]
 pub enum Order {
+    PrepareWork(PrepareOrder),
     RunSession(Box<SessionOrder>),
     PushBranch(PushOrder),
     EndWork(EndOrder),
+}
+
+// Before every session: the checks of the machine and the refresh of the mirrors of the work.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrepareOrder {
+    pub work: String,
+    pub repositories: Vec<RepositoryToPrepare>,
+    pub toolchains: Vec<String>,
+    pub host_tools: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryToPrepare {
+    pub name: String,
+    pub address: String,
+    pub base: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "prepare", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum PrepareReport {
+    // the head of the base branch of each repository in its refreshed mirror
+    Prepared { heads: Vec<RepositoryCommit> },
+    Stopped { stop: MachineStop },
+    // a refresh that failed for a transient cause, ordered again after an interval
+    Failed { reason: String },
+    Refused { failure: Failure },
+}
+
+// A cause on the machine of the executor that stops the work for the owner.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "stop", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum MachineStop {
+    NoCommitIdentity,
+    ToolchainInstallFailed { toolchain: String, cause: String },
+    HostToolMissing { tool: String },
+    HostingRefused { cause: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +186,8 @@ pub struct SessionOrder {
     pub start: SessionStart,
     // the work branch, `factory/<instance>/<work>`, which the engine forms and the executor never does
     pub branch: String,
+    // the toolchains of the work, in the order of PATH
+    pub toolchains: Vec<String>,
     // why the visit of the step began, and each question of that visit with its answer, in order
     pub reason: Option<String>,
     pub answered: Vec<String>,
@@ -187,6 +229,11 @@ pub enum SessionStart {
 pub struct RepositoryAtStep {
     pub name: String,
     pub writable: bool,
+    // `github:<owner>/<repository>`, which names the mirror on the machine
+    pub address: String,
+    // the start commit of the work in the repository
+    pub start: String,
+    // the commit recorded at the last handover
     pub commit: Option<String>,
 }
 
@@ -238,10 +285,26 @@ mod tests {
 
     #[test]
     fn an_order_with_an_unknown_field_is_rejected() {
-        let order = r#"{"order":"run-session","work":"w1","step":"Build","visit":1,"harness":"stand-in","class":"fast","skill":null,"skills":[],"request":"","start":{"start":"first"},"branch":"factory/main/w1","reason":null,"answered":[],"repositories":[],"folder":[],"standing_answers":"","instructions":[],"earlier":[]}"#;
+        let order = r#"{"order":"run-session","work":"w1","step":"Build","visit":1,"harness":"stand-in","class":"fast","skill":null,"skills":[],"request":"","start":{"start":"first"},"branch":"factory/main/w1","toolchains":[],"reason":null,"answered":[],"repositories":[],"folder":[],"standing_answers":"","instructions":[],"earlier":[]}"#;
         assert!(serde_json::from_str::<Order>(order).is_ok());
         let unknown = order.replace(r#""visit":1"#, r#""visit":1,"login":"any""#);
         assert!(serde_json::from_str::<Order>(&unknown).is_err());
+    }
+
+    #[test]
+    fn a_stop_of_the_machine_names_its_cause() {
+        let report: PrepareReport = serde_json::from_str(
+            r#"{"prepare":"stopped","stop":{"stop":"host-tool-missing","tool":"python3"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            report,
+            PrepareReport::Stopped {
+                stop: MachineStop::HostToolMissing {
+                    tool: "python3".into()
+                }
+            }
+        );
     }
 
     #[test]

@@ -54,9 +54,13 @@ impl Core {
         }
     }
 
-    pub fn record_start(&self, request: &StepRequest) -> Result<(), String> {
+    pub fn record_start(
+        &self,
+        request: &StepRequest,
+        starts: &[domain::RecordedCommit],
+    ) -> Result<(), String> {
         self.factory
-            .record_start(request)
+            .record_start(request, starts)
             .map_err(|refusal| failure(refusal).description)
     }
 
@@ -84,6 +88,7 @@ impl Core {
                         writable: repository.writable,
                         address: repository.address.clone(),
                         base: repository.base.clone(),
+                        start: work.starts.get(&repository.name).cloned(),
                         commit: work.commits.get(&repository.name).cloned(),
                     })
                     .collect(),

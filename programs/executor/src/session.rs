@@ -42,10 +42,11 @@ const SKILLS: &str = "/factory/skills";
 const TOOLCHAINS: &str = "/factory/toolchains";
 const CACHE: &str = "/factory/cache";
 // the caches of package managers that rest in the kept cache of the work
-const CACHES: [(&str, &str); 3] = [
+const CACHES: [(&str, &str); 4] = [
     ("COREPACK_HOME", "corepack"),
     ("npm_config_store_dir", "pnpm-store"),
     ("npm_config_cache", "npm"),
+    ("CARGO_HOME", "cargo"),
 ];
 const STAND_IN: &str = "stand-in";
 const CLAUDE_CODE: &str = "claude-code";
@@ -360,7 +361,7 @@ fn acp_harness<'a>(
 }
 
 // The global Git identity of the machine, read before every session and recorded nowhere.
-fn identity() -> Result<(String, String), Failed> {
+pub fn identity() -> Option<(String, String)> {
     let read = |key: &str| {
         let output = Command::new("git")
             .args(["config", "--global", "--get", key])
@@ -370,39 +371,47 @@ fn identity() -> Result<(String, String), Failed> {
         (output.status.success() && !value.is_empty() && !value.contains(char::is_control))
             .then_some(value)
     };
-    match (read("user.name"), read("user.email")) {
-        (Some(name), Some(email)) => Ok((name, email)),
-        _ => Err("this machine has no Git identity for the commits of a session: set both with `git config --global user.name` and `git config --global user.email`".into()),
-    }
+    Some((read("user.name")?, read("user.email")?))
 }
 
-// Installs with mise, on the host and into a directory of the factory's own, what is not there yet.
-fn toolchains(options: &Options) -> Result<Vec<(&str, PathBuf)>, Failed> {
-    let data = options.state.join("toolchains");
+// Installs with mise, on the host and into a directory of the factory's own, what is not there
+// yet; a failure names the toolchain and its cause.
+pub fn toolchains(
+    state: &Path,
+    list: &[String],
+) -> Result<Vec<(String, PathBuf)>, (String, String)> {
+    let data = state.join("toolchains");
     let mut installed = Vec::new();
-    for (name, version) in &options.toolchains {
+    for toolchain in list {
+        let failed = |cause: &str| (contracts::escaped(toolchain), contracts::escaped(cause));
+        let plain = |word: &str| {
+            !word.is_empty()
+                && !word.starts_with('.')
+                && word
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+        };
+        let (name, version) = match toolchain.split_once('@') {
+            Some((name, version)) if plain(name) && plain(version) => (name, version),
+            _ => return Err(failed("it is no name@version")),
+        };
         let place = data.join("installs").join(name).join(version);
         if !place.join("bin").is_dir() {
-            let cannot = |cause: &str| {
-                contracts::escaped(&format!(
-                    "cannot install the toolchain {name} {version} with mise: {cause}"
-                ))
-            };
             let output = Command::new("mise")
-                .args(["install", "--yes", &format!("{name}@{version}")])
+                .args(["install", "--yes", toolchain])
                 .env("MISE_DATA_DIR", &data)
                 .env("MISE_CACHE_DIR", data.join("cache"))
                 // without its Corepack shims a session has no pnpm and no yarn on a read-only Node
                 .env("MISE_NODE_COREPACK", "1")
                 .output()
-                .map_err(|error| cannot(&error.to_string()))?;
+                .map_err(|error| failed(&format!("cannot run mise: {error}")))?;
             if !output.status.success() || !place.join("bin").is_dir() {
                 let told = String::from_utf8_lossy(&output.stderr);
                 let end: String = told.trim().chars().rev().take(500).collect();
-                return Err(cannot(&end.chars().rev().collect::<String>()).into());
+                return Err(failed(&end.chars().rev().collect::<String>()));
             }
         }
-        installed.push((name.as_str(), place));
+        installed.push((name.to_string(), place));
     }
     Ok(installed)
 }
@@ -416,8 +425,9 @@ fn run_session(
         return Err(format!("refused the branch {}", contracts::escaped(&order.branch)).into());
     }
     let harness = harness(options, order)?;
-    let identity = identity()?;
-    let toolchains = toolchains(options)?;
+    let identity = identity().ok_or("this machine has no commit identity")?;
+    let toolchains = toolchains(&options.state, &order.toolchains)
+        .map_err(|(toolchain, cause)| format!("the install of {toolchain} failed: {cause}"))?;
     if !sandbox::available() {
         return Err(format!(
             "sessions run only under isolation, and {} is missing",
@@ -972,6 +982,7 @@ fn commits(
     Ok(Commits::Descending(commits))
 }
 
+// The mirrors were refreshed by the preparation the engine ordered just before the session.
 fn prepare_clones(
     options: &Options,
     order: &SessionOrder,
@@ -980,36 +991,17 @@ fn prepare_clones(
 ) -> Result<Vec<HeldClone>, Failed> {
     let mut clones = Vec::new();
     for repository in &order.repositories {
-        let origins = options
-            .origins
-            .as_deref()
-            .ok_or("FACTORY_ORIGINS names no directory of origin repositories")?;
+        let (mirror, _) = crate::operation::mirror_of(&options.state, &repository.address)?;
         let directory = name(&repository.name)?;
         let in_repository =
             |error: io::Error| failed(&format!("repository {}", repository.name), error);
         let place = layout.repositories.join(directory);
-        // before every session, so that a base that moved on the hosting reaches the clone
-        repositories::refresh(
-            &origins.join(directory),
-            &options.hosting_credential,
-            Mediation {
-                roles: options.roles.clone(),
-                runtime: layout.runtime.clone(),
-                refused: Vec::new(),
-            },
-        )
-        .map_err(|error| {
-            failed(
-                &format!("cannot refresh the mirror of {}", repository.name),
-                error,
-            )
-        })?;
         // after a question the clone stays as the session left it; one that is gone starts from the recorded commit
         let left = !order.answered.is_empty() && place.exists();
-        let clone = WorkClone::ensure(&origins.join(directory), &place).map_err(in_repository)?;
+        let clone = WorkClone::ensure(&mirror, &place).map_err(in_repository)?;
         let start = match (&repository.commit, repository.writable) {
             (Some(commit), true) => commit.clone(),
-            _ => clone.origin_head().map_err(in_repository)?,
+            _ => repository.start.clone(),
         };
         if first && !left {
             if repository.writable {

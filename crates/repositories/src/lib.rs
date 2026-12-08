@@ -82,13 +82,6 @@ impl WorkClone {
         &self.path
     }
 
-    pub fn origin_head(&self) -> io::Result<String> {
-        object_id(&host_git(
-            &self.origin,
-            &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-        )?)
-    }
-
     pub fn put_back(&self, branch: &str, commit: &str) -> io::Result<()> {
         let commit = object_id(commit)?;
         self.fetch()?;
@@ -355,37 +348,75 @@ impl Push<'_> {
     }
 }
 
-// Brings a mirror of a repository up to date with the hosting it was cloned from, under the
-// isolation and through the mediator. An origin with no remote of its own stays as it is.
-pub fn refresh(origin: &Path, credential: &Path, mediation: Mediation) -> io::Result<()> {
-    if host_git(origin, &["config", "--get", "remote.origin.url"]).is_err() {
-        return Ok(());
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fetched {
+    Done,
+    Rejected(String),
+    Failed(String),
+}
+
+// Makes the mirror of a repository from the hosting when it is missing and brings it up to date
+// otherwise, under the isolation and through the mediator. A mirror with no remote stays as it is.
+pub fn mirror(
+    mirror: &Path,
+    remote: &str,
+    credential: &Path,
+    mediation: Mediation,
+) -> io::Result<Fetched> {
+    fs::create_dir_all(mirror)?;
+    // a clone that failed leaves the directory empty
+    let made = fs::read_dir(mirror)?.next().is_some();
+    if made && host_git(mirror, &["config", "--get", "remote.origin.url"]).is_err() {
+        return Ok(Fetched::Done);
     }
-    let arguments = [
+    if !credential.is_file() {
+        return Ok(Fetched::Rejected(format!(
+            "this machine has no hosting credential at {}",
+            credential.display()
+        )));
+    }
+    let mut arguments = vec![
         "-c",
         "credential.helper=",
         "-c",
         CREDENTIAL_HELPER,
         "-c",
         "credential.interactive=false",
-        "fetch",
-        "--quiet",
-        "--prune",
-        "origin",
     ];
+    match made {
+        true => arguments.extend(["fetch", "--quiet", "--prune", "origin"]),
+        false => arguments.extend(["clone", "--quiet", "--mirror", remote, ORIGIN]),
+    }
     let ran = isolated_git_in(
         ORIGIN,
         &arguments,
         vec![
-            Grant::writable(origin, ORIGIN),
+            Grant::writable(mirror, ORIGIN),
             Grant::read_only(credential, CREDENTIAL),
         ],
         Some(mediation),
     )?;
-    if ran.ended.exit != Exit::Code(0) {
-        return Err(failure(&["fetch", "--prune", "origin"], &ran.stderr));
+    let told = String::from_utf8_lossy(&ran.stderr).trim().to_string();
+    Ok(match ran.ended.exit {
+        Exit::Code(0) => Fetched::Done,
+        _ if REFUSALS.iter().any(|refusal| told.contains(refusal)) => Fetched::Rejected(told),
+        _ => Fetched::Failed(told),
+    })
+}
+
+// The head of a base branch in a mirror, which is the start commit of a work.
+pub fn base_head(mirror: &Path, base: &str) -> io::Result<Option<String>> {
+    let reference = format!("refs/heads/{base}^{{commit}}");
+    let ran = isolated_git_in(
+        ORIGIN,
+        &["rev-parse", "--verify", "--quiet", &reference],
+        vec![Grant::read_only(mirror, ORIGIN)],
+        None,
+    )?;
+    match ran.ended.exit {
+        Exit::Code(0) => object_id(&String::from_utf8_lossy(&ran.stdout)).map(Some),
+        _ => Ok(None),
     }
-    Ok(())
 }
 
 fn isolated_git(
@@ -511,13 +542,45 @@ mod tests {
     }
 
     #[test]
+    fn a_mirror_with_no_remote_stays_and_a_missing_one_needs_the_credential() {
+        let Some(root) = root("mirror") else {
+            return;
+        };
+        let origin = origin(&root);
+        let mediation = Mediation {
+            roles: PathBuf::new(),
+            runtime: root.join("run"),
+            refused: Vec::new(),
+        };
+        let remote = "https://github.com/owner/api.git";
+        let none = root.join("credential");
+        assert_eq!(
+            mirror(&origin, remote, &none, mediation.clone()).unwrap(),
+            Fetched::Done
+        );
+        let head = host_git(&origin, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(
+            base_head(&origin, "main").unwrap(),
+            Some(head.trim().into())
+        );
+        assert_eq!(base_head(&origin, "gone").unwrap(), None);
+        assert_eq!(
+            mirror(&root.join("missing.git"), remote, &none, mediation).unwrap(),
+            Fetched::Rejected(format!(
+                "this machine has no hosting credential at {}",
+                none.display()
+            ))
+        );
+    }
+
+    #[test]
     fn put_back_returns_to_the_recorded_commit_and_keeps_ignored_files() {
         let Some(root) = root("put-back") else {
             return;
         };
         let origin = origin(&root);
         let clone = WorkClone::ensure(&origin, &root.join("work/repositories/clone")).unwrap();
-        let base = clone.origin_head().unwrap();
+        let base = base_head(&origin, "main").unwrap().unwrap();
         clone.put_back("factory/w1", &base).unwrap();
         fs::write(clone.path().join("readme.md"), "built\n").unwrap();
         commit_all(clone.path(), "build");
@@ -587,7 +650,7 @@ mod tests {
         };
         let origin = origin(&root);
         let clone = WorkClone::ensure(&origin, &root.join("work/repositories/clone")).unwrap();
-        let base = clone.origin_head().unwrap();
+        let base = base_head(&origin, "main").unwrap().unwrap();
         clone.put_back("factory/w1", &base).unwrap();
         let marker = root.join("written-by-a-filter");
         fs::write(clone.path().join(".gitattributes"), "*.md filter=planted\n").unwrap();
@@ -618,7 +681,7 @@ mod tests {
         let root = root(name)?;
         let origin = origin(&root);
         let clone = WorkClone::ensure(&origin, &root.join("work/repositories/api")).unwrap();
-        let base = clone.origin_head().unwrap();
+        let base = base_head(&origin, "main").unwrap().unwrap();
         clone.put_back("factory/w1", &base).unwrap();
         fs::write(clone.path().join("readme.md"), "built\n").unwrap();
         commit_all(clone.path(), "build");

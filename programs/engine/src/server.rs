@@ -98,8 +98,9 @@ fn walk(shared: &Shared, mut machine: impl Machine) {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                 };
-                let end =
-                    machine.run_step((*request).clone(), &mut || core().record_start(&request));
+                let end = machine.run_step((*request).clone(), &mut |starts| {
+                    core().record_start(&request, starts)
+                });
                 core().finish(&request, end);
             }
             Task::CleanUp {

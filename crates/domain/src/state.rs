@@ -147,6 +147,10 @@ pub enum StopReason {
     ChecksWithoutResult { cause: String },
     PullRequestClosed { repository: String },
     HostingRefused { cause: String },
+    // the machine of the executor could not prepare the first session of a step
+    NoCommitIdentity,
+    ToolchainInstallFailed { toolchain: String, cause: String },
+    HostToolMissing { tool: String },
 }
 
 impl StopReason {
@@ -159,6 +163,9 @@ impl StopReason {
             StopReason::ChecksWithoutResult { .. } => "checks-without-result",
             StopReason::PullRequestClosed { .. } => "pull-request-closed",
             StopReason::HostingRefused { .. } => "hosting-refused",
+            StopReason::NoCommitIdentity => "no-commit-identity",
+            StopReason::ToolchainInstallFailed { .. } => "toolchain-install-failed",
+            StopReason::HostToolMissing { .. } => "host-tool-missing",
         }
     }
 
@@ -174,7 +181,10 @@ impl StopReason {
             | StopReason::PullRequestClosed { .. } => {
                 &[Command::Retry, Command::Back, Command::End]
             }
-            StopReason::HostingRefused { .. } => &[Command::Retry, Command::End],
+            StopReason::HostingRefused { .. }
+            | StopReason::NoCommitIdentity
+            | StopReason::ToolchainInstallFailed { .. }
+            | StopReason::HostToolMissing { .. } => &[Command::Retry, Command::End],
         }
     }
 }
@@ -261,6 +271,8 @@ pub struct Work {
     pub harness: String,
     pub earlier: Option<String>,
     pub repositories: Vec<WorkRepository>,
+    // the toolchains of the project when the work was filed, in the order of PATH
+    pub toolchains: Vec<String>,
     pub history: Vec<Entry>,
     // how many times the work arrived at each step, by its name
     pub visits: BTreeMap<String, u32>,
@@ -269,6 +281,8 @@ pub struct Work {
     pub fresh_starts: u32,
     pub session: Option<Running>,
     pub commits: BTreeMap<String, String>,
+    // the head of the base branch of each repository when the first session started
+    pub starts: BTreeMap<String, String>,
     // the commit of the base branch each repository last conflicted with
     pub conflicts: BTreeMap<String, String>,
     pub status: Status,
@@ -614,6 +628,7 @@ impl State {
                 harness,
                 earlier,
                 repositories,
+                toolchains,
             } => {
                 let Ok(flow) = Flow::parse(&flow) else {
                     return;
@@ -624,6 +639,7 @@ impl State {
                     harness,
                     earlier,
                     repositories,
+                    toolchains,
                     history: Vec::new(),
                     visits: BTreeMap::new(),
                     flow,
@@ -631,6 +647,7 @@ impl State {
                     fresh_starts: 0,
                     session: None,
                     commits: BTreeMap::new(),
+                    starts: BTreeMap::new(),
                     conflicts: BTreeMap::new(),
                     status: Status::Ended { by_owner: false },
                     cleanup: None,
@@ -670,9 +687,17 @@ impl State {
                     );
                 }
             }
-            Event::SessionStarted { work, reason, .. } => {
+            Event::SessionStarted {
+                work,
+                reason,
+                starts,
+                ..
+            } => {
                 let at = self.at;
                 if let Some(work) = self.work_mut(&work) {
+                    for start in starts {
+                        work.starts.entry(start.repository).or_insert(start.commit);
+                    }
                     work.session = Some(Running { reason, at });
                     if reason == StartReason::FreshStart {
                         work.fresh_starts += 1;
@@ -824,6 +849,7 @@ mod tests {
             harness: "harness".into(),
             earlier: None,
             repositories: Vec::new(),
+            toolchains: Vec::new(),
         }]
     }
 
@@ -1189,7 +1215,54 @@ mod tests {
             work: "w1".into(),
             step,
             reason,
+            starts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_start_commits_come_with_the_first_session_and_never_move() {
+        let start = |commit: &str| Event::SessionStarted {
+            work: "w1".into(),
+            step: 0,
+            reason: StartReason::FirstRun,
+            starts: vec![RecordedCommit {
+                repository: "api".into(),
+                commit: commit.into(),
+            }],
+        };
+        let mut events = filed();
+        if let Event::WorkFiled { toolchains, .. } = &mut events[0] {
+            *toolchains = vec!["node@22.23.5".into()];
+        }
+        events.extend([start("base"), unfinished(0, true), start("moved")]);
+        let work = fold(&events);
+        assert_eq!(work.starts["api"], "base");
+        assert_eq!(work.toolchains, ["node@22.23.5"]);
+        assert!(work.commits.is_empty(), "a start commit is no handover");
+    }
+
+    #[test]
+    fn a_stop_of_the_machine_takes_retry_and_end() {
+        use Command::{End, Retry};
+        let stops = [
+            StopReason::NoCommitIdentity,
+            StopReason::ToolchainInstallFailed {
+                toolchain: "node@22.23.5".into(),
+                cause: "no such version".into(),
+            },
+            StopReason::HostToolMissing {
+                tool: "python3".into(),
+            },
+        ];
+        assert_eq!(
+            stops.iter().map(StopReason::id).collect::<Vec<_>>(),
+            [
+                "no-commit-identity",
+                "toolchain-install-failed",
+                "host-tool-missing"
+            ]
+        );
+        assert!(stops.iter().all(|stop| stop.takes() == [Retry, End]));
     }
 
     fn unfinished(step: usize, known: bool) -> Event {

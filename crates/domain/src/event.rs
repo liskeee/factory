@@ -105,6 +105,9 @@ pub enum Event {
         harness: String,
         earlier: Option<String>,
         repositories: Vec<WorkRepository>,
+        // the toolchains of the project when the work was filed
+        #[serde(default)]
+        toolchains: Vec<String>,
     },
     StepEnded {
         work: String,
@@ -127,6 +130,9 @@ pub enum Event {
         work: String,
         step: usize,
         reason: StartReason,
+        // the start commits, which the executor read before the first session of the work
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        starts: Vec<RecordedCommit>,
     },
     // a session ended with no valid result; `known` reasons start the step fresh
     StepUnfinished {

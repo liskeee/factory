@@ -663,6 +663,7 @@ mod tests {
                     writable: true,
                     address: "github:owner/api".into(),
                     base: "main".into(),
+                    start: Some(BASE.into()),
                     commit: Some(COMMIT.into()),
                 },
                 StepRepository {
@@ -670,9 +671,12 @@ mod tests {
                     writable: false,
                     address: "github:owner/web".into(),
                     base: "main".into(),
+                    start: Some(BASE.into()),
                     commit: None,
                 },
             ],
+            toolchains: Vec::new(),
+            host_tools: Vec::new(),
             folder: description
                 .map(|text| FileEntry {
                     path: "steps/pull-request/api.md".into(),

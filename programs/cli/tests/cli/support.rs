@@ -102,10 +102,10 @@ impl Machine for StandIn {
     fn run_step(
         &mut self,
         request: StepRequest,
-        started: &mut dyn FnMut() -> Result<(), String>,
+        started: &mut dyn FnMut(&[domain::RecordedCommit]) -> Result<(), String>,
     ) -> Result<StepEnd, String> {
         if matches!(request.kind, StepKind::Session { .. }) {
-            started()?;
+            started(&[])?;
         }
         self.seen.lock().unwrap().push(request.clone());
         while self.held.load(Ordering::SeqCst) && !self.stopped(&request.work) {
@@ -353,9 +353,7 @@ impl Factory {
             return None;
         }
         let root = fresh_root(name);
-        for directory in ["origins", "scenes"] {
-            fs::create_dir_all(root.join(directory)).unwrap();
-        }
+        fs::create_dir_all(root.join("scenes")).unwrap();
         let mut factory = Factory {
             root,
             stand_in: StandIn::default(),
@@ -368,7 +366,6 @@ impl Factory {
             &[
                 ("XDG_STATE_HOME", "state"),
                 ("XDG_DATA_HOME", "data"),
-                ("FACTORY_ORIGINS", "origins"),
                 ("STAND_IN_SCENES", "scenes"),
             ],
             executor,

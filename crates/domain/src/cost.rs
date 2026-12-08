@@ -196,6 +196,7 @@ mod tests {
             work: w(),
             step,
             reason,
+            starts: Vec::new(),
         };
         let end = |step, verdict, tokens| Event::StepEnded {
             work: w(),
@@ -217,6 +218,7 @@ mod tests {
                     harness: "claude-code".into(),
                     earlier: None,
                     repositories: Vec::new(),
+                    toolchains: Vec::new(),
                 },
             ),
             (at + 5, start(0, StartReason::FirstRun)),

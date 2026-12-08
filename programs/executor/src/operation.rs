@@ -2,13 +2,142 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use contracts::{EndOrder, EndReport, Failure, PushOrder, PushReport};
-use repositories::{Push, Pushed};
+use contracts::{
+    EndOrder, EndReport, Failure, MachineStop, PrepareOrder, PrepareReport, PushOrder, PushReport,
+    RepositoryCommit,
+};
+use repositories::{Fetched, Push, Pushed};
 use sandbox::Mediation;
 
 use crate::Options;
 
 pub const HOST: &str = "github.com";
+
+// The mirror of `github:<owner>/<repository>` on this machine, and its address on the hosting.
+pub fn mirror_of(state: &Path, address: &str) -> Result<(std::path::PathBuf, String), String> {
+    let refused = || format!("refused the address `{}`", contracts::escaped(address));
+    let slug = address.strip_prefix("github:").ok_or_else(refused)?;
+    let (owner, repository) = slug.split_once('/').ok_or_else(refused)?;
+    single(owner)
+        .and(single(repository))
+        .map_err(|_| refused())?;
+    Ok((
+        state
+            .join("mirrors/github")
+            .join(owner)
+            .join(format!("{repository}.git")),
+        format!("https://{HOST}/{owner}/{repository}.git"),
+    ))
+}
+
+// The checks of the machine before a session of the work, then the refresh of its mirrors.
+pub fn prepare(options: &Options, order: &PrepareOrder) -> PrepareReport {
+    let stopped = |stop| PrepareReport::Stopped { stop };
+    if crate::session::identity().is_none() {
+        return stopped(MachineStop::NoCommitIdentity);
+    }
+    // a tool of the host is a program in /usr/bin, which every session sees
+    if let Some(tool) = order
+        .host_tools
+        .iter()
+        .find(|tool| single(tool).is_err() || !Path::new("/usr/bin").join(tool).is_file())
+    {
+        return stopped(MachineStop::HostToolMissing {
+            tool: contracts::escaped(tool),
+        });
+    }
+    if let Err((toolchain, cause)) = crate::session::toolchains(&options.state, &order.toolchains) {
+        return stopped(MachineStop::ToolchainInstallFailed { toolchain, cause });
+    }
+    match heads(options, order) {
+        Ok(Ok(heads)) => PrepareReport::Prepared { heads },
+        Ok(Err(report)) => report,
+        Err((code, description)) => PrepareReport::Refused {
+            failure: Failure {
+                code: code.into(),
+                ..refusal(description)
+            },
+        },
+    }
+}
+
+type Heads = Result<Vec<RepositoryCommit>, PrepareReport>;
+
+fn heads(options: &Options, order: &PrepareOrder) -> Result<Heads, (&'static str, String)> {
+    let other = |description: String| ("executor-failed", description);
+    let work = options
+        .state
+        .join("works")
+        .join(single(&order.work).map_err(other)?);
+    let mut heads = Vec::new();
+    for repository in &order.repositories {
+        let (mirror, remote) = mirror_of(&options.state, &repository.address).map_err(other)?;
+        if !branch(&repository.base) {
+            return Err(other(format!(
+                "refused the base {}",
+                contracts::escaped(&repository.base)
+            )));
+        }
+        let fetched = repositories::mirror(
+            &mirror,
+            &remote,
+            &options.hosting_credential,
+            Mediation {
+                roles: options.roles.clone(),
+                runtime: work.join("session").join("run"),
+                refused: Vec::new(),
+            },
+        )
+        .map_err(|error| {
+            let code = match sandbox::unresolved(&error) {
+                Some(_) => crate::session::UNRESOLVED,
+                None => "executor-failed",
+            };
+            (
+                code,
+                format!("cannot refresh the mirror of {}: {error}", repository.name),
+            )
+        })?;
+        let stop = |cause: String| PrepareReport::Stopped {
+            stop: MachineStop::HostingRefused {
+                cause: contracts::escaped(&cause),
+            },
+        };
+        match fetched {
+            Fetched::Done => {}
+            Fetched::Rejected(cause) => {
+                return Ok(Err(stop(format!(
+                    "the mirror of {} was refused: {cause}",
+                    repository.name
+                ))));
+            }
+            Fetched::Failed(reason) => {
+                return Ok(Err(PrepareReport::Failed {
+                    reason: contracts::escaped(&format!("{}: {reason}", repository.name)),
+                }));
+            }
+        }
+        match repositories::base_head(&mirror, &repository.base) {
+            Ok(Some(commit)) => heads.push(RepositoryCommit {
+                repository: repository.name.clone(),
+                commit,
+            }),
+            Ok(None) => {
+                return Ok(Err(stop(format!(
+                    "the repository {} has no branch {}",
+                    repository.name, repository.base
+                ))));
+            }
+            Err(error) => {
+                return Err(other(format!(
+                    "cannot read the base of {}: {error}",
+                    repository.name
+                )));
+            }
+        }
+    }
+    Ok(Ok(heads))
+}
 
 pub fn push(options: &Options, order: &PushOrder) -> PushReport {
     match pushed(options, order) {
