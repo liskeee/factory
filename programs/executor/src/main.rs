@@ -1,4 +1,5 @@
 mod operation;
+mod programs;
 mod session;
 
 use std::fs::{self, File};
@@ -12,21 +13,18 @@ use contracts::{
     Failure, Hello, MachineGreeting, Order, SessionReport, read_message, write_message,
 };
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 // the status of an end the executor could not confirm, which its service never restarts
 const UNCONFIRMED: u8 = 10;
 
 pub struct Options {
     pub channel: PathBuf,
+    pub control: PathBuf,
     pub state: PathBuf,
     pub harness: Option<PathBuf>,
     pub scenes: Option<PathBuf>,
     // the stand-in harness of the tests may shorten the silence limit; no real harness can
     pub stand_in_silence: Duration,
-    pub claude_code: Option<PathBuf>,
-    pub codex: Option<PathBuf>,
-    pub opencode: Option<PathBuf>,
-    pub antigravity: Option<PathBuf>,
     pub owner_home: Option<PathBuf>,
     pub roles: PathBuf,
     pub hosting_credential: PathBuf,
@@ -46,6 +44,7 @@ impl Options {
         let path = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
         Ok(Options {
             channel: contracts::executor_channel_path()?,
+            control: contracts::executor_control_channel_path()?,
             state: state.join(directory),
             harness: path("FACTORY_STAND_IN_HARNESS").map(PathBuf::from),
             scenes: path("STAND_IN_SCENES").map(PathBuf::from),
@@ -55,10 +54,6 @@ impl Options {
                 })?),
                 Err(_) => sessions::SILENCE,
             },
-            claude_code: path("FACTORY_CLAUDE_CODE").map(PathBuf::from),
-            codex: path("FACTORY_CODEX").map(PathBuf::from),
-            opencode: path("FACTORY_OPENCODE").map(PathBuf::from),
-            antigravity: path("FACTORY_ANTIGRAVITY").map(PathBuf::from),
             owner_home: path("HOME").map(PathBuf::from),
             roles: std::env::current_exe().map_err(|error| error.to_string())?,
             hosting_credential: contracts::hosting_credential_path(operation::HOST)?,
@@ -91,6 +86,16 @@ fn run() -> Result<ExitCode, String> {
             options.state.display()
         )
     })?;
+    let control = contracts::bind_private(&options.control).map_err(|error| error.to_string())?;
+    let state = options.state.clone();
+    // the control channel answers at once, also while a session holds the engine's channel
+    std::thread::spawn(move || {
+        for stream in control.incoming() {
+            if let Err(error) = stream.and_then(|stream| programs::serve(&state, stream)) {
+                eprintln!("factory-executor: a connection of the control channel failed: {error}");
+            }
+        }
+    });
     let listener = contracts::bind_private(&options.channel).map_err(|error| error.to_string())?;
     for stream in listener.incoming() {
         match stream.and_then(|stream| serve(&options, stream)) {

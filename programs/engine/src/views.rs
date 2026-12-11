@@ -199,6 +199,7 @@ pub fn harness_view(state: &State, harness: &sessions::Description) -> HarnessVi
         // shortcut: no harness is held until a login that does not work holds one
         state: "ready".into(),
         reason: None,
+        program: None,
         session_limit: harness.session_limit,
         session_limit_default: harness.session_limit,
         sessions_running: works().filter(|work| work.session.is_some()).count() as u32,

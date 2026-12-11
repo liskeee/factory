@@ -20,7 +20,7 @@ const REQUEST: &str = "Readers get an email when a book they follow drops in pri
 const PASSED: &str = r#"printf '{"verdict":"passed"}' > "$result""#;
 
 // the mirror of github:owner/<name> with no remote, which the executor takes as it is
-fn origin(factory: &Factory, name: &str, file: &str) {
+pub fn origin(factory: &Factory, name: &str, file: &str) {
     let directory = mirror(name);
     fs::create_dir_all(factory.path(&directory)).unwrap();
     factory.git(&directory, &["init", "--quiet", "--initial-branch=main"]);

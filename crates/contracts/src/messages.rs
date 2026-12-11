@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 10;
-pub const PROTOCOL_MAX: u32 = 10;
+pub const PROTOCOL_MIN: u32 = 11;
+pub const PROTOCOL_MAX: u32 = 11;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -205,6 +205,14 @@ pub enum Request {
     ShowHarness {
         harness: String,
     },
+    // the two requests of the executor's control channel, which the engine refuses
+    NameHarnessProgram {
+        harness: String,
+        path: String,
+    },
+    ShowHarnessProgram {
+        harness: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,6 +304,9 @@ pub enum Reply {
         harnesses: Vec<HarnessView>,
     },
     Harness(Box<HarnessView>),
+    HarnessProgram {
+        program: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +316,8 @@ pub struct HarnessView {
     // `ready` or `held`, with the reason of a hold
     pub state: String,
     pub reason: Option<String>,
+    // the location named on the machine of the CLI, which the CLI asks its executor for
+    pub program: Option<String>,
     pub session_limit: u32,
     pub session_limit_default: u32,
     pub sessions_running: u32,

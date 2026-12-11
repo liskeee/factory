@@ -2,7 +2,8 @@ use domain::{LimitWindow, StopReason, Usage};
 use serde_json::Value;
 use workflow::StepEnd;
 
-use crate::support::{Factory, file, passed};
+use crate::executor::origin;
+use crate::support::{Factory, file, passed, read};
 
 const KILO: &str = r#"{"name": "kilo", "title": "Kilo", "program": "kilo", "arguments": ["acp"],
   "login": [".local/share/kilo/auth.json"], "versions": ["1.0.0"]}
@@ -85,6 +86,7 @@ fn the_owner_adds_a_harness_by_configuration_and_sees_every_harness() {
         factory.ok(&["harness", "show", "antigravity"]),
         "harness antigravity (built in)\n\
          state: ready\n\
+         program: none named on this machine\n\
          sessions: 0 of 3\n\
          session limit: 3 (default 3)\n\
          classes:\n\
@@ -95,6 +97,12 @@ fn the_owner_adds_a_harness_by_configuration_and_sees_every_harness() {
          limits: unknown\n"
     );
     refused(&factory, &["harness", "show", "kilo"], "unknown-harness");
+    let unreachable = refused(
+        &factory,
+        &["harness", "program", "codex", "/opt/codex"],
+        "executor-unreachable",
+    );
+    assert!(unreachable.contains("no executor at "), "{unreachable}");
 
     factory.note(
         "A configuration that takes a built-in name or breaks the bounds of a login is refused.",
@@ -156,6 +164,7 @@ fn the_owner_adds_a_harness_by_configuration_and_sees_every_harness() {
         factory.ok(&["harness", "show", "kilo"]),
         "harness kilo (added by the owner)\n\
          state: ready\n\
+         program: none named on this machine\n\
          sessions: 0 of 3\n\
          session limit: 3 (default 3)\n\
          classes: the default model of the harness\n\
@@ -291,4 +300,159 @@ fn a_question_the_adapter_cannot_read_stops_the_work_for_the_owner() {
     );
     let json: Value = serde_json::from_str(&factory.ok(&["work", "show", "w1", "--json"])).unwrap();
     assert_eq!(json["ok"]["status"]["stop"], "unreadable-question");
+}
+
+// the fake ACP agent of the executor's tests, which asks a question at its second prompt
+const FAKE: &str = r#"{"name": "fake", "title": "Fake", "program": "agent",
+  "login": ["login/auth.json", "data"],
+  "files": {"config/fake.json": "{}"}, "question_tool": "question", "versions": ["0.4.2"]}
+"#;
+const FAKE_AGENT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../executor/tests/fake-acp");
+
+// the executor of the scenario runs with its own home, which holds the login of the fake agent
+fn start_with_fake_agent(name: &str) -> Option<Factory> {
+    let home = std::env::temp_dir().join(format!("factory-{name}-home-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join("login")).unwrap();
+    std::fs::create_dir_all(home.join("data")).unwrap();
+    std::fs::write(home.join("login/auth.json"), "{}").unwrap();
+    let factory =
+        Factory::start_processes_with(name, &[("HOME", home.display().to_string())], &[])?;
+    origin(&factory, "api", "alert.rs");
+    set_up(&factory);
+    Some(factory)
+}
+
+#[test]
+fn the_owner_names_the_program_of_a_harness_on_this_machine_and_an_added_harness_runs() {
+    let Some(factory) = start_with_fake_agent("harness-program") else {
+        return;
+    };
+    factory.write("kilo.json", KILO);
+    factory.ok(&["harness", "add", "kilo.json"]);
+
+    factory.note("A name that is no harness and a place that holds no program are refused.");
+    refused(
+        &factory,
+        &["harness", "program", "Kilo", "/opt"],
+        "unknown-harness",
+    );
+    std::fs::create_dir_all(factory.path("codex/0.170.0")).unwrap();
+    let missing = refused(
+        &factory,
+        &["harness", "program", "codex", "codex/0.170.0"],
+        "program-missing",
+    );
+    let release = factory.path("codex/0.170.0").display().to_string();
+    assert!(
+        missing.contains(&format!("{release} holds no codex")),
+        "{missing}"
+    );
+    refused(
+        &factory,
+        &["harness", "program", "kilo", "nowhere"],
+        "program-missing",
+    );
+
+    factory.note("The owner names the release directory of Codex by a relative path; the executor keeps it made absolute.");
+    factory.write("codex/0.170.0/codex", "");
+    assert_eq!(
+        factory.ok(&["harness", "program", "codex", "codex/0.170.0"]),
+        format!("set the program of codex to {release}\n")
+    );
+    assert_eq!(
+        read(&factory.path("state/factory/harness-programs/codex")),
+        format!("{release}\n")
+    );
+    let show = factory.ok(&["harness", "show", "codex"]);
+    assert!(
+        show.contains(&format!("state: ready\nprogram: {release}\n")),
+        "{show}"
+    );
+    let json: Value =
+        serde_json::from_str(&factory.ok(&["harness", "show", "codex", "--json"])).unwrap();
+    assert_eq!(json["ok"]["program"], release.as_str());
+    assert!(
+        factory
+            .ok(&["harness", "show", "opencode"])
+            .contains("program: none named on this machine\n")
+    );
+
+    factory.note("The owner adds the fake ACP agent, names the directory that holds it, and a work runs on it.");
+    factory.write("fake.json", FAKE);
+    factory.ok(&["harness", "add", "fake.json"]);
+    let agent = format!("{FAKE_AGENT}/agent");
+    let wrong = refused(
+        &factory,
+        &["harness", "program", "fake", &agent],
+        "program-missing",
+    );
+    assert!(wrong.contains("is no directory"), "{wrong}");
+    factory.ok(&["harness", "program", "fake", FAKE_AGENT]);
+    let asked = factory.exits(
+        10,
+        &[
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "note",
+            "--harness",
+            "fake",
+            "--read-only",
+            "api",
+            "--wait",
+            "Write it down.",
+        ],
+    );
+    assert!(asked.contains("hello.txt or hi.txt?"), "{asked}");
+    let home = read(&factory.path("state/factory/works/w1/folder/home.json"));
+    let home: Value = serde_json::from_str(home.lines().next().unwrap()).unwrap();
+    assert_eq!(home["path"], "/usr/local/bin:/usr/bin:/bin");
+}
+
+#[test]
+fn an_added_harness_gets_its_tools_installed_and_on_path_after_the_toolchains() {
+    if std::env::var_os("FACTORY_MISE").is_none_or(|value| value.is_empty()) {
+        eprintln!(
+            "skipped: FACTORY_MISE must be set; the executor downloads a harness tool with mise"
+        );
+        return;
+    }
+    let Some(factory) = start_with_fake_agent("harness-tools") else {
+        return;
+    };
+    factory.write(
+        "fake.json",
+        &FAKE.replace("\"login\"", "\"tools\": [\"node@22.23.5\"], \"login\""),
+    );
+    factory.ok(&["harness", "add", "fake.json"]);
+    factory.ok(&["harness", "program", "fake", FAKE_AGENT]);
+    factory.exits(
+        10,
+        &[
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "note",
+            "--harness",
+            "fake",
+            "--read-only",
+            "api",
+            "--wait",
+            "Write it down.",
+        ],
+    );
+    let home = read(&factory.path("state/factory/works/w1/folder/home.json"));
+    let home: Value = serde_json::from_str(home.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        home["path"],
+        "/factory/harness-tools/node/bin:/usr/local/bin:/usr/bin:/bin"
+    );
+    assert!(
+        factory
+            .path("state/factory/toolchains/installs/node/22.23.5/bin/node")
+            .exists()
+    );
 }

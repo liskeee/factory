@@ -41,6 +41,7 @@ const RESULT_FILE: &str = "/factory/result/result.json";
 const REPOSITORIES: &str = "/factory/repositories";
 const SKILLS: &str = "/factory/skills";
 const TOOLCHAINS: &str = "/factory/toolchains";
+const HARNESS_TOOLS: &str = "/factory/harness-tools";
 const CACHE: &str = "/factory/cache";
 // the caches of package managers that rest in the kept cache of the work
 const CACHES: [(&str, &str); 4] = [
@@ -49,9 +50,9 @@ const CACHES: [(&str, &str); 4] = [
     ("npm_config_cache", "npm"),
     ("CARGO_HOME", "cargo"),
 ];
-const STAND_IN: &str = "stand-in";
-const CLAUDE_CODE: &str = "claude-code";
-const CODEX: &str = "codex";
+pub const STAND_IN: &str = "stand-in";
+pub const CLAUDE_CODE: &str = "claude-code";
+pub const CODEX: &str = "codex";
 
 struct Layout {
     folder: PathBuf,
@@ -208,10 +209,10 @@ fn failed(context: &str, error: io::Error) -> Failed {
 
 enum Harness<'a> {
     StandIn(&'a Path),
-    ClaudeCode(&'a Path, &'static str, PathBuf),
-    Codex(&'a Path, &'static str, PathBuf),
+    ClaudeCode(PathBuf, &'static str, PathBuf),
+    Codex(PathBuf, &'static str, PathBuf),
     // with no class entry the session runs on the default model of the harness
-    Acp(Box<AcpConfiguration>, &'a Path, Option<ClassEntry>, PathBuf),
+    Acp(Box<AcpConfiguration>, PathBuf, Option<ClassEntry>, PathBuf),
 }
 
 impl Harness<'_> {
@@ -291,6 +292,8 @@ fn no_login(title: &str, place: &Path) -> Failed {
 }
 
 fn harness<'a>(options: &'a Options, order: &'a SessionOrder) -> Result<Harness<'a>, Failed> {
+    let located =
+        |program: Option<&str>| crate::programs::located(&options.state, &order.harness, program);
     match order.harness.as_str() {
         STAND_IN => {
             Ok(Harness::StandIn(options.harness.as_deref().ok_or(
@@ -298,41 +301,19 @@ fn harness<'a>(options: &'a Options, order: &'a SessionOrder) -> Result<Harness<
             )?))
         }
         CLAUDE_CODE => {
-            let program = options
-                .claude_code
-                .as_deref()
-                .ok_or("FACTORY_CLAUDE_CODE names no Claude Code program")?;
+            let program = located(None)?;
             let model = sessions::class_model(&order.class).ok_or_else(|| no_model(order))?;
             let login = installed_login(options, "Claude Code", sessions::CLAUDE_CODE_LOGIN)?;
             Ok(Harness::ClaudeCode(program, model, login))
         }
         CODEX => {
-            let release = options
-                .codex
-                .as_deref()
-                .ok_or("FACTORY_CODEX names no Codex release directory")?;
+            let release = located(None)?;
             let model = sessions::codex_model(&order.class).ok_or_else(|| no_model(order))?;
             let login = codex_login(options.owner_home.as_deref().ok_or(NO_HOME)?)?;
             Ok(Harness::Codex(release, model, login))
         }
-        "opencode" => acp_harness(
-            sessions::opencode(),
-            options
-                .opencode
-                .as_deref()
-                .ok_or("FACTORY_OPENCODE names no OpenCode release directory"),
-            options,
-            order,
-        ),
-        "antigravity" => acp_harness(
-            sessions::antigravity(),
-            options
-                .antigravity
-                .as_deref()
-                .ok_or("FACTORY_ANTIGRAVITY names no Antigravity release directory"),
-            options,
-            order,
-        ),
+        "opencode" => acp_harness(sessions::opencode(), located(None)?, options, order),
+        "antigravity" => acp_harness(sessions::antigravity(), located(None)?, options, order),
         other => match &order.configuration {
             Some(text) => {
                 let configuration = AcpConfiguration::read(text).map_err(|faults| {
@@ -343,9 +324,8 @@ fn harness<'a>(options: &'a Options, order: &'a SessionOrder) -> Result<Harness<
                         faults.join("; ")
                     ))
                 })?;
-                // shortcut: no location of the program of an added harness is named until slice 12b brings `factory harness program`.
-                let none = "no location of its program is named on this machine";
-                acp_harness(configuration, Err(none), options, order)
+                let release = located(Some(&configuration.program))?;
+                acp_harness(configuration, release, options, order)
             }
             None => Err(format!("the executor has no adapter for the harness {other}").into()),
         },
@@ -354,11 +334,10 @@ fn harness<'a>(options: &'a Options, order: &'a SessionOrder) -> Result<Harness<
 
 fn acp_harness<'a>(
     configuration: AcpConfiguration,
-    release: Result<&'a Path, &str>,
+    release: PathBuf,
     options: &Options,
     order: &SessionOrder,
 ) -> Result<Harness<'a>, Failed> {
-    let release = release.map_err(|missing| format!("{}: {missing}", configuration.title))?;
     let model = match &configuration.models {
         None => None,
         Some(_) => Some(
@@ -426,7 +405,10 @@ pub fn toolchains(
                 .env("MISE_NODE_COREPACK", "1")
                 .output()
                 .map_err(|error| failed(&format!("cannot run mise: {error}")))?;
-            if !output.status.success() || !place.join("bin").is_dir() {
+            if output.status.success() && !place.join("bin").is_dir() {
+                return Err(failed("mise installed it with no bin directory"));
+            }
+            if !output.status.success() {
                 let told = String::from_utf8_lossy(&output.stderr);
                 let end: String = told.trim().chars().rev().take(500).collect();
                 return Err(failed(&end.chars().rev().collect::<String>()));
@@ -449,6 +431,13 @@ fn run_session(
     let identity = identity().ok_or("this machine has no commit identity")?;
     let toolchains = toolchains(&options.state, &order.toolchains)
         .map_err(|(toolchain, cause)| format!("the install of {toolchain} failed: {cause}"))?;
+    let harness_tools = match &harness {
+        Harness::Acp(configuration, ..) => self::toolchains(&options.state, &configuration.tools)
+            .map_err(|(tool, cause)| {
+            format!("the install of the harness tool {tool} failed: {cause}")
+        })?,
+        _ => Vec::new(),
+    };
     if !sandbox::available() {
         return Err(format!(
             "sessions run only under isolation, and {} is missing",
@@ -527,6 +516,9 @@ fn run_session(
     for (name, place) in &toolchains {
         grants.push(Grant::read_only(place, Path::new(TOOLCHAINS).join(name)));
     }
+    for (name, place) in &harness_tools {
+        grants.push(Grant::read_only(place, Path::new(HARNESS_TOOLS).join(name)));
+    }
     for clone in &clones {
         let inside = Path::new(REPOSITORIES).join(&clone.name);
         grants.push(if clone.writable {
@@ -574,6 +566,11 @@ fn run_session(
         path: toolchains
             .iter()
             .map(|(name, _)| Path::new(TOOLCHAINS).join(name).join("bin"))
+            .chain(
+                harness_tools
+                    .iter()
+                    .map(|(name, _)| Path::new(HARNESS_TOOLS).join(name).join("bin")),
+            )
             .collect(),
         identity: Some(identity.clone()),
         ..Execution::default()
@@ -610,7 +607,7 @@ fn run_session(
                 skills,
             };
             let claude_code = ClaudeCode {
-                program: program.to_path_buf(),
+                program,
                 silence: sessions::SILENCE,
             };
             Box::new(
@@ -629,7 +626,7 @@ fn run_session(
                 skills,
             };
             let codex = Codex {
-                release: release.to_path_buf(),
+                release,
                 silence: sessions::SILENCE,
             };
             Box::new(
@@ -650,7 +647,7 @@ fn run_session(
             };
             let acp = Acp {
                 configuration: *configuration,
-                release: release.to_path_buf(),
+                release,
                 silence: sessions::SILENCE,
             };
             Box::new(

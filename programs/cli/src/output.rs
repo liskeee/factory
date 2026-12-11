@@ -70,6 +70,12 @@ pub fn reply(reply: &Reply, done: &str, as_json: bool) {
         Reply::HarnessAdded { harness } => println!("added harness {harness}"),
         Reply::Harnesses { harnesses } => print!("{}", harness_lines(harnesses)),
         Reply::Harness(view) => print!("{}", harness(view)),
+        Reply::HarnessProgram { program } => {
+            println!(
+                "{}",
+                program.as_deref().unwrap_or("none named on this machine")
+            )
+        }
     }
 }
 
@@ -127,6 +133,11 @@ fn harness(view: &HarnessView) -> String {
         Some(reason) => text.push_str(&format!("state: held: {reason}\n")),
         None => text.push_str(&format!("state: {}\n", view.state)),
     }
+    let program = view.program.as_deref();
+    text.push_str(&format!(
+        "program: {}\n",
+        program.unwrap_or("none named on this machine")
+    ));
     text.push_str(&format!(
         "sessions: {} of {}\nsession limit: {} (default {})\n",
         view.sessions_running, view.session_limit, view.session_limit, view.session_limit_default

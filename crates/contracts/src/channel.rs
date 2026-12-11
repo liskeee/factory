@@ -38,6 +38,10 @@ pub fn executor_channel_path() -> Result<PathBuf, String> {
     Ok(runtime_directory()?.join("executor.sock"))
 }
 
+pub fn executor_control_channel_path() -> Result<PathBuf, String> {
+    Ok(runtime_directory()?.join("executor-control.sock"))
+}
+
 pub fn hosting_credential_path(host: &str) -> Result<PathBuf, String> {
     let data = match env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
         Some(data) => PathBuf::from(data),

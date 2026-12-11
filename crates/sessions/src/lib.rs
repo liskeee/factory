@@ -23,6 +23,7 @@ pub use codex::{
 };
 pub use configuration::{
     AcpConfiguration, BUILT_IN, CLASSES, ClassEntry, Description, Fault, SESSION_LIMIT, built_in,
+    harness_name,
 };
 pub use first_message::{FirstMessage, REMINDER, SessionRepository, SkillDelivery};
 pub use harness::{

@@ -26,11 +26,9 @@ fn harness() -> Option<Harness> {
 
 fn start(name: &str) -> Option<Factory> {
     let harness = harness()?;
-    let factory = Factory::start_processes_with(
-        name,
-        &[("FACTORY_OPENCODE", harness.release.display().to_string())],
-        &[],
-    )?;
+    let factory = Factory::start_processes(name)?;
+    let location = harness.release.display().to_string();
+    factory.ok(&["harness", "program", HARNESS, &location]);
     prepare(&factory, "OpenCode");
     Some(factory)
 }

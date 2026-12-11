@@ -69,6 +69,14 @@ fn session_limit() -> u32 {
 }
 
 // One fault of a configuration, as the owner is told it.
+// Lower-case letters, digits and `-`, from a letter.
+pub fn harness_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fault {
     pub field: &'static str,
@@ -95,12 +103,7 @@ impl AcpConfiguration {
     fn faults(&self) -> Vec<Fault> {
         let mut faults = Vec::new();
         let mut fault = |field, description| faults.push(Fault { field, description });
-        let named = self.name.starts_with(|c: char| c.is_ascii_lowercase())
-            && self
-                .name
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-        if !named {
+        if !harness_name(&self.name) {
             fault(
                 "name",
                 format!(

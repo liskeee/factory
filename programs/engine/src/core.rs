@@ -449,6 +449,15 @@ impl Core {
                 };
                 Reply::Harness(Box::new(views::harness_view(&state, described)))
             }
+            Request::NameHarnessProgram { .. } | Request::ShowHarnessProgram { .. } => {
+                return Err(Refusal::Problems(vec![workflow::Problem {
+                    code: "wrong-channel",
+                    field: None,
+                    description:
+                        "the location of a harness program belongs to the executor of its machine"
+                            .into(),
+                }]));
+            }
         })
     }
 }

@@ -25,6 +25,9 @@ Entry points:
   factory project harness <project> <harness>
   factory project flow <project> [<flow>]
   factory project show <project>
+  factory harness add <file>
+  factory harness program <harness> <path>  the program of a harness on this machine
+  factory harness list|show [<harness>]
   factory flow add <file> [--project <project>]
   factory flow default <flow>
   factory flow show <flow> [--project <project>]
@@ -133,8 +136,18 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, String> {
             }
         }
         "harness" => {
-            let action = arguments.word("add, list or show")?;
+            let action = arguments.word("add, program, list or show")?;
             match action.as_str() {
+                "program" => {
+                    let harness = arguments.word("a harness")?;
+                    let path = arguments.word("the location of its program")?;
+                    let path = std::path::absolute(&path)
+                        .ok()
+                        .and_then(|path| path.to_str().map(str::to_string))
+                        .ok_or_else(|| format!("`{path}` cannot be made an absolute path"))?;
+                    let done = format!("set the program of {harness} to {path}");
+                    send(Request::NameHarnessProgram { harness, path }, done)
+                }
                 "add" => {
                     let text = read_text(&arguments.word("a harness configuration file")?)?;
                     send(Request::AddHarness { text }, String::new())
@@ -549,7 +562,16 @@ fn run(plan: Plan, json: bool) -> Result<ExitCode, Failure> {
             wait_for,
         } => {
             let ending = matches!(request, Request::End { .. });
-            let reply = client::send(request)?;
+            let mut reply = client::send(request)?;
+            if let Reply::Harness(view) = &mut reply {
+                // no executor on this machine names no location
+                let asked = Request::ShowHarnessProgram {
+                    harness: view.harness.clone(),
+                };
+                if let Ok(Reply::HarnessProgram { program }) = client::send(asked) {
+                    view.program = program;
+                }
+            }
             let Some(work) = wait_for else {
                 output::reply(&reply, &done, json);
                 return Ok(ExitCode::SUCCESS);

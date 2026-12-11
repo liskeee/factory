@@ -29,6 +29,7 @@ record("home.json", {
     "directory": os.path.isdir(os.path.join(HOME, "config/empty")),
     "setting": os.environ.get("FAKE_SETTING"),
     "cwd": os.getcwd(),
+    "path": os.environ.get("PATH"),
 })
 with open(login, "w") as file:
     file.write("renewed")
