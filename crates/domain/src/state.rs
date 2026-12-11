@@ -282,6 +282,8 @@ pub struct Work {
     pub filed_at: u64,
     // the time of the last event of the work before it ended
     pub last_at: u64,
+    // the time of the newest event that set the work at its step: a step's end or a command of the owner
+    pub ready_at: u64,
 }
 
 impl Work {
@@ -395,6 +397,7 @@ impl Work {
 
     fn enter(&mut self, step: usize) {
         self.fresh_starts = 0;
+        self.ready_at = self.last_at;
         if let Some(next) = self.flow.steps.get(step) {
             *self.visits.entry(next.name.clone()).or_default() += 1;
         }
@@ -668,6 +671,7 @@ impl State {
                     red_checks: 0,
                     filed_at: self.at,
                     last_at: self.at,
+                    ready_at: self.at,
                 };
                 work.enter(0);
                 self.works.push(work);
@@ -758,6 +762,7 @@ impl State {
                 {
                     work.history.push(Entry::Answer { file });
                     work.status = Status::Ready { step };
+                    work.ready_at = work.last_at;
                 }
             }
             Event::WorkRetried { work, rounds } => {
@@ -1353,6 +1358,35 @@ mod tests {
                 .map(|(record, event)| (record as u64, 0, event)),
         );
         assert_eq!(state.harnesses["kilo"], "second");
+    }
+
+    #[test]
+    fn a_work_is_ready_at_its_step_from_the_event_that_set_it_there() {
+        let mut events = filed();
+        events.push(ended(0, Verdict::Passed));
+        events.push(started(1, StartReason::FirstRun));
+        events.push(unfinished(1, true));
+        let work = fold(&events);
+        assert_eq!(
+            (work.status.clone(), work.ready_at),
+            (Status::Ready { step: 1 }, 10)
+        );
+        events.push(Event::StepStopped {
+            work: "w1".into(),
+            step: 1,
+            reason: StopReason::ChecksWithoutResult {
+                cause: "none listed".into(),
+            },
+        });
+        events.push(Event::WorkRetried {
+            work: "w1".into(),
+            rounds: None,
+        });
+        let work = fold(&events);
+        assert_eq!(
+            (work.status, work.ready_at),
+            (Status::Ready { step: 1 }, 50)
+        );
     }
 
     #[test]

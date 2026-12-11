@@ -1,5 +1,6 @@
 use std::fs;
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,6 +20,8 @@ const PLAN: &str = r#"printf -- '- [ ] add a greeting\n' > "$folder/steps/plan.m
 printf '{"verdict":"passed"}' > "$result""#;
 const DESCRIPTION: &str = r#"mkdir -p "$folder/steps/pull-request"
 printf '# Add a greeting\n\nAdds greeting-t25.md for the hosting proof.\n' > "$folder/steps/pull-request/tiny.md""#;
+
+static SCENARIOS: AtomicU32 = AtomicU32::new(0);
 
 struct Sandbox {
     slug: String,
@@ -45,7 +48,8 @@ impl Sandbox {
         Some(Sandbox {
             slug,
             run: format!("t25-{seconds}-{scenario}"),
-            instance: format!("t{seconds}"),
+            // scenarios run side by side start in the same second
+            instance: format!("t{seconds}{}", SCENARIOS.fetch_add(1, Ordering::Relaxed)),
         })
     }
 

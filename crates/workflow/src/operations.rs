@@ -6,6 +6,8 @@ use crate::{FileEntry, StepEnd, StepOutcome, StepRepository, StepRequest};
 
 pub const PULL_REQUESTS_FILE: &str = "pull-requests.md";
 const OPEN_REPORT: &str = "open-pull-request.md";
+// an empty list of checks counts as not yet this long, fixed in the factory
+const UNLISTED_LIMIT: Duration = Duration::from_secs(300);
 
 // The places among the files of the factory whose whole state an operation leaves at its result.
 pub fn report_places(operation: Operation) -> &'static [&'static str] {
@@ -59,8 +61,12 @@ pub struct PullRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Checks {
     Pending,
+    // the hosting lists no check for the commit
+    Unlisted,
     Green,
     Red { log: String },
+    // every check ended and none is red, but these gave no result
+    NoResult { checks: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -329,6 +335,7 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
                     .into(),
             ));
         }
+        // the limits count from the event in the store that set the work waiting at the step
         let started = self.clock.elapsed();
         let mut numbers = Vec::new();
         for target in targets {
@@ -353,6 +360,8 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
         }
         loop {
             let mut pending = Vec::new();
+            let mut unlisted = Vec::new();
+            let mut without = Vec::new();
             let mut red = Vec::new();
             let mut reports = Vec::new();
             let mut conflicts = Vec::new();
@@ -399,6 +408,11 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
                 match self.retried(|hosting| hosting.checks(hosted, &target.commit)) {
                     Ok(Checks::Green) => {}
                     Ok(Checks::Pending) => pending.push(hosted.name.clone()),
+                    Ok(Checks::Unlisted) => unlisted.push(target),
+                    Ok(Checks::NoResult { checks }) => without.push(format!(
+                        "the checks of {} ended with no result: {checks}",
+                        hosted.name
+                    )),
                     Ok(Checks::Red { log }) => red.push(FileEntry {
                         path: format!("checks/{}.md", hosted.name),
                         content: format!(
@@ -421,15 +435,29 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
             if !reports.is_empty() {
                 return Ok(not_passed(reports, conflicts));
             }
-            if pending.is_empty() {
-                return Ok(passed());
+            if pending.is_empty() && unlisted.is_empty() {
+                return Ok(match without.is_empty() {
+                    true => passed(),
+                    false => no_result(without.join("; ")),
+                });
             }
-            let waited = self.clock.elapsed().saturating_sub(started);
+            let waited = request.waited + self.clock.elapsed().saturating_sub(started);
             if waited >= self.waiting.limit {
+                pending.extend(unlisted.iter().map(|target| target.hosted.name.clone()));
                 return Ok(no_result(format!(
                     "the checks of {} did not end within the limit of {} s",
                     pending.join(", "),
                     self.waiting.limit.as_secs()
+                )));
+            }
+            if pending.is_empty() && waited >= UNLISTED_LIMIT {
+                let commits: Vec<String> = unlisted
+                    .iter()
+                    .map(|target| format!("the commit {} of {}", target.commit, target.hosted.name))
+                    .collect();
+                return Ok(no_result(format!(
+                    "the hosting lists no check for {}",
+                    commits.join(", ")
                 )));
             }
             self.clock.sleep(self.waiting.interval);
@@ -656,6 +684,7 @@ mod tests {
             start: Start::First,
             start_reason: StartReason::Round,
             reopen: false,
+            waited: Duration::ZERO,
             reason: None,
             answered: Vec::new(),
             repositories: vec![
@@ -700,6 +729,16 @@ mod tests {
         clock: &mut FakeClock,
         request: &StepRequest,
     ) -> StepEnd {
+        run_with_limit(hosting, publisher, clock, request, 60)
+    }
+
+    fn run_with_limit(
+        hosting: &FakeHosting,
+        publisher: &mut FakePublisher,
+        clock: &mut FakeClock,
+        request: &StepRequest,
+        limit: u64,
+    ) -> StepEnd {
         let StepKind::Operation(operation) = request.kind else {
             unreachable!()
         };
@@ -709,7 +748,7 @@ mod tests {
             clock,
             waiting: Waiting {
                 interval: Duration::from_secs(10),
-                limit: Duration::from_secs(60),
+                limit: Duration::from_secs(limit),
             },
             branch: BRANCH,
         }
@@ -916,17 +955,29 @@ mod tests {
     }
 
     fn waiting(polls: Vec<Result<(PullRequest, Checks), HostingError>>) -> (StepEnd, FakeClock) {
+        waiting_after(polls, 60, 0)
+    }
+
+    // the wait with a time limit, after the work already waited `waited` seconds at the step
+    fn waiting_after(
+        polls: Vec<Result<(PullRequest, Checks), HostingError>>,
+        limit: u64,
+        waited: u64,
+    ) -> (StepEnd, FakeClock) {
         let hosting = FakeHosting {
             existing: RefCell::new(Some(open(COMMIT))),
             polls: RefCell::new(polls.into()),
             ..FakeHosting::default()
         };
         let mut clock = FakeClock::default();
-        let end = run(
+        let mut request = request(Operation::WaitForChecks, None);
+        request.waited = Duration::from_secs(waited);
+        let end = run_with_limit(
             &hosting,
             &mut FakePublisher::default(),
             &mut clock,
-            &request(Operation::WaitForChecks, None),
+            &request,
+            limit,
         );
         (end, clock)
     }
@@ -1064,6 +1115,65 @@ mod tests {
             }
         );
         assert_eq!(clock.now, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn the_time_limit_counts_from_the_event_that_set_the_work_waiting() {
+        let (end, clock) = waiting_after(vec![Ok((open(COMMIT), Checks::Pending))], 60, 40);
+        assert_eq!(
+            stop(&end),
+            &StopReason::ChecksWithoutResult {
+                cause: "the checks of api did not end within the limit of 60 s".into()
+            }
+        );
+        assert_eq!(clock.now, Duration::from_secs(20));
+    }
+
+    #[test]
+    fn an_empty_list_of_checks_waits_300_seconds_and_then_stops_the_work() {
+        let (end, clock) = waiting_after(vec![Ok((open(COMMIT), Checks::Unlisted))], 3600, 100);
+        assert_eq!(
+            stop(&end),
+            &StopReason::ChecksWithoutResult {
+                cause: format!("the hosting lists no check for the commit {COMMIT} of api")
+            }
+        );
+        assert_eq!(clock.now, Duration::from_secs(200));
+    }
+
+    #[test]
+    fn checks_listed_within_300_seconds_are_waited_for() {
+        // the fake gives one entry to the pull request and one to the checks of each poll
+        let mut polls = vec![Ok((open(COMMIT), Checks::Unlisted)); 50];
+        polls.push(Ok((open(COMMIT), Checks::Green)));
+        let (end, clock) = waiting_after(polls, 3600, 0);
+        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert!(clock.now > Duration::from_secs(200) && clock.now < UNLISTED_LIMIT);
+    }
+
+    #[test]
+    fn a_time_limit_below_300_seconds_ends_an_empty_wait_with_its_own_reason() {
+        let (end, _) = waiting_after(vec![Ok((open(COMMIT), Checks::Unlisted))], 60, 0);
+        assert_eq!(
+            stop(&end),
+            &StopReason::ChecksWithoutResult {
+                cause: "the checks of api did not end within the limit of 60 s".into()
+            }
+        );
+    }
+
+    #[test]
+    fn checks_ended_with_no_result_stop_the_work_with_no_round() {
+        let checks = Checks::NoResult {
+            checks: "build cancelled".into(),
+        };
+        let (end, _) = waiting(vec![Ok((open(COMMIT), checks))]);
+        assert_eq!(
+            stop(&end),
+            &StopReason::ChecksWithoutResult {
+                cause: "the checks of api ended with no result: build cancelled".into()
+            }
+        );
     }
 
     #[test]

@@ -8,7 +8,6 @@ use workflow::{Checks, HostedRepository, Hosting, HostingError, PullRequest, Pul
 const API: &str = "https://api.github.com";
 const LOG_LINES: usize = 80;
 const LOG_BYTES: usize = 20_000;
-const PASSING: [&str; 3] = ["success", "neutral", "skipped"];
 const CHECK_PAGES: u32 = 10;
 
 type Credential = Box<dyn Fn() -> Result<String, String> + Send>;
@@ -238,20 +237,49 @@ impl Hosting for GitHub {
                 break;
             }
         }
-        let failed = match seen(&runs, total) {
+        if matches!(seen(&runs, total, &[]), Seen::Pending) {
+            return Ok(Checks::Pending);
+        }
+        // shortcut: one page of 100 commit statuses, one for each context; more when a commit carries more
+        let answer = self.call(
+            "GET",
+            &format!("/repos/{slug}/commits/{commit}/status?per_page=100"),
+            None,
+        )?;
+        let statuses = answer.json()?["statuses"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let (red, without) = match seen(&runs, total, &statuses) {
             Seen::Pending => return Ok(Checks::Pending),
-            Seen::Complete(failed) if failed.is_empty() => return Ok(Checks::Green),
-            Seen::Complete(failed) => failed,
+            Seen::Unlisted => return Ok(Checks::Unlisted),
+            Seen::Ended { red, without } => (red, without),
         };
+        if red.is_empty() {
+            return Ok(match without.is_empty() {
+                true => Checks::Green,
+                false => Checks::NoResult {
+                    checks: without.join(", "),
+                },
+            });
+        }
         let mut log = String::new();
-        for run in failed {
+        for check in red {
+            if let Some(context) = check["context"].as_str() {
+                log.push_str(&format!(
+                    "## {context} (commit status failure)\n\n{}\n{}\n\n",
+                    check["target_url"].as_str().unwrap_or_default(),
+                    check["description"].as_str().unwrap_or_default(),
+                ));
+                continue;
+            }
             log.push_str(&format!(
                 "## {} ({})\n\n{}\n{}\n\n```\n{}\n```\n\n",
-                run["name"].as_str().unwrap_or("check"),
-                run["conclusion"].as_str().unwrap_or_default(),
-                run["html_url"].as_str().unwrap_or_default(),
-                run["output"]["title"].as_str().unwrap_or_default(),
-                run["id"]
+                check["name"].as_str().unwrap_or("check"),
+                check["conclusion"].as_str().unwrap_or_default(),
+                check["html_url"].as_str().unwrap_or_default(),
+                check["output"]["title"].as_str().unwrap_or_default(),
+                check["id"]
                     .as_u64()
                     .map(|job| self.log_of(&slug, job))
                     .unwrap_or_default()
@@ -292,19 +320,45 @@ impl Hosting for GitHub {
 
 enum Seen<'a> {
     Pending,
-    Complete(Vec<&'a Value>),
+    Unlisted,
+    // the red check runs and commit statuses, and the name and outcome of each check with no result
+    Ended {
+        red: Vec<&'a Value>,
+        without: Vec<String>,
+    },
 }
 
-fn seen(runs: &[Value], total: Option<u64>) -> Seen<'_> {
-    let all_listed = total == Some(runs.len() as u64);
-    if runs.is_empty() || !all_listed || runs.iter().any(|run| run["status"] != "completed") {
+fn seen<'a>(runs: &'a [Value], total: Option<u64>, statuses: &'a [Value]) -> Seen<'a> {
+    let all_listed = total.unwrap_or_default() == runs.len() as u64;
+    if !all_listed
+        || runs.iter().any(|run| run["status"] != "completed")
+        || statuses.iter().any(|status| status["state"] == "pending")
+    {
         return Seen::Pending;
     }
-    Seen::Complete(
-        runs.iter()
-            .filter(|run| !PASSING.contains(&run["conclusion"].as_str().unwrap_or_default()))
-            .collect(),
-    )
+    if runs.is_empty() && statuses.is_empty() {
+        return Seen::Unlisted;
+    }
+    let mut red = Vec::new();
+    let mut without = Vec::new();
+    let outcomes = runs
+        .iter()
+        .map(|run| (run, "name", run["conclusion"].as_str().unwrap_or("none")))
+        .chain(statuses.iter().map(|status| {
+            let state = status["state"].as_str().unwrap_or("none");
+            (status, "context", state)
+        }));
+    for (check, name, outcome) in outcomes {
+        match outcome {
+            "success" | "neutral" | "skipped" => {}
+            "failure" | "timed_out" => red.push(check),
+            _ => without.push(format!(
+                "{} {outcome}",
+                check[name].as_str().unwrap_or("check")
+            )),
+        }
+    }
+    Seen::Ended { red, without }
 }
 
 fn pull_of(pull: &Value) -> Result<PullRequest, HostingError> {
@@ -500,7 +554,12 @@ fn message(answer: &Answer) -> String {
 
 fn tail(log: &str) -> String {
     let lines: Vec<&str> = log.lines().collect();
-    let kept = lines[lines.len().saturating_sub(LOG_LINES)..].join("\n");
+    // the log ends at the last error the hosting marks in it
+    let end = lines
+        .iter()
+        .rposition(|line| line.contains("##[error]"))
+        .map_or(lines.len(), |last| last + 1);
+    let kept = lines[end.saturating_sub(LOG_LINES)..end].join("\n");
     let start = kept.len().saturating_sub(LOG_BYTES);
     let start = (start..=kept.len())
         .find(|index| kept.is_char_boundary(*index))
@@ -576,23 +635,86 @@ mod tests {
         assert!(commit_id("HEAD").is_err());
     }
 
+    fn run(status: &str, conclusion: Option<&str>) -> Value {
+        json!({"name": "build", "status": status, "conclusion": conclusion})
+    }
+
+    fn done(conclusion: &str) -> Value {
+        run("completed", Some(conclusion))
+    }
+
+    fn status(state: &str) -> Value {
+        json!({"context": "ci/deploy", "state": state})
+    }
+
+    fn ended(seen: Seen) -> (usize, Vec<String>) {
+        match seen {
+            Seen::Ended { red, without } => (red.len(), without),
+            other => panic!("not ended: {}", matches!(other, Seen::Pending)),
+        }
+    }
+
     #[test]
-    fn checks_are_green_only_when_every_run_was_listed_and_completed() {
-        let done = |conclusion: &str| json!({"status": "completed", "conclusion": conclusion});
-        let queued = json!({"status": "queued", "conclusion": null});
-        assert!(matches!(seen(&[], Some(0)), Seen::Pending));
-        assert!(matches!(seen(&[], None), Seen::Pending));
-        assert!(matches!(seen(&[done("success")], Some(2)), Seen::Pending));
-        assert!(matches!(seen(&[done("success")], None), Seen::Pending));
+    fn checks_are_judged_only_when_every_run_was_listed_and_every_check_ended() {
+        let queued = run("queued", None);
         assert!(matches!(
-            seen(&[done("success"), queued], Some(2)),
+            seen(&[done("success")], Some(2), &[]),
             Seen::Pending
         ));
-        assert!(
-            matches!(seen(&[done("success"), done("skipped")], Some(2)), Seen::Complete(failed) if failed.is_empty())
+        assert!(matches!(seen(&[done("success")], None, &[]), Seen::Pending));
+        assert!(matches!(
+            seen(&[done("success"), queued], Some(2), &[]),
+            Seen::Pending
+        ));
+        assert!(matches!(
+            seen(&[done("success")], Some(1), &[status("pending")]),
+            Seen::Pending
+        ));
+        assert!(matches!(seen(&[], Some(0), &[]), Seen::Unlisted));
+        assert!(matches!(seen(&[], None, &[]), Seen::Unlisted));
+        assert_eq!(
+            ended(seen(
+                &[done("success"), done("skipped"), done("neutral")],
+                Some(3),
+                &[status("success")]
+            )),
+            (0, Vec::new())
         );
-        let runs = [done("success"), done("failure"), done("something-new")];
-        assert!(matches!(seen(&runs, Some(3)), Seen::Complete(failed) if failed.len() == 2));
+        assert_eq!(
+            ended(seen(&[], Some(0), &[status("success")])),
+            (0, Vec::new())
+        );
+    }
+
+    #[test]
+    fn red_no_result_and_green_come_from_check_runs_and_commit_statuses_alike() {
+        let runs = [done("failure"), done("timed_out"), done("success")];
+        assert_eq!(
+            ended(seen(&runs, Some(3), &[status("failure")])),
+            (3, Vec::new())
+        );
+        let runs = [
+            done("cancelled"),
+            done("action_required"),
+            done("stale"),
+            done("something-new"),
+        ];
+        assert_eq!(
+            ended(seen(&runs, Some(4), &[status("error")])),
+            (
+                0,
+                vec![
+                    "build cancelled".to_string(),
+                    "build action_required".into(),
+                    "build stale".into(),
+                    "build something-new".into(),
+                    "ci/deploy error".into(),
+                ]
+            )
+        );
+        // red wins over no result
+        let (red, without) = ended(seen(&[done("cancelled")], Some(1), &[status("failure")]));
+        assert_eq!((red, without.len()), (1, 1));
     }
 
     #[test]
@@ -601,5 +723,19 @@ mod tests {
         let kept = tail(&log);
         assert!(kept.starts_with("line 120"));
         assert!(kept.ends_with("line 199"));
+    }
+
+    #[test]
+    fn a_log_ends_at_the_last_error_the_hosting_marks_in_it() {
+        let mut log: String = (0..200).map(|line| format!("line {line}\n")).collect();
+        log.push_str("Z ##[error]the test failed\n");
+        log.push_str("Z ##[error]Process completed with exit code 1.\n");
+        log.push_str("Z Post job cleanup.\n");
+        let kept = tail(&log);
+        assert!(kept.starts_with("line 122"), "{kept}");
+        assert!(
+            kept.ends_with("Z ##[error]Process completed with exit code 1."),
+            "{kept}"
+        );
     }
 }

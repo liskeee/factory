@@ -6,6 +6,7 @@ pub use operations::{
 };
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sessions::AcpConfiguration;
 
@@ -52,6 +53,8 @@ pub struct StepRequest {
     pub start_reason: StartReason,
     // the owner retried the stop at a closed pull request, so the operation opens it again
     pub reopen: bool,
+    // how long the work has waited at the step since the event in the store that set it there
+    pub waited: Duration,
     pub reason: Option<String>,
     pub answered: Vec<String>,
     pub repositories: Vec<StepRepository>,
@@ -1009,6 +1012,10 @@ impl<S: Store> Factory<S> {
                     }
                 ]
             ),
+            waited: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .saturating_sub(Duration::from_secs(work.ready_at)),
             reason,
             answered,
             repositories: work
