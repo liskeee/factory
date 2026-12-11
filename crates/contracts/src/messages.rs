@@ -495,6 +495,11 @@ pub enum StatusView {
         step: String,
         reason: String,
     },
+    // `resets_at` in seconds since the Unix epoch, as the hosting names it
+    WaitingForBudget {
+        step: String,
+        resets_at: u64,
+    },
     WaitingAnswer {
         step: String,
         questions: Vec<Asked>,

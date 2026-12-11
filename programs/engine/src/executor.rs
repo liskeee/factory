@@ -3,7 +3,7 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use contracts::{
     EndOrder, EndReport, FILE_LIMIT, Failure, FolderFile, Hello, MachineGreeting, MachineStop,
@@ -18,8 +18,8 @@ use domain::{
 use integrations::GitHub;
 use serde::de::DeserializeOwned;
 use workflow::{
-    Clock, FileEntry, HostedRepository, HostingError, Machine, Operations, Publisher, RunningTotal,
-    Start, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper, Waiting,
+    Budget, Clock, FileEntry, HostedRepository, HostingError, Machine, Operations, Publisher,
+    RunningTotal, Start, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper, Waiting,
 };
 
 use crate::server::VERSION;
@@ -33,6 +33,8 @@ pub struct LocalExecutor {
     github: GitHub,
     waiting: Waiting,
     running: Arc<Mutex<Option<RunningSession>>>,
+    // the work that waits out a spent request budget, and the reset
+    budget: Arc<Mutex<Option<(String, u64)>>>,
 }
 
 // The running session: its work, the connection whose closing stops it, and its last running total.
@@ -65,6 +67,7 @@ impl LocalExecutor {
                 limit: seconds("FACTORY_CHECKS_SECONDS", 3600),
             },
             running: Arc::default(),
+            budget: Arc::default(),
         }
     }
 
@@ -75,7 +78,11 @@ impl LocalExecutor {
     fn operate(&mut self, operation: Operation, request: &StepRequest) -> Result<StepEnd, String> {
         let branch = self.branch(&request.work);
         let requests = self.github.requests();
-        let mut clock = SystemClock(Instant::now());
+        let mut clock = SystemClock {
+            start: Instant::now(),
+            work: &request.work,
+            budget: &self.budget,
+        };
         let end = Operations {
             hosting: &self.github,
             publisher: &mut ExecutorPublisher {
@@ -218,15 +225,29 @@ fn connect(channel: &Path) -> Result<Connection, String> {
     Ok(Connection { reader, writer })
 }
 
-struct SystemClock(Instant);
+struct SystemClock<'a> {
+    start: Instant,
+    work: &'a str,
+    budget: &'a Mutex<Option<(String, u64)>>,
+}
 
-impl Clock for SystemClock {
+impl Clock for SystemClock<'_> {
     fn elapsed(&self) -> Duration {
-        self.0.elapsed()
+        self.start.elapsed()
     }
 
     fn sleep(&mut self, duration: Duration) {
         std::thread::sleep(duration);
+    }
+
+    fn wait_for_budget(&mut self, resets_at: u64) {
+        *lock(self.budget) = Some((self.work.to_string(), resets_at));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        // one second past the reset, since the hosting names it to the second
+        std::thread::sleep(Duration::from_secs(resets_at.saturating_sub(now) + 1));
+        lock(self.budget).take();
     }
 }
 
@@ -273,6 +294,16 @@ impl Machine for LocalExecutor {
         })
     }
 
+    fn budget(&self) -> Budget {
+        let budget = Arc::clone(&self.budget);
+        Arc::new(move |work| {
+            lock(&budget)
+                .as_ref()
+                .filter(|(waiting, _)| waiting == work)
+                .map(|(_, resets_at)| *resets_at)
+        })
+    }
+
     fn running_total(&self) -> RunningTotal {
         let running = Arc::clone(&self.running);
         Arc::new(move |work| {
@@ -307,7 +338,11 @@ impl Machine for LocalExecutor {
                 publisher: &mut ExecutorPublisher {
                     channel: &self.channel,
                 },
-                clock: &mut SystemClock(Instant::now()),
+                clock: &mut SystemClock {
+                    start: Instant::now(),
+                    work,
+                    budget: &self.budget,
+                },
                 waiting: self.waiting,
                 branch: &branch,
             }

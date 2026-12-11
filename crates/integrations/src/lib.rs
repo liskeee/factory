@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use workflow::{Checks, HostedRepository, Hosting, HostingError, PullRequest, PullState};
@@ -89,21 +90,10 @@ impl GitHub {
                 reset,
             });
         }
-        let exhausted = answer.header("x-ratelimit-remaining") == Some("0");
-        match answer.status {
-            200..=399 => Ok(answer),
-            429 | 500..=599 => Err(transient(method, path, &answer)),
-            403 if exhausted => Err(transient(method, path, &answer)),
-            401 => Err(HostingError::Refused(format!(
-                "{method} {path} answered 401: {}; log in to `gh` on this machine and answer `retry`",
-                message(&answer)
-            ))),
-            _ => Err(HostingError::Refused(format!(
-                "{method} {path} answered {}: {}",
-                answer.status,
-                message(&answer)
-            ))),
-        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        judged(method, path, answer, now)
     }
 
     fn log_of(&self, slug: &str, job: u64) -> String {
@@ -520,6 +510,41 @@ fn commit_id(commit: &str) -> Result<&str, HostingError> {
     }
 }
 
+// The answer of the hosting at `now`, in seconds since the Unix epoch: a spent budget waits until the
+// time a secondary limit gives in `retry-after`, or else the reset of a primary limit with no request left.
+fn judged(method: &str, path: &str, answer: Answer, now: u64) -> Result<Answer, HostingError> {
+    let number = |name: &str| {
+        answer
+            .header(name)
+            .and_then(|value| value.parse::<u64>().ok())
+    };
+    let spent = match (number("retry-after"), number("x-ratelimit-remaining")) {
+        (Some(after), _) => Some(now + after),
+        (None, Some(0)) => number("x-ratelimit-reset"),
+        _ => None,
+    };
+    match (answer.status, spent) {
+        (200..=399, _) => Ok(answer),
+        (403 | 429, Some(resets_at)) => {
+            eprintln!(
+                "factory-engine: {method} {path} answered {}: the request budget is spent until {resets_at}",
+                answer.status
+            );
+            Err(HostingError::Spent { resets_at })
+        }
+        (429 | 500..=599, _) => Err(transient(method, path, &answer)),
+        (401, _) => Err(HostingError::Refused(format!(
+            "{method} {path} answered 401: {}; log in to `gh` on this machine and answer `retry`",
+            message(&answer)
+        ))),
+        _ => Err(HostingError::Refused(format!(
+            "{method} {path} answered {}: {}",
+            answer.status,
+            message(&answer)
+        ))),
+    }
+}
+
 fn transient(method: &str, path: &str, answer: &Answer) -> HostingError {
     let problem = format!(
         "{method} {path} answered {}: {}",
@@ -578,6 +603,52 @@ mod tests {
         assert_eq!(answer.status, 201);
         assert_eq!(answer.header("X-RateLimit-Remaining"), Some("4999"));
         assert_eq!(answer.json().unwrap()["number"], 3);
+    }
+
+    fn answer(status: u16, headers: &[(&str, &str)]) -> Answer {
+        Answer {
+            status,
+            headers: headers
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+            body: br#"{"message":"API rate limit exceeded"}"#.to_vec(),
+        }
+    }
+
+    fn judged_at(status: u16, headers: &[(&str, &str)]) -> Result<Answer, HostingError> {
+        judged("GET", "/repos/o/r", answer(status, headers), 1_000)
+    }
+
+    #[test]
+    fn a_spent_budget_waits_until_the_reset_the_hosting_names() {
+        let primary = [
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", "4600"),
+        ];
+        for status in [403, 429] {
+            assert_eq!(
+                judged_at(status, &primary).err(),
+                Some(HostingError::Spent { resets_at: 4600 })
+            );
+        }
+        let secondary = [("retry-after", "60"), ("x-ratelimit-remaining", "12")];
+        assert_eq!(
+            judged_at(403, &secondary).err(),
+            Some(HostingError::Spent { resets_at: 1060 })
+        );
+    }
+
+    #[test]
+    fn a_limit_with_no_time_is_retried_and_a_plain_403_refused() {
+        assert!(matches!(
+            judged_at(429, &[]),
+            Err(HostingError::Transient(_))
+        ));
+        assert!(matches!(
+            judged_at(403, &[("x-ratelimit-remaining", "12")]),
+            Err(HostingError::Refused(_))
+        ));
     }
 
     #[test]

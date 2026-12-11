@@ -38,18 +38,23 @@ pub fn project_view(project: &Project) -> ProjectView {
 pub fn work_view(
     work: &Work,
     waiting: &BTreeMap<String, String>,
+    budget: Option<u64>,
     tokens: Option<u64>,
     now: u64,
     harnesses: &[sessions::Description],
 ) -> WorkView {
     let name = |step: usize| work.flow.steps[step].name.clone();
     let status = match &work.status {
-        Status::Ready { step } => match waiting.get(&work.id) {
-            Some(reason) => StatusView::WaitingForExecutor {
+        Status::Ready { step } => match (waiting.get(&work.id), budget) {
+            (Some(reason), _) => StatusView::WaitingForExecutor {
                 step: name(*step),
                 reason: reason.clone(),
             },
-            None => StatusView::Running { step: name(*step) },
+            (None, Some(resets_at)) => StatusView::WaitingForBudget {
+                step: name(*step),
+                resets_at,
+            },
+            (None, None) => StatusView::Running { step: name(*step) },
         },
         Status::WaitingAnswer { step, questions } => StatusView::WaitingAnswer {
             step: name(*step),

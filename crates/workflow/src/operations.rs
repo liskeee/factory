@@ -73,6 +73,19 @@ pub enum Checks {
 pub enum HostingError {
     Transient(String),
     Refused(String),
+    // no request is left until `resets_at`, in seconds since the Unix epoch, as the hosting names it
+    Spent { resets_at: u64 },
+}
+
+impl std::fmt::Display for HostingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HostingError::Transient(problem) | HostingError::Refused(problem) => {
+                f.write_str(problem)
+            }
+            HostingError::Spent { .. } => f.write_str("the request budget of the hosting is spent"),
+        }
+    }
 }
 
 pub trait Hosting {
@@ -121,6 +134,8 @@ pub trait Publisher {
 pub trait Clock {
     fn elapsed(&self) -> Duration;
     fn sleep(&mut self, duration: Duration);
+    // sends nothing until `resets_at`, in seconds since the Unix epoch, with the work shown waiting for the budget
+    fn wait_for_budget(&mut self, resets_at: u64);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,8 +190,8 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
             };
             let pull = match self.hosting.find_pull_request(&hosted) {
                 Ok(pull) => pull,
-                Err(HostingError::Transient(problem) | HostingError::Refused(problem)) => {
-                    left.push(branch_stayed(problem));
+                Err(error) => {
+                    left.push(branch_stayed(error.to_string()));
                     continue;
                 }
             };
@@ -185,9 +200,9 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
                 .is_some_and(|pull| pull.state == PullState::Merged);
             if let Some(pull) = pull.filter(|pull| cancelled && pull.state == PullState::Open) {
                 let comment = format!("The work {work} was ended in the factory.");
-                if let Err(HostingError::Transient(problem) | HostingError::Refused(problem)) = self
-                    .hosting
-                    .close_pull_request(&hosted, pull.number, &comment)
+                if let Err(problem) =
+                    self.hosting
+                        .close_pull_request(&hosted, pull.number, &comment)
                 {
                     left.push(format!(
                         "the pull request {} of {} stayed open: {problem}",
@@ -197,10 +212,9 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
                 }
             }
             if (merged || cancelled)
-                && let Err(HostingError::Transient(problem) | HostingError::Refused(problem)) =
-                    self.hosting.delete_branch(&hosted)
+                && let Err(problem) = self.hosting.delete_branch(&hosted)
             {
-                left.push(branch_stayed(problem));
+                left.push(branch_stayed(problem.to_string()));
             }
         }
         left
@@ -234,6 +248,7 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
             match call(self.hosting) {
                 Ok(value) => return Ok(value),
                 Err(HostingError::Transient(_)) => self.clock.sleep(self.waiting.interval),
+                Err(HostingError::Spent { resets_at }) => self.clock.wait_for_budget(resets_at),
                 Err(HostingError::Refused(refusal)) => return Err(refusal),
             }
         }
@@ -247,6 +262,7 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
             {
                 Ok(()) => return Ok(None),
                 Err(HostingError::Transient(_)) => self.clock.sleep(self.waiting.interval),
+                Err(HostingError::Spent { resets_at }) => self.clock.wait_for_budget(resets_at),
                 Err(HostingError::Refused(refusal)) => return Ok(Some(refusal)),
             }
         }
@@ -642,6 +658,7 @@ mod tests {
     struct FakeClock {
         now: Duration,
         sleeps: u32,
+        budget: Vec<u64>,
     }
 
     impl Clock for FakeClock {
@@ -652,6 +669,12 @@ mod tests {
         fn sleep(&mut self, duration: Duration) {
             self.now += duration;
             self.sleeps += 1;
+        }
+
+        // the fake counts a reset in seconds from its own start
+        fn wait_for_budget(&mut self, resets_at: u64) {
+            self.now = self.now.max(Duration::from_secs(resets_at));
+            self.budget.push(resets_at);
         }
     }
 
@@ -1190,6 +1213,35 @@ mod tests {
         let (end, clock) = waiting(polls);
         assert_eq!(verdict(&end), &Verdict::Passed);
         assert_eq!(clock.sleeps, 20);
+    }
+
+    #[test]
+    fn a_spent_budget_is_waited_out_until_the_reset_the_hosting_names() {
+        let spent = Err(HostingError::Spent { resets_at: 45 });
+        let (end, clock) = waiting(vec![
+            spent.clone(),
+            spent,
+            Ok((open(COMMIT), Checks::Green)),
+            Ok((open(COMMIT), Checks::Green)),
+        ]);
+        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(clock.budget, vec![45, 45]);
+        assert_eq!(clock.sleeps, 0, "no polling interval on top of the reset");
+    }
+
+    #[test]
+    fn the_time_limit_keeps_counting_while_the_budget_is_waited_out() {
+        let (end, clock) = waiting(vec![
+            Err(HostingError::Spent { resets_at: 100 }),
+            Ok((open(COMMIT), Checks::Pending)),
+        ]);
+        assert_eq!(
+            stop(&end),
+            &StopReason::ChecksWithoutResult {
+                cause: "the checks of api did not end within the limit of 60 s".into()
+            }
+        );
+        assert_eq!(clock.now, Duration::from_secs(100));
     }
 
     #[test]

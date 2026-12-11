@@ -6,7 +6,7 @@ use contracts::{
 };
 use domain::{ProjectData, ProjectRepository, Status};
 use workflow::{
-    ChosenRepository, Factory, FileEntry, Filing, Keep, Problem, ProjectChange, Refusal,
+    Budget, ChosenRepository, Factory, FileEntry, Filing, Keep, Problem, ProjectChange, Refusal,
     RunningTotal, StepEnd, StepRepository, StepRequest, Stopper,
 };
 
@@ -30,6 +30,7 @@ pub struct Core {
     unrecorded: BTreeSet<String>,
     stop_session: Stopper,
     running_total: RunningTotal,
+    budget: Budget,
 }
 
 impl Core {
@@ -37,6 +38,7 @@ impl Core {
         store: workspace::Store,
         stop_session: Stopper,
         running_total: RunningTotal,
+        budget: Budget,
     ) -> Core {
         let factory = Factory::new(GitStore(store));
         if let Err(refusal) = factory.close_lost_sessions() {
@@ -51,6 +53,7 @@ impl Core {
             unrecorded: BTreeSet::new(),
             stop_session,
             running_total,
+            budget,
         }
     }
 
@@ -321,6 +324,7 @@ impl Core {
                 Reply::Work(Box::new(views::work_view(
                     work,
                     &self.waiting,
+                    (self.budget)(&work.id),
                     tokens,
                     now(),
                     &views::harness_descriptions(&state),

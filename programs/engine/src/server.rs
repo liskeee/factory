@@ -54,7 +54,12 @@ impl Engine {
 pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<Engine> {
     let store = workspace::Store::open(&options.workspace)?;
     let shared = Arc::new(Shared {
-        core: Mutex::new(Core::new(store, machine.stopper(), machine.running_total())),
+        core: Mutex::new(Core::new(
+            store,
+            machine.stopper(),
+            machine.running_total(),
+            machine.budget(),
+        )),
         work_arrived: Condvar::new(),
     });
     let listener = contracts::bind_private(&options.channel)?;

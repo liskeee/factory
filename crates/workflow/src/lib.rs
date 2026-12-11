@@ -123,11 +123,17 @@ pub trait Machine: Send {
     fn running_total(&self) -> RunningTotal {
         Arc::new(|_| None)
     }
+
+    fn budget(&self) -> Budget {
+        Arc::new(|_| None)
+    }
 }
 
 pub type Stopper = Arc<dyn Fn(&str) + Send + Sync>;
 // the last running total of tokens of the running session of a work, as the machine last heard it
 pub type RunningTotal = Arc<dyn Fn(&str) -> Option<u64> + Send + Sync>;
+// the reset of the spent request budget a work waits out, in seconds since the Unix epoch
+pub type Budget = Arc<dyn Fn(&str) -> Option<u64> + Send + Sync>;
 
 pub trait Store {
     // each event with the number and the time of its record

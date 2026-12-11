@@ -360,6 +360,10 @@ fn status(status: &StatusView) -> String {
         StatusView::WaitingForExecutor { step, reason } => {
             format!("waiting for an executor at {step}: {reason}")
         }
+        StatusView::WaitingForBudget { step, resets_at } => format!(
+            "waiting for the request budget of the hosting at {step}, resets {}",
+            utc(*resets_at)
+        ),
         StatusView::WaitingAnswer { step, questions } => {
             let mut text = format!("waiting for the owner's answer at {step}");
             for (index, asked) in questions.iter().enumerate() {

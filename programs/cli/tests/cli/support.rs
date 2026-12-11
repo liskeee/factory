@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use domain::{Asked, StepKind, Usage, Verdict};
 use workflow::{
-    FileEntry, Machine, RunningTotal, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper,
+    Budget, FileEntry, Machine, RunningTotal, StepEnd, StepOutcome, StepRepository, StepRequest,
+    Stopper,
 };
 
 #[derive(Clone, Default)]
@@ -22,6 +23,7 @@ pub struct StandIn {
     stopped: Arc<Mutex<Vec<String>>>,
     held: Arc<AtomicBool>,
     running_total: Arc<Mutex<Option<u64>>>,
+    budget: Arc<Mutex<Option<u64>>>,
 }
 
 impl StandIn {
@@ -45,6 +47,11 @@ impl StandIn {
     // the running total the held session reports
     pub fn progress(&self, tokens: u64) {
         *self.running_total.lock().unwrap() = Some(tokens);
+    }
+
+    // the reset of a spent request budget the held step waits out
+    pub fn spend_budget(&self, resets_at: u64) {
+        *self.budget.lock().unwrap() = Some(resets_at);
     }
 
     pub fn release(&self) {
@@ -137,6 +144,11 @@ impl Machine for StandIn {
     fn running_total(&self) -> RunningTotal {
         let total = Arc::clone(&self.running_total);
         Arc::new(move |_| *total.lock().unwrap())
+    }
+
+    fn budget(&self) -> Budget {
+        let budget = Arc::clone(&self.budget);
+        Arc::new(move |_| *budget.lock().unwrap())
     }
 
     fn stopper(&self) -> Stopper {

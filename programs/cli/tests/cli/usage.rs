@@ -187,6 +187,32 @@ fn the_state_of_a_work_shows_its_running_session_with_the_last_running_total() {
 }
 
 #[test]
+fn a_work_that_waits_out_a_spent_request_budget_says_so_and_until_when() {
+    let factory = Factory::start("usage-budget");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    stand_in.hold();
+    stand_in.then("Write", passed(Vec::new()));
+    file_work(&factory, "note", false);
+    stand_in.wait_running("Write");
+
+    factory.note("The hosting answers that no request is left until a reset it names; the work waits for it and counts no round.");
+    stand_in.spend_budget(1_796_114_412);
+    let show = factory.ok(&["work", "show", "w1"]);
+    assert!(
+        show.contains(
+            "waiting for the request budget of the hosting at Write, resets 2026-12-01T08:40:12Z"
+        ),
+        "{show}"
+    );
+    let json: Value = serde_json::from_str(&factory.ok(&["work", "show", "w1", "--json"])).unwrap();
+    assert_eq!(json["ok"]["status"]["state"], "waiting-for-budget");
+    assert_eq!(json["ok"]["status"]["resets_at"], 1_796_114_412_u64);
+    assert_eq!(factory.ok(&["pending"]), "nothing waits for the owner\n");
+    stand_in.release();
+}
+
+#[test]
 fn the_list_of_flows_shows_the_usual_cost_of_three_walked_works_on_one_harness() {
     let factory = Factory::start("usage-flows");
     set_up(&factory);
