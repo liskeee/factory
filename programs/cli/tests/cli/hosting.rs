@@ -528,3 +528,75 @@ fn a_refusal_by_the_hosting_stops_the_work_and_a_retry_runs_the_step_again() {
     assert!(engine_lines(factory, "open-pull-request").is_empty());
     assert!(run.sandbox.pull_requests().is_empty());
 }
+
+#[test]
+fn a_pull_request_merged_by_hand_ends_wait_for_merge_and_the_cleanup_deletes_its_branch() {
+    let Some(run) = start("merged", "900", None) else {
+        return;
+    };
+    let factory = &run.factory;
+    factory.write(
+        "merging.flow",
+        &(BUILD_FLOW.replace("flow build", "flow merging") + "operation wait-for-merge\n"),
+    );
+    factory.ok(&["flow", "add", "merging.flow"]);
+    scene(factory, 1, PLAN);
+    scene(factory, 2, &build(false));
+    scene(factory, 3, PASSED);
+    let mut filing = factory.command(&[
+        "work",
+        "file",
+        "sandbox",
+        "--flow",
+        "merging",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "tiny",
+        "--wait",
+        "Add a greeting file.",
+    ]);
+    let waiting = thread::spawn(move || filing.output().unwrap());
+    let merged = (0..900).find_map(|_| {
+        thread::sleep(Duration::from_secs(1));
+        let show = factory.ok(&["work", "show", "w1"]);
+        if !show.contains("running wait-for-merge") {
+            return None;
+        }
+        let number = run.sandbox.pull_requests().first()?.clone();
+        run.sandbox.gh(&[
+            "pr",
+            "merge",
+            &number,
+            "--merge",
+            "--repo",
+            &run.sandbox.slug,
+        ]);
+        Some(number)
+    });
+    factory.note(&format!(
+        "The test merged pull request {merged:?} by hand while the work waited for the merge."
+    ));
+    let output = waiting.join().unwrap();
+    let show = factory.ok(&["work", "show", "w1"]);
+    logs(factory);
+    assert!(merged.is_some());
+    assert_eq!(output.status.code(), Some(0), "{show}");
+    assert!(show.contains("status: ended\n"), "{show}");
+    assert!(
+        show.contains("1 pull requests merged without a fix"),
+        "{show}"
+    );
+    // the cleanup of a walked work runs after the waiting command returned
+    let deleted = (0..60).any(|_| {
+        thread::sleep(Duration::from_secs(1));
+        !run.sandbox
+            .remote_branches()
+            .contains(&run.sandbox.branch())
+    });
+    assert!(
+        deleted,
+        "the cleanup deletes the branch of a merged pull request"
+    );
+    assert!(!engine_lines(factory, "wait-for-merge visit 1").is_empty());
+}

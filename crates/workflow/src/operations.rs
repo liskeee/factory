@@ -164,9 +164,8 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
         match operation {
             Operation::OpenPullRequest => self.open(request, &targets),
             Operation::WaitForChecks => self.wait(request, &targets),
-            Operation::Merge | Operation::WaitForMerge => {
-                Err(format!("the factory does not run `{}` yet", operation.id()))
-            }
+            Operation::WaitForMerge => self.wait_for_merge(request, &targets),
+            Operation::Merge => Err(format!("the factory does not run `{}` yet", operation.id())),
         }
     }
 
@@ -478,6 +477,42 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
             }
             self.clock.sleep(self.waiting.interval);
         }
+    }
+
+    // One poll: it holds the walker no longer than its requests, since the wait has no time limit.
+    fn wait_for_merge(
+        &mut self,
+        request: &StepRequest,
+        targets: &[Target],
+    ) -> Result<StepEnd, String> {
+        let mut open = false;
+        for target in targets {
+            let hosted = &target.hosted;
+            let pull = match self.retried(|hosting| hosting.find_pull_request(hosted)) {
+                // the owner's retry of a closed pull request opens it again
+                Ok(Some(pull)) if pull.state == PullState::Closed && request.reopen => {
+                    self.retried(|hosting| hosting.reopen_pull_request(hosted, pull.number))
+                }
+                Ok(Some(pull)) => Ok(pull),
+                Ok(None) => Err(format!(
+                    "the hosting lists no pull request of {} from {}",
+                    hosted.name, hosted.branch
+                )),
+                Err(refusal) => Err(refusal),
+            };
+            match pull.map(|pull| pull.state) {
+                Ok(PullState::Merged) => {}
+                Ok(PullState::Open) => open = true,
+                Ok(PullState::Closed) => return Ok(closed(hosted)),
+                Err(refusal) => return Ok(refused(hosted, &refusal)),
+            }
+        }
+        Ok(match open {
+            true => StepEnd::NotYet {
+                after: self.waiting.interval,
+            },
+            false => passed(),
+        })
     }
 }
 
@@ -1126,6 +1161,80 @@ mod tests {
     fn a_pull_request_merged_by_hand_passes_the_wait() {
         let (end, _) = waiting(vec![Ok((with(PullState::Merged), Checks::Pending))]);
         assert_eq!(verdict(&end), &Verdict::Passed);
+    }
+
+    // one poll of Wait for merge with the pull request the hosting lists
+    fn waiting_for_merge(existing: Option<PullRequest>, reopen: bool) -> (StepEnd, FakeHosting) {
+        let hosting = FakeHosting {
+            existing: RefCell::new(existing),
+            ..FakeHosting::default()
+        };
+        let mut clock = FakeClock::default();
+        let mut request = request(Operation::WaitForMerge, None);
+        request.reopen = reopen;
+        let end = run(
+            &hosting,
+            &mut FakePublisher::default(),
+            &mut clock,
+            &request,
+        );
+        assert_eq!(clock.sleeps, 0, "a poll of Wait for merge holds no walker");
+        (end, hosting)
+    }
+
+    #[test]
+    fn an_open_pull_request_lets_the_walker_go_until_the_next_poll() {
+        let (end, _) = waiting_for_merge(Some(open(COMMIT)), false);
+        assert_eq!(
+            end,
+            StepEnd::NotYet {
+                after: Duration::from_secs(10)
+            }
+        );
+    }
+
+    #[test]
+    fn a_merged_pull_request_passes_wait_for_merge() {
+        let (end, _) = waiting_for_merge(Some(with(PullState::Merged)), false);
+        assert_eq!(verdict(&end), &Verdict::Passed);
+    }
+
+    #[test]
+    fn a_pull_request_closed_by_hand_stops_wait_for_merge_and_a_retry_opens_it_again() {
+        let (end, _) = waiting_for_merge(Some(with(PullState::Closed)), false);
+        assert_eq!(
+            stop(&end),
+            &StopReason::PullRequestClosed {
+                repository: "api".into()
+            }
+        );
+        let (end, hosting) = waiting_for_merge(Some(with(PullState::Closed)), true);
+        assert!(matches!(end, StepEnd::NotYet { .. }), "{end:?}");
+        assert_eq!(*hosting.reopened.borrow(), [7]);
+    }
+
+    #[test]
+    fn wait_for_merge_with_no_pull_request_stops_the_work() {
+        let (end, _) = waiting_for_merge(None, false);
+        assert_eq!(
+            refusal(&end),
+            "the hosting lists no pull request of api from factory/main/w1 (repository api)"
+        );
+    }
+
+    #[test]
+    fn wait_for_merge_with_nothing_published_passes() {
+        let hosting = FakeHosting::default();
+        let mut request = request(Operation::WaitForMerge, None);
+        request.repositories[0].commit = None;
+        let end = run(
+            &hosting,
+            &mut FakePublisher::default(),
+            &mut FakeClock::default(),
+            &request,
+        );
+        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(*hosting.requests.borrow(), 0);
     }
 
     #[test]

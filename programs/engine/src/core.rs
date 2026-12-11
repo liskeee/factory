@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use contracts::{
     ExportedFile, Failure, FieldProblem, Reply, Request, Response, SkillView, StandingAnswerView,
@@ -26,6 +26,8 @@ pub enum Task {
 pub struct Core {
     factory: Factory<GitStore>,
     waiting: BTreeMap<String, String>,
+    // works whose operation with no time limit comes back to its step at this time; kept in memory
+    later: BTreeMap<String, Instant>,
     // cleanups that ran and could not be recorded; tried again when the engine starts again
     unrecorded: BTreeSet<String>,
     stop_session: Stopper,
@@ -50,6 +52,7 @@ impl Core {
         Core {
             factory,
             waiting: BTreeMap::new(),
+            later: BTreeMap::new(),
             unrecorded: BTreeSet::new(),
             stop_session,
             running_total,
@@ -97,7 +100,14 @@ impl Core {
                     .collect(),
             });
         }
-        let skip: Vec<String> = self.waiting.keys().cloned().collect();
+        let now = Instant::now();
+        self.later.retain(|_, at| *at > now);
+        let skip: Vec<String> = self
+            .waiting
+            .keys()
+            .chain(self.later.keys())
+            .cloned()
+            .collect();
         match self.factory.next_request(&skip) {
             Ok(request) => request.map(|request| Task::Step(Box::new(request))),
             Err(refusal) => {
@@ -108,6 +118,11 @@ impl Core {
                 None
             }
         }
+    }
+
+    // when the walker has a step again with no command of the owner
+    pub fn next_wake(&self) -> Option<Instant> {
+        self.later.values().min().copied()
     }
 
     pub fn finish(&mut self, request: &StepRequest, end: Result<StepEnd, String>) {
@@ -127,6 +142,11 @@ impl Core {
                     .factory
                     .record_unfinished(request, &reason, known, usage, stop),
                 StepEnd::Stopped(reason) => self.factory.stop_step(request, reason),
+                StepEnd::NotYet { after } => {
+                    self.later
+                        .insert(request.work.clone(), Instant::now() + after);
+                    Ok(())
+                }
             }
             .map_err(|refusal| failure(refusal).description)
         });

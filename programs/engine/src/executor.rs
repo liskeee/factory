@@ -539,7 +539,7 @@ fn with_usage(end: StepEnd, usage: SessionUsage) -> StepEnd {
             usage,
             stop,
         },
-        stopped @ StepEnd::Stopped(_) => stopped,
+        other @ (StepEnd::Stopped(_) | StepEnd::NotYet { .. }) => other,
     }
 }
 

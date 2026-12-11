@@ -3,6 +3,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use contracts::{
     Failure, Greeting, Hello, ProtocolRange, Request, Response, read_message, write_message,
@@ -89,10 +90,19 @@ fn walk(shared: &Shared, mut machine: impl Machine) {
                 if let Some(task) = core.next_task() {
                     break task;
                 }
-                core = shared
-                    .work_arrived
-                    .wait(core)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                core = match core.next_wake() {
+                    Some(at) => {
+                        let timeout = at.saturating_duration_since(Instant::now());
+                        shared
+                            .work_arrived
+                            .wait_timeout(core, timeout)
+                            .map_or_else(|poisoned| poisoned.into_inner().0, |(core, _)| core)
+                    }
+                    None => shared
+                        .work_arrived
+                        .wait(core)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                };
             }
         };
         match task {

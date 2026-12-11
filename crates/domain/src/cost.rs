@@ -1,4 +1,5 @@
-use crate::state::{Entry, Session, StartReason, State, Status, Work};
+use crate::event::Verdict;
+use crate::state::{Command, Entry, Session, StartReason, State, Status, Work};
 
 // the usual cost of a flow counts this many of its last works, and says nothing below the least
 pub const COST_WORKS: usize = 20;
@@ -93,8 +94,35 @@ impl Work {
             rounds_back: self.rounds_used.into(),
             consents_not_passed: consents_not_passed as u64,
             red_checks: self.red_checks.into(),
-            // shortcut: no operation merges yet, so no pull request was merged; counted with Merge in slice 14
-            merged_without_fix: 0,
+            merged_without_fix: self.merged_without_fix(),
+        }
+    }
+
+    // The pull requests the factory saw merged, where nothing went back after the first one opened:
+    // no step not passed, no consent not passed and no `back`.
+    fn merged_without_fix(&self) -> u64 {
+        let passed = |entry: &Entry, steps: &[&str]| matches!(entry, Entry::Step(run) if run.verdict == Verdict::Passed && steps.contains(&run.step.as_str()));
+        let merged = self
+            .history
+            .iter()
+            .any(|entry| passed(entry, &["merge", "wait-for-merge"]));
+        let Some(opened) = self
+            .history
+            .iter()
+            .position(|entry| passed(entry, &["open-pull-request"]))
+        else {
+            return 0;
+        };
+        let fixed = self.history[opened..].iter().any(|entry| match entry {
+            Entry::Step(run) => matches!(run.verdict, Verdict::NotPassed { .. }),
+            Entry::Consent { passed, .. } => !passed,
+            Entry::Command { command, .. } => *command == Command::Back,
+            _ => false,
+        });
+        // every repository with a recorded commit has its pull request once Open pull request passed
+        match merged && !fixed {
+            true => self.commits.len() as u64,
+            false => 0,
         }
     }
 }
@@ -177,7 +205,7 @@ fn spread(mut values: Vec<u64>) -> Option<Spread> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{Event, Usage, Verdict};
+    use crate::event::{Event, Usage};
 
     const FLOW: &str = "flow build\nrounds 2\nsession Build class=standard\nsession Review class=strong back=Build\n";
 
@@ -275,6 +303,64 @@ mod tests {
         assert_eq!(session.class, "standard");
         assert_eq!(session.harness, "claude-code");
         assert_eq!(session.usage.context_at_start, Some(3));
+    }
+
+    #[test]
+    fn a_merged_pull_request_counts_without_a_fix_only_with_no_way_back_after_it_opened() {
+        const HOSTED: &str = "flow hosted\nrounds 3\nsession Build class=standard\noperation open-pull-request back=Build\noperation wait-for-checks back=Build\nconsent Approve back=Build\noperation wait-for-merge\n";
+        let end = |step, passed: bool| Event::StepEnded {
+            work: "w1".into(),
+            step,
+            verdict: match passed {
+                true => Verdict::Passed,
+                false => Verdict::NotPassed { report: None },
+            },
+            files: Vec::new(),
+            removed: Vec::new(),
+            commits: (step == 0)
+                .then(|| crate::event::RecordedCommit {
+                    repository: "api".into(),
+                    commit: "built".into(),
+                })
+                .into_iter()
+                .collect(),
+            conflicts: Vec::new(),
+            usage: None,
+        };
+        let consent = |passed| Event::ConsentGiven {
+            work: "w1".into(),
+            step: 3,
+            passed,
+            remark: None,
+        };
+        let merged = |events: Vec<Event>| {
+            let mut records = vec![(
+                0,
+                Event::WorkFiled {
+                    work: "w1".into(),
+                    project: "shop".into(),
+                    flow: HOSTED.into(),
+                    harness: "claude-code".into(),
+                    earlier: None,
+                    repositories: Vec::new(),
+                    toolchains: Vec::new(),
+                },
+            )];
+            records.extend(events.into_iter().map(|event| (0, event)));
+            fold(&records).works[0].outcome().merged_without_fix
+        };
+        let opened = || vec![end(0, true), end(1, true), end(2, true)];
+        let merging = || vec![consent(true), end(4, true)];
+
+        assert_eq!(merged([opened(), merging()].concat()), 1);
+        let unmerged = [opened(), vec![consent(true)]].concat();
+        assert_eq!(merged(unmerged), 0, "the pull request is not merged yet");
+        let back_before = [vec![end(0, true), end(1, false)], opened(), merging()].concat();
+        assert_eq!(merged(back_before), 1, "Build fixed no pull request yet");
+        let red = [opened(), vec![end(2, false)], opened(), merging()].concat();
+        assert_eq!(merged(red), 0, "red checks were fixed");
+        let refused = [opened(), vec![consent(false)], opened(), merging()].concat();
+        assert_eq!(merged(refused), 0, "the owner's remark was fixed");
     }
 
     #[test]

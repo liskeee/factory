@@ -1,4 +1,6 @@
-use domain::{Conflict, StopReason};
+use std::time::Duration;
+
+use domain::{Conflict, RecordedCommit, StopReason};
 use workflow::{StepEnd, StepOutcome};
 
 use crate::support::{
@@ -840,6 +842,92 @@ fn outcomes_of_the_hosting_outside_the_change_stop_the_work_for_the_owner() {
     assert!(run.stdout.contains("status: ended\n"), "{}", run.stdout);
     assert!(run.stdout.contains("rounds used: 0 of 3"), "{}", run.stdout);
     assert!(stand_in.script_is_spent());
+}
+
+const MERGING_FLOW: &str = "flow merging
+rounds 1
+session Build class=standard
+operation open-pull-request back=Build
+operation wait-for-merge
+";
+
+#[test]
+fn wait_for_merge_lets_the_walker_go_between_its_polls_until_the_pull_request_is_merged() {
+    let factory = Factory::start("wait-for-merge");
+    set_up(&factory);
+    factory.write("merging.flow", MERGING_FLOW);
+    factory.ok(&["flow", "add", "merging.flow"]);
+    let stand_in = &factory.stand_in;
+    let built = || StepOutcome {
+        commits: vec![RecordedCommit {
+            repository: "api".into(),
+            commit: "1111111111111111111111111111111111111111".into(),
+        }],
+        ..passed(Vec::new())
+    };
+    let not_yet = |after| StepEnd::NotYet { after };
+    let file_merging = |wait: bool| {
+        let mut arguments = vec![
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "merging",
+            "--harness",
+            "stand-in",
+            "--repository",
+            "api",
+        ];
+        arguments.extend(wait.then_some("--wait"));
+        arguments.push("Add price alerts.");
+        factory.run(&arguments)
+    };
+
+    factory.note("The owner merges the pull request by hand after two polls of Wait for merge.");
+    stand_in
+        .then("Build", built())
+        .then("open-pull-request", passed(Vec::new()))
+        .then_end("wait-for-merge", not_yet(Duration::from_millis(50)))
+        .then_end("wait-for-merge", not_yet(Duration::from_millis(50)))
+        .then("wait-for-merge", passed(Vec::new()));
+    let run = file_merging(true);
+    assert_eq!(run.status, 0, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("status: ended\n"), "{}", run.stdout);
+    assert!(
+        run.stdout
+            .contains("0 red checks, 1 pull requests merged without a fix\n"),
+        "{}",
+        run.stdout
+    );
+    let polls: Vec<u32> = stand_in
+        .seen()
+        .iter()
+        .filter(|request| request.step == "wait-for-merge")
+        .map(|request| request.visit)
+        .collect();
+    assert_eq!(polls, [1, 1, 1], "every poll is the same visit");
+
+    factory.note("A second work waits for a merge an hour away; the owner ends it meanwhile.");
+    stand_in
+        .then("Build", built())
+        .then("open-pull-request", passed(Vec::new()))
+        .then_end("wait-for-merge", not_yet(Duration::from_secs(3600)));
+    file_merging(false);
+    for _ in 0..500 {
+        if stand_in.script_is_spent() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(stand_in.script_is_spent());
+    let show = factory.ok(&["work", "show", "w2"]);
+    assert!(show.contains("status: running wait-for-merge\n"), "{show}");
+    let ended = factory.run(&["work", "end", "w2", "--wait"]);
+    assert_eq!(ended.status, 0, "{}{}", ended.stdout, ended.stderr);
+    assert!(
+        stand_in.cleaned("w2"),
+        "the walker was let go for the cleanup"
+    );
 }
 
 fn conflict_with(commit: &str) -> StepOutcome {

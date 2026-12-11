@@ -94,6 +94,10 @@ pub enum StepEnd {
     },
     // an operation met a cause outside the change
     Stopped(StopReason),
+    // the aim of an operation with no time limit does not hold yet: the walker comes back to the step after this long
+    NotYet {
+        after: Duration,
+    },
 }
 
 pub trait Machine: Send {
