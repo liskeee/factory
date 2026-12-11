@@ -2,9 +2,10 @@ use std::env;
 use std::fmt;
 use std::fs::{self, DirBuilder};
 use std::io::{self, BufRead, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -42,47 +43,37 @@ pub fn executor_control_channel_path() -> Result<PathBuf, String> {
     Ok(runtime_directory()?.join("executor-control.sock"))
 }
 
-pub fn hosting_credential_path(host: &str) -> Result<PathBuf, String> {
-    let data = match env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
-        Some(data) => PathBuf::from(data),
-        None => PathBuf::from(env::var_os("HOME").ok_or("HOME is not set")?).join(".local/share"),
-    };
-    Ok(data
-        .join(instance_directory())
-        .join("credentials/hosting")
-        .join(host))
+// The token of the hosting login that `gh` keeps on this machine, asked at every use and kept nowhere.
+pub fn hosting_token(host: &str) -> Result<String, String> {
+    login_token(
+        Command::new("gh")
+            .args(["auth", "token", "--hostname", host])
+            .stdin(Stdio::null())
+            .output(),
+    )
 }
 
-pub fn read_hosting_credential(path: &Path) -> Result<String, String> {
-    let shown = path.display();
-    let private = |path: &Path| {
-        fs::symlink_metadata(path)
-            .map(|metadata| metadata.permissions().mode() & 0o077 == 0)
-            .unwrap_or(false)
+fn login_token(output: io::Result<Output>) -> Result<String, String> {
+    let cause = match output {
+        Err(error) => format!("`gh` cannot be started: {error}"),
+        Ok(output) if !output.status.success() => format!(
+            "`gh auth token` said: {}",
+            crate::escaped(String::from_utf8_lossy(&output.stderr).trim())
+        ),
+        Ok(output) => {
+            let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            let plain = token
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+            if !token.is_empty() && plain {
+                return Ok(token);
+            }
+            "`gh auth token` gave no token of letters, digits and underscores".into()
+        }
     };
-    let directory = path.parent().unwrap_or(Path::new("/"));
-    if !path.exists() {
-        return Err(format!("this machine has no hosting credential at {shown}"));
-    }
-    if !private(path) || !private(directory) {
-        return Err(format!(
-            "the hosting credential at {shown} or its directory is open to other users"
-        ));
-    }
-    let mut text = String::new();
-    fs::File::open(path)
-        .and_then(|file| file.take(4096).read_to_string(&mut text))
-        .map_err(|error| format!("cannot read the hosting credential at {shown}: {error}"))?;
-    let token = text.trim();
-    let plain = token
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
-    if token.is_empty() || !plain {
-        return Err(format!(
-            "the hosting credential at {shown} is not one token of letters, digits and underscores"
-        ));
-    }
-    Ok(token.to_string())
+    Err(format!(
+        "the hosting login of `gh` on this machine does not work: {cause}; log in to `gh` on this machine and answer `retry`"
+    ))
 }
 
 fn instance_directory() -> String {
@@ -166,5 +157,36 @@ mod tests {
     fn a_peer_of_another_user_is_refused() {
         let refused = refuse_another_user(0, 1000).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn only_a_plain_token_of_gh_is_taken_and_every_failure_says_to_log_in() {
+        use std::os::unix::process::ExitStatusExt;
+        let answered = |code: i32, stdout: &str, stderr: &str| {
+            login_token(Ok(Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout: stdout.into(),
+                stderr: stderr.into(),
+            }))
+        };
+        assert_eq!(answered(0, "gho_abc123\n", "").unwrap(), "gho_abc123");
+        let failures = [
+            login_token(Err(io::Error::from(io::ErrorKind::NotFound))),
+            answered(1, "", "no oauth token found for github.com\n"),
+            answered(0, "gho_a\nb", ""),
+            answered(0, "", ""),
+        ];
+        for failure in failures {
+            let said = failure.unwrap_err();
+            assert!(
+                said.ends_with("log in to `gh` on this machine and answer `retry`"),
+                "{said}"
+            );
+        }
+        assert!(
+            answered(1, "", "no oauth token found for github.com")
+                .unwrap_err()
+                .contains("no oauth token found")
+        );
     }
 }

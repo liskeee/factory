@@ -52,7 +52,6 @@ impl LocalExecutor {
                     .unwrap_or(default),
             )
         };
-        let credential = contracts::hosting_credential_path(HOSTING_HOST);
         LocalExecutor {
             channel,
             // shortcut: any value of FACTORY_INSTANCE is taken; the check of its form comes with the lifecycle of instances
@@ -60,9 +59,7 @@ impl LocalExecutor {
                 .ok()
                 .filter(|instance| !instance.is_empty())
                 .unwrap_or_else(|| "main".into()),
-            github: GitHub::new(Box::new(move || {
-                contracts::read_hosting_credential(&credential.clone()?)
-            })),
+            github: GitHub::new(Box::new(|| contracts::hosting_token(HOSTING_HOST))),
             waiting: Waiting {
                 interval: seconds("FACTORY_POLL_SECONDS", 30),
                 limit: seconds("FACTORY_CHECKS_SECONDS", 3600),

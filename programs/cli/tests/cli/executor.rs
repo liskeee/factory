@@ -174,7 +174,7 @@ printf '{"verdict":"passed"}' > "$result"
     assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
     assert!(
         run.stdout.contains(
-            "stopped at open-pull-request: the hosting refused: this machine has no hosting credential"
+            "stopped at open-pull-request: the hosting refused: the hosting login of `gh` on this machine does not work"
         ),
         "{}",
         run.stdout

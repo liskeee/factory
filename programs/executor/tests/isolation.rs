@@ -125,13 +125,17 @@ fn a_session_reads_and_writes_only_its_grants() {
 test -e {host_home} && echo host-home-visible || echo host-home-hidden
 cat /factory/input/brief.md
 printf changed > /factory/input/brief.md 2>/dev/null && echo input-written || echo input-refused
+cat /factory/handed
+printf changed > /factory/handed 2>/dev/null && echo handed-written || echo handed-refused
 for directory in /factory/work /home/session /tmp; do printf session > $directory/probe && echo wrote-$directory; done
 printf x > /usr/probe 2>/dev/null && echo system-written || echo system-refused
 printf x > /probe 2>/dev/null && echo root-written || echo root-refused
 ls /"#,
         secret = root.path("host-secret").display()
     );
-    let (ended, output) = run("grants", &root, &session(&root, &script));
+    let mut execution = session(&root, &script);
+    execution.files = vec![("from memory\n".into(), "/factory/handed".into())];
+    let (ended, output) = run("grants", &root, &execution);
 
     assert_eq!(ended.exit, Exit::Code(0), "{output}");
     for line in [
@@ -139,6 +143,8 @@ ls /"#,
         "host-home-hidden",
         "input\n",
         "input-refused",
+        "from memory\n",
+        "handed-refused",
         "wrote-/factory/work",
         "wrote-/home/session",
         "wrote-/tmp",

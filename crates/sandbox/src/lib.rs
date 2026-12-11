@@ -57,6 +57,8 @@ pub struct Execution {
     pub arguments: Vec<String>,
     pub directory: PathBuf,
     pub grants: Vec<Grant>,
+    // read-only files handed in from the memory of the caller, so no file of the machine holds them
+    pub files: Vec<(String, PathBuf)>,
     pub environment: Vec<(String, String)>,
     pub home: Option<PathBuf>,
     pub mediation: Option<Mediation>,

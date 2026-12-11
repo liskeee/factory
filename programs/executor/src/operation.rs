@@ -81,7 +81,7 @@ fn heads(options: &Options, order: &PrepareOrder) -> Result<Heads, (&'static str
         let fetched = repositories::mirror(
             &mirror,
             &remote,
-            &options.hosting_credential,
+            || contracts::hosting_token(HOST),
             Mediation {
                 roles: options.roles.clone(),
                 runtime: work.join("session").join("run"),
@@ -107,8 +107,9 @@ fn heads(options: &Options, order: &PrepareOrder) -> Result<Heads, (&'static str
             Fetched::Done => {}
             Fetched::Rejected(cause) => {
                 return Ok(Err(stop(format!(
-                    "the mirror of {} was refused: {cause}",
-                    repository.name
+                    "the mirror of {} was refused: {}",
+                    repository.name,
+                    login_said(cause)
                 ))));
             }
             Fetched::Failed(reason) => {
@@ -143,7 +144,7 @@ pub fn push(options: &Options, order: &PushOrder) -> PushReport {
     match pushed(options, order) {
         Ok(Pushed::Done) => PushReport::Pushed,
         Ok(Pushed::Rejected(reason)) => PushReport::Rejected {
-            reason: contracts::escaped(&reason),
+            reason: contracts::escaped(&login_said(reason)),
         },
         Ok(Pushed::Failed(reason)) => PushReport::Failed {
             reason: contracts::escaped(&reason),
@@ -177,15 +178,17 @@ fn pushed(options: &Options, order: &PushOrder) -> Result<Pushed, (&'static str,
             contracts::escaped(&order.branch)
         )));
     }
-    let credential = &options.hosting_credential;
-    contracts::read_hosting_credential(credential).map_err(other)?;
+    let token = match contracts::hosting_token(HOST) {
+        Ok(token) => token,
+        Err(refusal) => return Ok(Pushed::Rejected(refusal)),
+    };
     let remote = format!("https://{HOST}/{}.git", order.slug);
     let outcome = Push {
         verification: &verification,
         commit: &order.commit,
         remote: &remote,
         branch: &order.branch,
-        credential,
+        token: &token,
         mediation: Mediation {
             roles: options.roles.clone(),
             runtime: work.join("operation").join("run"),
@@ -227,6 +230,14 @@ pub fn end(options: &Options, order: &EndOrder) -> EndReport {
         Err(description) => EndReport::Refused {
             failure: refusal(description),
         },
+    }
+}
+
+// git's answer to a token the hosting refused, with what the owner does about it
+fn login_said(cause: String) -> String {
+    match cause.contains("Authentication failed") {
+        true => format!("{cause}; log in to `gh` on this machine and answer `retry`"),
+        false => cause,
     }
 }
 

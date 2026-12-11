@@ -360,6 +360,13 @@ fn arguments(
     for (kind, host, inside) in binds {
         arguments.extend([kind.into(), host.into_os_string(), inside.into_os_string()]);
     }
+    for (content, inside) in &execution.files {
+        arguments.extend([
+            "--ro-bind-data".into(),
+            data(content, inherited_fds)?.into(),
+            inside.clone().into_os_string(),
+        ]);
+    }
     let mut push = |items: &[&str]| arguments.extend(items.iter().map(OsString::from));
     if execution.mediation.is_some() {
         let ssh = environment::ssh_configuration(ROLES_PROGRAM);

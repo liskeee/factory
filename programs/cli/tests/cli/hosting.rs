@@ -1,5 +1,4 @@
-use std::fs::{self, DirBuilder};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::fs;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -24,6 +23,8 @@ printf '# Add a greeting\n\nAdds greeting-t25.md for the hosting proof.\n' > "$f
 struct Sandbox {
     slug: String,
     run: String,
+    // short, since the socket of the mediator lies under the instance's state directory
+    instance: String,
 }
 
 impl Sandbox {
@@ -44,6 +45,7 @@ impl Sandbox {
         Some(Sandbox {
             slug,
             run: format!("t25-{seconds}-{scenario}"),
+            instance: format!("t{seconds}"),
         })
     }
 
@@ -51,9 +53,9 @@ impl Sandbox {
         format!("{}-base", self.run)
     }
 
-    // shortcut: every run takes the branch of the default instance, so two runs at once on one sandbox collide; a run of its own instance waits for the lifecycle of instances
+    // every run is an instance of its own, so its branch meets no pull request of an earlier run
     fn branch(&self) -> String {
-        "factory/main/w1".into()
+        format!("factory/{}/w1", self.instance)
     }
 
     fn gh(&self, arguments: &[&str]) -> String {
@@ -89,9 +91,13 @@ impl Sandbox {
     fn remote_branches(&self) -> Vec<String> {
         let output = Command::new("git")
             .args([
+                "-c",
+                "credential.helper=",
+                "-c",
+                GH_HELPER,
                 "ls-remote",
                 "--heads",
-                &format!("git@github.com:{}.git", self.slug),
+                &format!("https://github.com/{}.git", self.slug),
             ])
             .output()
             .unwrap();
@@ -111,7 +117,6 @@ struct Run25 {
 
 impl Drop for Run25 {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.factory.path(CREDENTIAL));
         for number in self.sandbox.pull_requests() {
             let _ = Command::new("gh")
                 .args(["pr", "close", &number, "--repo", &self.sandbox.slug])
@@ -138,40 +143,28 @@ impl Drop for Run25 {
     }
 }
 
-const CREDENTIAL: &str = "data/factory/credentials/hosting/github.com";
+const GH_HELPER: &str = "credential.helper=!gh auth git-credential";
+
+// the directory where `gh` keeps the login of this machine, which the programs under test use
+fn machine_login() -> String {
+    let variable = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    variable("GH_CONFIG_DIR")
+        .or_else(|| variable("XDG_CONFIG_HOME").map(|config| format!("{config}/gh")))
+        .unwrap_or_else(|| format!("{}/.config/gh", variable("HOME").unwrap()))
+}
 
 fn start(scenario: &str, limit: &str, base: Option<&str>) -> Option<Run25> {
     let sandbox = Sandbox::from_env(scenario)?;
-    let factory = Factory::start_processes_with(
+    let factory = Factory::start_instance(
         &format!("hosting-{scenario}"),
-        &[],
+        Some(&sandbox.instance),
+        &[("GH_CONFIG_DIR", machine_login())],
         &[
             ("FACTORY_POLL_SECONDS", "10".into()),
             ("FACTORY_CHECKS_SECONDS", limit.into()),
+            ("GH_CONFIG_DIR", machine_login()),
         ],
     )?;
-    let directory = factory.path("data/factory/credentials/hosting");
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&directory)
-        .unwrap();
-    for part in ["data/factory/credentials", "data/factory"] {
-        fs::set_permissions(
-            factory.path(part),
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
-    }
-    let token = Command::new("gh").args(["auth", "token"]).output().unwrap();
-    assert!(token.status.success(), "gh auth token failed");
-    fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(factory.path(CREDENTIAL))
-        .and_then(|mut file| std::io::Write::write_all(&mut file, &token.stdout))
-        .unwrap();
     let run = Run25 { factory, sandbox };
     let factory = &run.factory;
     let slug = &run.sandbox.slug;
@@ -185,9 +178,13 @@ fn start(scenario: &str, limit: &str, base: Option<&str>) -> Option<Run25> {
         .args([
             "clone",
             "--quiet",
+            "--config",
+            "credential.helper=",
+            "--config",
+            GH_HELPER,
             "--branch",
             "master",
-            &format!("git@github.com:{slug}.git"),
+            &format!("https://github.com/{slug}.git"),
             "hand/tiny",
         ])
         .current_dir(&factory.root)
@@ -305,7 +302,9 @@ git commit --quiet --message 'remove FAIL'
     factory.attach("the report Build read in round 2", &checks);
     assert!(checks.contains("are red"), "{checks}");
     assert!(
-        !factory.path("state/factory/works/w1").exists(),
+        !factory
+            .path(&format!("state/{}/works/w1", factory.directory()))
+            .exists(),
         "cleanup left the clones of the ended work"
     );
     let pulls = factory.ok(&["work", "read", "w1", "factory/pull-requests.md"]);
@@ -406,28 +405,20 @@ fn a_pull_request_closed_by_hand_stops_the_work_and_a_retry_opens_it_again() {
     scene(factory, 1, PLAN);
     scene(factory, 2, &build(false));
     scene(factory, 3, PASSED);
-    let root = factory.root.clone();
-    let waiting = thread::spawn(move || {
-        Command::new(env!("CARGO_BIN_EXE_factory"))
-            .args([
-                "work",
-                "file",
-                "sandbox",
-                "--flow",
-                "build",
-                "--harness",
-                "stand-in",
-                "--repository",
-                "tiny",
-                "--wait",
-                "Add a greeting file.",
-            ])
-            .current_dir(&root)
-            .env("XDG_RUNTIME_DIR", root.join("run"))
-            .env_remove("FACTORY_INSTANCE")
-            .output()
-            .unwrap()
-    });
+    let mut filing = factory.command(&[
+        "work",
+        "file",
+        "sandbox",
+        "--flow",
+        "build",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "tiny",
+        "--wait",
+        "Add a greeting file.",
+    ]);
+    let waiting = thread::spawn(move || filing.output().unwrap());
     let closed = (0..120).find_map(|_| {
         thread::sleep(Duration::from_secs(1));
         let open = run.sandbox.pull_requests();
@@ -444,7 +435,7 @@ fn a_pull_request_closed_by_hand_stops_the_work_and_a_retry_opens_it_again() {
     let pending = factory.ok(&["pending"]);
     logs(factory);
     assert!(closed.is_some());
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(11));
     assert!(
         show.contains("the pull request of tiny was closed without a merge"),
         "{show}"
@@ -501,18 +492,27 @@ fn a_refusal_by_the_hosting_stops_the_work_and_a_retry_runs_the_step_again() {
     scene(factory, 3, PASSED);
     let filed = file(factory);
     assert_eq!(filed.status, 11, "{}{}", filed.stdout, filed.stderr);
-    factory.note("The owner retries; Open pull request runs again, pushes the same commit and is refused again.");
+    factory.note("The owner retries; the mirror is refreshed again before Plan and the base is refused again.");
     let again = factory.run(&["work", "retry", "w1", "--wait"]);
     let show = factory.ok(&["work", "show", "w1"]);
-    let mediator = factory.path("state/factory/works/w1/operation/run/mediator.log");
-    factory.attach("mediator log of the last push", &read(&mediator));
+    let mediator = factory.path(&format!(
+        "state/{}/works/w1/session/run/mediator.log",
+        factory.directory()
+    ));
+    factory.attach("mediator log of the last refresh", &read(&mediator));
     logs(factory);
     assert!(
         filed.stdout.contains("the hosting refused"),
         "{}",
         filed.stdout
     );
-    assert!(filed.stdout.contains("422"), "{}", filed.stdout);
+    assert!(
+        filed
+            .stdout
+            .contains("the repository tiny has no branch no-such-base-of-t25"),
+        "{}",
+        filed.stdout
+    );
     assert!(
         filed.stdout.contains("takes: retry, end"),
         "{}",
@@ -521,13 +521,6 @@ fn a_refusal_by_the_hosting_stops_the_work_and_a_retry_runs_the_step_again() {
     assert_eq!(again.status, 11, "{}{}", again.stdout, again.stderr);
     assert!(show.contains("the hosting refused"), "{show}");
     assert!(read(&mediator).contains("allowed CONNECT github.com:443"));
-    assert_eq!(engine_lines(factory, "open-pull-request visit 1").len(), 1);
-    assert_eq!(engine_lines(factory, "open-pull-request visit 2").len(), 1);
-    assert_eq!(
-        run.sandbox.remote_branches(),
-        [run.sandbox.branch(), run.sandbox.base()]
-            .into_iter()
-            .filter(|branch| run.sandbox.remote_branches().contains(branch))
-            .collect::<Vec<_>>()
-    );
+    assert!(engine_lines(factory, "open-pull-request").is_empty());
+    assert!(run.sandbox.pull_requests().is_empty());
 }

@@ -284,6 +284,8 @@ pub struct Factory {
     pub stand_in: StandIn,
     transcript: Option<PathBuf>,
     processes: Vec<Process>,
+    // the instance the programs and the CLI run as, `None` for the default one
+    pub instance: Option<String>,
 }
 
 // a program the test runs, with what it takes to start it again
@@ -347,6 +349,7 @@ impl Factory {
             stand_in,
             transcript: transcript(name),
             processes: Vec::new(),
+            instance: None,
         }
     }
 
@@ -356,6 +359,15 @@ impl Factory {
 
     pub fn start_processes_with(
         name: &str,
+        executor: &[(&str, String)],
+        engine: &[(&str, String)],
+    ) -> Option<Factory> {
+        Factory::start_instance(name, None, executor, engine)
+    }
+
+    pub fn start_instance(
+        name: &str,
+        instance: Option<&str>,
         executor: &[(&str, String)],
         engine: &[(&str, String)],
     ) -> Option<Factory> {
@@ -370,7 +382,9 @@ impl Factory {
             stand_in: StandIn::default(),
             transcript: transcript(name),
             processes: Vec::new(),
+            instance: instance.map(str::to_string),
         };
+        let directory = factory.directory();
         factory.note("The test starts factory-executor with the stand-in harness, then factory-engine, as processes.");
         factory.spawn(
             "factory-executor",
@@ -380,13 +394,13 @@ impl Factory {
                 ("STAND_IN_SCENES", "scenes"),
             ],
             executor,
-            "run/factory/executor.sock",
+            &format!("run/{directory}/executor.sock"),
         );
         factory.spawn(
             "factory-engine",
             &[("XDG_DATA_HOME", "data")],
             engine,
-            "run/factory/engine.sock",
+            &format!("run/{directory}/engine.sock"),
         );
         Some(factory)
     }
@@ -456,7 +470,10 @@ impl Factory {
                 "FACTORY_STAND_IN_HARNESS",
                 concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stand-in-harness"),
             )
-            .env_remove("FACTORY_INSTANCE")
+            // no login of `gh` unless a scenario names the machine's own: no scenario reaches the hosting by chance
+            .env("GH_CONFIG_DIR", self.root.join("gh"))
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(
@@ -467,6 +484,7 @@ impl Factory {
                     .unwrap(),
             )
             .envs(variables.iter().map(|(variable, value)| (variable, value)));
+        self.as_instance(&mut command);
         let child = command.spawn().unwrap();
         wait_for(&self.root.join(channel), &log);
         child
@@ -518,13 +536,28 @@ impl Factory {
         self.append(&format!("# {title}\n\n{text}\n"));
     }
 
-    fn command(&self, arguments: &[&str]) -> Command {
+    // the directory of the instance under `run`, `state` and `data`
+    pub fn directory(&self) -> String {
+        match &self.instance {
+            Some(instance) => format!("factory-{instance}"),
+            None => "factory".into(),
+        }
+    }
+
+    fn as_instance(&self, command: &mut Command) {
+        match &self.instance {
+            Some(instance) => command.env("FACTORY_INSTANCE", instance),
+            None => command.env_remove("FACTORY_INSTANCE"),
+        };
+    }
+
+    pub fn command(&self, arguments: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_factory"));
         command
             .args(arguments)
             .current_dir(&self.root)
-            .env("XDG_RUNTIME_DIR", self.root.join("run"))
-            .env_remove("FACTORY_INSTANCE");
+            .env("XDG_RUNTIME_DIR", self.root.join("run"));
+        self.as_instance(&mut command);
         command
     }
 

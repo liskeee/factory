@@ -27,7 +27,6 @@ pub struct Options {
     pub stand_in_silence: Duration,
     pub owner_home: Option<PathBuf>,
     pub roles: PathBuf,
-    pub hosting_credential: PathBuf,
 }
 
 impl Options {
@@ -56,7 +55,6 @@ impl Options {
             },
             owner_home: path("HOME").map(PathBuf::from),
             roles: std::env::current_exe().map_err(|error| error.to_string())?,
-            hosting_credential: contracts::hosting_credential_path(operation::HOST)?,
         })
     }
 }

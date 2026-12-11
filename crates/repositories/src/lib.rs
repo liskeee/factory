@@ -299,7 +299,8 @@ pub struct Push<'a> {
     pub commit: &'a str,
     pub remote: &'a str,
     pub branch: &'a str,
-    pub credential: &'a Path,
+    // the token of the hosting, handed into the execution from memory
+    pub token: &'a str,
     pub mediation: Mediation,
 }
 
@@ -331,9 +332,11 @@ impl Push<'_> {
                 "the verified commit {commit} is not on this machine"
             )));
         }
-        let ran = isolated_git(
+        let ran = isolated_git_in(
+            VERIFICATION,
             &arguments,
-            vec![verification, Grant::read_only(self.credential, CREDENTIAL)],
+            vec![verification],
+            vec![(self.token.to_string(), CREDENTIAL.into())],
             Some(self.mediation.clone()),
         )?;
         let stdout = String::from_utf8_lossy(&ran.stdout);
@@ -356,11 +359,12 @@ pub enum Fetched {
 }
 
 // Makes the mirror of a repository from the hosting when it is missing and brings it up to date
-// otherwise, under the isolation and through the mediator. A mirror with no remote stays as it is.
+// otherwise, under the isolation and through the mediator. A mirror with no remote stays as it is,
+// and asks no token.
 pub fn mirror(
     mirror: &Path,
     remote: &str,
-    credential: &Path,
+    token: impl FnOnce() -> Result<String, String>,
     mediation: Mediation,
 ) -> io::Result<Fetched> {
     fs::create_dir_all(mirror)?;
@@ -369,12 +373,10 @@ pub fn mirror(
     if made && host_git(mirror, &["config", "--get", "remote.origin.url"]).is_err() {
         return Ok(Fetched::Done);
     }
-    if !credential.is_file() {
-        return Ok(Fetched::Rejected(format!(
-            "this machine has no hosting credential at {}",
-            credential.display()
-        )));
-    }
+    let token = match token() {
+        Ok(token) => token,
+        Err(refusal) => return Ok(Fetched::Rejected(refusal)),
+    };
     let mut arguments = vec![
         "-c",
         "credential.helper=",
@@ -390,10 +392,8 @@ pub fn mirror(
     let ran = isolated_git_in(
         ORIGIN,
         &arguments,
-        vec![
-            Grant::writable(mirror, ORIGIN),
-            Grant::read_only(credential, CREDENTIAL),
-        ],
+        vec![Grant::writable(mirror, ORIGIN)],
+        vec![(token, CREDENTIAL.into())],
         Some(mediation),
     )?;
     let told = String::from_utf8_lossy(&ran.stderr).trim().to_string();
@@ -411,6 +411,7 @@ pub fn base_head(mirror: &Path, base: &str) -> io::Result<Option<String>> {
         ORIGIN,
         &["rev-parse", "--verify", "--quiet", &reference],
         vec![Grant::read_only(mirror, ORIGIN)],
+        Vec::new(),
         None,
     )?;
     match ran.ended.exit {
@@ -424,13 +425,14 @@ fn isolated_git(
     grants: Vec<Grant>,
     mediation: Option<Mediation>,
 ) -> io::Result<sandbox::Ran> {
-    isolated_git_in(VERIFICATION, arguments, grants, mediation)
+    isolated_git_in(VERIFICATION, arguments, grants, Vec::new(), mediation)
 }
 
 fn isolated_git_in(
     directory: &str,
     arguments: &[&str],
     grants: Vec<Grant>,
+    files: Vec<(String, PathBuf)>,
     mediation: Option<Mediation>,
 ) -> io::Result<sandbox::Ran> {
     let mut all = GIT_SETTINGS.to_vec();
@@ -440,6 +442,7 @@ fn isolated_git_in(
         arguments: all.iter().map(|argument| argument.to_string()).collect(),
         directory: directory.into(),
         grants,
+        files,
         environment: GIT_ENVIRONMENT
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -542,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn a_mirror_with_no_remote_stays_and_a_missing_one_needs_the_credential() {
+    fn a_mirror_with_no_remote_stays_and_asks_no_token_and_a_missing_one_needs_the_login() {
         let Some(root) = root("mirror") else {
             return;
         };
@@ -553,9 +556,11 @@ mod tests {
             refused: Vec::new(),
         };
         let remote = "https://github.com/owner/api.git";
-        let none = root.join("credential");
+        let none = || Err::<String, _>("no login".to_string());
+        let asked =
+            || -> Result<String, String> { panic!("a mirror with no remote asked a token") };
         assert_eq!(
-            mirror(&origin, remote, &none, mediation.clone()).unwrap(),
+            mirror(&origin, remote, asked, mediation.clone()).unwrap(),
             Fetched::Done
         );
         let head = host_git(&origin, &["rev-parse", "HEAD"]).unwrap();
@@ -565,11 +570,8 @@ mod tests {
         );
         assert_eq!(base_head(&origin, "gone").unwrap(), None);
         assert_eq!(
-            mirror(&root.join("missing.git"), remote, &none, mediation).unwrap(),
-            Fetched::Rejected(format!(
-                "this machine has no hosting credential at {}",
-                none.display()
-            ))
+            mirror(&root.join("missing.git"), remote, none, mediation).unwrap(),
+            Fetched::Rejected("no login".into())
         );
     }
 

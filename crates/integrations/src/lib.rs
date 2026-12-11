@@ -95,6 +95,10 @@ impl GitHub {
             200..=399 => Ok(answer),
             429 | 500..=599 => Err(transient(method, path, &answer)),
             403 if exhausted => Err(transient(method, path, &answer)),
+            401 => Err(HostingError::Refused(format!(
+                "{method} {path} answered 401: {}; log in to `gh` on this machine and answer `retry`",
+                message(&answer)
+            ))),
             _ => Err(HostingError::Refused(format!(
                 "{method} {path} answered {}: {}",
                 answer.status,
