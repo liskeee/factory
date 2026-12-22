@@ -930,6 +930,74 @@ fn wait_for_merge_lets_the_walker_go_between_its_polls_until_the_pull_request_is
     );
 }
 
+#[test]
+fn merge_sends_a_conflict_back_with_no_round_and_a_retry_finishes_an_incomplete_merge() {
+    let factory = Factory::start("merge");
+    set_up(&factory);
+    let flow = HOSTED_FLOW.replace("flow hosted", "flow on-green") + "operation merge back=Build\n";
+    factory.write("on-green.flow", &flow);
+    factory.ok(&["flow", "add", "on-green.flow"]);
+    let stand_in = &factory.stand_in;
+    let green = || {
+        stand_in
+            .then("Build", passed(Vec::new()))
+            .then("open-pull-request", passed(Vec::new()))
+            .then("wait-for-checks", passed(Vec::new()));
+    };
+    green();
+    stand_in.then("merge", conflict_with("base-1"));
+    green();
+    stand_in.then_end(
+        "merge",
+        StepEnd::Stopped(StopReason::MergeIncomplete {
+            repository: "api".into(),
+            cause: "the branch is protected (repository web)".into(),
+        }),
+    );
+    let run = factory.run(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "on-green",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "--wait",
+        "Add price alerts.",
+    ]);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains(
+            "status: stopped at merge: the merge stopped after api: the branch is protected (repository web)\ntakes: retry, end\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("rounds used: 0 of 3"), "{}", run.stdout);
+    assert!(run.stdout.contains("0 red checks"), "{}", run.stdout);
+    assert!(
+        holds(
+            &stand_in.last_seen("Build").folder,
+            "factory/conflicts/api.md"
+        )
+        .is_some()
+    );
+
+    factory.note("The owner removes the cause and retries: the merge finishes and the work ends.");
+    stand_in.then("merge", passed(Vec::new()));
+    let run = factory.run(&["work", "retry", "w1", "--wait"]);
+    assert_eq!(run.status, 0, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("status: ended\n"), "{}", run.stdout);
+    let files = factory.ok(&["work", "files", "w1"]);
+    assert!(
+        !files.contains("factory/conflicts/"),
+        "a merge that passes leaves no conflict report: {files}"
+    );
+    assert!(stand_in.script_is_spent());
+}
+
 fn conflict_with(commit: &str) -> StepOutcome {
     StepOutcome {
         conflicts: vec![Conflict {

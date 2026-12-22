@@ -358,6 +358,9 @@ fn stop_reason(work: &Work, reason: &StopReason) -> String {
             format!("the pull request of {repository} was closed without a merge")
         }
         StopReason::HostingRefused { cause } => format!("the hosting refused: {cause}"),
+        StopReason::MergeIncomplete { repository, cause } => {
+            format!("the merge stopped after {repository}: {cause}")
+        }
         StopReason::NoCommitIdentity => "the machine has no commit identity: set user.name and user.email in the global Git configuration".into(),
         StopReason::ToolchainInstallFailed { toolchain, cause } => {
             format!("the install of {toolchain} failed: {cause}")

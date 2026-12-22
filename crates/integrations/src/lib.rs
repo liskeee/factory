@@ -188,6 +188,21 @@ impl Hosting for GitHub {
         pull_of(&answer.json()?)
     }
 
+    fn merge_pull_request(
+        &self,
+        repository: &HostedRepository,
+        number: u64,
+        commit: &str,
+    ) -> Result<(), HostingError> {
+        let request = json!({"sha": commit_id(commit)?, "merge_method": "merge"});
+        self.call(
+            "PUT",
+            &format!("/repos/{}/pulls/{number}/merge", checked(repository)?.slug),
+            Some(request),
+        )
+        .map(|_| ())
+    }
+
     fn base_commit(&self, repository: &HostedRepository) -> Result<String, HostingError> {
         let base = HostedRepository {
             branch: repository.base.clone(),
@@ -533,6 +548,10 @@ fn judged(method: &str, path: &str, answer: Answer, now: u64) -> Result<Answer, 
             Err(HostingError::Spent { resets_at })
         }
         (429 | 500..=599, _) => Err(transient(method, path, &answer)),
+        // another merge moved the base branch at the same moment
+        (405, _) if message(&answer).starts_with("Base branch was modified") => {
+            Err(transient(method, path, &answer))
+        }
         (401, _) => Err(HostingError::Refused(format!(
             "{method} {path} answered 401: {}; log in to `gh` on this machine and answer `retry`",
             message(&answer)
@@ -648,6 +667,25 @@ mod tests {
         assert!(matches!(
             judged_at(403, &[("x-ratelimit-remaining", "12")]),
             Err(HostingError::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn a_merge_into_a_base_that_just_moved_is_tried_again_and_any_other_405_refused() {
+        let merge = |message: &str| {
+            let answer = Answer {
+                body: json!({"message": message}).to_string().into_bytes(),
+                ..answer(405, &[])
+            };
+            judged("PUT", "/repos/o/r/pulls/1/merge", answer, 1_000).err()
+        };
+        assert!(matches!(
+            merge("Base branch was modified. Review and try the merge again."),
+            Some(HostingError::Transient(_))
+        ));
+        assert!(matches!(
+            merge("Merge commits are not allowed on this repository."),
+            Some(HostingError::Refused(_))
         ));
     }
 

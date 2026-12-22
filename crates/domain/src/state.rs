@@ -150,6 +150,8 @@ pub enum StopReason {
     ChecksWithoutResult { cause: String },
     PullRequestClosed { repository: String },
     HostingRefused { cause: String },
+    // a merged pull request is not undone, so the work does not go back; `repository` is the last one merged
+    MergeIncomplete { repository: String, cause: String },
     // the machine of the executor could not prepare the first session of a step
     NoCommitIdentity,
     ToolchainInstallFailed { toolchain: String, cause: String },
@@ -168,6 +170,7 @@ impl StopReason {
             StopReason::ChecksWithoutResult { .. } => "checks-without-result",
             StopReason::PullRequestClosed { .. } => "pull-request-closed",
             StopReason::HostingRefused { .. } => "hosting-refused",
+            StopReason::MergeIncomplete { .. } => "merge-incomplete",
             StopReason::NoCommitIdentity => "no-commit-identity",
             StopReason::ToolchainInstallFailed { .. } => "toolchain-install-failed",
             StopReason::HostToolMissing { .. } => "host-tool-missing",
@@ -187,6 +190,7 @@ impl StopReason {
             | StopReason::PullRequestClosed { .. }
             | StopReason::UnreadableQuestion => &[Command::Retry, Command::Back, Command::End],
             StopReason::HostingRefused { .. }
+            | StopReason::MergeIncomplete { .. }
             | StopReason::NoCommitIdentity
             | StopReason::ToolchainInstallFailed { .. }
             | StopReason::HostToolMissing { .. } => &[Command::Retry, Command::End],
@@ -1185,6 +1189,12 @@ mod tests {
         let no_result = StopReason::ChecksWithoutResult {
             cause: "the checks did not end within 3600 s".into(),
         };
+        let incomplete = StopReason::MergeIncomplete {
+            repository: "api".into(),
+            cause: "no right to merge".into(),
+        };
+        assert_eq!(incomplete.takes(), [Retry, End]);
+        assert_eq!(incomplete.id(), "merge-incomplete");
         assert_eq!(closed.takes(), [Retry, Back, End]);
         assert_eq!(refused.takes(), [Retry, End]);
         assert_eq!(no_result.takes(), [Retry, Back, Pass, End]);

@@ -600,3 +600,70 @@ fn a_pull_request_merged_by_hand_ends_wait_for_merge_and_the_cleanup_deletes_its
     );
     assert!(!engine_lines(factory, "wait-for-merge visit 1").is_empty());
 }
+
+#[test]
+fn merge_merges_the_verified_commit_with_a_merge_commit_and_the_cleanup_deletes_its_branch() {
+    let Some(run) = start("merge", "900", None) else {
+        return;
+    };
+    let factory = &run.factory;
+    factory.write(
+        "on-green.flow",
+        &(BUILD_FLOW.replace("flow build", "flow on-green") + "operation merge back=Build\n"),
+    );
+    factory.ok(&["flow", "add", "on-green.flow"]);
+    scene(factory, 1, PLAN);
+    scene(
+        factory,
+        2,
+        &format!(
+            "{}\ngit rev-parse HEAD > \"$scenes/verified\"",
+            build(false)
+        ),
+    );
+    scene(factory, 3, PASSED);
+    let filed = factory.run(&[
+        "work",
+        "file",
+        "sandbox",
+        "--flow",
+        "on-green",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "tiny",
+        "--wait",
+        "Add a greeting file.",
+    ]);
+    let show = factory.ok(&["work", "show", "w1"]);
+    logs(factory);
+    assert_eq!(filed.status, 0, "{}{}", filed.stdout, filed.stderr);
+    assert!(show.contains("status: ended\n"), "{show}");
+    assert!(
+        show.contains("1 pull requests merged without a fix"),
+        "{show}"
+    );
+    let parents = run.sandbox.gh(&[
+        "api",
+        &format!("repos/{}/commits/{}", run.sandbox.slug, run.sandbox.base()),
+        "--jq",
+        ".parents[].sha",
+    ]);
+    let verified = read(&factory.path("scenes/verified"));
+    assert_eq!(
+        parents.lines().nth(1),
+        Some(verified.trim()),
+        "the tip of the base is a merge commit of the verified commit: {parents}"
+    );
+    // the cleanup of a walked work runs after the waiting command returned
+    let deleted = (0..60).any(|_| {
+        thread::sleep(Duration::from_secs(1));
+        !run.sandbox
+            .remote_branches()
+            .contains(&run.sandbox.branch())
+    });
+    assert!(
+        deleted,
+        "the cleanup deletes the branch of a merged pull request"
+    );
+}
