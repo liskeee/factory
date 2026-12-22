@@ -1,12 +1,22 @@
 use std::io::{self, Write};
 
 use contracts::{
-    ConsentView, EntryView, FlowView, HarnessView, LimitsView, ProjectView, Reply, ReportView,
-    Response, SessionView, Spread, StatusView, WorkView,
+    ConsentView, EntryView, ExportedFile, FlowView, HarnessView, LimitsView, ProjectView, Reply,
+    ReportView, Response, SessionView, Spread, StatusView, WorkView,
 };
+use serde_json::json;
 
 pub fn json(response: &Response) {
     println!("{}", serde_json::to_string(response).unwrap_or_default());
+}
+
+// the files are in the directory, so the object names each with its length alone
+pub fn exported(files: &[ExportedFile]) {
+    let files: Vec<_> = files
+        .iter()
+        .map(|file| json!({"path": file.path, "bytes": file.content.len()}))
+        .collect();
+    println!("{}", json!({"ok": {"reply": "export", "files": files}}));
 }
 
 pub fn reply(reply: &Reply, done: &str, as_json: bool) {
@@ -37,6 +47,20 @@ pub fn reply(reply: &Reply, done: &str, as_json: bool) {
         }
         Reply::WorkFiled { work } => println!("filed {work}"),
         Reply::Work(view) => print!("{}", work(view)),
+        Reply::Works { works } => {
+            for work in works {
+                let status = status(&work.status);
+                println!(
+                    "{}  {}  {}  {}  {}",
+                    work.work,
+                    work.project,
+                    work.flow,
+                    work.harness,
+                    // the questions and the proposal of a status stand in the view of the work
+                    status.lines().next().unwrap_or_default()
+                );
+            }
+        }
         Reply::Files { files } => {
             let width = files.iter().map(|file| file.path.len()).max().unwrap_or(0);
             for file in files {

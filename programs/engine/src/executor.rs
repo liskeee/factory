@@ -9,7 +9,8 @@ use contracts::{
     EndOrder, EndReport, FILE_LIMIT, Failure, FolderFile, Hello, MachineGreeting, MachineStop,
     Order, PrepareOrder, PrepareReport, Progress, PushOrder, PushReport, RepositoryAtStep,
     RepositoryCommit, RepositoryToPrepare, SessionMessage, SessionOrder, SessionReport,
-    SessionStart, SessionUsage, StepResult, read_message, write_message,
+    SessionStart, SessionUsage, StepResult, UnfinishedOrder, UnfinishedReport, read_message,
+    write_message,
 };
 use domain::{
     Asked, LimitWindow, Operation, REQUEST_FILE, RecordedCommit, STEPS_PART, StepKind, StopReason,
@@ -19,7 +20,8 @@ use integrations::GitHub;
 use serde::de::DeserializeOwned;
 use workflow::{
     Budget, Clock, FileEntry, HostedRepository, HostingError, Machine, Operations, Publisher,
-    RunningTotal, Start, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper, Waiting,
+    RunningTotal, Start, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper,
+    UnfinishedFiles, Waiting,
 };
 
 use crate::server::VERSION;
@@ -301,6 +303,22 @@ impl Machine for LocalExecutor {
                 .as_ref()
                 .filter(|(waiting, _)| waiting == work)
                 .map(|(_, resets_at)| *resets_at)
+        })
+    }
+
+    fn unfinished_files(&self) -> UnfinishedFiles {
+        let channel = self.channel.clone();
+        Arc::new(move |work, path| {
+            let order = Order::ReadUnfinished(UnfinishedOrder {
+                work: work.into(),
+                path: path.map(str::to_string),
+            });
+            Ok(match exchange::<UnfinishedReport>(&channel, &order)? {
+                UnfinishedReport::Found { files, asked } => {
+                    Ok((files, asked.map(|file| file.content)))
+                }
+                UnfinishedReport::Refused { failure } => Err(failure.description),
+            })
         })
     }
 

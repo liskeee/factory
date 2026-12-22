@@ -131,6 +131,10 @@ pub trait Machine: Send {
     fn budget(&self) -> Budget {
         Arc::new(|_| None)
     }
+
+    fn unfinished_files(&self) -> UnfinishedFiles {
+        Arc::new(|_, _| Err("this machine keeps no files of an unfinished step".into()))
+    }
 }
 
 pub type Stopper = Arc<dyn Fn(&str) + Send + Sync>;
@@ -138,6 +142,14 @@ pub type Stopper = Arc<dyn Fn(&str) + Send + Sync>;
 pub type RunningTotal = Arc<dyn Fn(&str) -> Option<u64> + Send + Sync>;
 // the reset of the spent request budget a work waits out, in seconds since the Unix epoch
 pub type Budget = Arc<dyn Fn(&str) -> Option<u64> + Send + Sync>;
+
+// the files of steps an unfinished step of a work left on the machine, and the content of the one
+// named, if it is there; the outer error is a machine that cannot be reached
+pub type UnfinishedFiles = Arc<
+    dyn Fn(&str, Option<&str>) -> Result<Result<(Vec<String>, Option<Vec<u8>>), String>, String>
+        + Send
+        + Sync,
+>;
 
 pub trait Store {
     // each event with the number and the time of its record

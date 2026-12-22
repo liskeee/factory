@@ -35,6 +35,120 @@ fn an_absent_engine_is_one_json_failure() {
 }
 
 #[test]
+fn a_usage_error_with_json_is_one_failure_on_standard_output() {
+    let factory = |arguments: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_factory"))
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        [output.stdout, output.stderr].map(|text| String::from_utf8(text).unwrap())
+    };
+    let [stdout, stderr] = factory(&["work", "shout", "--json"]);
+    assert_eq!(
+        stdout,
+        "{\"refused\":{\"code\":\"usage\",\"description\":\"unknown action `work shout`\",\"retry_safe\":false,\"problems\":[]}}\n"
+    );
+    assert_eq!(stderr, "");
+    let [stdout, stderr] = factory(&["work", "shout"]);
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.starts_with("factory: unknown action `work shout`\n\nfactory - "),
+        "{stderr}"
+    );
+    let [_, stderr] = factory(&["work", "read", "w1", "f", "--step", "Plan", "--unfinished"]);
+    assert!(
+        stderr.starts_with("factory: --unfinished does not go with --step\n"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn the_works_are_listed_in_the_order_of_filing_and_the_ended_ones_only_with_all() {
+    let factory = Factory::start("work-list");
+    factory.write(
+        "one.flow",
+        "flow one\nrounds 1\nsession Build class=standard\n",
+    );
+    factory.ok(&["flow", "add", "one.flow"]);
+    for project in ["bookshop", "client"] {
+        factory.ok(&[
+            "project",
+            "add",
+            project,
+            "--repository",
+            "api=github:owner/api",
+            "--base",
+            "main",
+        ]);
+    }
+    let file = |project: &str| {
+        factory.run(&[
+            "work",
+            "file",
+            project,
+            "--flow",
+            "one",
+            "--harness",
+            "stand-in",
+            "--wait",
+            "A request.",
+        ])
+    };
+    assert_eq!(factory.ok(&["work", "list"]), "");
+    factory
+        .stand_in
+        .then(
+            "Build",
+            crate::support::passed(vec![crate::support::file("plan.md", "plan\n")]),
+        )
+        .then("Build", crate::support::question("Which?", "this one"))
+        .then("Build", crate::support::question("Which?", "this one"));
+    assert_eq!(file("bookshop").status, 0);
+    assert_eq!(file("bookshop").status, 10);
+    assert_eq!(file("client").status, 10);
+
+    let second = "w2  bookshop  one  stand-in  waiting for the owner's answer at Build\n";
+    let third = "w3  client  one  stand-in  waiting for the owner's answer at Build\n";
+    assert_eq!(factory.ok(&["work", "list"]), format!("{second}{third}"));
+    assert_eq!(
+        factory.ok(&["work", "list", "--all"]),
+        format!("w1  bookshop  one  stand-in  ended\n{second}{third}")
+    );
+    assert_eq!(factory.ok(&["work", "list", "--project", "client"]), third);
+    let json = factory.ok(&["work", "list", "--project", "client", "--json"]);
+    assert_eq!(
+        json,
+        "{\"ok\":{\"reply\":\"works\",\"works\":[{\"work\":\"w3\",\"project\":\"client\",\"flow\":\"one\",\"harness\":\"stand-in\",\"parent\":null,\"status\":{\"state\":\"waiting-answer\",\"step\":\"Build\",\"questions\":[{\"question\":\"Which?\",\"recommendation\":\"this one\"}]}}]}}\n"
+    );
+    let unknown = factory.run(&["work", "list", "--project", "clinet"]);
+    assert_eq!(unknown.status, 1);
+    assert!(
+        unknown.stderr.contains("unknown-project"),
+        "{}",
+        unknown.stderr
+    );
+
+    assert_eq!(
+        factory.ok(&["work", "read", "w1", "steps/plan.md", "--json"]),
+        "{\"ok\":{\"reply\":\"content\",\"content\":\"cGxhbgo=\"}}\n"
+    );
+    let exported: serde_json::Value =
+        serde_json::from_str(&factory.ok(&["work", "export", "w1", "out", "--json"])).unwrap();
+    assert_eq!(
+        exported,
+        serde_json::json!({"ok": {"reply": "export", "files": [
+            {"path": "factory/request.md", "bytes": 10},
+            {"path": "steps/plan.md", "bytes": 5},
+        ]}})
+    );
+    assert_eq!(
+        crate::support::read(&factory.path("out/steps/plan.md")),
+        "plan\n"
+    );
+}
+
+#[test]
 fn a_refused_filing_names_every_problem_at_once() {
     let factory = Factory::start("refusal");
     factory.ok(&[

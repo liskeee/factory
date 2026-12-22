@@ -1,3 +1,4 @@
+mod base64_text;
 mod channel;
 mod machine;
 mod messages;

@@ -171,6 +171,15 @@ impl Core {
             .is_ok_and(|state| state.work(work).is_some_and(|work| work.status.is_ended()))
     }
 
+    // the step and the visit whose files rest on the executor, if any
+    pub fn unfinished_step(&self, work: &str) -> Result<Option<(String, u32)>, Refusal> {
+        let state = self.factory.state()?;
+        let known = state.work(work).ok_or_else(|| unknown_work(work))?;
+        Ok(known
+            .unfinished_step()
+            .map(|(step, visit)| (step.to_string(), visit)))
+    }
+
     fn reply(&mut self, request: Request) -> Result<Reply, Refusal> {
         let factory = &self.factory;
         Ok(match request {
@@ -349,6 +358,24 @@ impl Core {
                     now(),
                     &views::harness_descriptions(&state),
                 )))
+            }
+            Request::ListWorks { project, all } => {
+                let state = factory.state()?;
+                if let Some(project) = &project {
+                    workflow::known_project(&state, project)?;
+                }
+                Reply::Works {
+                    works: state
+                        .works
+                        .iter()
+                        .filter(|work| all || !work.status.is_ended())
+                        .filter(|work| project.as_ref().is_none_or(|name| *name == work.project))
+                        .map(|work| views::work_line(work, &self.waiting, (self.budget)(&work.id)))
+                        .collect(),
+                }
+            }
+            Request::UnfinishedFiles { .. } => {
+                unreachable!("the server answers it with the core free")
             }
             Request::ListFiles { work } => {
                 let state = factory.state()?;

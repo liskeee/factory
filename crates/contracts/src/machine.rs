@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::messages::{Asked, Failure, ProtocolRange, RepositoryCommit};
 
-pub const MACHINE_PROTOCOL_MIN: u32 = 10;
-pub const MACHINE_PROTOCOL_MAX: u32 = 10;
+pub const MACHINE_PROTOCOL_MIN: u32 = 11;
+pub const MACHINE_PROTOCOL_MAX: u32 = 11;
 pub const FILE_LIMIT: u64 = 20_000_000;
 pub const FOLDER_LIMIT: u64 = 200_000_000;
 
@@ -110,6 +110,30 @@ pub enum Order {
     RunSession(Box<SessionOrder>),
     PushBranch(PushOrder),
     EndWork(EndOrder),
+    // answered at once, also while a session runs
+    ReadUnfinished(UnfinishedOrder),
+}
+
+// The files of steps an unfinished step left in the work folder on the executor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnfinishedOrder {
+    pub work: String,
+    // the one file whose content is asked for
+    pub path: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "unfinished", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum UnfinishedReport {
+    // `asked` is the file of the order, `None` where the folder does not hold it
+    Found {
+        files: Vec<String>,
+        asked: Option<FolderFile>,
+    },
+    Refused {
+        failure: Failure,
+    },
 }
 
 // Before every session: the checks of the machine and the refresh of the mirrors of the work.
@@ -255,6 +279,7 @@ pub struct RepositoryAtStep {
 #[serde(deny_unknown_fields)]
 pub struct FolderFile {
     pub path: String,
+    #[serde(with = "crate::base64_text")]
     pub content: Vec<u8>,
 }
 
@@ -276,6 +301,7 @@ pub enum SessionMessage {
 #[serde(tag = "session", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SessionReport {
     HandedOver {
+        #[serde(with = "crate::base64_text")]
         result: Vec<u8>,
         files: Vec<FolderFile>,
         // the files of steps the order carried that the session deleted
@@ -308,6 +334,21 @@ mod tests {
         assert!(serde_json::from_str::<Order>(order).is_ok());
         let unknown = order.replace(r#""visit":1"#, r#""visit":1,"login":"any""#);
         assert!(serde_json::from_str::<Order>(&unknown).is_err());
+    }
+
+    #[test]
+    fn bytes_cross_as_base64_text_with_padding() {
+        let file = FolderFile {
+            path: "steps/plan.md".into(),
+            content: b"plan\n\xff".to_vec(),
+        };
+        let text = r#"{"path":"steps/plan.md","content":"cGxhbgr/"}"#;
+        assert_eq!(serde_json::to_string(&file).unwrap(), text);
+        assert_eq!(serde_json::from_str::<FolderFile>(text).unwrap(), file);
+        for bad in [r#""cGxhbg""#, r#""cGxhbgr_""#, "[112]"] {
+            let text = format!(r#"{{"path":"steps/plan.md","content":{bad}}}"#);
+            assert!(serde_json::from_str::<FolderFile>(&text).is_err(), "{bad}");
+        }
     }
 
     #[test]

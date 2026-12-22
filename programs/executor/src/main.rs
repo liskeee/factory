@@ -7,10 +7,12 @@ use std::io::{self, BufReader};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use contracts::{
-    Failure, Hello, MachineGreeting, Order, SessionReport, read_message, write_message,
+    Failure, Hello, MachineGreeting, Order, PrepareReport, PushReport, SessionReport, read_message,
+    write_message,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -95,8 +97,26 @@ fn run() -> Result<ExitCode, String> {
         }
     });
     let listener = contracts::bind_private(&options.channel).map_err(|error| error.to_string())?;
-    for stream in listener.incoming() {
-        match stream.and_then(|stream| serve(&options, stream)) {
+    let options = Arc::new(options);
+    let (orders, taken) = mpsc::channel();
+    let receiving = Arc::clone(&options);
+    // each connection is received on a thread of its own, and the orders are carried out here one at a time
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (options, orders) = (Arc::clone(&receiving), orders.clone());
+            std::thread::spawn(
+                move || match stream.and_then(|stream| receive(&options, stream)) {
+                    Ok(Some(order)) => {
+                        let _ = orders.send(order);
+                    }
+                    Ok(None) => {}
+                    Err(error) => failed_connection(&error),
+                },
+            );
+        }
+    });
+    for (order, writer) in taken {
+        match carry_out(&options, order, writer) {
             Ok(Served::Resolved) => {}
             Ok(Served::Unresolved) => {
                 eprintln!(
@@ -104,12 +124,14 @@ fn run() -> Result<ExitCode, String> {
                 );
                 return Ok(ExitCode::from(UNCONFIRMED));
             }
-            Err(error) => {
-                eprintln!("factory-executor: a connection of the engine failed: {error}")
-            }
+            Err(error) => failed_connection(&error),
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn failed_connection(error: &io::Error) {
+    eprintln!("factory-executor: a connection of the engine failed: {error}");
 }
 
 enum Served {
@@ -117,7 +139,8 @@ enum Served {
     Unresolved,
 }
 
-fn serve(options: &Options, stream: UnixStream) -> io::Result<Served> {
+// The order of a welcomed engine, or none where the connection is already answered.
+fn receive(options: &Options, stream: UnixStream) -> io::Result<Option<(Order, UnixStream)>> {
     contracts::verify_peer(&stream)?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
@@ -139,7 +162,7 @@ fn serve(options: &Options, stream: UnixStream) -> io::Result<Served> {
             problems: Vec::new(),
         };
         write_message(&mut writer, &MachineGreeting::Refused(refusal))?;
-        return Ok(Served::Resolved);
+        return Ok(None);
     };
     write_message(
         &mut writer,
@@ -148,52 +171,60 @@ fn serve(options: &Options, stream: UnixStream) -> io::Result<Served> {
             protocol,
         },
     )?;
-    let report = match read_message::<Order>(&mut reader) {
-        Ok(Order::RunSession(order)) => {
-            session::run(options, &order, &session::EngineWatch::start(&writer)?)
+    match read_message::<Order>(&mut reader) {
+        Ok(Order::ReadUnfinished(order)) => {
+            write_message(&mut writer, &operation::unfinished(options, &order))?;
+            Ok(None)
         }
-        Ok(Order::PrepareWork(order)) => {
-            let report = operation::prepare(options, &order);
-            write_message(&mut writer, &report)?;
-            return Ok(match report {
-                contracts::PrepareReport::Refused { failure }
-                    if failure.code == session::UNRESOLVED =>
-                {
-                    Served::Unresolved
-                }
-                _ => Served::Resolved,
-            });
-        }
-        Ok(Order::PushBranch(order)) => {
-            let report = operation::push(options, &order);
-            write_message(&mut writer, &report)?;
-            return Ok(match report {
-                contracts::PushReport::Refused { failure }
-                    if failure.code == session::UNRESOLVED =>
-                {
-                    Served::Unresolved
-                }
-                _ => Served::Resolved,
-            });
-        }
-        Ok(Order::EndWork(order)) => {
-            write_message(&mut writer, &operation::end(options, &order))?;
-            return Ok(Served::Resolved);
-        }
-        Err(error) => SessionReport::Refused {
-            failure: Failure {
+        Ok(order) => Ok(Some((order, writer))),
+        Err(error) => {
+            let failure = Failure {
                 code: "invalid-order".into(),
                 description: error.to_string(),
                 retry_safe: true,
                 problems: Vec::new(),
-            },
-        },
-    };
-    write_message(&mut writer, &report)?;
-    Ok(match report {
-        SessionReport::Refused { failure } if failure.code == session::UNRESOLVED => {
-            Served::Unresolved
+            };
+            write_message(&mut writer, &SessionReport::Refused { failure })?;
+            Ok(None)
         }
+    }
+}
+
+fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Result<Served> {
+    let refused = match order {
+        Order::RunSession(order) => {
+            let report = session::run(options, &order, &session::EngineWatch::start(&writer)?);
+            write_message(&mut writer, &report)?;
+            match report {
+                SessionReport::Refused { failure } => Some(failure),
+                _ => None,
+            }
+        }
+        Order::PrepareWork(order) => {
+            let report = operation::prepare(options, &order);
+            write_message(&mut writer, &report)?;
+            match report {
+                PrepareReport::Refused { failure } => Some(failure),
+                _ => None,
+            }
+        }
+        Order::PushBranch(order) => {
+            let report = operation::push(options, &order);
+            write_message(&mut writer, &report)?;
+            match report {
+                PushReport::Refused { failure } => Some(failure),
+                _ => None,
+            }
+        }
+        Order::EndWork(order) => {
+            write_message(&mut writer, &operation::end(options, &order))?;
+            None
+        }
+        // answered as it was received
+        Order::ReadUnfinished(_) => None,
+    };
+    Ok(match refused {
+        Some(failure) if failure.code == session::UNRESOLVED => Served::Unresolved,
         _ => Served::Resolved,
     })
 }

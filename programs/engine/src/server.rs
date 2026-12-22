@@ -6,11 +6,12 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use contracts::{
-    Failure, Greeting, Hello, ProtocolRange, Request, Response, read_message, write_message,
+    Failure, FileView, Greeting, Hello, ProtocolRange, Reply, Request, Response, read_message,
+    write_message,
 };
-use workflow::Machine;
+use workflow::{Machine, Problem, Refusal, UnfinishedFiles};
 
-use crate::core::{Core, Task};
+use crate::core::{Core, Task, failure};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -40,6 +41,7 @@ impl Options {
 struct Shared {
     core: Mutex<Core>,
     work_arrived: Condvar,
+    unfinished_files: UnfinishedFiles,
 }
 
 pub struct Engine {
@@ -62,6 +64,7 @@ pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<En
             machine.budget(),
         )),
         work_arrived: Condvar::new(),
+        unfinished_files: machine.unfinished_files(),
     });
     let listener = contracts::bind_private(&options.channel)?;
     let walker = Arc::clone(&shared);
@@ -165,6 +168,12 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
         },
     )?;
     let response = match read_message::<Request>(&mut reader) {
+        Ok(Request::UnfinishedFiles { work, path }) => {
+            match unfinished_files(shared, &work, path.as_deref()) {
+                Ok(reply) => Response::Ok(reply),
+                Err(failure) => Response::Refused(failure),
+            }
+        }
         Ok(request) => {
             let mut core = shared
                 .core
@@ -182,4 +191,55 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
         }),
     };
     write_message(&mut writer, &response)
+}
+
+// The executor is asked with the core free, so one that does not answer holds no other command.
+fn unfinished_files(shared: &Shared, work: &str, path: Option<&str>) -> Result<Reply, Failure> {
+    let refused = |code: &'static str, field, description| {
+        failure(Refusal::Problems(vec![Problem {
+            code,
+            field: Some(field),
+            description,
+        }]))
+    };
+    let failed = |code: &str, retry_safe, description| Failure {
+        code: code.into(),
+        description,
+        retry_safe,
+        problems: Vec::new(),
+    };
+    let none = || {
+        let description = format!("work `{work}` has no files of an unfinished step");
+        refused("no-unfinished-step", "work", description)
+    };
+    let left = shared
+        .core
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unfinished_step(work)
+        .map_err(failure)?;
+    let (step, visit) = left.ok_or_else(none)?;
+    let (files, content) = (shared.unfinished_files)(work, path)
+        .map_err(|description| failed("executor-unreachable", true, description))?
+        .map_err(|description| failed("executor-failed", false, description))?;
+    if files.is_empty() {
+        return Err(none());
+    }
+    let Some(path) = path else {
+        let changed_by = format!("unfinished {step} visit {visit}");
+        return Ok(Reply::Files {
+            files: files
+                .into_iter()
+                .map(|path| FileView {
+                    path,
+                    changed_by: changed_by.clone(),
+                })
+                .collect(),
+        });
+    };
+    let content = content.ok_or_else(|| {
+        let description = format!("the unfinished {step} of `{work}` left no file `{path}`");
+        refused("unknown-file", "path", description)
+    })?;
+    Ok(Reply::Content { content })
 }

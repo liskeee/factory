@@ -37,6 +37,7 @@ Entry points:
   factory instructions set <project> <repository> <file>
   factory answers add|list|remove ...      standing answers
   factory work file <project> [--flow <flow>] [--harness <harness>] <request>
+  factory work list [--project <project>] [--all]
   factory work show|files|read|export <work> ...
   factory pending                          decisions waiting for the owner
   factory answer <work> <text>             answer a question or decline a flow proposal
@@ -69,7 +70,16 @@ fn main() -> ExitCode {
     let plan = match plan(&mut arguments) {
         Ok(plan) => plan,
         Err(usage) => {
-            eprintln!("factory: {usage}\n\n{HELP}");
+            if json {
+                output::json(&Response::Refused(Failure {
+                    code: "usage".into(),
+                    description: usage,
+                    retry_safe: false,
+                    problems: Vec::new(),
+                }));
+            } else {
+                eprintln!("factory: {usage}\n\n{HELP}");
+            }
             return ExitCode::from(2);
         }
     };
@@ -368,7 +378,7 @@ fn project_plan(arguments: &mut Arguments) -> Result<Plan, String> {
 
 fn work_plan(arguments: &mut Arguments) -> Result<Plan, String> {
     let action =
-        arguments.word("file, show, files, read, export, retry, back, pass, end or flow")?;
+        arguments.word("file, list, show, files, read, export, retry, back, pass, end or flow")?;
     Ok(match action.as_str() {
         "file" => {
             let wait = arguments.flag("--wait");
@@ -409,19 +419,28 @@ fn work_plan(arguments: &mut Arguments) -> Result<Plan, String> {
                 wait_for: wait.then(String::new),
             }
         }
+        "list" => {
+            let project = arguments.option("--project");
+            let all = arguments.flag("--all");
+            send(Request::ListWorks { project, all }, String::new())
+        }
         "show" => send(
             Request::ShowWork {
                 work: arguments.word("a work")?,
             },
             String::new(),
         ),
-        "files" => send(
-            Request::ListFiles {
-                work: arguments.word("a work")?,
-            },
-            String::new(),
-        ),
+        "files" => {
+            let unfinished = arguments.flag("--unfinished");
+            let work = arguments.word("a work")?;
+            let request = match unfinished {
+                true => Request::UnfinishedFiles { work, path: None },
+                false => Request::ListFiles { work },
+            };
+            send(request, String::new())
+        }
         "read" => {
+            let unfinished = arguments.flag("--unfinished");
             let step = arguments.option("--step");
             let visit = match arguments.option("--visit") {
                 Some(visit) => Some(visit.parse().map_err(|_| "--visit takes a number")?),
@@ -430,17 +449,24 @@ fn work_plan(arguments: &mut Arguments) -> Result<Plan, String> {
             if visit.is_some() && step.is_none() {
                 return Err("--visit goes with --step".into());
             }
+            if unfinished && step.is_some() {
+                return Err("--unfinished does not go with --step".into());
+            }
             let work = arguments.word("a work")?;
             let path = arguments.word("a path")?;
-            send(
-                Request::ReadFile {
+            let request = match unfinished {
+                true => Request::UnfinishedFiles {
+                    work,
+                    path: Some(path),
+                },
+                false => Request::ReadFile {
                     work,
                     path,
                     step,
                     visit,
                 },
-                String::new(),
-            )
+            };
+            send(request, String::new())
         }
         "retry" => {
             let wait = arguments.flag("--wait");
@@ -550,7 +576,7 @@ fn run(plan: Plan, json: bool) -> Result<ExitCode, Failure> {
                 export(&directory, &file.path, &file.content)?;
             }
             if json {
-                output::json(&Response::Ok(reply));
+                output::exported(files);
             } else {
                 println!("exported {} files of {work} to {directory}", files.len());
             }

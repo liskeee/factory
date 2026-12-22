@@ -333,6 +333,125 @@ printf '{"verdict":"passed"}' > "$result"
 }
 
 #[test]
+fn the_owner_reads_the_files_of_an_unfinished_step_also_while_another_session_runs() {
+    let Some(mut factory) = Factory::start_processes("executor-unfinished-files") else {
+        return;
+    };
+    set_up(&factory);
+    let leaves = r#"printf 'half a plan\n' > "$folder/steps/plan.md"
+mkdir -p "$folder/steps/notes"
+printf 'a note\n' > "$folder/steps/notes/one.md"
+ln -sf "$scenes/../secret" "$folder/steps/key"
+exit 4
+"#;
+    scene(&factory, 1, leaves);
+    scene(&factory, 2, "exit 4\n");
+    scene(
+        &factory,
+        3,
+        "head -c 21000000 /dev/zero > \"$folder/steps/big.bin\"\nexit 4\n",
+    );
+    scene(
+        &factory,
+        4,
+        "touch \"$scenes/4.runs\"\nwhile [ ! -e \"$scenes/4.go\" ]; do sleep 0.05; done\nexit 4\n",
+    );
+    factory.write("secret", "a host key\n");
+
+    factory.note("The Plan of w1 never finishes; its files stay on the executor.");
+    let run = file_build_work(&factory, "Plan something.");
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    let listed = "steps/big.bin       unfinished Plan visit 1
+steps/notes/one.md  unfinished Plan visit 1
+steps/plan.md       unfinished Plan visit 1
+";
+    assert_eq!(factory.ok(&["work", "files", "w1", "--unfinished"]), listed);
+    assert!(!factory.ok(&["work", "files", "w1"]).contains("steps/"));
+
+    factory.note("The session of w2 holds the executor and the owner still reads the files of w1.");
+    factory.ok(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "build",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "Another request.",
+    ]);
+    wait_for_file(&factory, "4.runs");
+    assert_eq!(
+        factory.ok(&["work", "read", "w1", "steps/plan.md", "--unfinished"]),
+        "half a plan\n"
+    );
+    let big = factory.ok(&["work", "read", "w1", "steps/big.bin", "--unfinished"]);
+    assert_eq!(big.len(), 21_000_000, "the file over the limit is readable");
+    let refused = |code: &str, arguments: &[&str]| {
+        let run = factory.run(arguments);
+        assert_eq!(run.status, 1);
+        assert!(
+            run.stderr
+                .starts_with(&format!("factory: refused ({code}): ")),
+            "{}",
+            run.stderr
+        );
+    };
+    for path in [
+        "steps/key",
+        "steps/gone.md",
+        "../inputs",
+        "factory/request.md",
+    ] {
+        refused(
+            "unknown-file",
+            &["work", "read", "w1", path, "--unfinished"],
+        );
+    }
+    refused(
+        "no-unfinished-step",
+        &["work", "files", "w2", "--unfinished"],
+    );
+    refused("unknown-work", &["work", "files", "w9", "--unfinished"]);
+
+    factory.note("An ended work has no files of an unfinished step.");
+    factory.ok(&["work", "end", "w2"]);
+    factory.ok(&["work", "end", "w1", "--wait"]);
+    refused(
+        "no-unfinished-step",
+        &["work", "read", "w1", "steps/plan.md", "--unfinished"],
+    );
+
+    scene(&factory, 5, leaves);
+    scene(&factory, 6, "exit 4\n");
+    scene(
+        &factory,
+        7,
+        &format!(
+            "rm -r \"$folder/steps\"\nln -s '{}' \"$folder/steps\"\nexit 4\n",
+            factory.path("scenes").display()
+        ),
+    );
+    let run = file_build_work(&factory, "Plan a third.");
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    // the directory of steps is a link to a directory of the host
+    refused(
+        "no-unfinished-step",
+        &["work", "files", "w3", "--unfinished"],
+    );
+    factory.kill("factory-executor");
+    let gone = factory.run(&["work", "files", "w3", "--unfinished", "--json"]);
+    assert_eq!(gone.status, 1);
+    assert!(
+        gone.stdout.contains(r#""code":"executor-unreachable""#)
+            && gone.stdout.contains(r#""retry_safe":true"#),
+        "{}",
+        gone.stdout
+    );
+}
+
+#[test]
 fn a_link_in_the_work_folder_never_reaches_the_store() {
     let Some(factory) = Factory::start_processes("executor-link") else {
         return;

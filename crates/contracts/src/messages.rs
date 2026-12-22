@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 11;
-pub const PROTOCOL_MAX: u32 = 11;
+pub const PROTOCOL_MIN: u32 = 12;
+pub const PROTOCOL_MAX: u32 = 12;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -149,6 +149,11 @@ pub enum Request {
     ShowWork {
         work: String,
     },
+    // the works that have not ended, and with `all` the ended ones as well
+    ListWorks {
+        project: Option<String>,
+        all: bool,
+    },
     ListFiles {
         work: String,
     },
@@ -157,6 +162,11 @@ pub enum Request {
         path: String,
         step: Option<String>,
         visit: Option<u32>,
+    },
+    // the files an unfinished step left on the executor, or the one at `path`
+    UnfinishedFiles {
+        work: String,
+        path: Option<String>,
     },
     ExportWork {
         work: String,
@@ -230,10 +240,10 @@ pub struct Failure {
     pub problems: Vec<FieldProblem>,
 }
 
-// shortcut: the content crosses as a JSON array of numbers like every content of this contract, until base64 in stage 3
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillFile {
     pub path: String,
+    #[serde(with = "crate::base64_text")]
     pub content: Vec<u8>,
 }
 
@@ -279,10 +289,14 @@ pub enum Reply {
         work: String,
     },
     Work(Box<WorkView>),
+    Works {
+        works: Vec<WorkLine>,
+    },
     Files {
         files: Vec<FileView>,
     },
     Content {
+        #[serde(with = "crate::base64_text")]
         content: Vec<u8>,
     },
     Export {
@@ -417,6 +431,16 @@ pub struct StandingAnswerView {
     pub id: u32,
     pub project: Option<String>,
     pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkLine {
+    pub work: String,
+    pub project: String,
+    pub flow: String,
+    pub harness: String,
+    pub parent: Option<String>,
+    pub status: StatusView,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -601,6 +625,7 @@ pub struct FileView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportedFile {
     pub path: String,
+    #[serde(with = "crate::base64_text")]
     pub content: Vec<u8>,
 }
 

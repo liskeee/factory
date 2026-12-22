@@ -4,7 +4,7 @@ use contracts::{
     ClassView, ConsentView, ContextSpread, CostView, EntryView, FileView, FlowView, HarnessView,
     LimitWindow, LimitsView, OutcomeView, PendingDecision, ProjectRepositoryView, ProjectView,
     ReportView, RepositoryChoice, RepositoryCommit, RunningSessionView, SessionView, Spread,
-    StatusView, TokensSpread, UsageView, WorkView,
+    StatusView, TokensSpread, UsageView, WorkLine, WorkView,
 };
 use domain::{
     Asked, Command, Cost, Entry, Origin, Project, Session, StartReason, State, Status, StepKind,
@@ -34,17 +34,22 @@ pub fn project_view(project: &Project) -> ProjectView {
     }
 }
 
-// `tokens` is the running total of the running session, `now` the engine's time in seconds
-pub fn work_view(
-    work: &Work,
-    waiting: &BTreeMap<String, String>,
-    budget: Option<u64>,
-    tokens: Option<u64>,
-    now: u64,
-    harnesses: &[sessions::Description],
-) -> WorkView {
+// one line of the list of works
+pub fn work_line(work: &Work, waiting: &BTreeMap<String, String>, budget: Option<u64>) -> WorkLine {
+    WorkLine {
+        work: work.id.clone(),
+        project: work.project.clone(),
+        flow: work.flow.name.clone(),
+        harness: work.harness.clone(),
+        // shortcut: no child works yet; they come with stage 4
+        parent: None,
+        status: status_view(work, waiting, budget),
+    }
+}
+
+fn status_view(work: &Work, waiting: &BTreeMap<String, String>, budget: Option<u64>) -> StatusView {
     let name = |step: usize| work.flow.steps[step].name.clone();
-    let status = match &work.status {
+    match &work.status {
         Status::Ready { step } => match (waiting.get(&work.id), budget) {
             (Some(reason), _) => StatusView::WaitingForExecutor {
                 step: name(*step),
@@ -81,7 +86,18 @@ pub fn work_view(
             outcome: if *by_owner { "cancelled" } else { "walked" }.into(),
             cleaned: work.cleanup.is_some(),
         },
-    };
+    }
+}
+
+// `tokens` is the running total of the running session, `now` the engine's time in seconds
+pub fn work_view(
+    work: &Work,
+    waiting: &BTreeMap<String, String>,
+    budget: Option<u64>,
+    tokens: Option<u64>,
+    now: u64,
+    harnesses: &[sessions::Description],
+) -> WorkView {
     let consent = match work.status {
         Status::WaitingConsent { step } => Some(consent_view(work, step)),
         _ => None,
@@ -101,7 +117,7 @@ pub fn work_view(
                 base: Some(repository.base.clone()),
             })
             .collect(),
-        status,
+        status: status_view(work, waiting, budget),
         rounds_used: work.rounds_used,
         round_limit: work.flow.rounds,
         commits: work

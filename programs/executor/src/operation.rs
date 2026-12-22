@@ -3,13 +3,13 @@ use std::io;
 use std::path::Path;
 
 use contracts::{
-    EndOrder, EndReport, Failure, MachineStop, PrepareOrder, PrepareReport, PushOrder, PushReport,
-    RepositoryCommit,
+    EndOrder, EndReport, FOLDER_LIMIT, Failure, FolderFile, MachineStop, PrepareOrder,
+    PrepareReport, PushOrder, PushReport, RepositoryCommit, UnfinishedOrder, UnfinishedReport,
 };
 use repositories::{Fetched, Push, Pushed};
 use sandbox::Mediation;
 
-use crate::Options;
+use crate::{Options, session};
 
 pub const HOST: &str = "github.com";
 
@@ -231,6 +231,66 @@ pub fn end(options: &Options, order: &EndOrder) -> EndReport {
             failure: refusal(description),
         },
     }
+}
+
+// The files of steps in the copy of the work folder. A link, a special file and a name that is not
+// UTF-8 are left out, since the step may be unfinished for exactly such a file.
+pub fn unfinished(options: &Options, order: &UnfinishedOrder) -> UnfinishedReport {
+    let read = single(&order.work).and_then(|work| {
+        let folder = options.state.join("works").join(work).join("folder");
+        let mut files = Vec::new();
+        let steps = folder.join("steps");
+        // a session may have put a link in place of the directory itself
+        if steps.symlink_metadata().is_ok_and(|found| found.is_dir()) {
+            regular_files(&steps, "steps", &mut files)
+                .map_err(|error| format!("the files of {work}: {error}"))?;
+        }
+        let asked = match &order.path {
+            Some(path) => files
+                .iter()
+                .find(|file| contracts::escaped(file) == *path)
+                .map(|file| {
+                    // over the limit of a handover, so the file that broke it can be read
+                    session::read_regular(&folder.join(file), FOLDER_LIMIT)
+                        .map(|content| FolderFile {
+                            path: path.clone(),
+                            content,
+                        })
+                        .map_err(|problem| format!("{path} {problem}"))
+                })
+                .transpose()?,
+            None => None,
+        };
+        Ok(UnfinishedReport::Found {
+            files: files.iter().map(|file| contracts::escaped(file)).collect(),
+            asked,
+        })
+    });
+    read.unwrap_or_else(|description| UnfinishedReport::Refused {
+        failure: refusal(description),
+    })
+}
+
+fn regular_files(directory: &Path, prefix: &str, found: &mut Vec<String>) -> io::Result<()> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut entries = entries.collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let kind = entry.file_type()?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let path = format!("{prefix}/{name}");
+        if kind.is_dir() {
+            regular_files(&entry.path(), &path, found)?;
+        } else if kind.is_file() {
+            found.push(path);
+        }
+    }
+    Ok(())
 }
 
 // git's answer to a token the hosting refused, with what the owner does about it

@@ -383,6 +383,27 @@ impl Work {
         })
     }
 
+    // the step and the visit whose unfinished session left its files on the executor: they last
+    // until a session of another visit starts or the work ends
+    pub fn unfinished_step(&self) -> Option<(&str, u32)> {
+        let replaced = self
+            .session
+            .is_some_and(|running| running.reason != StartReason::FreshStart);
+        if replaced || self.status.is_ended() {
+            return None;
+        }
+        // an operation has no session and leaves the files as they were
+        self.history
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                Entry::Unfinished { step, visit, .. } => Some(Some((step.as_str(), *visit))),
+                Entry::Step(run) if run.session.is_some() => Some(None),
+                _ => None,
+            })
+            .flatten()
+    }
+
     // ends the running session of the step with what its report carried
     fn end_session(&mut self, step: usize, usage: Option<Usage>, at: u64) -> Option<Session> {
         let running = self.session.take()?;
@@ -1682,5 +1703,62 @@ mod tests {
         let state = State::fold(events.iter().map(|e| (0, 0, e)));
         assert_eq!(state.flow("shop", "build").unwrap().flow.rounds, 5);
         assert_eq!(state.flow("other", "build").unwrap().flow.rounds, 2);
+    }
+
+    #[test]
+    fn the_files_of_an_unfinished_step_last_until_a_session_of_another_visit_starts() {
+        let started = |reason| Event::SessionStarted {
+            work: "w1".into(),
+            step: 0,
+            reason,
+            starts: Vec::new(),
+        };
+        let unfinished = Event::StepUnfinished {
+            work: "w1".into(),
+            step: 0,
+            reason: "gone".into(),
+            known: true,
+            usage: None,
+            stop: None,
+        };
+        let left = |events: &[Event]| {
+            fold(events)
+                .unfinished_step()
+                .map(|(s, v)| (s.to_string(), v))
+        };
+        let build = |visit| Some(("Build".to_string(), visit));
+        let mut events = filed();
+        events.push(started(StartReason::FirstRun));
+        assert_eq!(left(&events), None);
+        events.push(unfinished.clone());
+        assert_eq!(left(&events), build(1));
+        events.push(started(StartReason::FreshStart));
+        assert_eq!(left(&events), build(1), "a fresh start keeps the files");
+
+        let mut passed = events.clone();
+        passed.push(ended(0, Verdict::Passed));
+        assert_eq!(left(&passed), None);
+
+        for _ in 0..2 {
+            events.push(unfinished.clone());
+            events.push(started(StartReason::FreshStart));
+        }
+        events.pop();
+        assert_eq!(fold(&events).status, stopped(0, StopReason::Unfinished));
+        events.push(Event::WorkRetried {
+            work: "w1".into(),
+            rounds: None,
+        });
+        assert_eq!(
+            left(&events),
+            build(1),
+            "no session of the new visit started"
+        );
+        events.push(started(StartReason::OwnerCommand));
+        assert_eq!(left(&events), None);
+        events.push(unfinished);
+        assert_eq!(left(&events), build(2));
+        events.push(Event::WorkEnded { work: "w1".into() });
+        assert_eq!(left(&events), None);
     }
 }
