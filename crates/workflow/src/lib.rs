@@ -209,6 +209,8 @@ pub struct Filing {
     pub earlier: Option<String>,
     pub repositories: Vec<ChosenRepository>,
     pub request: String,
+    // each under its name, as the owner attached it
+    pub attachments: Vec<FileEntry>,
 }
 
 // A repository a filing names, with the base branch that replaces the project's default.
@@ -253,6 +255,9 @@ pub fn skill_path(project: Option<&str>, skill: &str) -> String {
 
 // the largest file of a skill, which an order carries whole
 pub const SKILL_FILE_LIMIT: usize = 20_000_000;
+
+// the largest attachment of the owner, like a file of steps
+const ATTACHMENT_LIMIT: usize = 20_000_000;
 
 pub struct Factory<S> {
     store: S,
@@ -614,6 +619,7 @@ impl<S: Store> Factory<S> {
                 }
             }
         }
+        problems.extend(attachment_problems(&filing.attachments));
         if let (Some(project), Some(flow)) = (project, flow) {
             if let Err(Refusal::Problems(forbidden)) = forbids(project, &flow.flow, "flow") {
                 problems.extend(forbidden);
@@ -635,12 +641,24 @@ impl<S: Store> Factory<S> {
                 .map(|project| project.data.toolchains.clone())
                 .unwrap_or_default(),
         };
-        let request = (work_path(&work, REQUEST_FILE), filing.request.into_bytes());
-        self.record(&[request], &[event], &format!("file {work}"))?;
+        self.record_with(
+            &work,
+            REQUEST_FILE,
+            filing.request.into_bytes(),
+            filing.attachments,
+            vec![event],
+            &format!("file {work}"),
+        )?;
         Ok(work)
     }
 
-    pub fn answer(&self, work_id: &str, text: &str, keep: Option<Keep>) -> Result<(), Refusal> {
+    pub fn answer(
+        &self,
+        work_id: &str,
+        text: &str,
+        keep: Option<Keep>,
+        attached: Vec<FileEntry>,
+    ) -> Result<(), Refusal> {
         let state = self.state()?;
         let work = known_work(&state, work_id)?;
         let asked = match &work.status {
@@ -678,9 +696,12 @@ impl<S: Store> Factory<S> {
                 text: text.to_string(),
             });
         }
-        self.record(
-            &[(work_path(work_id, &file), content.into_bytes())],
-            &events,
+        self.record_with(
+            work_id,
+            &file,
+            content.into_bytes(),
+            attached,
+            events,
             &format!("answer {work_id}"),
         )
     }
@@ -702,7 +723,13 @@ impl<S: Store> Factory<S> {
         self.record(&[], &[event], &format!("retry {work_id}"))
     }
 
-    pub fn back(&self, work_id: &str, to: &str, remark: &str) -> Result<(), Refusal> {
+    pub fn back(
+        &self,
+        work_id: &str,
+        to: &str,
+        remark: &str,
+        attached: Vec<FileEntry>,
+    ) -> Result<(), Refusal> {
         let state = self.state()?;
         let work = known_work(&state, work_id)?;
         stop_that_takes(work, Command::Back, "no-back")?;
@@ -726,10 +753,47 @@ impl<S: Store> Factory<S> {
             to,
             remark: file.clone(),
         };
-        self.record(
-            &[(work_path(work_id, &file), content)],
-            &[event],
+        self.record_with(
+            work_id,
+            &file,
+            content,
+            attached,
+            vec![event],
             &format!("send {work_id} back to {}", work.flow.steps[to].name),
+        )
+    }
+
+    // A remark sent to a work that has not ended: a file for its next session, which moves nothing.
+    pub fn remark(
+        &self,
+        work_id: &str,
+        text: &str,
+        attached: Vec<FileEntry>,
+    ) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let work = known_work(&state, work_id)?;
+        if work.status.is_ended() {
+            return Err(already_ended(work_id));
+        }
+        if text.trim().is_empty() {
+            return Err(Refusal::one(
+                "empty-text",
+                "text",
+                "a remark needs a text".into(),
+            ));
+        }
+        let (file, content) = remark_file(work, text);
+        let event = Event::RemarkSent {
+            work: work_id.to_string(),
+            file: file.clone(),
+        };
+        self.record_with(
+            work_id,
+            &file,
+            content,
+            attached,
+            vec![event],
+            &format!("remark on {work_id}"),
         )
     }
 
@@ -757,11 +821,7 @@ impl<S: Store> Factory<S> {
     pub fn end(&self, work_id: &str) -> Result<(), Refusal> {
         let state = self.state()?;
         if known_work(&state, work_id)?.status.is_ended() {
-            return Err(Refusal::one(
-                "already-ended",
-                "work",
-                format!("work `{work_id}` has ended"),
-            ));
+            return Err(already_ended(work_id));
         }
         let event = Event::WorkEnded {
             work: work_id.to_string(),
@@ -827,6 +887,7 @@ impl<S: Store> Factory<S> {
         work_id: &str,
         passed: bool,
         remark: Option<&str>,
+        attached: Vec<FileEntry>,
     ) -> Result<(), Refusal> {
         let state = self.state()?;
         let work = known_work(&state, work_id)?;
@@ -838,27 +899,29 @@ impl<S: Store> Factory<S> {
             ));
         };
         let remark = remark.filter(|text| !text.trim().is_empty());
-        if !passed && remark.is_none() {
-            return Err(Refusal::one(
-                "remark-required",
-                "remark",
-                "a consent not passed needs a remark".into(),
-            ));
+        if remark.is_none() && (!passed || !attached.is_empty()) {
+            let needs = if passed {
+                "an attachment of a consent goes with a remark"
+            } else {
+                "a consent not passed needs a remark"
+            };
+            return Err(Refusal::one("remark-required", "remark", needs.into()));
         }
-        let mut files = Vec::new();
-        let remark_file = remark.map(|text| {
-            let (file, content) = remark_file(work, text);
-            files.push((work_path(work_id, &file), content));
-            file
-        });
+        let remark = remark.map(|text| remark_file(work, text));
         let event = Event::ConsentGiven {
             work: work_id.to_string(),
             step,
             passed,
-            remark: remark_file,
+            remark: remark.as_ref().map(|(file, _)| file.clone()),
         };
         let verdict = if passed { "passed" } else { "not passed" };
-        self.record(&files, &[event], &format!("consent of {work_id} {verdict}"))
+        let message = format!("consent of {work_id} {verdict}");
+        match remark {
+            Some((file, content)) => {
+                self.record_with(work_id, &file, content, attached, vec![event], &message)
+            }
+            None => self.record(&[], &[event], &message),
+        }
     }
 
     pub fn folder(&self, work_id: &str) -> Result<Vec<FileEntry>, Refusal> {
@@ -960,33 +1023,27 @@ impl<S: Store> Factory<S> {
                 });
             }
         }
-        let (began, answers) = visit(work, step);
+        let moves = work.moves();
+        let (began, answers) = visit(&moves, &definition.name);
         let mut answered = Vec::new();
         for file in answers {
-            let content = self.store.read(&work_path(&work.id, file))?;
-            answered.push(String::from_utf8_lossy(&content.unwrap_or_default()).into_owned());
+            answered.push(format!("{}\n", self.said(work, file)?));
         }
         let reason = match began {
-            Some(Entry::Remark { file }) => {
-                let remark = self.store.read(&work_path(&work.id, file))?;
-                Some(format!(
-                    "The owner sent the work back to this step and remarked:\n{}",
-                    String::from_utf8_lossy(&remark.unwrap_or_default()).trim_end()
-                ))
-            }
+            Some(Entry::Remark { file, .. }) => Some(format!(
+                "The owner sent the work back to this step and remarked:\n{}",
+                self.said(work, file)?
+            )),
             Some(Entry::Consent {
                 step: consent,
                 passed,
                 remark: Some(file),
-            }) => {
-                let remark = self.store.read(&work_path(&work.id, file))?;
-                Some(format!(
-                    "The owner {} the consent step {} and remarked:\n{}",
-                    if *passed { "passed" } else { "did not pass" },
-                    consent,
-                    String::from_utf8_lossy(&remark.unwrap_or_default()).trim_end()
-                ))
-            }
+            }) => Some(format!(
+                "The owner {} the consent step {} and remarked:\n{}",
+                if *passed { "passed" } else { "did not pass" },
+                consent,
+                self.said(work, file)?
+            )),
             Some(Entry::Step(run)) => match &run.verdict {
                 Verdict::NotPassed { report } => Some(format!(
                     "{}; {}.",
@@ -1004,7 +1061,7 @@ impl<S: Store> Factory<S> {
             },
             _ => None,
         };
-        let start = match work.history.last() {
+        let start = match moves.last() {
             Some(Entry::Unfinished { reason, .. }) => Start::Fresh {
                 interrupted: reason.clone(),
             },
@@ -1021,7 +1078,7 @@ impl<S: Store> Factory<S> {
             start,
             start_reason: work.start_reason(step),
             reopen: matches!(
-                work.history.as_slice(),
+                moves.as_slice(),
                 [
                     ..,
                     Entry::Stop {
@@ -1251,6 +1308,53 @@ impl<S: Store> Factory<S> {
         self.record(&[], &lost, "sessions lost with the engine did not finish")
     }
 
+    // An answer or a remark of the owner in its text, and the path of each file attached to it.
+    fn said(&self, work: &Work, file: &str) -> Result<String, Refusal> {
+        let content = self.store.read(&work_path(&work.id, file))?;
+        let text = String::from_utf8_lossy(&content.unwrap_or_default())
+            .trim_end()
+            .to_string();
+        Ok(match work.attachments.get(file) {
+            Some(attached) => format!(
+                "{text}\nThe owner attached to it: {} in the work folder.",
+                attached.join(", ")
+            ),
+            None => text,
+        })
+    }
+
+    // Records the events of a command with the file of the factory it writes and the attachments that came with it.
+    fn record_with(
+        &self,
+        work: &str,
+        file: &str,
+        content: Vec<u8>,
+        attached: Vec<FileEntry>,
+        mut events: Vec<Event>,
+        message: &str,
+    ) -> Result<(), Refusal> {
+        let problems = attachment_problems(&attached);
+        if !problems.is_empty() {
+            return Err(Refusal::Problems(problems));
+        }
+        let mut files = vec![(work_path(work, file), content)];
+        let place = attachments_of(file);
+        let mut paths = Vec::new();
+        for attachment in attached {
+            let path = format!("{place}{}", attachment.path);
+            files.push((work_path(work, &path), attachment.content));
+            paths.push(path);
+        }
+        if !paths.is_empty() {
+            events.push(Event::FilesAttached {
+                work: work.to_string(),
+                to: file.to_string(),
+                files: paths,
+            });
+        }
+        self.record(&files, &events, message)
+    }
+
     fn record(
         &self,
         files: &[(String, Vec<u8>)],
@@ -1262,18 +1366,18 @@ impl<S: Store> Factory<S> {
 }
 
 // The running visit of a step: the entry that began it and the answer files given in it, in order.
-fn visit(work: &Work, step: usize) -> (Option<&Entry>, Vec<&str>) {
+fn visit<'a>(moves: &'a [&'a Entry], step: &str) -> (Option<&'a Entry>, Vec<&'a str>) {
     // the sessions of a visit that did not finish began nothing
-    fn finished(mut rest: &[Entry]) -> &[Entry] {
+    fn finished<'a>(mut rest: &'a [&'a Entry]) -> &'a [&'a Entry] {
         while let [earlier @ .., Entry::Unfinished { .. }] = rest {
             rest = earlier;
         }
         rest
     }
-    let mut rest = finished(&work.history);
+    let mut rest = finished(moves);
     let mut answers = Vec::new();
     while let [earlier @ .., Entry::Step(run), Entry::Answer { file }] = rest
-        && run.step == work.flow.steps[step].name
+        && run.step == step
     {
         answers.push(file.as_str());
         rest = finished(earlier);
@@ -1291,7 +1395,7 @@ fn visit(work: &Work, step: usize) -> (Option<&Entry>, Vec<&str>) {
     {
         rest = finished(earlier);
     }
-    (rest.last(), answers)
+    (rest.last().copied(), answers)
 }
 
 // The stop the work stands at, if it takes the command.
@@ -1323,7 +1427,7 @@ fn stop_that_takes(
     Ok(reason.clone())
 }
 
-// The next remark of the owner among the files of the factory, of a consent or of a `back`.
+// The next remark of the owner among the files of the factory: of a consent, of a `back` or sent to the work.
 fn remark_file(work: &Work, text: &str) -> (String, Vec<u8>) {
     let number = count(work, |entry| {
         matches!(
@@ -1339,6 +1443,58 @@ fn remark_file(work: &Work, text: &str) -> (String, Vec<u8>) {
         format!("{FACTORY_PART}remarks/{number}.md"),
         format!("{text}\n").into_bytes(),
     )
+}
+
+// The place of what the owner attached to a file of the factory: of `factory/answers/1.md` it is
+// `factory/attachments/answers/1/`.
+fn attachments_of(file: &str) -> String {
+    let name = file.strip_prefix(FACTORY_PART).unwrap_or(file);
+    let name = name.strip_suffix(".md").unwrap_or(name);
+    format!("{FACTORY_PART}attachments/{name}/")
+}
+
+// Every fault of the files the owner attached to one request, answer or remark.
+fn attachment_problems(attached: &[FileEntry]) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    let mut problem = |code, description| {
+        problems.push(Problem {
+            code,
+            field: Some("attachments"),
+            description,
+        })
+    };
+    for (at, file) in attached.iter().enumerate() {
+        let name = &file.path;
+        // Git keeps no file named `.git`
+        let plain = !["", ".", "..", ".git"].contains(&name.as_str())
+            && !name.contains('/')
+            && !name.contains(char::is_control);
+        if !plain {
+            problem(
+                "attachment-invalid",
+                format!("`{}` is no name of an attachment", name.escape_debug()),
+            );
+        } else if attached[..at].iter().any(|earlier| earlier.path == *name) {
+            problem(
+                "attachment-invalid",
+                format!("two attachments are named `{name}`"),
+            );
+        }
+        if file.content.len() > ATTACHMENT_LIMIT {
+            problem(
+                "attachment-too-large",
+                format!(
+                    "the attachment `{}` holds more than the limit of {ATTACHMENT_LIMIT} bytes",
+                    name.escape_debug()
+                ),
+            );
+        }
+    }
+    problems
+}
+
+fn already_ended(work: &str) -> Refusal {
+    Refusal::one("already-ended", "work", format!("work `{work}` has ended"))
 }
 
 fn running_step(work: &Work, request: &StepRequest) -> Result<usize, Refusal> {

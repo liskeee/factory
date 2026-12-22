@@ -798,6 +798,77 @@ printf '{"verdict":"passed"}' > "$result"
 }
 
 #[test]
+fn a_remark_sent_during_a_session_that_does_not_finish_reaches_the_fresh_one() {
+    let Some(factory) = Factory::start_processes_with(
+        "executor-remark-fresh",
+        &[("FACTORY_STAND_IN_SILENCE_SECONDS", "3".into())],
+        &[],
+    ) else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("logo.svg", "<svg/>\n");
+    scene(
+        &factory,
+        1,
+        "echo draft > \"$folder/steps/draft.md\"\necho ready > \"$scenes/1.ready\"\nsleep 8\n",
+    );
+    scene(
+        &factory,
+        2,
+        &format!(
+            "cat \"$folder/factory/remarks/1.md\" \"$folder/factory/attachments/remarks/1/logo.svg\" \"$folder/steps/draft.md\" > \"$scenes/2.read\"\n{PASSED}"
+        ),
+    );
+    scene(&factory, 3, PASSED);
+    scene(&factory, 4, PASSED);
+
+    factory
+        .note("The owner sends a remark while the first Plan session runs, and it falls silent.");
+    let filing = factory.begin(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "build",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "--wait",
+        "Plan the logo.",
+    ]);
+    for _ in 0..500 {
+        if factory.path("scenes/1.ready").exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    factory.ok(&[
+        "work",
+        "remark",
+        "w1",
+        "Keep it green.",
+        "--attach",
+        "logo.svg",
+    ]);
+    filing.finish(&factory);
+    let fresh = scene_file(&factory, "2.message");
+    for part in [
+        "This step was interrupted: ",
+        "factory/remarks/1.md (remark)",
+        "factory/attachments/remarks/1/logo.svg (attachment)",
+    ] {
+        assert!(fresh.contains(part), "{part} in {fresh}");
+    }
+    assert_eq!(
+        scene_file(&factory, "2.read"),
+        "Keep it green.\n<svg/>\ndraft\n",
+        "the files of the factory are written again and the files of steps stay"
+    );
+}
+
+#[test]
 fn a_session_silent_for_the_silence_limit_is_ended_and_the_step_starts_fresh() {
     let Some(factory) = Factory::start_processes_with(
         "executor-silence",

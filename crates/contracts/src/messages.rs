@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 12;
-pub const PROTOCOL_MAX: u32 = 12;
+pub const PROTOCOL_MIN: u32 = 13;
+pub const PROTOCOL_MAX: u32 = 13;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -118,7 +118,7 @@ pub enum Request {
     AddSkill {
         project: Option<String>,
         skill: String,
-        files: Vec<SkillFile>,
+        files: Vec<SentFile>,
     },
     ListSkills {
         project: Option<String>,
@@ -145,6 +145,8 @@ pub enum Request {
         earlier: Option<String>,
         repositories: Vec<RepositoryChoice>,
         request: String,
+        #[serde(default)]
+        attachments: Vec<SentFile>,
     },
     ShowWork {
         work: String,
@@ -175,11 +177,23 @@ pub enum Request {
         work: String,
         text: String,
         keep: Option<Keep>,
+        #[serde(default)]
+        attachments: Vec<SentFile>,
     },
     Consent {
         work: String,
         passed: bool,
         remark: Option<String>,
+        // they go with the remark
+        #[serde(default)]
+        attachments: Vec<SentFile>,
+    },
+    // a remark for the next session, which moves nothing
+    Remark {
+        work: String,
+        text: String,
+        #[serde(default)]
+        attachments: Vec<SentFile>,
     },
     Retry {
         work: String,
@@ -189,6 +203,8 @@ pub enum Request {
         work: String,
         to: String,
         remark: String,
+        #[serde(default)]
+        attachments: Vec<SentFile>,
     },
     Pass {
         work: String,
@@ -240,8 +256,9 @@ pub struct Failure {
     pub problems: Vec<FieldProblem>,
 }
 
+// A file a request carries: one of a skill by its path inside it, or an attachment by its name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SkillFile {
+pub struct SentFile {
     pub path: String,
     #[serde(with = "crate::base64_text")]
     pub content: Vec<u8>,

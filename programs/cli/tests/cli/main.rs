@@ -8,6 +8,7 @@ mod hosting;
 mod library;
 mod opencode;
 mod projects;
+mod remarks;
 mod support;
 mod throwaway;
 mod usage;

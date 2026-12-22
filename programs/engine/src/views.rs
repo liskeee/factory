@@ -471,7 +471,7 @@ fn entry_view(work: &Work, entry: &Entry) -> EntryView {
             description: format!("a session did not finish: {reason}"),
             session: session_view(session),
         },
-        Entry::Remark { file } => EntryView::Remark { file: file.clone() },
+        Entry::Remark { file, .. } => EntryView::Remark { file: file.clone() },
         Entry::Stop { step, reason } => EntryView::Stop {
             step: step.clone(),
             stop: reason.id().into(),
@@ -517,8 +517,9 @@ fn consent_view(work: &Work, consent: usize) -> ConsentView {
                     last_reports.insert(index, report);
                 }
             }
-            Entry::Answer { file } | Entry::Remark { file } => {
+            Entry::Answer { file } | Entry::Remark { file, .. } => {
                 changed_files.insert(file.clone());
+                changed_files.extend(work.attachments.get(file).into_iter().flatten().cloned());
             }
             Entry::Consent { .. }
             | Entry::Unfinished { .. }
@@ -526,7 +527,7 @@ fn consent_view(work: &Work, consent: usize) -> ConsentView {
             | Entry::Command { .. } => {}
         }
     }
-    let history = &work.history;
+    let history = work.moves();
     let rounds_used_by = history
         .iter()
         .enumerate()

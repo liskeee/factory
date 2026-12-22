@@ -106,7 +106,8 @@ impl Store {
             .append(true)
             .open(self.root.join(EVENTS_FILE))?;
         writeln!(log, "{line}")?;
-        git(&self.root, &["add", "--all"])?;
+        // an ignore file among the files of a work hides none of them from the store
+        git(&self.root, &["add", "--all", "--force"])?;
         git(
             &self.root,
             &[
@@ -165,11 +166,11 @@ impl Store {
         let prefix = format!("{}/", checked(directory)?.display());
         let listing = git(
             &self.root,
-            &["ls-tree", "-r", "--name-only", "HEAD", "--", &prefix],
+            &["ls-tree", "-r", "-z", "--name-only", "HEAD", "--", &prefix],
         )?;
         Ok(listing
-            .lines()
-            .filter_map(|line| line.strip_prefix(&prefix))
+            .split('\0')
+            .filter_map(|path| path.strip_prefix(&prefix))
             .map(str::to_string)
             .collect())
     }
@@ -295,6 +296,25 @@ mod tests {
             store.read_at(2, "works/w1/steps/plan.md").unwrap().unwrap(),
             b"two",
             "a removed file keeps its earlier versions"
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn keeps_a_file_of_any_name_and_one_that_an_ignore_file_beside_it_names() {
+        let root = temporary("names");
+        let store = Store::open(&root).unwrap();
+        let names = [".gitignore", "a \"b\".txt", "zażółć.png"];
+        let files: Vec<(String, Vec<u8>)> = names
+            .iter()
+            .map(|name| (format!("works/w1/{name}"), b"*\n".to_vec()))
+            .collect();
+        store.record(&files, &[], &[removed(1)], "names").unwrap();
+        assert_eq!(store.list("works/w1").unwrap(), names);
+        assert_eq!(
+            store.read_at(1, "works/w1/zażółć.png").unwrap().unwrap(),
+            b"*\n"
         );
         drop(store);
         fs::remove_dir_all(root).unwrap();

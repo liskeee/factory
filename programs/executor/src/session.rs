@@ -468,6 +468,13 @@ fn run_session(
         fs::create_dir_all(&steps).map_err(|error| format!("{}: {error}", steps.display()))?;
     }
     let factory_files = layout.folder.join(FACTORY_FILES);
+    if !first {
+        // the files of steps stay as the session before left them, and what the owner sent since is here
+        fresh_directory(&factory_files)?;
+        let sent = order.folder.iter();
+        let sent = sent.filter(|file| file.path.starts_with("factory/"));
+        write_files(&layout.folder, sent.map(|file| (Path::new(""), file)))?;
+    }
     for directory in [&factory_files, &layout.result, &layout.cache] {
         fs::create_dir_all(directory)
             .map_err(|error| format!("{}: {error}", directory.display()))?;
@@ -914,11 +921,12 @@ fn input_kind(path: &Path) -> &'static str {
     }
 }
 
-// shortcut: the skeleton has no attachments, no reviewer's remarks and no child works, so their kinds are not named; add each with the slice that writes its files.
+// shortcut: there are no reviewer's remarks and no child works yet, so their kinds are not named; add each with the slice that writes its files.
 fn factory_kind(path: &str) -> &'static str {
     match path.split('/').nth(1) {
         Some("answers") => "answer",
         Some("remarks") => "remark",
+        Some("attachments") => "attachment",
         Some("checks") => "log of red checks",
         Some("conflicts") => "conflict report",
         Some("open-pull-request.md") => "report of Open pull request",
@@ -1056,11 +1064,14 @@ fn replace<'a>(
     directory: &Path,
     files: impl Iterator<Item = (&'a Path, &'a FolderFile)>,
 ) -> Result<Vec<PathBuf>, String> {
-    match fs::remove_dir_all(directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("{}: {error}", directory.display())),
-    }
+    fresh_directory(directory)?;
+    write_files(directory, files)
+}
+
+fn write_files<'a>(
+    directory: &Path,
+    files: impl Iterator<Item = (&'a Path, &'a FolderFile)>,
+) -> Result<Vec<PathBuf>, String> {
     let mut written = Vec::new();
     for (prefix, file) in files {
         let target = directory.join(prefix).join(relative(&file.path)?);
@@ -1070,7 +1081,6 @@ fn replace<'a>(
             .map_err(|error| format!("{}: {error}", target.display()))?;
         written.push(target);
     }
-    fs::create_dir_all(directory).map_err(|error| format!("{}: {error}", directory.display()))?;
     Ok(written)
 }
 

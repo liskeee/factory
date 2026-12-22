@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use contracts::{
-    ExportedFile, Failure, FieldProblem, Reply, Request, Response, SkillView, StandingAnswerView,
+    ExportedFile, Failure, FieldProblem, Reply, Request, Response, SentFile, SkillView,
+    StandingAnswerView,
 };
 use domain::{ProjectData, ProjectRepository, Status};
 use workflow::{
@@ -264,14 +265,7 @@ impl Core {
                 skill,
                 files,
             } => {
-                let files = files
-                    .into_iter()
-                    .map(|file| FileEntry {
-                        path: file.path,
-                        content: file.content,
-                    })
-                    .collect();
-                factory.add_skill(project.as_deref(), &skill, files)?;
+                factory.add_skill(project.as_deref(), &skill, entries(files))?;
                 Reply::SkillAdded { skill }
             }
             Request::ListSkills { project } => {
@@ -327,6 +321,7 @@ impl Core {
                 earlier,
                 repositories,
                 request,
+                attachments,
             } => {
                 let repositories = repositories
                     .into_iter()
@@ -343,6 +338,7 @@ impl Core {
                     earlier,
                     repositories,
                     request,
+                    attachments: entries(attachments),
                 })?;
                 Reply::WorkFiled { work }
             }
@@ -407,28 +403,47 @@ impl Core {
                     .collect();
                 Reply::Export { files }
             }
-            Request::Answer { work, text, keep } => {
+            Request::Answer {
+                work,
+                text,
+                keep,
+                attachments,
+            } => {
                 let keep = keep.map(|keep| match keep {
                     contracts::Keep::Project => Keep::Project,
                     contracts::Keep::All => Keep::All,
                 });
-                factory.answer(&work, &text, keep)?;
+                factory.answer(&work, &text, keep, entries(attachments))?;
                 Reply::Done
             }
             Request::Consent {
                 work,
                 passed,
                 remark,
+                attachments,
             } => {
-                factory.consent(&work, passed, remark.as_deref())?;
+                factory.consent(&work, passed, remark.as_deref(), entries(attachments))?;
+                Reply::Done
+            }
+            Request::Remark {
+                work,
+                text,
+                attachments,
+            } => {
+                factory.remark(&work, &text, entries(attachments))?;
                 Reply::Done
             }
             Request::Retry { work, rounds } => {
                 factory.retry(&work, rounds)?;
                 Reply::Done
             }
-            Request::Back { work, to, remark } => {
-                factory.back(&work, &to, &remark)?;
+            Request::Back {
+                work,
+                to,
+                remark,
+                attachments,
+            } => {
+                factory.back(&work, &to, &remark, entries(attachments))?;
                 Reply::Done
             }
             Request::Pass { work } => {
@@ -557,6 +572,16 @@ pub fn failure(refusal: Refusal) -> Failure {
             problems: Vec::new(),
         },
     }
+}
+
+fn entries(files: Vec<SentFile>) -> Vec<FileEntry> {
+    files
+        .into_iter()
+        .map(|file| FileEntry {
+            path: file.path,
+            content: file.content,
+        })
+        .collect()
 }
 
 fn repository(setting: contracts::RepositorySetting) -> ProjectRepository {

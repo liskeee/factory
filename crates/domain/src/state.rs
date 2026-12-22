@@ -128,6 +128,8 @@ pub enum Entry {
     },
     Remark {
         file: String,
+        // sent to the work on its own, so it moved nothing; the other kind came with a `back`
+        sent: bool,
     },
     Stop {
         step: String,
@@ -267,6 +269,8 @@ pub struct Work {
     // the toolchains of the project when the work was filed, in the order of PATH
     pub toolchains: Vec<String>,
     pub history: Vec<Entry>,
+    // the files the owner attached, by the file of the factory they came with
+    pub attachments: BTreeMap<String, Vec<String>>,
     // how many times the work arrived at each step, by its name
     pub visits: BTreeMap<String, u32>,
     pub rounds_used: u32,
@@ -300,9 +304,18 @@ impl Work {
             .unwrap_or(0)
     }
 
+    // The history without the remarks sent to the work: they moved nothing, so what reads the
+    // history by the place of its entries reads this.
+    pub fn moves(&self) -> Vec<&Entry> {
+        self.history
+            .iter()
+            .filter(|entry| !matches!(entry, Entry::Remark { sent: true, .. }))
+            .collect()
+    }
+
     // why the next session of the step the work is ready at starts
     pub fn start_reason(&self, step: usize) -> StartReason {
-        match self.history.as_slice() {
+        match self.moves().as_slice() {
             [.., Entry::Unfinished { .. }] => StartReason::FreshStart,
             [.., Entry::Answer { .. }] => StartReason::AfterAnswer,
             [
@@ -350,7 +363,7 @@ impl Work {
                 } => {
                     files.insert(file.clone(), Origin::Remark);
                 }
-                Entry::Remark { file } => {
+                Entry::Remark { file, .. } => {
                     files.insert(file.clone(), Origin::Remark);
                 }
                 Entry::Answer { file } => {
@@ -360,6 +373,11 @@ impl Work {
                 | Entry::Unfinished { .. }
                 | Entry::Stop { .. }
                 | Entry::Command { .. } => {}
+            }
+        }
+        for (to, attached) in &self.attachments {
+            if let Some(origin) = files.get(to).cloned() {
+                files.extend(attached.iter().map(|file| (file.clone(), origin.clone())));
             }
         }
         files
@@ -683,6 +701,7 @@ impl State {
                     repositories,
                     toolchains,
                     history: Vec::new(),
+                    attachments: BTreeMap::new(),
                     visits: BTreeMap::new(),
                     flow,
                     rounds_used: 0,
@@ -818,7 +837,10 @@ impl State {
                 {
                     let description = format!("to {}", target.name);
                     work.command(Command::Back, step, description);
-                    work.history.push(Entry::Remark { file: remark });
+                    work.history.push(Entry::Remark {
+                        file: remark,
+                        sent: false,
+                    });
                     work.enter(to);
                 }
             }
@@ -828,6 +850,16 @@ impl State {
                 {
                     work.command(Command::Pass, step, String::new());
                     work.enter(step + 1);
+                }
+            }
+            Event::RemarkSent { work, file } => {
+                if let Some(work) = self.work_mut(&work) {
+                    work.history.push(Entry::Remark { file, sent: true });
+                }
+            }
+            Event::FilesAttached { work, to, files } => {
+                if let Some(work) = self.work_mut(&work) {
+                    work.attachments.insert(to, files);
                 }
             }
             Event::WorkEnded { work } => {
@@ -1046,6 +1078,61 @@ mod tests {
         assert_eq!(work.rounds_used, 2);
         assert_eq!(commands(&work), [(Command::Back, "Review", "to Build")]);
         assert_eq!(work.files()["factory/remarks/1.md"], Origin::Remark);
+    }
+
+    #[test]
+    fn a_remark_sent_to_a_work_is_in_its_history_and_moves_nothing() {
+        let remark = |number: u32| Event::RemarkSent {
+            work: "w1".into(),
+            file: format!("factory/remarks/{number}.md"),
+        };
+        let mut unfinished = filed();
+        unfinished.push(Event::StepUnfinished {
+            work: "w1".into(),
+            step: 0,
+            reason: "the session was lost".into(),
+            known: true,
+            usage: None,
+            stop: None,
+        });
+        let mut retried = reviews_not_passed(3);
+        retried.push(Event::WorkRetried {
+            work: "w1".into(),
+            rounds: None,
+        });
+        let mut back = reviews_not_passed(3);
+        back.push(Event::WorkSentBack {
+            work: "w1".into(),
+            to: 0,
+            remark: "factory/remarks/1.md".into(),
+        });
+        for (mut events, reason) in [
+            (filed(), StartReason::FirstRun),
+            (unfinished, StartReason::FreshStart),
+            (retried, StartReason::OwnerCommand),
+            (back, StartReason::OwnerCommand),
+        ] {
+            let before = fold(&events);
+            events.push(remark(7));
+            events.push(Event::FilesAttached {
+                work: "w1".into(),
+                to: "factory/remarks/7.md".into(),
+                files: vec!["factory/attachments/remarks/7/logo.svg".into()],
+            });
+            let work = fold(&events);
+            assert_eq!(work.start_reason(0), reason);
+            assert_eq!(
+                (&work.status, &work.visits, work.ready_at),
+                (&before.status, &before.visits, before.ready_at)
+            );
+            assert_eq!(work.history.len(), before.history.len() + 1);
+            let files = work.files();
+            assert_eq!(files["factory/remarks/7.md"], Origin::Remark);
+            assert_eq!(
+                files["factory/attachments/remarks/7/logo.svg"],
+                Origin::Remark
+            );
+        }
     }
 
     #[test]

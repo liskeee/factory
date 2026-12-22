@@ -200,6 +200,17 @@ pub enum Event {
     StepPassedByOwner {
         work: String,
     },
+    // a remark the owner sent to the work: a file for the next session, which moves nothing
+    RemarkSent {
+        work: String,
+        file: String,
+    },
+    // the files the owner attached to `to`, the request, an answer or a remark, in the same record
+    FilesAttached {
+        work: String,
+        to: String,
+        files: Vec<String>,
+    },
     WorkEnded {
         work: String,
     },
