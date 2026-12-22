@@ -5,7 +5,7 @@ use serde_json::Value;
 use crate::app_server::live_question;
 use crate::harness::{Limit, LiveQuestion};
 
-const QUESTION_TOOL: &str = "AskUserQuestion";
+pub(crate) const QUESTION_TOOL: &str = "AskUserQuestion";
 const SAID_CHARS: usize = 300;
 
 #[derive(Default)]
@@ -19,7 +19,7 @@ pub(crate) struct Transcript {
     // the input of the first model call of the main conversation, cache included
     pub(crate) context_at_start: Option<u64>,
     tokens: BTreeMap<String, u64>,
-    asked: Vec<(String, Vec<LiveQuestion>)>,
+    asked: Option<(String, Vec<LiveQuestion>)>,
     answered: BTreeSet<String>,
 }
 
@@ -63,13 +63,6 @@ impl Transcript {
                         self.context_at_start = input(&record);
                     }
                 }
-                for block in blocks(&record) {
-                    if block["type"] == "tool_use" && block["name"] == QUESTION_TOOL {
-                        let id = block["id"].as_str().unwrap_or_default().to_string();
-                        let asked = live_question(&block["input"]).unwrap_or_default();
-                        self.asked.push((id, asked));
-                    }
-                }
                 self.count(&record);
             }
             Some("user") => {
@@ -82,6 +75,16 @@ impl Transcript {
                 }
             }
             _ => {}
+        }
+    }
+
+    // what the hook on the question tool was given: the transcript names an open question only after its answer
+    pub(crate) fn read_question(&mut self, call: &str) {
+        if let Ok(call) = serde_json::from_str::<Value>(call)
+            && call["tool_name"] == QUESTION_TOOL
+        {
+            let id = call["tool_use_id"].as_str().unwrap_or_default().to_string();
+            self.asked = Some((id, live_question(&call["tool_input"]).unwrap_or_default()));
         }
     }
 
@@ -99,9 +102,8 @@ impl Transcript {
 
     pub(crate) fn pending_question(&self) -> Option<&(String, Vec<LiveQuestion>)> {
         self.asked
-            .iter()
-            .rev()
-            .find(|(id, _)| !self.answered.contains(id))
+            .as_ref()
+            .filter(|(id, _)| !self.answered.contains(id))
     }
 
     fn count(&mut self, record: &Value) {
@@ -226,8 +228,10 @@ mod tests {
     #[test]
     fn a_question_is_pending_until_its_tool_result_arrives() {
         let mut transcript = Transcript::default();
-        let asked = r#"[{"type":"tool_use","id":"t1","name":"AskUserQuestion","input":{"questions":[{"question":"a.txt or b.txt?","options":[{"label":"b.txt"},{"label":"a.txt (Recommended)"}]}]}}]"#;
-        transcript.read_main(&assistant("m1", 5, asked));
+        // as the hook of Claude Code 2.1.355 hands it over; its transcript names the call only after the answer
+        let asked = r#"{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"a.txt or b.txt?","options":[{"label":"b.txt"},{"label":"a.txt (Recommended)"}]}]},"tool_use_id":"t1"}"#;
+        transcript.read_question(asked);
+        transcript.read_question(asked);
         assert_eq!(
             transcript
                 .pending_question()
@@ -241,6 +245,19 @@ mod tests {
             r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"a.txt"}]}}"#,
         );
         assert!(transcript.pending_question().is_none());
+    }
+
+    #[test]
+    fn a_question_the_adapter_cannot_read_is_pending_with_no_question_in_it() {
+        let mut transcript = Transcript::default();
+        transcript.read_question("not json");
+        assert!(transcript.pending_question().is_none());
+        transcript
+            .read_question(r#"{"tool_name":"AskUserQuestion","tool_input":{},"tool_use_id":"t1"}"#);
+        assert_eq!(
+            transcript.pending_question(),
+            Some(&("t1".to_string(), Vec::new()))
+        );
     }
 
     #[test]

@@ -23,8 +23,8 @@ pub fn antigravity() -> AcpConfiguration {
             "skills": ".gemini/config/skills",
             "models": {
                 "strong": { "model": "gemini-4-neon", "effort": "high" },
-                "standard": { "model": "gemini-4-argon", "effort": "medium" },
-                "fast": { "model": "gemini-3.8-flash", "effort": "medium" }
+                "standard": { "model": "gemini-4-carbon", "effort": "medium" },
+                "fast": { "model": "gemini-4-hydrogen", "effort": "medium" }
             },
             "hosts": [
                 "daily-cloudcode-pa.googleapis.com",
@@ -34,7 +34,7 @@ pub fn antigravity() -> AcpConfiguration {
                 "oauth2.googleapis.com"
             ],
             "question_tool": "Run ask_question",
-            "versions": ["1.5.18"]
+            "versions": ["1.5.23"]
         })
         .to_string(),
     )
@@ -54,8 +54,8 @@ mod tests {
                 .map(|entry| (entry.model.as_str(), entry.effort.as_deref()))
         };
         assert_eq!(model("strong"), Some(("gemini-4-neon", Some("high"))));
-        assert_eq!(model("standard"), Some(("gemini-4-argon", Some("medium"))));
-        assert_eq!(model("fast"), Some(("gemini-3.8-flash", Some("medium"))));
+        assert_eq!(model("standard"), Some(("gemini-4-carbon", Some("medium"))));
+        assert_eq!(model("fast"), Some(("gemini-4-hydrogen", Some("medium"))));
         assert_eq!(model("huge"), None);
     }
 }

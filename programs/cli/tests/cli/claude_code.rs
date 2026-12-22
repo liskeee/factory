@@ -48,8 +48,7 @@ fn the_build_flow_runs_on_claude_code_inside_the_isolation() {
     );
     let (engine, executor) = logs(&factory);
     assert!(
-        run.stdout
-            .contains("waiting for an executor at open-pull-request"),
+        run.stdout.contains("stopped at open-pull-request"),
         "{}{}\n{engine}\n{executor}",
         run.stdout,
         run.stderr
@@ -90,8 +89,7 @@ fn a_reminder_reaches_a_running_session_and_subagents_count_in_one_total() {
     );
     let (engine, executor) = logs(&factory);
     assert!(
-        run.stdout
-            .contains("waiting for an executor at open-pull-request"),
+        run.stdout.contains("stopped at open-pull-request"),
         "{}{}\n{engine}\n{executor}",
         run.stdout,
         run.stderr

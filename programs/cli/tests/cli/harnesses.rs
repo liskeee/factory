@@ -90,10 +90,10 @@ fn the_owner_adds_a_harness_by_configuration_and_sees_every_harness() {
          sessions: 0 of 3\n\
          session limit: 3 (default 3)\n\
          classes:\n\
-         \x20 fast      gemini-3.8-flash, effort medium\n\
-         \x20 standard  gemini-4-argon, effort medium\n\
+         \x20 fast      gemini-4-hydrogen, effort medium\n\
+         \x20 standard  gemini-4-carbon, effort medium\n\
          \x20 strong    gemini-4-neon, effort high\n\
-         versions: run against 1.5.18, installed unknown\n\
+         versions: run against 1.5.23, installed unknown\n\
          limits: unknown\n"
     );
     refused(&factory, &["harness", "show", "kilo"], "unknown-harness");

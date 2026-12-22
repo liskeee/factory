@@ -14,7 +14,7 @@ use crate::beneath::{names_beneath, open_beneath};
 use crate::harness::{
     Capability, HarnessSession, Observation, OverLimit, Usage, ended, exceeded, over_limit,
 };
-use crate::transcript::{Transcript, limits};
+use crate::transcript::{QUESTION_TOOL, Transcript, limits};
 
 pub const CLAUDE_CODE_CAPABILITIES: &[Capability] = &[
     Capability::ModelChoice,
@@ -24,13 +24,14 @@ pub const CLAUDE_CODE_CAPABILITIES: &[Capability] = &[
     Capability::LimitState,
     Capability::SkillDiscovery,
 ];
-pub const CLAUDE_CODE_VERSIONS: &[&str] = &["2.1.330"];
+pub const CLAUDE_CODE_VERSIONS: &[&str] = &["2.1.355"];
 
 const PROGRAM: &str = "/factory/harness/claude-code";
 const CONFIGURATION: &str = ".claude";
 pub const CLAUDE_CODE_LOGIN: &str = ".claude/.credentials.json";
 const SKILLS: &str = "skills";
 const STATUS: &str = "factory-status.json";
+const QUESTION: &str = "factory-question.json";
 const ROWS: u16 = 50;
 const COLUMNS: u16 = 200;
 const POLL: Duration = Duration::from_millis(200);
@@ -38,7 +39,8 @@ const TYPED: Duration = Duration::from_millis(500);
 const STARTUP: Duration = Duration::from_secs(120);
 const STOPPING: Duration = Duration::from_secs(10);
 // The switches of Claude Code that keep a session from traffic, connectors and marketplaces a step does not need.
-const SWITCHES: [(&str, &str); 3] = [
+const SWITCHES: [(&str, &str); 4] = [
+    ("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1"),
     ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
     ("ENABLE_CLAUDEAI_MCP_SERVERS", "false"),
     ("CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL", "1"),
@@ -129,6 +131,7 @@ const SUBAGENT: &str = "a subagent transcript";
 const SUBAGENTS: &str = "the subagent transcripts";
 const ALL_TRANSCRIPTS: &str = "the transcripts together";
 const STATUS_FILE: &str = "the status file";
+const QUESTION_FILE: &str = "the question file";
 const TERMINAL: &str = "the terminal output";
 
 fn read_subagents(
@@ -282,6 +285,9 @@ impl ClaudeCodeSession {
             json!({ "hasCompletedOnboarding": true, "projects": trusted }).to_string(),
         )?;
         let status = inside_home.join(CONFIGURATION).join(STATUS);
+        let question = inside_home.join(CONFIGURATION).join(QUESTION);
+        // moved into place, so that a poll never reads half a question
+        let ask = format!("cat > {0}.new && mv {0}.new {0}", question.display());
         fs::write(
             configuration.join("settings.json"),
             json!({
@@ -289,6 +295,10 @@ impl ClaudeCodeSession {
                 "includeCoAuthoredBy": false,
                 "attribution": { "commit": "", "pr": "" },
                 "statusLine": { "type": "command", "command": format!("cat > {}", status.display()) },
+                "hooks": { "PreToolUse": [{
+                    "matcher": QUESTION_TOOL,
+                    "hooks": [{ "type": "command", "command": ask }],
+                }] },
             })
             .to_string(),
         )?;
@@ -395,6 +405,15 @@ impl ClaudeCodeSession {
             Ok(file) => {
                 let status = read_capped(file, STATUS_FILE, caps.status)?;
                 self.limits = limits(&String::from_utf8_lossy(&status));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        match open_beneath(&self.home, &[CONFIGURATION], QUESTION) {
+            Ok(file) => {
+                let call = read_capped(file, QUESTION_FILE, caps.status)?;
+                self.transcript
+                    .read_question(&String::from_utf8_lossy(&call));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),

@@ -93,8 +93,7 @@ fn the_build_flow_runs_on_antigravity_inside_the_isolation() {
     );
     let (engine, executor) = logs(&factory);
     assert!(
-        run.stdout
-            .contains("waiting for an executor at open-pull-request"),
+        run.stdout.contains("stopped at open-pull-request"),
         "{}{}\n{engine}\n{executor}",
         run.stdout,
         run.stderr
@@ -117,7 +116,7 @@ fn the_build_flow_runs_on_antigravity_inside_the_isolation() {
     assert!(show.contains("recorded commit: tiny "), "{show}");
     assert!(sessions_ended(&engine) >= 3, "{engine}");
     assert!(
-        engine.contains("unknown tokens, model gemini-3.8-flash medium"),
+        engine.contains("unknown tokens, model gemini-4-hydrogen medium"),
         "the usage of a turn leaves out the subagents, so no total is recorded\n{engine}"
     );
 }
@@ -139,8 +138,7 @@ fn a_reminder_reaches_a_running_session_after_its_turn_ends() {
     let (engine, executor) = logs(&factory);
     harness_record(&factory);
     assert!(
-        run.stdout
-            .contains("waiting for an executor at open-pull-request"),
+        run.stdout.contains("stopped at open-pull-request"),
         "{}{}\n{engine}\n{executor}",
         run.stdout,
         run.stderr
