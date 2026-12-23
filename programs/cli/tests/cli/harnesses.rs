@@ -1,10 +1,12 @@
 use std::os::unix::fs::PermissionsExt;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use domain::{LimitWindow, StopReason, Usage};
 use serde_json::Value;
 use workflow::StepEnd;
 
-use crate::executor::origin;
+use crate::executor::{hold_session, origin, program};
 use crate::support::{Factory, file, passed, read};
 
 const KILO: &str = r#"{"name": "kilo", "title": "Kilo", "program": "kilo", "arguments": ["acp"],
@@ -465,6 +467,96 @@ fn an_added_harness_with_no_place_for_skills_finds_its_skill_where_the_first_mes
         home["skills"],
         serde_json::json!(["/factory/skills/write/SKILL.md"])
     );
+}
+
+// a work whose session waits for the answer of its harness to the start; the harness refuses it once `go` is there
+fn start_with_a_held_start(name: &str, harness: &str) -> Option<Factory> {
+    let factory = start_with_fake_agent(&format!("{harness}-{name}"))?;
+    for file in ["agent", "codex"] {
+        program(
+            &factory,
+            file,
+            r#"for i in $(seq 600); do [ -e go ] && break; sleep 0.05; done
+echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"no"}}'"#,
+        );
+    }
+    factory.write("fake.json", FAKE);
+    factory.ok(&["harness", "add", "fake.json"]);
+    // Codex takes its login through a link into a directory that holds nothing else
+    std::fs::create_dir(factory.path("home/.codex")).unwrap();
+    let link = factory.path("home/.codex/auth.json");
+    std::os::unix::fs::symlink("../login/auth.json", link).unwrap();
+    factory.ok(&["harness", "program", harness, "bin"]);
+    factory.ok(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "note",
+        "--harness",
+        harness,
+        "--read-only",
+        "api",
+        "Write it down.",
+    ]);
+    let started = (0..500).any(|_| {
+        thread::sleep(Duration::from_millis(20));
+        factory.path("state/factory/works/w1/folder/ran").exists()
+    });
+    assert!(started, "{}", factory.ok(&["work", "show", "w1"]));
+    Some(factory)
+}
+
+#[test]
+fn a_work_ends_at_once_while_its_harness_has_not_answered_its_start() {
+    for harness in ["fake", "codex"] {
+        let Some(factory) = start_with_a_held_start("held-start", harness) else {
+            return;
+        };
+        factory.note("The owner ends the work before its harness answered.");
+        let ending = Instant::now();
+        let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+        assert!(!ended.contains("cleanup left"), "{ended}");
+        assert!(!factory.path("state/factory/works/w1").exists());
+        // the harness would answer after 30 s, and the executor waits 60 s for an answer
+        let took = ending.elapsed();
+        assert!(took < Duration::from_secs(20), "{harness} took {took:?}");
+    }
+}
+
+#[test]
+fn a_harness_that_refuses_its_start_and_cannot_be_confirmed_as_ended_ends_the_executor() {
+    // side by side, since the executor looks for the end of each session for 5 seconds
+    thread::scope(|scope| {
+        for harness in ["fake", "codex"] {
+            scope.spawn(move || a_refused_start_that_cannot_be_confirmed_as_ended(harness));
+        }
+    });
+}
+
+fn a_refused_start_that_cannot_be_confirmed_as_ended(harness: &str) {
+    let Some(mut factory) = start_with_a_held_start("unconfirmed", harness) else {
+        return;
+    };
+    if !hold_session(&factory, "w1") {
+        return;
+    }
+
+    factory.note("The harness refuses its start, and a process of its session cannot go away.");
+    factory.write("state/factory/works/w1/folder/go", "");
+    // the refusal is read before the end, which spares the session the 10 seconds it has to end by itself
+    thread::sleep(Duration::from_millis(500));
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    assert!(
+        ended.contains("cleanup left: the files of the work stayed on the executor"),
+        "{harness}: {ended}"
+    );
+    let log = read(&factory.path("factory-executor.log"));
+    assert!(
+        log.contains("factory-executor: an execution could not be confirmed as ended; the executor takes no more work: work w1: the session: unresolved execution: processes of pid namespace "),
+        "{log}"
+    );
+    assert_eq!(factory.kill("factory-executor"), Some(10));
 }
 
 #[test]

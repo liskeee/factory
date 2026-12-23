@@ -4,11 +4,12 @@ mod programs;
 mod session;
 
 use std::fs::{self, File};
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::Duration;
 
 use contracts::{
@@ -18,7 +19,7 @@ use contracts::{
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 // the status of an end the executor could not confirm, which its service never restarts
-const UNCONFIRMED: u8 = 10;
+const UNCONFIRMED: i32 = 10;
 
 pub struct Options {
     pub channel: PathBuf,
@@ -68,7 +69,7 @@ fn main() -> ExitCode {
         return code;
     }
     match run() {
-        Ok(code) => code,
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("factory-executor: {error}");
             ExitCode::FAILURE
@@ -76,7 +77,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<ExitCode, String> {
+fn run() -> Result<(), String> {
     let options = Options::from_env()?;
     fs::create_dir_all(&options.state).map_err(|error| error.to_string())?;
     let lock =
@@ -89,7 +90,7 @@ fn run() -> Result<ExitCode, String> {
     })?;
     let control = contracts::bind_private(&options.control).map_err(|error| error.to_string())?;
     let state = options.state.clone();
-    // the control channel answers at once, also while a session holds the engine's channel
+    // the control channel is served beside the engine's
     std::thread::spawn(move || {
         for stream in control.incoming() {
             if let Err(error) = stream.and_then(|stream| programs::serve(&state, stream)) {
@@ -99,49 +100,42 @@ fn run() -> Result<ExitCode, String> {
     });
     let listener = contracts::bind_private(&options.channel).map_err(|error| error.to_string())?;
     let options = Arc::new(options);
-    let (orders, taken) = mpsc::channel();
-    let receiving = Arc::clone(&options);
-    // each connection is received on a thread of its own, and the orders are carried out here one at a time
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let (options, orders) = (Arc::clone(&receiving), orders.clone());
-            std::thread::spawn(
-                move || match stream.and_then(|stream| receive(&options, stream)) {
-                    Ok(Some(order)) => {
-                        let _ = orders.send(order);
-                    }
-                    Ok(None) => {}
-                    Err(error) => failed_connection(&error),
-                },
-            );
-        }
-    });
-    for (order, writer) in taken {
-        match carry_out(&options, order, writer) {
-            Ok(Served::Resolved) => {}
-            Ok(Served::Unresolved) => {
-                eprintln!(
-                    "factory-executor: an execution could not be confirmed as ended; the executor takes no more work"
-                );
-                return Ok(ExitCode::from(UNCONFIRMED));
+    for stream in listener.incoming() {
+        let options = Arc::clone(&options);
+        // one thread has an order from its connection to its report: an isolated execution dies with the thread that
+        // started it
+        let served = std::thread::Builder::new().spawn(move || {
+            if let Err(error) = stream.and_then(|stream| serve(&options, stream)) {
+                failed_connection(&error);
             }
-            Err(error) => failed_connection(&error),
+        });
+        if let Err(error) = served {
+            failed_connection(&error);
         }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 fn failed_connection(error: &io::Error) {
-    eprintln!("factory-executor: a connection of the engine failed: {error}");
+    // `eprintln` would panic on a full log, here before the executor ends after an end it could not confirm
+    let _ = writeln!(
+        io::stderr(),
+        "factory-executor: a connection of the engine failed: {error}"
+    );
 }
 
-enum Served {
-    Resolved,
-    Unresolved,
+// The connection of an order, closed as the thread of the order ends, also by a panic. The watch of a session holds the
+// socket open too, and the engine would wait for good for a report that never comes.
+struct Closing(UnixStream);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
 }
 
-// The order of a welcomed engine, or none where the connection is already answered.
-fn receive(options: &Options, stream: UnixStream) -> io::Result<Option<(Order, UnixStream)>> {
+fn serve(options: &Options, stream: UnixStream) -> io::Result<()> {
+    let _closing = Closing(stream.try_clone()?);
     contracts::verify_peer(&stream)?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
@@ -162,8 +156,7 @@ fn receive(options: &Options, stream: UnixStream) -> io::Result<Option<(Order, U
             retry_safe: true,
             problems: Vec::new(),
         };
-        write_message(&mut writer, &MachineGreeting::Refused(refusal))?;
-        return Ok(None);
+        return write_message(&mut writer, &MachineGreeting::Refused(refusal));
     };
     write_message(
         &mut writer,
@@ -173,11 +166,7 @@ fn receive(options: &Options, stream: UnixStream) -> io::Result<Option<(Order, U
         },
     )?;
     match read_message::<Order>(&mut reader) {
-        Ok(Order::ReadUnfinished(order)) => {
-            write_message(&mut writer, &operation::unfinished(options, &order))?;
-            Ok(None)
-        }
-        Ok(order) => Ok(Some((order, writer))),
+        Ok(order) => carry_out(options, order, writer),
         Err(error) => {
             let failure = Failure {
                 code: "invalid-order".into(),
@@ -185,15 +174,19 @@ fn receive(options: &Options, stream: UnixStream) -> io::Result<Option<(Order, U
                 retry_safe: true,
                 problems: Vec::new(),
             };
-            write_message(&mut writer, &SessionReport::Refused { failure })?;
-            Ok(None)
+            write_message(&mut writer, &SessionReport::Refused { failure })
         }
     }
 }
 
-fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Result<Served> {
+fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Result<()> {
+    // the engine orders the cleanup or a fresh start of a work while a session it gave up may still be ending
+    let hold = |work: &str| locks::lock(&options.state.join(format!("works/{work}")));
+    // held past the report, so that no order of the work begins between an end that is not confirmed and the exit
+    let _work;
     let (written, refused) = match order {
         Order::RunSession(order) => {
+            _work = hold(&order.work);
             let report = session::run(options, &order, &session::EngineWatch::start(&writer)?);
             let written = write_message(&mut writer, &report);
             match report {
@@ -202,6 +195,7 @@ fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Res
             }
         }
         Order::PrepareWork(order) => {
+            _work = hold(&order.work);
             let report = operation::prepare(options, &order);
             let written = write_message(&mut writer, &report);
             match report {
@@ -210,6 +204,7 @@ fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Res
             }
         }
         Order::PushBranch(order) => {
+            _work = hold(&order.work);
             let report = operation::push(options, &order);
             let written = write_message(&mut writer, &report);
             match report {
@@ -218,37 +213,47 @@ fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Res
             }
         }
         Order::EndWork(order) => {
+            _work = hold(&order.work);
             let report = operation::end(options, &order);
             (write_message(&mut writer, &report), None)
         }
-        // answered as it was received
-        Order::ReadUnfinished(_) => (Ok(()), None),
+        // it only reads, and the owner reads also while a session of the work runs
+        Order::ReadUnfinished(order) => {
+            return write_message(&mut writer, &operation::unfinished(options, &order));
+        }
     };
-    served(written, refused)
+    if let Some(status) = status_after(written, refused) {
+        // the sessions of the other works end with the executor, as in a crash
+        std::process::exit(status);
+    }
+    Ok(())
 }
 
-// An end that could not be confirmed counts also when its report reaches no engine: the engine
-// stops a session by closing the connection, and a gone engine leaves it closed.
-fn served(written: io::Result<()>, refused: Option<Failure>) -> io::Result<Served> {
-    match refused {
-        Some(failure) if failure.code == UNRESOLVED_EXECUTION => {
-            if let Err(error) = written {
-                failed_connection(&error);
-            }
-            Ok(Served::Unresolved)
-        }
-        _ => written.map(|()| Served::Resolved),
+// The status with which the executor ends after an order, if it ends. An end that could not be confirmed counts also
+// when its report reaches no engine: the engine stops a session by closing the connection, and a gone engine leaves
+// it closed.
+fn status_after(written: io::Result<()>, refused: Option<Failure>) -> Option<i32> {
+    if let Err(error) = written {
+        failed_connection(&error);
     }
+    let failure = refused.filter(|failure| failure.code == UNRESOLVED_EXECUTION)?;
+    let _ = writeln!(
+        io::stderr(),
+        "factory-executor: an execution could not be confirmed as ended; the executor takes no more work: {}",
+        failure.description
+    );
+    Some(UNCONFIRMED)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::Path;
     use std::process::Command;
+    use std::sync::mpsc;
     use std::thread;
 
+    use contracts::SessionOrder;
     use rustix::fs::{CWD, FileType, Mode, OFlags};
 
     use super::*;
@@ -267,6 +272,17 @@ mod tests {
             owner_home: None,
             roles: PathBuf::new(),
         }
+    }
+
+    pub fn session_order(repositories: serde_json::Value) -> SessionOrder {
+        serde_json::from_value(serde_json::json!({
+            "work": "w1", "step": "Build", "visit": 1, "harness": session::STAND_IN, "configuration": null,
+            "class": "fast", "skill": null, "skills": [], "request": "", "start": {"start": "first"},
+            "branch": "factory/main/w1", "toolchains": [], "reason": null, "answered": [],
+            "repositories": repositories,
+            "folder": [], "standing_answers": "", "instructions": [], "earlier": [],
+        }))
+        .unwrap()
     }
 
     // the mirror of github:owner/api with one commit and no remote, which the executor takes as it is
@@ -293,6 +309,15 @@ mod tests {
             assert!(ran.status.success(), "{told}");
         }
         mirror
+    }
+
+    // a program in the directory, with which the PATH of a child process of the test begins
+    pub fn program(directory: &Path, name: &str, script: &str) {
+        fs::write(directory.join("script"), script).unwrap();
+        // `install` writes the program, so no other test of this process holds it open while it is started
+        let mut install = Command::new("install");
+        install.args(["-m", "755", "script", name]);
+        assert!(install.current_dir(directory).status().unwrap().success());
     }
 
     // Makes the next Git in the mirror stand at the configuration it reads, which is a pipe until then. The call this
@@ -330,6 +355,60 @@ mod tests {
     }
 
     #[test]
+    fn an_order_waits_for_the_one_before_it_on_its_work_and_for_none_of_another_work() {
+        let options = Arc::new(options("orders"));
+        let (says, heard) = mpsc::channel();
+        let orders = |work: &'static str| {
+            // a preparation with no repository and a push of one that handed nothing over ask the hosting nothing
+            for order in [
+                serde_json::json!({"order": "prepare-work", "work": work, "repositories": [],
+                    "toolchains": [], "host_tools": []}),
+                serde_json::json!({"order": "push-branch", "work": work, "repository": "api",
+                    "commit": "", "slug": "", "branch": ""}),
+                serde_json::json!({"order": "end-work", "work": work}),
+            ] {
+                let order = serde_json::from_value(order).unwrap();
+                let (options, says) = (Arc::clone(&options), says.clone());
+                thread::spawn(move || {
+                    let (_engine, connection) = UnixStream::pair().unwrap();
+                    let _ = carry_out(&options, order, connection);
+                    says.send(work)
+                });
+            }
+        };
+        // an order of w1 is being carried out, as that of a session which the engine gave up and which still ends
+        let first = locks::lock(&options.state.join("works/w1"));
+        orders("w1");
+        orders("w2");
+        let next = || heard.recv_timeout(Duration::from_secs(10));
+        assert_eq!([next(), next(), next()], [Ok("w2"); 3]);
+        assert!(heard.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(first);
+        assert_eq!([next(), next(), next()], [Ok("w1"); 3]);
+    }
+
+    #[test]
+    fn a_session_the_engine_gave_up_before_its_turn_makes_nothing_after_the_cleanup() {
+        let mut options = options("given-up");
+        options.harness = Some("/usr/bin/true".into());
+        let (engine, connection) = UnixStream::pair().unwrap();
+        let order = Order::RunSession(Box::new(session_order(serde_json::json!([]))));
+        // the engine closes the connection of the session and then orders the cleanup, which may be done first where
+        // the order of the session is long to read
+        let cleanup = locks::lock(&options.state.join("works/w1"));
+        let carried_out = thread::scope(|scope| {
+            let session = scope.spawn(|| carry_out(&options, order, connection));
+            // the session comes to the lock meanwhile, and waits there for its turn
+            thread::sleep(Duration::from_millis(200));
+            drop(engine);
+            drop(cleanup);
+            session.join().unwrap()
+        });
+        assert!(!options.state.join("works/w1").exists());
+        assert!(carried_out.is_err());
+    }
+
+    #[test]
     fn an_end_that_could_not_be_confirmed_counts_also_when_the_engine_cannot_be_told() {
         let refused = |code: &str| {
             Some(Failure {
@@ -341,19 +420,83 @@ mod tests {
         };
         // the engine stops a session by closing the connection of its order
         let closed = || Err(io::Error::from(io::ErrorKind::BrokenPipe));
-        assert!(matches!(
-            served(closed(), refused(UNRESOLVED_EXECUTION)),
-            Ok(Served::Unresolved)
-        ));
-        assert!(matches!(
-            served(Ok(()), refused(UNRESOLVED_EXECUTION)),
-            Ok(Served::Unresolved)
-        ));
-        assert!(matches!(
-            served(Ok(()), refused("executor-failed")),
-            Ok(Served::Resolved)
-        ));
-        assert!(served(closed(), refused("executor-failed")).is_err());
-        assert!(served(closed(), None).is_err());
+        for written in [|| Ok(()), closed] {
+            assert_eq!(
+                status_after(written(), refused(UNRESOLVED_EXECUTION)),
+                Some(10)
+            );
+            assert_eq!(status_after(written(), refused("executor-failed")), None);
+            assert_eq!(status_after(written(), None), None);
+        }
+    }
+
+    #[test]
+    fn an_end_that_could_not_be_confirmed_counts_also_when_the_log_is_full() {
+        // the test above once more, in a process that cannot write its standard error
+        let name =
+            "tests::an_end_that_could_not_be_confirmed_counts_also_when_the_engine_cannot_be_told";
+        let ran = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", name])
+            .stderr(File::options().write(true).open("/dev/full").unwrap())
+            .output()
+            .unwrap();
+        let told = String::from_utf8_lossy(&ran.stdout);
+        assert!(told.contains("test result: ok. 1 passed"), "{told}");
+    }
+
+    #[test]
+    fn an_end_that_could_not_be_confirmed_counts_also_at_a_preparation_and_at_a_push() {
+        if let Ok(order) = std::env::var("FACTORY_TEST_UNCONFIRMED") {
+            // this process takes the orphans of its executions and reaps none, so the init of each stays there
+            rustix::process::set_child_subreaper(Some(rustix::process::getpid())).unwrap();
+            let state = std::env::current_dir().unwrap();
+            let options = Options {
+                state,
+                ..options("unconfirmed")
+            };
+            let (_engine, connection) = UnixStream::pair().unwrap();
+            let order = serde_json::from_str(&order).unwrap();
+            return carry_out(&options, order, connection).unwrap();
+        }
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let state = options("unconfirmed").state;
+        // each order runs its first Git in one of these, without a network, and never gets past it
+        for place in [
+            "mirrors/github/owner/api.git",
+            "works/w1/verification/api.git",
+        ] {
+            fs::create_dir_all(state.join(place)).unwrap();
+            fs::write(state.join(place).join("HEAD"), "").unwrap();
+        }
+        let identity = "[user]\nname = test\nemail = test@localhost\n";
+        fs::write(state.join("gitconfig"), identity).unwrap();
+        program(&state, "gh", "#!/bin/sh\necho token\n");
+        let name =
+            "tests::an_end_that_could_not_be_confirmed_counts_also_at_a_preparation_and_at_a_push";
+        let carried_out = |order: serde_json::Value| {
+            // this test once more, in a process that ends as the executor does
+            let ran = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .current_dir(&state)
+                .env("FACTORY_TEST_UNCONFIRMED", order.to_string())
+                .env("GIT_CONFIG_GLOBAL", state.join("gitconfig"))
+                .env("PATH", format!("{}:/usr/bin:/bin", state.display()))
+                .output()
+                .unwrap();
+            let told = String::from_utf8_lossy(&ran.stdout);
+            assert_eq!(ran.status.code(), Some(10), "{order}: {told}");
+        };
+        let prepare = serde_json::json!({"order": "prepare-work", "work": "w1", "toolchains": [], "host_tools": [],
+            "repositories": [{"name": "api", "address": "github:owner/api", "base": "main"}]});
+        let push = serde_json::json!({"order": "push-branch", "work": "w1", "repository": "api",
+            "commit": "0".repeat(40), "slug": "owner/api", "branch": "factory/main/w1"});
+        thread::scope(|scope| {
+            scope.spawn(|| carried_out(prepare));
+            carried_out(push);
+        });
+        fs::remove_dir_all(&state).unwrap();
     }
 }

@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
@@ -15,14 +15,14 @@ use std::time::Duration;
 use rustix::fs::OFlags;
 use rustix::io::FdFlags;
 use rustix::pipe::PipeFlags;
-use rustix::process::{Pid, PidfdFlags, Signal};
+use rustix::process::{Pid, PidfdFlags, Signal, WaitId, WaitIdOptions};
 use rustix::pty::OpenptFlags;
 use rustix::termios::Winsize;
 
 use crate::environment::{self, SESSION_HOME};
 use crate::{
     BUBBLEWRAP, Ended, Execution, Exit, MEDIATOR_LOG, MEDIATOR_SOCKET, Mediation, NotReady,
-    ROLES_PROGRAM, Role, Unresolved,
+    ROLES_PROGRAM, Role, Unresolved, unresolved,
 };
 
 const SYSTEM_READ_ONLY: [&str; 4] = [
@@ -39,6 +39,7 @@ const SYSTEM_LINKS: [(&str, &str); 4] = [
 ];
 const READY_ATTEMPTS: u32 = 250;
 const CONFIRM_ATTEMPTS: u32 = 250;
+const REAP_ATTEMPTS: u32 = 50;
 const POLL: Duration = Duration::from_millis(20);
 
 static SPAWNING: Mutex<()> = Mutex::new(());
@@ -55,11 +56,24 @@ pub fn available() -> bool {
 
 // kills the execution from any thread; an execution that already ended is left as it is
 #[derive(Clone)]
-pub struct Killer(Arc<OwnedFd>);
+pub struct Killer(Arc<[OwnedFd; 2]>);
 
 impl Killer {
+    // Every process of the namespace ends with its init, and bubblewrap outside ends by itself once it reaped the init.
+    // Where a process cannot go away it would wait for good, so it is ended too after a second, and the confirmation of
+    // the end tells.
     pub fn kill(&self) -> io::Result<()> {
-        signal(&self.0)
+        let [init, bubblewrap] = &*self.0;
+        signal(init)?;
+        let ended = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        for _ in 0..REAP_ATTEMPTS {
+            let bubblewrap = WaitId::PidFd(bubblewrap.as_fd());
+            if !matches!(rustix::process::waitid(bubblewrap, ended), Ok(None)) {
+                return Ok(());
+            }
+            thread::sleep(POLL);
+        }
+        signal(bubblewrap)
     }
 }
 
@@ -71,10 +85,12 @@ pub struct Ran {
 
 pub struct Isolated {
     child: Child,
-    init: Arc<OwnedFd>,
+    // its pidfd of the init also keeps the kernel from giving the number of the namespace to another execution
+    killer: Killer,
     namespace: u64,
     watcher: Option<Watcher>,
-    ended: Option<Ended>,
+    // an end that could not be confirmed is known too, so nobody waits for it a second time
+    ended: Option<Result<Ended, Unresolved>>,
 }
 
 pub fn start(execution: &Execution) -> io::Result<Isolated> {
@@ -186,11 +202,11 @@ impl Isolated {
     }
 
     pub fn kill(&self) -> io::Result<()> {
-        signal(&self.init)
+        self.killer.kill()
     }
 
     pub fn killer(&self) -> Killer {
-        Killer(Arc::clone(&self.init))
+        self.killer.clone()
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<Ended>> {
@@ -202,17 +218,20 @@ impl Isolated {
 
     pub fn wait(&mut self) -> io::Result<Ended> {
         if let Some(ended) = self.ended {
-            return Ok(ended);
+            return ended.map_err(io::Error::other);
         }
         let status = self.child.wait()?;
         let confirmed = confirm_ended(self.namespace);
         let lost = self.watcher.as_mut().is_some_and(Watcher::stop);
-        confirmed?;
+        if let Err(error) = confirmed {
+            self.ended = unresolved(&error).map(Err);
+            return Err(error);
+        }
         let ended = Ended {
             exit: exit_of(status),
             lost: lost.then_some(Role::Mediator),
         };
-        self.ended = Some(ended);
+        self.ended = Some(Ok(ended));
         Ok(ended)
     }
 }
@@ -251,17 +270,17 @@ fn launch(execution: &Execution, stdio: impl FnOnce(&mut Command)) -> io::Result
         let Some((pid, namespace)) = reported else {
             return Err(io::Error::other("bubblewrap did not start the execution"));
         };
-        let init = Arc::new(pidfd(pid)?);
+        let killer = Killer(Arc::new([pidfd(pid)?, pidfd(child.id() as i32)?]));
         let watcher = mediator
-            .map(|mediator| mediator.watch(Arc::clone(&init)))
+            .map(|mediator| mediator.watch(killer.clone()))
             .transpose()?;
         fs::File::from(unblock).write_all(b"1")?;
-        Ok((init, namespace, watcher))
+        Ok((killer, namespace, watcher))
     });
     match started {
-        Ok((init, namespace, watcher)) => Ok(Isolated {
+        Ok((killer, namespace, watcher)) => Ok(Isolated {
             child,
-            init,
+            killer,
             namespace,
             watcher,
             ended: None,
@@ -405,6 +424,8 @@ fn arguments(
     };
     arguments.extend(["--chdir".into(), directory.as_os_str().to_os_string()]);
     arguments.push("--".into());
+    // shortcut: only this entry sees an executor that ends during a launch. A Git without a mediator then runs on to
+    // its own end, with no network and no login; give it a watch too once one is seen to do harm.
     if execution.mediation.is_some() {
         arguments.extend([ROLES_PROGRAM, "--role", "session-entry"].map(OsString::from));
     }
@@ -554,7 +575,7 @@ impl MediatorProcess {
         ))
     }
 
-    fn watch(mut self, init: Arc<OwnedFd>) -> io::Result<Watcher> {
+    fn watch(mut self, killer: Killer) -> io::Result<Watcher> {
         let pidfd = self.pidfd.try_clone()?;
         let Some(mut child) = self.child.take() else {
             return Err(io::Error::other("the network mediator has no process"));
@@ -567,7 +588,7 @@ impl MediatorProcess {
             if ended_by_executor.load(Ordering::SeqCst) {
                 return false;
             }
-            let _ = signal(&init);
+            let _ = killer.kill();
             true
         });
         Ok(Watcher {

@@ -115,7 +115,7 @@ fn start_silent_after(
         }),
         ..Execution::default()
     };
-    AcpSession::start(
+    let mut session = AcpSession::start(
         &Acp {
             configuration: fake_agent(),
             release: root.path("release"),
@@ -123,7 +123,9 @@ fn start_silent_after(
         },
         &launch,
         execution,
-    )
+    )?;
+    session.begin(&launch)?;
+    Ok(session)
 }
 
 #[test]

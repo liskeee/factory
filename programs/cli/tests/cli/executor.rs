@@ -42,6 +42,12 @@ fn scene(factory: &Factory, session: u32, script: &str) {
     factory.write(&format!("scenes/{session}.sh"), script);
 }
 
+// a scene of the sessions of one work, which the stand-in harness counts apart from those of every other work
+fn scene_of(factory: &Factory, work: &str, session: u32, script: &str) {
+    fs::create_dir_all(factory.path(&format!("scenes/{work}"))).unwrap();
+    factory.write(&format!("scenes/{work}/{session}.sh"), script);
+}
+
 fn after_remark(factory: &Factory, session: u32, script: &str) {
     factory.write(&format!("scenes/{session}.after-remark.sh"), script);
 }
@@ -51,7 +57,7 @@ const NOWHERE: &str = "https://127.0.0.1/owner/api.git";
 
 // A program of the machine in `bin`, with which the PATH of the executor begins. Each run writes down its arguments
 // and the GIT_DIR it got, which only a start under the launch guard takes away.
-fn program(factory: &Factory, name: &str, script: &str) {
+pub fn program(factory: &Factory, name: &str, script: &str) {
     let ran = format!("echo \"${{GIT_DIR-none}} {name} $*\" >> ran");
     factory.write("script", &format!("#!/bin/sh\n{ran}\n{script}\n"));
     // `install` writes the program, so no other test of this process holds it open while it is started
@@ -607,7 +613,16 @@ exit 4
         factory.path("secret").display()
     );
     scene(&factory, 1, leaves);
-    scene(&factory, 2, "exit 4\n");
+    // it runs until the owner has read, and leaves a mark where the owner could not
+    scene(
+        &factory,
+        2,
+        r#"touch "$scenes/2.runs"
+for i in $(seq 200); do [ -e "$scenes/2.go" ] && exit 4; sleep 0.05; done
+touch "$scenes/2.waited"
+exit 4
+"#,
+    );
     scene(
         &factory,
         3,
@@ -620,9 +635,34 @@ exit 4
     );
     factory.write("secret", "a host key\n");
 
-    factory.note("The Plan of w1 never finishes; its files stay on the executor.");
-    let run = file_build_work(&factory, "Plan something.");
+    factory.note("The Plan of w1 never finishes; its files stay on the executor, and the owner reads them also while a fresh session of the step runs.");
+    let filing = factory.begin(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "build",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "--read-only",
+        "web",
+        "--wait",
+        "Plan something.",
+    ]);
+    wait_for_file(&factory, "2.runs");
+    assert_eq!(
+        factory.ok(&["work", "read", "w1", "steps/plan.md", "--unfinished"]),
+        "half a plan\n"
+    );
+    factory.write("scenes/2.go", "");
+    let run = filing.finish(&factory);
     assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(
+        !factory.path("scenes/2.waited").exists(),
+        "the reading waited for the session of its work"
+    );
     let listed = "steps/big.bin       unfinished Plan visit 1
 steps/notes/one.md  unfinished Plan visit 1
 steps/plan.md       unfinished Plan visit 1
@@ -630,7 +670,7 @@ steps/plan.md       unfinished Plan visit 1
     assert_eq!(factory.ok(&["work", "files", "w1", "--unfinished"]), listed);
     assert!(!factory.ok(&["work", "files", "w1"]).contains("steps/"));
 
-    factory.note("The session of w2 holds the executor and the owner still reads the files of w1.");
+    factory.note("The session of w2 runs, and the owner reads the files of w1 meanwhile.");
     factory.ok(&[
         "work",
         "file",
@@ -1485,6 +1525,36 @@ fn a_session_silent_for_the_silence_limit_is_ended_and_the_step_starts_fresh() {
     );
 }
 
+#[test]
+fn a_harness_that_ignores_its_closed_input_is_ended_by_force_after_10_seconds() {
+    let Some(factory) = Factory::start_processes_with(
+        "executor-stopping",
+        &[("FACTORY_STAND_IN_SILENCE_SECONDS", "1".into())],
+        &[],
+    ) else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    scene(&factory, 1, &format!("{PASSED}\nsleep 60\n"));
+
+    factory.note("The Note session writes its result and then neither ends its turn nor reads its input for a minute.");
+    let started = std::time::Instant::now();
+    let run = file_asking_work(&factory);
+    let taken = started.elapsed();
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    assert!(
+        history_line(&run.stdout, "Note visit 1: passed").contains("session fast, first, "),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        (Duration::from_secs(10)..Duration::from_secs(40)).contains(&taken),
+        "the step was handed over after {taken:?}"
+    );
+}
+
 fn wait_for_file(factory: &Factory, name: &str) {
     for _ in 0..500 {
         if factory.path(&format!("scenes/{name}")).exists() {
@@ -2292,6 +2362,337 @@ printf '{"verdict":"passed"}' > "$result"
     );
 }
 
+const WORKS: [&str; 2] = ["w1", "w2"];
+const AT_CONSENT: &str = "status: waiting for the owner's consent at Approve";
+
+// a session that runs until the test lets every such session go; one that lived on past its end would then tell
+const HELD: &str = r#"touch "$scenes/$session.ready"
+for i in $(seq 600); do [ -e "$STAND_IN_SCENES/go" ] && break; sleep 0.05; done
+touch "$scenes/$session.after"
+printf '{"verdict":"passed"}' > "$result"
+"#;
+
+// files w1 and w2, both of one project and both writing to api
+fn file_two_works(factory: &Factory) {
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    for request in ["Greet the readers.", "Greet the writers."] {
+        factory.ok(&[
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "asking",
+            "--harness",
+            "stand-in",
+            "--repository",
+            "api",
+            request,
+        ]);
+    }
+}
+
+fn wait_for_both(factory: &Factory, name: &str) {
+    for work in WORKS {
+        wait_for_file(factory, &format!("{work}/{name}"));
+    }
+}
+
+#[test]
+fn the_sessions_of_two_works_run_at_once_and_neither_reaches_anything_of_the_other() {
+    let Some(factory) = Factory::start_processes("executor-two-sessions") else {
+        return;
+    };
+    set_up(&factory);
+    for (work, other, tokens) in [("w1", "w2", 1500), ("w2", "w1", 900)] {
+        // it leaves a mark in every place it may write, and looks for marks once the other session has done the same
+        let looks = format!(
+            r#"for place in "$folder/steps" "$(repository api)" /factory/cache "$HOME" /tmp; do touch "$place/mark-of-{work}"; done
+touch "$scenes/marked"
+for i in $(seq 600); do [ -e "$STAND_IN_SCENES/{other}/marked" ] && break; sleep 0.05; done
+{{
+    find / \( -path /proc -o -path /usr -o -path "$STAND_IN_SCENES" \) -prune -o -name 'mark-of-*' -print | sort || true
+    cat /proc/[0-9]*/cmdline | tr '\0' '\n' | grep -o 'of the work w[0-9]\+' | sort -u
+    if ls '{}'; then echo 'the files of the other work are here'; fi
+}} > "$folder/steps/seen.md"
+echo tokens {tokens} >&3
+"#,
+            factory
+                .path(&format!("state/factory/works/{other}"))
+                .display()
+        );
+        scene_of(&factory, work, 1, &looks);
+        factory.write(&format!("scenes/{work}/1.after-remark.sh"), HELD);
+    }
+
+    factory.note("The owner files two works of one project; the session of each waits until that of the other runs.");
+    file_two_works(&factory);
+    factory.note("Both sessions are held, and each work shows the running total of its own.");
+    show_work_until(&factory, "w1", " s, 1500 tokens so far\n");
+    show_work_until(&factory, "w2", " s, 900 tokens so far\n");
+    wait_for_both(&factory, "1.ready");
+
+    factory.note("Both sessions go on and hand over; neither found a mark, a process or a file of the other.");
+    factory.write("scenes/go", "");
+    for work in WORKS {
+        show_work_until(&factory, work, AT_CONSENT);
+        assert_eq!(
+            factory.ok(&["work", "read", work, "steps/seen.md"]),
+            format!(
+                "/factory/cache/mark-of-{work}
+/factory/folder/steps/mark-of-{work}
+/factory/repositories/api/mark-of-{work}
+/home/session/mark-of-{work}
+/tmp/mark-of-{work}
+of the work {work}
+"
+            )
+        );
+    }
+}
+
+#[test]
+fn ending_a_work_removes_its_files_while_the_session_of_another_runs_on() {
+    let Some(factory) = Factory::start_processes("executor-end-beside") else {
+        return;
+    };
+    set_up(&factory);
+    for work in WORKS {
+        scene_of(&factory, work, 1, HELD);
+    }
+    file_two_works(&factory);
+    wait_for_both(&factory, "1.ready");
+
+    factory.note("The sessions of both works run, and the owner ends w1.");
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    assert!(ended.contains("status: ended by the owner\n"), "{ended}");
+    assert!(!ended.contains("cleanup left"), "{ended}");
+    assert!(
+        !factory.path("state/factory/works/w1").exists(),
+        "the cleanup left the files of the work on the executor"
+    );
+    let show = factory.ok(&["work", "show", "w2"]);
+    assert!(show.contains("status: running Note\n"), "{show}");
+
+    factory.note("The session of w2 goes on and hands over.");
+    factory.write("scenes/go", "");
+    let show = show_work_until(&factory, "w2", AT_CONSENT);
+    assert!(
+        history_line(&show, "Note visit 1: passed").contains("; session fast, first, "),
+        "{show}"
+    );
+    assert!(
+        !factory.path("scenes/w1/1.after").exists(),
+        "the session went on after its work ended"
+    );
+}
+
+#[test]
+fn two_works_that_miss_one_toolchain_get_it_from_one_install_and_both_start() {
+    let root = std::env::temp_dir().join(format!(
+        "factory-executor-one-install-{}",
+        std::process::id()
+    ));
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let Some(factory) =
+        Factory::start_processes_with("executor-one-install", &[("PATH", path)], &[])
+    else {
+        return;
+    };
+    set_up(&factory);
+    // it makes the directory of the version before it is done, as mise does
+    program(
+        &factory,
+        "mise",
+        r#"mkdir -p "$MISE_DATA_DIR/installs/fake/1.0/bin"
+touch scenes/installing
+for i in $(seq 600); do [ -e scenes/go ] && break; sleep 0.05; done
+touch scenes/installed"#,
+    );
+    factory.ok(&["project", "toolchains", "bookshop", "fake@1.0"]);
+    for work in WORKS {
+        scene_of(
+            &factory,
+            work,
+            1,
+            &format!("ls \"$STAND_IN_SCENES/installed\" > \"$scenes/1.installed\"\n{PASSED}\n"),
+        );
+    }
+
+    factory.note("Two works of a project need a toolchain the machine does not have, and its install takes a while.");
+    file_two_works(&factory);
+    wait_for_file(&factory, "installing");
+    // long enough for the order of the other work to begin an install or a session of its own
+    thread::sleep(Duration::from_millis(500));
+    factory.write("scenes/go", "");
+    for work in WORKS {
+        show_work_until(&factory, work, AT_CONSENT);
+        assert_eq!(
+            scene_file(&factory, &format!("{work}/1.installed")),
+            "/factory/scenes/installed\n",
+            "the session of {work} started before the install was done"
+        );
+    }
+    let ran = read(&factory.path("ran"));
+    assert_eq!(ran.matches("mise install --yes fake@1.0\n").count(), 1);
+}
+
+// Each work started its step fresh once, for the reason, and passed; the session before the fresh start is gone.
+fn started_fresh_once(factory: &Factory, reason: &str) {
+    for work in WORKS {
+        let show = show_work_until(factory, work, AT_CONSENT);
+        assert!(
+            show.contains(&format!(
+                "a session did not finish: {reason}; session fast, first, "
+            )),
+            "{show}"
+        );
+        assert!(
+            history_line(&show, "Note visit 1: passed").contains("; session fast, fresh start, "),
+            "{show}"
+        );
+        assert_eq!(scene_file(factory, &format!("{work}/sessions")).trim(), "2");
+    }
+    factory.write("scenes/go", "");
+    thread::sleep(Duration::from_millis(500));
+    for work in WORKS {
+        assert!(
+            !factory.path(&format!("scenes/{work}/1.after")).exists(),
+            "the first session of {work} lived on"
+        );
+    }
+}
+
+#[test]
+fn both_sessions_end_with_a_lost_executor_and_both_works_start_fresh_once() {
+    let Some(mut factory) = Factory::start_processes("executor-two-lost-executor") else {
+        return;
+    };
+    set_up(&factory);
+    for work in WORKS {
+        scene_of(&factory, work, 1, HELD);
+        scene_of(&factory, work, 2, PASSED);
+    }
+    file_two_works(&factory);
+    wait_for_both(&factory, "1.ready");
+
+    factory.note("The executor is killed while the sessions of both works run.");
+    factory.kill("factory-executor");
+    for work in WORKS {
+        show_work_until(&factory, work, "status: waiting for an executor at Note");
+    }
+    factory.note("The executor starts again.");
+    factory.start_again("factory-executor");
+    started_fresh_once(&factory, "the executor stopped during the session");
+}
+
+#[test]
+fn both_sessions_end_with_a_lost_engine_and_both_fresh_sessions_run_at_once() {
+    let Some(mut factory) = Factory::start_processes("executor-two-lost-engine") else {
+        return;
+    };
+    set_up(&factory);
+    for (work, other) in [("w1", "w2"), ("w2", "w1")] {
+        scene_of(&factory, work, 1, HELD);
+        scene_of(
+            &factory,
+            work,
+            2,
+            &format!(
+                r#"touch "$scenes/2.ready"
+for i in $(seq 100); do [ -e "$STAND_IN_SCENES/{other}/2.ready" ] && break; sleep 0.05; done
+[ -e "$STAND_IN_SCENES/{other}/2.ready" ] || exit 5
+{PASSED}
+"#
+            ),
+        );
+    }
+    file_two_works(&factory);
+    wait_for_both(&factory, "1.ready");
+
+    factory.note("The engine is killed while the sessions of both works run, and starts again.");
+    factory.kill("factory-engine");
+    factory.start_again("factory-engine");
+    started_fresh_once(&factory, "the engine stopped during the session");
+}
+
+#[test]
+fn a_session_whose_order_dies_on_the_executor_starts_fresh() {
+    let Some(mut factory) = Factory::start_processes("executor-dead-order") else {
+        return;
+    };
+    set_up(&factory);
+    // the executor cannot write its log, so the thread of an order that has something to say dies
+    factory.kill("factory-executor");
+    let log = factory.path("factory-executor.log");
+    fs::remove_file(&log).unwrap();
+    std::os::unix::fs::symlink("/dev/full", &log).unwrap();
+    factory.start_again("factory-executor");
+    for work in WORKS {
+        scene_of(&factory, work, 1, "echo tokens 5 >&3\n");
+        scene_of(&factory, work, 2, PASSED);
+    }
+
+    factory.note("The thread of each first session dies on the executor, which goes on.");
+    file_two_works(&factory);
+    started_fresh_once(&factory, "the executor stopped during the session");
+}
+
+// Keeps the end of the session of the work from being confirmed: it traces the first process of its namespace, as
+// bubblewrap started it, and a traced process stays there after its end until the thread that traces it ends too.
+pub fn hold_session(factory: &Factory, work: &str) -> bool {
+    let folder = factory.path(&format!("state/factory/works/{work}/folder"));
+    let own = fs::read_link("/proc/self/ns/pid").unwrap();
+    let init = fs::read_dir("/proc").unwrap().flatten().find(|process| {
+        let command = fs::read(process.path().join("cmdline")).unwrap_or_default();
+        String::from_utf8_lossy(&command).contains(folder.to_string_lossy().as_ref())
+            && fs::read_link(process.path().join("ns/pid")).is_ok_and(|of| of != own)
+    });
+    let init: i32 = init.unwrap().file_name().to_str().unwrap().parse().unwrap();
+    let none = std::ptr::null_mut::<u8>();
+    let held = unsafe { libc::ptrace(libc::PTRACE_SEIZE, init, none, none) } == 0;
+    if !held {
+        eprintln!("skipped: this machine lets no process trace another");
+    }
+    held
+}
+
+#[test]
+fn an_end_that_cannot_be_confirmed_ends_the_executor_and_the_sessions_of_the_other_works() {
+    let Some(mut factory) = Factory::start_processes("executor-unconfirmed") else {
+        return;
+    };
+    set_up(&factory);
+    for work in WORKS {
+        scene_of(&factory, work, 1, HELD);
+    }
+    file_two_works(&factory);
+    wait_for_both(&factory, "1.ready");
+    if !hold_session(&factory, "w1") {
+        return;
+    }
+
+    factory.note("The owner ends w1, and a process of its session cannot go away.");
+    factory.ok(&["work", "end", "w1"]);
+    show_work_until(
+        &factory,
+        "w2",
+        "Note visit 1: a session did not finish: the executor stopped during the session; ",
+    );
+    factory.write("scenes/go", "");
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        !factory.path("scenes/w2/1.after").exists(),
+        "the session of w2 outlived its executor"
+    );
+    let log = read(&factory.path("factory-executor.log"));
+    assert!(
+        log.contains("factory-executor: an execution could not be confirmed as ended; the executor takes no more work: work w1: the session: unresolved execution: processes of pid namespace "),
+        "{log}"
+    );
+    assert_eq!(factory.kill("factory-executor"), Some(10));
+}
+
 const COMMITTED: &str = r#"cd "$(repository api)"
 printf 'fn alert() {}\n' > alert.rs
 git commit --quiet --all --message 'fix the alert'
@@ -2397,15 +2798,21 @@ fn the_cleanup_asks_the_hosting_only_about_a_work_that_stood_at_open_pull_reques
 }
 
 pub fn show_until(factory: &Factory, wanted: &str) -> String {
+    show_work_until(factory, "w1", wanted)
+}
+
+fn show_work_until(factory: &Factory, work: &str, wanted: &str) -> String {
+    let mut last = String::new();
     for _ in 0..500 {
         // the filing that `begin` started may not have reached the engine yet
-        let show = factory.run(&["work", "show", "w1"]);
+        let show = factory.run(&["work", "show", work]);
         if show.status == 0 && show.stdout.contains(wanted) {
             return show.stdout;
         }
+        last = show.stdout;
         thread::sleep(Duration::from_millis(20));
     }
-    panic!("work show never held {wanted}");
+    panic!("work show {work} never held {wanted}: {last}");
 }
 
 #[test]

@@ -516,7 +516,13 @@ fn wait_for(channel: &Path, log: &Path) {
         }
         thread::sleep(Duration::from_millis(10));
     }
-    panic!("no process listens at {}: {}", channel.display(), read(log));
+    // a scenario may give its program a device for a log, which never ends
+    let told = if log.is_file() {
+        read(log)
+    } else {
+        String::new()
+    };
+    panic!("no process listens at {}: {told}", channel.display());
 }
 
 impl Factory {
@@ -614,11 +620,11 @@ impl Factory {
         });
     }
 
-    // kills the program at once, as a crash would
-    pub fn kill(&mut self, name: &str) {
+    // kills the program at once, as a crash would; a program that ended before gives the status it ended with
+    pub fn kill(&mut self, name: &str) -> Option<i32> {
         let process = self.process(name);
         process.child.kill().unwrap();
-        process.child.wait().unwrap();
+        process.child.wait().unwrap().code()
     }
 
     pub fn start_again(&mut self, name: &str) {

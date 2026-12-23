@@ -3,7 +3,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -398,6 +398,57 @@ echo out; echo err >&2";
     assert_eq!(ended.exit, Exit::Code(0));
     assert!(!alive_after_wait);
     assert!(!root.path("work/late").exists());
+}
+
+#[test]
+fn a_forced_end_is_confirmed_also_where_nothing_reaps_the_orphans_of_the_machine() {
+    if std::env::var_os("FACTORY_TEST_ORPHANS").is_none() {
+        // this test once more, in a process that takes the orphans of its executions and reaps none
+        let name = "a_forced_end_is_confirmed_also_where_nothing_reaps_the_orphans_of_the_machine";
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("FACTORY_TEST_ORPHANS", "")
+            .output()
+            .unwrap();
+        let told = String::from_utf8_lossy(&child.stdout);
+        assert!(told.contains("test result: ok. 1 passed"), "{told}");
+        return;
+    }
+    let Some(root) = root("orphans") else {
+        return;
+    };
+    rustix::process::set_child_subreaper(Some(rustix::process::getpid())).unwrap();
+    let mut isolated = sandbox::start(&session(&root, "sleep 60")).unwrap();
+    isolated.kill().unwrap();
+    assert_eq!(isolated.wait().unwrap().exit, Exit::Signal(9));
+}
+
+#[test]
+fn a_session_that_just_started_ends_with_the_program_that_started_it() {
+    if let Some(place) = std::env::var_os("FACTORY_TEST_ENDS") {
+        // the program that starts the session, which ends before bubblewrap has bound the sandbox to it
+        let root = Root(place.into());
+        let script = "sleep 2; touch /factory/work/outlived";
+        let _isolated = sandbox::start(&session(&root, script)).unwrap();
+        thread::sleep(Duration::from_millis(1));
+        std::process::exit(10);
+    }
+    let Some(root) = root("just-started") else {
+        return;
+    };
+    let name = "a_session_that_just_started_ends_with_the_program_that_started_it";
+    // with no pipe, which a session that runs on would hold open
+    let program = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env("FACTORY_TEST_ENDS", &root.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(program.code(), Some(10));
+    thread::sleep(Duration::from_secs(3));
+    assert!(!root.path("work/outlived").exists(), "it ran to its end");
 }
 
 #[test]

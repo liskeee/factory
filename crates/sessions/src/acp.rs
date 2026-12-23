@@ -243,7 +243,7 @@ impl AcpSession {
         execution.arguments = configuration.arguments.clone();
         execution.directory = launch.directory.to_path_buf();
         let log = launch.private.join(format!("{}.log", configuration.name));
-        let session = AcpSession {
+        Ok(AcpSession {
             lines: JsonLines::start(&execution, log, CAPS)?,
             agent: Agent {
                 question_tool: configuration.question_tool.clone(),
@@ -267,11 +267,12 @@ impl AcpSession {
             question_reported: None,
             started: Instant::now(),
             silence: harness.silence,
-        };
-        session.begin(launch)
+        })
     }
 
-    fn begin(mut self, launch: &AcpLaunch) -> io::Result<AcpSession> {
+    // The handshake, up to the first message. The caller has the session before it, so the session can be ended while
+    // it waits for an answer, and one that fails here is still ended and confirmed.
+    pub fn begin(&mut self, launch: &AcpLaunch) -> io::Result<()> {
         let initialize = self.request(
             "initialize",
             json!({
@@ -324,8 +325,7 @@ impl AcpSession {
                 )));
             }
         }
-        self.prompt(launch.first_message)?;
-        Ok(self)
+        self.prompt(launch.first_message)
     }
 
     fn said(&self, what: &str) -> io::Error {

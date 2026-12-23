@@ -119,7 +119,7 @@ impl CodexSession {
         execution.program = PROGRAM.into();
         execution.arguments = vec!["app-server".into()];
         execution.directory = launch.directory.to_path_buf();
-        let session = CodexSession {
+        Ok(CodexSession {
             lines: JsonLines::start(&execution, launch.private.join(LOG), CAPS)?,
             server: AppServer::new(THREADS),
             next_id: 0,
@@ -128,11 +128,11 @@ impl CodexSession {
             version: None,
             started: Instant::now(),
             silence: harness.silence,
-        };
-        session.begin(launch)
+        })
     }
 
-    fn begin(mut self, launch: &CodexLaunch) -> io::Result<CodexSession> {
+    // The handshake, up to the first message, after the caller has the session, as in the ACP adapter.
+    pub fn begin(&mut self, launch: &CodexLaunch) -> io::Result<()> {
         let initialize = self.request(
             "initialize",
             json!({
@@ -169,8 +169,7 @@ impl CodexSession {
             .filter(|model| plain(model))
             .map(str::to_string);
         self.request("account/rateLimits/read", Value::Null)?;
-        self.turn(launch.first_message)?;
-        Ok(self)
+        self.turn(launch.first_message)
     }
 
     fn request(&mut self, method: &str, params: Value) -> io::Result<u64> {

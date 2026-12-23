@@ -14,6 +14,8 @@ const TURN_ENDED: &str = "turn-ended";
 const TOKENS: &str = "tokens ";
 const HARNESS: &str = "/factory/harness/stand-in";
 const SCENES: &str = "/factory/scenes";
+const STOPPING: Duration = Duration::from_secs(10);
+const POLL: Duration = Duration::from_millis(20);
 
 pub const STAND_IN_CAPABILITIES: &[Capability] = &[Capability::Remark];
 
@@ -103,6 +105,14 @@ impl HarnessSession for StandInSession {
 
     fn stop(&mut self) -> io::Result<Observation> {
         drop(self.stdin.take());
+        let deadline = Instant::now() + STOPPING;
+        while Instant::now() < deadline {
+            if let Some(end) = self.isolated.try_wait()? {
+                return Ok(ended(end));
+            }
+            thread::sleep(POLL);
+        }
+        self.isolated.kill()?;
         Ok(ended(self.isolated.wait()?))
     }
 

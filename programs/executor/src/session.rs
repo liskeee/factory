@@ -91,15 +91,25 @@ type Sent = (u64, Instant);
 type ToEngine = (UnixStream, Option<Sent>);
 
 impl EngineWatch {
+    // Started with the lock of the work held. A session given up before that is not begun: the cleanup of its work may
+    // be done already, and what the session makes would stay for good.
     pub fn start(connection: &UnixStream) -> io::Result<EngineWatch> {
         let watch = EngineWatch {
             held: Arc::default(),
             progress: Some(Arc::new(Mutex::new((connection.try_clone()?, None)))),
         };
         let mut connection = connection.try_clone()?;
+        // the engine sends nothing after the order, so a read returns only when it closes
+        connection.set_nonblocking(true)?;
+        let read = connection.read(&mut [0]);
+        connection.set_nonblocking(false)?;
+        if !read.is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock) {
+            return Err(io::Error::other(
+                "the engine gave up a session before it began",
+            ));
+        }
         let gone = watch.clone();
         thread::spawn(move || {
-            // the engine sends nothing after the order, so a read returns only when it closes
             let _ = connection.read(&mut [0]);
             let mut held = gone
                 .held
@@ -658,10 +668,13 @@ fn run_session(
                 release,
                 silence: sessions::SILENCE,
             };
-            Box::new(
-                CodexSession::start(&codex, &launch, execution)
-                    .map_err(|error| failed("cannot start Codex", error))?,
-            )
+            let cannot_start = |error| failed("cannot start Codex", error);
+            let mut session =
+                CodexSession::start(&codex, &launch, execution).map_err(cannot_start)?;
+            // before the handshake, which may wait for an answer for a minute
+            engine.session_started(session.killer());
+            stopped(session.begin(&launch).map_err(cannot_start), &mut session)?;
+            Box::new(session)
         }
         Harness::Acp(configuration, release, model, home) => {
             let launch = AcpLaunch {
@@ -679,11 +692,12 @@ fn run_session(
                 release,
                 silence: sessions::SILENCE,
             };
-            Box::new(
-                AcpSession::start(&acp, &launch, execution).map_err(|error| {
-                    failed(&format!("cannot start {}", acp.configuration.title), error)
-                })?,
-            )
+            let cannot_start =
+                |error| failed(&format!("cannot start {}", acp.configuration.title), error);
+            let mut session = AcpSession::start(&acp, &launch, execution).map_err(cannot_start)?;
+            engine.session_started(session.killer());
+            stopped(session.begin(&launch).map_err(cannot_start), &mut session)?;
+            Box::new(session)
         }
     };
     engine.session_started(session.killer());
@@ -700,10 +714,7 @@ fn run_session(
 
 // An error of the session stops it. A stop that cannot confirm its end is then the error to report,
 // since the executor takes no more work after it.
-fn stopped(
-    report: Result<SessionReport, Failed>,
-    session: &mut dyn HarnessSession,
-) -> Result<SessionReport, Failed> {
+fn stopped<T>(report: Result<T, Failed>, session: &mut dyn HarnessSession) -> Result<T, Failed> {
     if report.is_err()
         && let Err(error) = session.stop()
         && sandbox::unresolved(&error).is_some()
@@ -1418,11 +1429,7 @@ echo "$3" >> ran
 for i in $(seq 500); do [ -e go ] && exit; sleep 0.02; done
 exit 1
 "#;
-            fs::write(state.join("script"), script).unwrap();
-            // `install` writes the program, so no other test of this process holds it open while it is started
-            let mut install = Command::new("install");
-            install.args(["-m", "755", "script", "mise"]);
-            assert!(install.current_dir(&state).status().unwrap().success());
+            crate::tests::program(&state, "mise", script);
             let name = "session::tests::an_install_holds_its_version_and_every_other_install_and_no_installed_version";
             let child = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", name])
@@ -1483,15 +1490,9 @@ exit 1
         let options = crate::tests::options("clone-lock");
         let mirror = crate::tests::mirror(&options);
         let start = repositories::base_head(&mirror, "main").unwrap().unwrap();
-        let order: SessionOrder = serde_json::from_value(serde_json::json!({
-            "work": "w1", "step": "Build", "visit": 1, "harness": STAND_IN, "configuration": null,
-            "class": "fast", "skill": null, "skills": [], "request": "", "start": {"start": "first"},
-            "branch": "factory/main/w1", "toolchains": [], "reason": null, "answered": [],
-            "repositories": [{"name": "api", "writable": true, "address": "github:owner/api",
-                "start": start, "commit": null}],
-            "folder": [], "standing_answers": "", "instructions": [], "earlier": [],
-        }))
-        .unwrap();
+        let order =
+            crate::tests::session_order(serde_json::json!([{"name": "api", "writable": true,
+            "address": "github:owner/api", "start": start, "commit": null}]));
         let places = options.state.join("works/w1/repositories");
         let clone = places.join("api");
         let prepare = || prepare_clones(&options, &order, &places, true).is_ok();
@@ -1564,7 +1565,7 @@ exit 1
 
     #[test]
     fn a_stop_after_an_error_of_the_session_that_cannot_confirm_its_end_is_unresolved() {
-        let error = || Err(Failed::Other("the session: no valid UTF-8".into()));
+        let error = || Err::<(), _>(Failed::Other("the session: no valid UTF-8".into()));
         assert!(matches!(
             stopped(error(), &mut Stopping(Some(7))),
             Err(Failed::Unresolved(description))

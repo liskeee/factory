@@ -83,14 +83,16 @@ fn start_silent_after(root: &Root, silence: Duration) -> std::io::Result<CodexSe
         }),
         ..Execution::default()
     };
-    CodexSession::start(
+    let mut session = CodexSession::start(
         &Codex {
             release: root.path("release"),
             silence,
         },
         &launch,
         execution,
-    )
+    )?;
+    session.begin(&launch)?;
+    Ok(session)
 }
 
 #[test]

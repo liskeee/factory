@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-// The lock of a place in the state directory that the works of this machine share, such as a mirror or the installs
-// of the toolchains: one order at a time enters it. One executor owns the directory (`executor.lock`), so a mutex for
-// each place in its memory is enough, and each stays for the life of the executor.
+// The lock of a place in the state directory that one order at a time enters: the directory of a work, and what the
+// works of this machine share, such as a mirror or the installs of the toolchains. An order takes that of its work
+// first. One executor owns the state (`executor.lock`), so a mutex for each place in its memory is enough, and each
+// stays for the life of the executor.
 pub fn lock(place: &Path) -> MutexGuard<'static, ()> {
     static LOCKS: Mutex<BTreeMap<PathBuf, &Mutex<()>>> = Mutex::new(BTreeMap::new());
     // the table is free again before this waits for the place
