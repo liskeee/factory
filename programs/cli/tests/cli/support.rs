@@ -277,7 +277,7 @@ pub fn file(path: &str, content: &str) -> FileEntry {
 
 pub fn passed(files: Vec<FileEntry>) -> StepOutcome {
     StepOutcome {
-        verdict: Verdict::Passed,
+        verdict: Verdict::Passed { report: None },
         files,
         removed: Vec::new(),
         commits: Vec::new(),
@@ -289,7 +289,7 @@ pub fn passed(files: Vec<FileEntry>) -> StepOutcome {
 pub fn not_passed(report: &str, files: Vec<FileEntry>) -> StepOutcome {
     StepOutcome {
         verdict: Verdict::NotPassed {
-            report: Some(report.into()),
+            report: report.into(),
         },
         files,
         removed: Vec::new(),

@@ -843,7 +843,7 @@ git commit --quiet --all --message 'add the alert'
     assert_eq!(scene_file(&factory, "sessions").trim(), "4");
     let plan = scene_file(&factory, "1.remarks");
     assert_eq!(
-        plan, "the report `steps/review.md` is not among the files of steps\n",
+        plan, "the result file is not valid: the report `steps/review.md` is not a file of steps\n",
         "the same kind of fault a second time gets no remark"
     );
     let show = factory.ok(&["work", "show", "w1"]);
@@ -870,6 +870,66 @@ git commit --quiet --all --message 'add the alert'
     let files = factory.ok(&["work", "files", "w1"]);
     assert!(files.contains("steps/plan.md"), "{files}");
     assert!(!files.contains("steps/notes.md"), "{files}");
+}
+
+#[test]
+fn a_result_that_did_not_pass_must_name_a_report_and_a_passed_one_hands_its_report_over() {
+    let Some(factory) = Factory::start_processes("executor-reports") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    let no_report = r#"printf '{"verdict":"not-passed"}' > "$result""#;
+    scene(&factory, 1, no_report);
+    after_remark(&factory, 1, no_report);
+    scene(
+        &factory,
+        2,
+        r#"printf 'Greet them by name.\n' > "$folder/steps/note.md"
+printf '{"verdict":"passed","report":"steps/note.md"}' > "$result"
+"#,
+    );
+
+    factory.note(
+        "Note does not pass and names no report, twice over; a fresh session passes and names one.",
+    );
+    let run = file_asking_work(&factory);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    assert_eq!(
+        scene_file(&factory, "1.remarks"),
+        "the result file is not valid: missing field `report`\n"
+    );
+    for line in [
+        "Note visit 1: a session did not finish: the handover was refused: the result file is not valid: missing field `report`; session fast, first, ",
+        "Note visit 1: passed, report steps/note.md (steps/note.md), recorded api ",
+    ] {
+        assert!(run.stdout.contains(line), "{line} in {}", run.stdout);
+    }
+
+    scene(
+        &factory,
+        3,
+        r#"printf '{"verdict":"passed","report":"steps/gone.md"}' > "$result"
+exit 0
+"#,
+    );
+    scene(
+        &factory,
+        4,
+        r#"printf '{"verdict":"passed","report":"steps/note.md"}' > "$result""#,
+    );
+    factory.note("Sent back, Note names a file it never wrote and exits; a fresh session names the note of the visit before, which it left as it was.");
+    let shown = factory.exits(
+        10,
+        &["consent", "--remark", "Once more.", "--wait", "w1", "fail"],
+    );
+    for line in [
+        "Note visit 2: a session did not finish: the handover was refused: the result file is not valid: the report `steps/gone.md` is not a file of steps; session fast, round, ",
+        "Note visit 2: passed, report steps/note.md, recorded api ",
+    ] {
+        assert!(shown.contains(line), "{line} in {shown}");
+    }
 }
 
 #[test]

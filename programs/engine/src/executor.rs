@@ -638,6 +638,9 @@ fn handed_over(
             )),
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // shortcut: a report that begins with `steps/` passes even where the work folder does not hold it, which the
+    // executor refuses before a handover; look for it among the files of the order and of the handover once an
+    // executor may skip that
     let in_steps = |report: String| match report.strip_prefix(STEPS_PART) {
         Some(report) => Ok(contracts::escaped(report)),
         None => Err(format!(
@@ -646,8 +649,11 @@ fn handed_over(
         )),
     };
     let verdict = match StepResult::read(result) {
-        Ok(StepResult::Passed) => Verdict::Passed,
-        Ok(StepResult::NotPassed { report }) => match report.map(in_steps).transpose() {
+        Ok(StepResult::Passed { report }) => match report.map(in_steps).transpose() {
+            Ok(report) => Verdict::Passed { report },
+            Err(problem) => return Ok(invalid(problem)),
+        },
+        Ok(StepResult::NotPassed { report }) => match in_steps(report) {
             Ok(report) => Verdict::NotPassed { report },
             Err(problem) => return Ok(invalid(problem)),
         },
@@ -740,6 +746,23 @@ mod tests {
             after: Duration::from_secs(30),
         };
         assert_eq!(escaped_stop(waits.clone()), waits);
+    }
+
+    #[test]
+    fn a_report_outside_the_files_of_steps_is_a_bad_result_after_the_handover_too() {
+        for verdict in ["passed", "not-passed", "flow-proposal"] {
+            let result = format!(r#"{{"verdict":"{verdict}","report":"factory/request.md"}}"#);
+            assert_eq!(
+                handed_over(result.as_bytes(), Vec::new(), Vec::new(), Vec::new()),
+                Ok(StepEnd::Unfinished {
+                    reason: "the result file is not valid: the report `factory/request.md` is not a file of steps".into(),
+                    known: true,
+                    usage: None,
+                    stop: None,
+                }),
+                "{verdict}"
+            );
+        }
     }
 
     #[test]

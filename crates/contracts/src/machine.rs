@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::messages::{Asked, Failure, ProtocolRange, RepositoryCommit};
 
-pub const MACHINE_PROTOCOL_MIN: u32 = 12;
-pub const MACHINE_PROTOCOL_MAX: u32 = 12;
+pub const MACHINE_PROTOCOL_MIN: u32 = 13;
+pub const MACHINE_PROTOCOL_MAX: u32 = 13;
 pub const FILE_LIMIT: u64 = 20_000_000;
 pub const FOLDER_LIMIT: u64 = 200_000_000;
 
@@ -26,9 +26,11 @@ pub const STEPS_PART: &str = "steps/";
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "verdict", rename_all = "kebab-case")]
 pub enum StepResult {
-    Passed,
-    NotPassed {
+    Passed {
         report: Option<String>,
+    },
+    NotPassed {
+        report: String,
     },
     Question {
         #[serde(deserialize_with = "one_or_more")]
@@ -57,33 +59,26 @@ impl StepResult {
 
     pub fn report(&self) -> Option<&str> {
         match self {
-            StepResult::NotPassed { report } => report.as_deref(),
-            StepResult::FlowProposal { report } => Some(report),
-            _ => None,
+            StepResult::Passed { report } => report.as_deref(),
+            StepResult::NotPassed { report } | StepResult::FlowProposal { report } => Some(report),
+            StepResult::Question { .. } => None,
         }
     }
 }
 
 // What makes a result file bad at the handover, given the files of steps the folder holds then.
 pub fn result_fault(result: &[u8], files_of_steps: &[String]) -> Option<String> {
-    let result = match StepResult::read(result) {
-        Ok(result) => result,
-        Err(problem) => return Some(format!("the result file is not valid: {problem}")),
+    let problem = match StepResult::read(result) {
+        Ok(result) => {
+            let report = result.report()?;
+            if files_of_steps.iter().any(|file| file == report) {
+                return None;
+            }
+            format!("the report `{}` is not a file of steps", escaped(report))
+        }
+        Err(problem) => problem,
     };
-    let report = result.report()?;
-    if !report.starts_with(STEPS_PART) {
-        Some(format!(
-            "the report `{}` is not a file of steps",
-            escaped(report)
-        ))
-    } else if !files_of_steps.iter().any(|file| file == report) {
-        Some(format!(
-            "the report `{}` is not among the files of steps",
-            escaped(report)
-        ))
-    } else {
-        None
-    }
+    Some(format!("the result file is not valid: {problem}"))
 }
 
 pub fn machine_protocol() -> ProtocolRange {
@@ -374,14 +369,36 @@ mod tests {
         let files = ["steps/review.md".to_string()];
         let fault = |result: &str| result_fault(result.as_bytes(), &files);
         assert_eq!(fault(r#"{"verdict":"passed"}"#), None);
+        for verdict in ["passed", "not-passed", "flow-proposal"] {
+            let naming = |report: &str| format!(r#"{{"verdict":"{verdict}","report":"{report}"}}"#);
+            let read = StepResult::read(naming("steps/review.md").as_bytes()).unwrap();
+            assert_eq!(read.report(), Some("steps/review.md"), "{verdict}");
+            assert_eq!(fault(&naming("steps/review.md")), None);
+            for report in ["factory/request.md", "steps/gone.md"] {
+                assert_eq!(
+                    fault(&naming(report)),
+                    Some(format!(
+                        "the result file is not valid: the report `{report}` is not a file of steps"
+                    )),
+                    "{verdict}"
+                );
+            }
+        }
+        for verdict in ["not-passed", "flow-proposal"] {
+            assert_eq!(
+                fault(&format!(r#"{{"verdict":"{verdict}"}}"#)).as_deref(),
+                Some("the result file is not valid: missing field `report`"),
+                "{verdict}"
+            );
+        }
         assert_eq!(
-            fault(r#"{"verdict":"not-passed","report":"steps/review.md"}"#),
-            None
+            fault(r#"{"verdict":"passed","report":"steps/\u001b[2J\nstatus: ended"}"#).unwrap(),
+            r"the result file is not valid: the report `steps/\u{1b}[2J\u{a}status: ended` is not a file of steps"
         );
         assert!(
-            fault(r#"{"verdict":"maybe"}"#)
+            fault(r#"{"verdict":"maybe\u001b"}"#)
                 .unwrap()
-                .starts_with("the result file is not valid: unknown variant `maybe`")
+                .starts_with(r"the result file is not valid: unknown variant `maybe\u{1b}`")
         );
         assert_eq!(
             fault(
@@ -397,14 +414,6 @@ mod tests {
             fault(r#"{"verdict":"question","question":"a?","recommendation":"a"}"#)
                 .unwrap()
                 .starts_with("the result file is not valid: missing field `questions`")
-        );
-        assert_eq!(
-            fault(r#"{"verdict":"flow-proposal","report":"factory/request.md"}"#).unwrap(),
-            "the report `factory/request.md` is not a file of steps"
-        );
-        assert_eq!(
-            fault(r#"{"verdict":"not-passed","report":"steps/gone.md"}"#).unwrap(),
-            "the report `steps/gone.md` is not among the files of steps"
         );
     }
 

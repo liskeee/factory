@@ -68,8 +68,8 @@ pub struct Usage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "kebab-case")]
 pub enum Verdict {
-    Passed,
-    NotPassed { report: Option<String> },
+    Passed { report: Option<String> },
+    NotPassed { report: String },
     Question { questions: Vec<Asked> },
     FlowProposal { report: String },
 }

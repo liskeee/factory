@@ -521,7 +521,7 @@ impl Work {
         }
         self.history.push(Entry::Step(run));
         match verdict {
-            Verdict::Passed => self.enter(step + 1),
+            Verdict::Passed { .. } => self.enter(step + 1),
             Verdict::Question { questions } => {
                 self.status = Status::WaitingAnswer { step, questions }
             }
@@ -974,6 +974,7 @@ mod tests {
     use super::*;
 
     const FLOW: &str = "flow build\nrounds 2\nsession Build class=standard\nsession Review class=strong back=Build\nconsent Approve back=Build\n";
+    const PASSED: Verdict = Verdict::Passed { report: None };
 
     fn filed() -> Vec<Event> {
         vec![Event::WorkFiled {
@@ -1010,7 +1011,7 @@ mod tests {
     fn reviews_not_passed(times: usize) -> Vec<Event> {
         let mut events = filed();
         for _ in 0..times {
-            events.push(ended(0, Verdict::Passed));
+            events.push(ended(0, PASSED));
             events.push(ended(1, not_passed()));
         }
         events
@@ -1047,7 +1048,7 @@ mod tests {
 
     fn not_passed() -> Verdict {
         Verdict::NotPassed {
-            report: Some("steps/report.md".into()),
+            report: "steps/report.md".into(),
         }
     }
 
@@ -1059,6 +1060,18 @@ mod tests {
         assert_eq!(work.visit(0), 2, "every way back makes a new visit");
         assert_eq!(work.visit(1), 1);
         assert_eq!(work.commits["api"], "build");
+    }
+
+    #[test]
+    fn the_report_a_passed_step_names_is_kept_with_its_run() {
+        let naming = Verdict::Passed {
+            report: Some("steps/report.md".into()),
+        };
+        let mut events = filed();
+        events.extend([ended(0, PASSED), ended(1, naming.clone())]);
+        let work = fold(&events);
+        assert_eq!(work.status, Status::WaitingConsent { step: 2 });
+        assert_eq!(work.last_run_of("Review", None).unwrap().verdict, naming);
     }
 
     #[test]
@@ -1094,7 +1107,7 @@ mod tests {
             [(Command::Retry, "Review", "1 more round")]
         );
 
-        events.push(ended(0, Verdict::Passed));
+        events.push(ended(0, PASSED));
         events.push(ended(1, not_passed()));
         assert_eq!(fold(&events).status, stopped(1, StopReason::RoundLimit));
 
@@ -1261,8 +1274,8 @@ mod tests {
     // Build and Open pull request pass, and Wait for checks finds a conflict with `commit` of main
     fn conflict_with(commit: &str) -> Vec<Event> {
         vec![
-            ended(0, Verdict::Passed),
-            ended(1, Verdict::Passed),
+            ended(0, PASSED),
+            ended(1, PASSED),
             Event::StepEnded {
                 work: "w1".into(),
                 step: 2,
@@ -1292,7 +1305,7 @@ mod tests {
     #[test]
     fn a_conflict_with_the_base_sends_the_work_back_and_uses_no_round() {
         let mut red = hosted(&[]);
-        red.extend([ended(0, Verdict::Passed), ended(1, Verdict::Passed)]);
+        red.extend([ended(0, PASSED), ended(1, PASSED)]);
         red.push(Event::StepEnded {
             work: "w1".into(),
             step: 2,
@@ -1317,7 +1330,7 @@ mod tests {
         assert_eq!(work.rounds_used, 0);
 
         let mut events = hosted(&["base-1"]);
-        events.extend([ended(0, Verdict::Passed), ended(1, Verdict::Passed)]);
+        events.extend([ended(0, PASSED), ended(1, PASSED)]);
         events.push(ended(2, not_passed()));
         events.extend(conflict_with("base-2"));
         let work = fold(&events);
@@ -1384,7 +1397,7 @@ mod tests {
         );
 
         let mut events = hosted(&[]);
-        events.extend([ended(0, Verdict::Passed), ended(1, Verdict::Passed)]);
+        events.extend([ended(0, PASSED), ended(1, PASSED)]);
         events.push(Event::StepStopped {
             work: "w1".into(),
             step: 2,
@@ -1571,7 +1584,7 @@ mod tests {
     #[test]
     fn a_work_is_ready_at_its_step_from_the_event_that_set_it_there() {
         let mut events = filed();
-        events.push(ended(0, Verdict::Passed));
+        events.push(ended(0, PASSED));
         events.push(started(1, StartReason::FirstRun));
         events.push(unfinished(1, true));
         let work = fold(&events);
@@ -1772,7 +1785,7 @@ mod tests {
     #[test]
     fn a_retry_at_a_refusal_by_the_hosting_at_an_operation_runs_it_in_a_new_visit() {
         let mut events = hosted(&[]);
-        events.push(ended(0, Verdict::Passed));
+        events.push(ended(0, PASSED));
         events.push(Event::StepStopped {
             work: "w1".into(),
             step: 1,
@@ -1794,11 +1807,11 @@ mod tests {
     fn a_session_starts_for_a_first_run_a_round_or_a_command_of_the_owner() {
         let mut events = filed();
         assert_eq!(fold(&events).start_reason(0), StartReason::FirstRun);
-        events.push(ended(0, Verdict::Passed));
+        events.push(ended(0, PASSED));
         assert_eq!(fold(&events).start_reason(1), StartReason::FirstRun);
         events.push(ended(1, not_passed()));
         assert_eq!(fold(&events).start_reason(0), StartReason::Round);
-        events.push(ended(0, Verdict::Passed));
+        events.push(ended(0, PASSED));
         assert_eq!(fold(&events).start_reason(1), StartReason::Round);
         events.push(Event::StepStopped {
             work: "w1".into(),
@@ -1853,8 +1866,8 @@ mod tests {
     #[test]
     fn a_consent_not_passed_sends_back_without_using_a_round() {
         let mut events = filed();
-        events.push(ended(0, Verdict::Passed));
-        events.push(ended(1, Verdict::Passed));
+        events.push(ended(0, PASSED));
+        events.push(ended(1, PASSED));
         assert_eq!(fold(&events).status, Status::WaitingConsent { step: 2 });
         events.push(Event::ConsentGiven {
             work: "w1".into(),
@@ -1926,7 +1939,7 @@ mod tests {
             "the history keeps the steps of the earlier flow"
         );
 
-        events.push(ended(0, Verdict::Passed));
+        events.push(ended(0, PASSED));
         events.push(ended(1, not_passed()));
         let work = fold(&events);
         assert_eq!(work.status, Status::Ready { step: 0 });
@@ -2075,7 +2088,7 @@ mod tests {
         assert_eq!(left(&events), build(1), "a fresh start keeps the files");
 
         let mut passed = events.clone();
-        passed.push(ended(0, Verdict::Passed));
+        passed.push(ended(0, PASSED));
         assert_eq!(left(&passed), None);
 
         for _ in 0..2 {

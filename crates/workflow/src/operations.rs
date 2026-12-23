@@ -353,7 +353,7 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
             ));
         }
         Ok(StepEnd::Handed(StepOutcome {
-            verdict: Verdict::Passed,
+            verdict: Verdict::Passed { report: None },
             files: vec![FileEntry {
                 path: PULL_REQUESTS_FILE.into(),
                 content: lines.into_bytes(),
@@ -669,7 +669,7 @@ fn description(request: &StepRequest, path: &str) -> Option<(String, String)> {
 
 fn passed() -> StepEnd {
     StepEnd::Handed(StepOutcome {
-        verdict: Verdict::Passed,
+        verdict: Verdict::Passed { report: None },
         files: Vec::new(),
         removed: Vec::new(),
         commits: Vec::new(),
@@ -682,7 +682,7 @@ fn passed() -> StepEnd {
 fn not_passed(files: Vec<FileEntry>, conflicts: Vec<Conflict>) -> StepEnd {
     StepEnd::Handed(StepOutcome {
         verdict: Verdict::NotPassed {
-            report: files.first().map(|file| file.path.clone()),
+            report: files[0].path.clone(),
         },
         files,
         removed: Vec::new(),
@@ -720,6 +720,7 @@ mod tests {
 
     const COMMIT: &str = "1111111111111111111111111111111111111111";
     const BASE: &str = "2222222222222222222222222222222222222222";
+    const PASSED: Verdict = Verdict::Passed { report: None };
 
     #[derive(Default)]
     struct FakeHosting {
@@ -1035,7 +1036,7 @@ mod tests {
                 Some("# Add price alerts\n\nReaders get an email.\n"),
             ),
         );
-        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(verdict(&end), &PASSED);
         assert_eq!(
             publisher.pushed,
             [("factory/main/w1".into(), COMMIT.into())]
@@ -1059,7 +1060,7 @@ mod tests {
                 &mut FakeClock::default(),
                 &request,
             );
-            assert_eq!(verdict(&end), &Verdict::Passed);
+            assert_eq!(verdict(&end), &PASSED);
         }
         assert_eq!(hosting.opened.borrow().len(), 1);
         assert_eq!(publisher.pushed.len(), 2);
@@ -1083,7 +1084,7 @@ mod tests {
             &mut FakeClock::default(),
             &request,
         );
-        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(verdict(&end), &PASSED);
         assert!(publisher.pushed.is_empty());
         assert!(hosting.opened.borrow().is_empty());
 
@@ -1095,7 +1096,7 @@ mod tests {
             &mut FakeClock::default(),
             &request,
         );
-        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(verdict(&end), &PASSED);
         assert_eq!(publisher.pushed, [(BRANCH.into(), COMMIT.into())]);
         assert_eq!(hosting.opened.borrow().len(), 1);
 
@@ -1127,7 +1128,7 @@ mod tests {
         assert_eq!(
             verdict(&end),
             &Verdict::NotPassed {
-                report: Some(OPEN_REPORT.into())
+                report: OPEN_REPORT.into()
             }
         );
         assert_eq!(
@@ -1203,7 +1204,7 @@ mod tests {
             &mut FakeClock::default(),
             &request(Operation::OpenPullRequest, Some("Title\n")),
         );
-        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(verdict(&end), &PASSED);
         assert!(file(&end, PULL_REQUESTS_FILE).contains("api: https://hosting/pull/7 #7"));
     }
 
@@ -1236,7 +1237,7 @@ mod tests {
             &mut FakeClock::default(),
             &request,
         );
-        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(verdict(&end), &PASSED);
         assert_eq!(*hosting.reopened.borrow(), [7]);
         assert_eq!(publisher.pushed.len(), 1);
         assert!(hosting.opened.borrow().is_empty());
@@ -1286,7 +1287,7 @@ mod tests {
             Ok((open(COMMIT), Checks::Pending)),
             Ok((open(COMMIT), Checks::Green)),
         ]);
-        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(verdict(&end), &PASSED);
         assert_eq!(clock.sleeps, 2);
     }
 
@@ -1301,7 +1302,7 @@ mod tests {
         assert_eq!(
             verdict(&end),
             &Verdict::NotPassed {
-                report: Some("checks/api.md".into())
+                report: "checks/api.md".into()
             }
         );
         assert_eq!(
@@ -1323,7 +1324,7 @@ mod tests {
         assert_eq!(
             verdict(&end),
             &Verdict::NotPassed {
-                report: Some("conflicts/api.md".into())
+                report: "conflicts/api.md".into()
             }
         );
         assert_eq!(
@@ -1351,7 +1352,7 @@ mod tests {
             Ok((open(COMMIT), Checks::Green)),
             Ok((open(COMMIT), Checks::Green)),
         ]);
-        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(verdict(&end), &PASSED);
         assert_eq!(
             clock.sleeps, 1,
             "green checks do not pass before it is known"
@@ -1364,7 +1365,7 @@ mod tests {
         assert_eq!(
             verdict(&end),
             &Verdict::NotPassed {
-                report: Some("conflicts/api.md".into())
+                report: "conflicts/api.md".into()
             }
         );
 
@@ -1377,7 +1378,7 @@ mod tests {
             60,
             60,
         );
-        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(verdict(&end), &PASSED);
         assert_eq!(clock.sleeps, 1);
 
         let (end, _) = waiting(vec![Ok((unknown, Checks::Green))]);
@@ -1416,7 +1417,7 @@ mod tests {
             &mut FakeClock::default(),
             &request,
         );
-        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(verdict(&end), &PASSED);
         assert_eq!(*hosting.reopened.borrow(), [7]);
     }
 
@@ -1440,7 +1441,7 @@ mod tests {
     #[test]
     fn a_pull_request_merged_by_hand_passes_the_wait() {
         let (end, _) = waiting(vec![Ok((with(PullState::Merged), Checks::Pending))]);
-        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(verdict(&end), &PASSED);
     }
 
     // one poll of Wait for merge with the pull request the hosting lists
@@ -1476,7 +1477,7 @@ mod tests {
     #[test]
     fn a_merged_pull_request_passes_wait_for_merge() {
         let (end, _) = waiting_for_merge(Some(with(PullState::Merged)), false);
-        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(verdict(&end), &PASSED);
     }
 
     #[test]
@@ -1513,7 +1514,7 @@ mod tests {
             &mut FakeClock::default(),
             &request,
         );
-        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(verdict(&end), &PASSED);
         assert_eq!(*hosting.requests.borrow(), 0);
     }
 
@@ -1561,7 +1562,7 @@ mod tests {
     fn merge_merges_each_verified_commit_in_the_order_of_the_repositories() {
         let hosting = hosting_two(open(COMMIT), open(WEB_COMMIT));
         let (end, clock) = merging(&hosting, false);
-        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(verdict(&end), &PASSED);
         assert_eq!(
             *hosting.merges.borrow(),
             [
@@ -1576,7 +1577,7 @@ mod tests {
     fn merge_passes_a_pull_request_merged_by_hand_and_a_work_with_nothing_published() {
         let hosting = hosting_two(with(PullState::Merged), open(WEB_COMMIT));
         let (end, _) = merging(&hosting, false);
-        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(verdict(&end), &PASSED);
         assert_eq!(merged(&hosting), ["web"]);
 
         let hosting = FakeHosting::default();
@@ -1588,7 +1589,7 @@ mod tests {
             &mut FakeClock::default(),
             &request,
         );
-        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(verdict(&end), &PASSED);
         assert_eq!(*hosting.requests.borrow(), 0);
     }
 
@@ -1599,7 +1600,7 @@ mod tests {
         assert_eq!(
             verdict(&end),
             &Verdict::NotPassed {
-                report: Some("conflicts/web.md".into())
+                report: "conflicts/web.md".into()
             }
         );
         assert!(file(&end, "conflicts/web.md").contains("Only a merge passes"));
@@ -1695,7 +1696,7 @@ mod tests {
         assert_eq!(stop(&end), &incomplete("405 protected (repository web)"));
 
         let (end, _) = merging(&hosting, false);
-        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(verdict(&end), &PASSED);
         assert_eq!(
             merged(&hosting),
             ["api", "web"],
@@ -1714,7 +1715,7 @@ mod tests {
             .borrow_mut()
             .push_back(Err(HostingError::Refused("405 not mergeable".into())));
         let (end, _) = merging(&hosting, false);
-        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(verdict(&end), &PASSED);
     }
 
     #[test]
@@ -1759,7 +1760,7 @@ mod tests {
         let mut polls = vec![Ok((open(COMMIT), Checks::Unlisted)); 50];
         polls.push(Ok((open(COMMIT), Checks::Green)));
         let (end, clock) = waiting_after(polls, 3600, 0);
-        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(verdict(&end), &PASSED);
         assert!(clock.now > Duration::from_secs(200) && clock.now < UNLISTED_LIMIT);
     }
 
@@ -1800,7 +1801,7 @@ mod tests {
         polls.push(Ok((open(COMMIT), Checks::Green)));
         polls.push(Ok((open(COMMIT), Checks::Green)));
         let (end, clock) = waiting(polls);
-        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(verdict(&end), &PASSED);
         assert_eq!(clock.sleeps, 20);
     }
 
@@ -1813,7 +1814,7 @@ mod tests {
             Ok((open(COMMIT), Checks::Green)),
             Ok((open(COMMIT), Checks::Green)),
         ]);
-        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(verdict(&end), &PASSED);
         assert_eq!(clock.budget, vec![45, 45]);
         assert_eq!(clock.sleeps, 0, "no polling interval on top of the reset");
     }

@@ -101,7 +101,7 @@ impl Work {
     // The pull requests the factory saw merged, where nothing went back after the first one opened:
     // no step not passed, no consent not passed and no `back`.
     fn merged_without_fix(&self) -> u64 {
-        let passed = |entry: &Entry, steps: &[&str]| matches!(entry, Entry::Step(run) if run.verdict == Verdict::Passed && steps.contains(&run.step.as_str()));
+        let passed = |entry: &Entry, steps: &[&str]| matches!(entry, Entry::Step(run) if matches!(run.verdict, Verdict::Passed { .. }) && steps.contains(&run.step.as_str()));
         let merged = self
             .history
             .iter()
@@ -269,9 +269,9 @@ mod tests {
                 },
             ),
             (at + 20, start(0, StartReason::FreshStart)),
-            (at + 30, end(0, Verdict::Passed, tokens[1])),
+            (at + 30, end(0, Verdict::Passed { report: None }, tokens[1])),
             (at + 40, start(1, StartReason::FirstRun)),
-            (at + 50, end(1, Verdict::Passed, tokens[2])),
+            (at + 50, end(1, Verdict::Passed { report: None }, tokens[2])),
         ]
     }
 
@@ -333,8 +333,10 @@ mod tests {
             work: "w1".into(),
             step,
             verdict: match passed {
-                true => Verdict::Passed,
-                false => Verdict::NotPassed { report: None },
+                true => Verdict::Passed { report: None },
+                false => Verdict::NotPassed {
+                    report: "steps/report.md".into(),
+                },
             },
             files: Vec::new(),
             removed: Vec::new(),

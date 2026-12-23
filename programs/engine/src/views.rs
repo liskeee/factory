@@ -423,7 +423,7 @@ fn unfinished(fresh_starts: u32, reason: &str) -> String {
 
 fn verdict_name(verdict: &Verdict) -> &'static str {
     match verdict {
-        Verdict::Passed => "passed",
+        Verdict::Passed { .. } => "passed",
         Verdict::NotPassed { .. } => "not passed",
         Verdict::Question { .. } => "question",
         Verdict::FlowProposal { .. } => "flow proposal",
@@ -432,8 +432,8 @@ fn verdict_name(verdict: &Verdict) -> &'static str {
 
 fn report_of(verdict: &Verdict) -> Option<String> {
     match verdict {
-        Verdict::NotPassed { report } => report.clone(),
-        Verdict::FlowProposal { report } => Some(report.clone()),
+        Verdict::Passed { report } => report.clone(),
+        Verdict::NotPassed { report } | Verdict::FlowProposal { report } => Some(report.clone()),
         _ => None,
     }
 }
@@ -506,25 +506,22 @@ fn consent_view(work: &Work, consent: usize) -> ConsentView {
     let steps = &work.flow.steps;
     // a step of an earlier flow of the work that the flow does not hold reads as none
     let position = |name: &str| steps.iter().position(|step| step.name == name);
+    // of the whole history: the last round of a step may lie before the previous consent
+    let last_reports = steps
+        .iter()
+        .filter(|step| step.is_checking() || matches!(step.kind, StepKind::Operation(_)))
+        .filter_map(|step| work.last_run_of(&step.name, None))
+        .map(|run| ReportView {
+            step: run.step.clone(),
+            visit: run.visit,
+            report: report_of(&run.verdict),
+        })
+        .collect();
     let walked = work.since_last_consent();
-    let mut last_reports: BTreeMap<usize, ReportView> = BTreeMap::new();
     let mut changed_files = BTreeSet::new();
     for entry in walked {
         match entry {
-            Entry::Step(run) => {
-                changed_files.extend(run.files.iter().cloned());
-                if let Some(index) = position(&run.step)
-                    && (steps[index].is_checking()
-                        || matches!(steps[index].kind, StepKind::Operation(_)))
-                {
-                    let report = ReportView {
-                        step: run.step.clone(),
-                        visit: run.visit,
-                        report: report_of(&run.verdict),
-                    };
-                    last_reports.insert(index, report);
-                }
-            }
+            Entry::Step(run) => changed_files.extend(run.files.iter().cloned()),
             Entry::Answer { file } | Entry::Remark { file, .. } => {
                 changed_files.insert(file.clone());
                 changed_files.extend(work.attachments.get(file).into_iter().flatten().cloned());
@@ -566,7 +563,7 @@ fn consent_view(work: &Work, consent: usize) -> ConsentView {
     ConsentView {
         step: steps[consent].name.clone(),
         walked: walked.iter().map(|entry| entry_view(work, entry)).collect(),
-        last_reports: last_reports.into_values().collect(),
+        last_reports,
         checking_step_before: steps[..consent].iter().any(|step| step.is_checking()),
         rounds_used: work.rounds_used,
         round_limit: work.flow.rounds,

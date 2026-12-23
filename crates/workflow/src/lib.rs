@@ -1059,15 +1059,11 @@ impl<S: Store> Factory<S> {
             )),
             Some(Entry::Step(run)) => match &run.verdict {
                 Verdict::NotPassed { report } => Some(format!(
-                    "{}; {}.",
+                    "{}; its report is {report} in the work folder.",
                     if run.step == definition.name {
                         "This step did not pass and the owner runs it again".to_string()
                     } else {
                         format!("The step {} did not pass and sent the work back", run.step)
-                    },
-                    match report {
-                        Some(report) => format!("its report is {report} in the work folder"),
-                        None => "it left no report".into(),
                     }
                 )),
                 _ => None,
@@ -1197,8 +1193,11 @@ impl<S: Store> Factory<S> {
             .map(|path| work_path(&request.work, path))
             .collect();
         let verdict = match outcome.verdict {
-            Verdict::NotPassed { report } => Verdict::NotPassed {
+            Verdict::Passed { report } => Verdict::Passed {
                 report: report.map(|path| format!("{part}{path}")),
+            },
+            Verdict::NotPassed { report } => Verdict::NotPassed {
+                report: format!("{part}{report}"),
             },
             Verdict::FlowProposal { report } => Verdict::FlowProposal {
                 report: format!("{part}{report}"),
@@ -1206,7 +1205,7 @@ impl<S: Store> Factory<S> {
             other => other,
         };
         let summary = match &verdict {
-            Verdict::Passed => "passed",
+            Verdict::Passed { .. } => "passed",
             Verdict::NotPassed { .. } => "not passed",
             Verdict::Question { .. } => "asked a question",
             Verdict::FlowProposal { .. } => "proposed a change of the flow",

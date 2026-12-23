@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use domain::{Conflict, RecordedCommit, StopReason};
+use domain::{Conflict, RecordedCommit, StopReason, Verdict};
 use workflow::{StepEnd, StepOutcome};
 
 use crate::support::{
@@ -813,6 +813,69 @@ fn a_change_of_flow_goes_on_at_the_step_of_the_same_name_and_at_the_step_the_own
         run.stderr
     );
     assert_eq!(run.status, 0, "{}{}", run.stdout, run.stderr);
+    assert!(stand_in.script_is_spent());
+}
+
+#[test]
+fn a_consent_step_shows_the_last_report_of_each_checking_step_and_operation() {
+    let factory = Factory::start("last-reports");
+    set_up(&factory);
+    let flow = FIX_FLOW.replace("flow fix", "flow approved")
+        + "operation open-pull-request\nconsent Approve back=Build\nconsent Release back=Build\n";
+    factory.write("approved.flow", &flow);
+    factory.ok(&["flow", "add", "approved.flow"]);
+    let stand_in = &factory.stand_in;
+    let checked = StepOutcome {
+        verdict: Verdict::Passed {
+            report: Some("check.md".into()),
+        },
+        ..passed(vec![file("check.md", "The typo is gone.\n")])
+    };
+    let faults = vec![file("faults.md", "The typo stands twice.\n")];
+    stand_in
+        .then("Build", passed(Vec::new()))
+        .then("Check", not_passed("faults.md", faults))
+        .then("Build", passed(Vec::new()))
+        .then("Check", checked)
+        .then("open-pull-request", passed(Vec::new()));
+    factory.note("Check sends the work back once, then passes and names its report, and the work waits at the consent step.");
+    let shown = factory.exits(
+        10,
+        &[
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "approved",
+            "--harness",
+            "stand-in",
+            "--wait",
+            "Fix the typo on the price page.",
+        ],
+    );
+    let reports = "\n  last report of each checking step and operation:
+    Check visit 2: steps/check.md
+    open-pull-request visit 1: no report
+  rounds used: 1 of 1
+    Check visit 1: steps/faults.md
+  files changed since the previous consent:
+";
+    for lines in [
+        "\n  Check visit 2: passed, report steps/check.md (steps/check.md); session ",
+        "\nconsent Approve shows:\n  walked since the previous consent:\n    Build visit 1: passed; session ",
+        &format!("{reports}    steps/check.md\n    steps/faults.md\n"),
+    ] {
+        assert!(shown.contains(lines), "{lines} in {shown}");
+    }
+
+    factory.note("The owner passes Approve and adds a remark. Release shows the same reports, though no step ran since, and the remark as all that came after Approve.");
+    factory.exits(10, &["consent", "--wait", "w1", "pass"]);
+    factory.ok(&["work", "remark", "w1", "Publish it today."]);
+    let shown = factory.ok(&["work", "show", "w1"]);
+    let block = format!(
+        "\nconsent Release shows:\n  walked since the previous consent:\n    owner's remark factory/remarks/1.md{reports}    factory/remarks/1.md\n"
+    );
+    assert!(shown.ends_with(&block), "{block} at the end of {shown}");
     assert!(stand_in.script_is_spent());
 }
 

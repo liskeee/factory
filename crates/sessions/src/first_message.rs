@@ -92,6 +92,7 @@ impl FirstMessage<'_> {
         text.push_str(concat!(
             "Write the result file last, as one JSON object: ",
             r#"{"verdict":"passed"}, "#,
+            r#"{"verdict":"passed","report":"steps/<file>"}, "#,
             r#"{"verdict":"not-passed","report":"steps/<file>"}, "#,
             r#"{"verdict":"question","questions":[{"question":"<question>","recommendation":"<answer you recommend>"}]} or "#,
             r#"{"verdict":"flow-proposal","report":"steps/<file>"}."#,
@@ -159,6 +160,7 @@ mod tests {
             "Repository api (write): /state/works/w1/repositories/api",
             "In a repository only committed work passes to the next step;",
             "Result file: /state/works/w1/result.json",
+            r#"Write the result file last, as one JSON object: {"verdict":"passed"}, {"verdict":"passed","report":"steps/<file>"}, {"verdict":"not-passed","report":"steps/<file>"}, {"verdict":"question","questions":[{"question":"<question>","recommendation":"<answer you recommend>"}]} or {"verdict":"flow-proposal","report":"steps/<file>"}."#,
         ] {
             assert!(message.contains(line), "{line} missing from {message}");
         }
