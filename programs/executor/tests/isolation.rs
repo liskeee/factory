@@ -569,7 +569,7 @@ fn a_host_the_session_refuses_is_refused_by_the_mediator_before_any_lookup() {
 }
 
 #[test]
-fn a_mirror_and_a_push_reach_the_hosting_through_the_mediator_alone() {
+fn a_mirror_and_a_push_reach_the_hosting_through_the_mediator_alone_and_tell_a_refusal() {
     let Some(root) = root("hosting-git") else {
         return;
     };
@@ -630,6 +630,24 @@ fn a_mirror_and_a_push_reach_the_hosting_through_the_mediator_alone() {
     let pushed = push.run().unwrap();
     assert!(matches!(pushed, Pushed::Failed(_)), "{pushed:?}");
     assert_eq!(refused(), 3);
+
+    // a refusal is no failure for a while: in this repository as the remote the branch holds a commit of somebody else,
+    // and Git repeats the name of a remote that is not there, here what the hosting says of a repository that is gone
+    let theirs = git(&["commit-tree", &tree, "-m", "theirs"]);
+    git(&["update-ref", "refs/heads/factory/main/w1", &theirs]);
+    let gone = "/factory/Repository not found";
+    for remote in ["/factory/verification", gone] {
+        let push = Push {
+            remote,
+            mediation: mediation(),
+            ..push
+        };
+        let pushed = push.run().unwrap();
+        assert!(matches!(pushed, Pushed::Rejected(_)), "{pushed:?}");
+    }
+    git(&["remote", "set-url", "origin", gone]);
+    let refreshed = refresh("work");
+    assert!(matches!(refreshed, Fetched::Rejected(_)), "{refreshed:?}");
 }
 
 #[test]

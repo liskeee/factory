@@ -2145,7 +2145,7 @@ fn a_refresh_that_fails_for_a_while_is_ordered_again_and_starts_no_session_until
         "--wait",
         "Greet the readers.",
     ]);
-    let failed = "w1: the refresh of a mirror failed for a while, retrying: api: ";
+    let failed = "factory-engine: w1 Note visit 1: retrying in 1 s: the refresh of a mirror failed for a while: api: ";
     let ordered_again = (0..1500).any(|_| {
         thread::sleep(Duration::from_millis(20));
         let log = read(&factory.path("factory-engine.log"));
@@ -2166,6 +2166,179 @@ fn a_refresh_that_fails_for_a_while_is_ordered_again_and_starts_no_session_until
         "{}",
         run.stdout
     );
+}
+
+#[test]
+fn a_work_that_waits_out_a_failure_of_the_hosting_is_running_and_ends_at_once() {
+    let root = std::env::temp_dir().join(format!(
+        "factory-executor-hosting-down-{}",
+        std::process::id()
+    ));
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let Some(factory) = Factory::start_processes_with(
+        "executor-hosting-down",
+        &[("PATH", path.clone())],
+        &[("PATH", path), ("FACTORY_POLL_SECONDS", "30".into())],
+    ) else {
+        return;
+    };
+    program(&factory, "gh", "echo token");
+    // each request of the engine to the hosting ends here: those of w3 reach nothing, and the message of any other
+    // answer has a line break
+    program(
+        &factory,
+        "curl",
+        r#"cat > request
+if grep -q w3 request; then echo 'curl: (6) Could not resolve host' >&2; exit 6; fi
+printf 'HTTP/1.1 502 Bad Gateway\r\n\r\n{"message":"Server\\nError"}'"#,
+    );
+    set_up(&factory);
+    factory.add_skills(&["fix"]);
+    factory.git(&mirror("web"), &["remote", "add", "origin", NOWHERE]);
+    scene(&factory, 1, COMMITTED);
+    scene(&factory, 2, COMMITTED);
+
+    let log = || read(&factory.path("factory-engine.log"));
+    for (work, repository, step, cause) in [
+        (
+            "w1",
+            "web",
+            "Build",
+            "the refresh of a mirror failed for a while: web: ",
+        ),
+        (
+            "w2",
+            "api",
+            "open-pull-request",
+            "GET /repos/owner/api/pulls?",
+        ),
+        (
+            "w3",
+            "api",
+            "open-pull-request",
+            "the hosting was not reached: curl: (6) Could not resolve host",
+        ),
+    ] {
+        factory.note(&format!(
+            "The owner files {work}, and its step {step} does not reach the hosting."
+        ));
+        let filing = factory.begin(&[
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "fix",
+            "--harness",
+            "stand-in",
+            "--repository",
+            repository,
+            "--wait",
+            "Fix the alert.",
+        ]);
+        let line = format!("factory-engine: {work} {step} visit 1: retrying in 30 s: {cause}");
+        let retried = (0..1500).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            log().contains(&line)
+        });
+        assert!(retried, "no line {line} in {}", log());
+        let show = factory.ok(&["work", "show", work]);
+        let status = format!("status: running {step}\n");
+        assert!(show.contains(&status), "{show}");
+        assert!(!show.contains("\nsession: "), "{show}");
+
+        factory.note("The owner ends the work long before its next try.");
+        let asked_at = std::time::Instant::now();
+        let ended = factory.exits(0, &["work", "end", "--wait", work]);
+        assert!(ended.contains("status: ended by the owner\n"), "{ended}");
+        let took = asked_at.elapsed();
+        assert!(took < Duration::from_secs(20), "the end took {took:?}");
+        assert_eq!(filing.finish(&factory).status, 13);
+        assert_eq!(log().matches(cause).count(), 1, "one line for one try");
+    }
+    let log = log();
+    assert!(log.contains(" answered 502: Server\\u{a}Error\n"), "{log}");
+    assert!(
+        !log.contains("hosting requests"),
+        "a turn that ended no step has the line of one that did: {log}"
+    );
+    // a hosting that takes a request and never answers holds no turn for good
+    let ran = read(&factory.path("ran"));
+    assert!(ran.contains(" --max-time 60 "), "{ran}");
+}
+
+#[test]
+fn a_log_that_keeps_failing_is_asked_for_until_the_time_limit_of_the_checks_and_then_left_out() {
+    let root = std::env::temp_dir().join(format!("factory-executor-no-log-{}", std::process::id()));
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let Some(factory) = Factory::start_processes_with(
+        "executor-no-log",
+        &[],
+        &[
+            ("PATH", path),
+            ("FACTORY_POLL_SECONDS", "1".into()),
+            ("FACTORY_CHECKS_SECONDS", "3".into()),
+        ],
+    ) else {
+        return;
+    };
+    program(&factory, "gh", "echo token");
+    // a pull request on the commit of the first session, with one red check whose log fails at every read
+    program(
+        &factory,
+        "curl",
+        r#"cat > request
+case $(grep '^url' request) in
+*pulls\?*) found='[{"number":7}]' ;;
+*pulls/7*) found='{"number":7,"state":"open","mergeable":true,"head":{"sha":"'$(cat scenes/commit)'"}}' ;;
+*check-runs*) found='{"total_count":1,"check_runs":[{"id":1,"status":"completed","conclusion":"failure"}]}' ;;
+*/status*) found='{"statuses":[]}' ;;
+*) printf 'HTTP/1.1 502 Bad Gateway\r\n\r\n{"message":"Server Error"}'; exit ;;
+esac
+printf 'HTTP/1.1 200 OK\r\n\r\n%s' "$found""#,
+    );
+    set_up(&factory);
+    factory.write(
+        "checked.flow",
+        "flow checked\nrounds 1\nsession Build class=standard\noperation wait-for-checks back=Build\n",
+    );
+    factory.ok(&["flow", "add", "checked.flow"]);
+    let commit = "git rev-parse HEAD > \"$scenes/commit\"\n";
+    scene(&factory, 1, &format!("{COMMITTED}{commit}"));
+    scene(
+        &factory,
+        2,
+        r#"cp "$folder/factory/checks/api.md" "$scenes/2.report"
+printf '{"verdict":"question","questions":[{"question":"Which alert?"}]}' > "$result"
+"#,
+    );
+
+    factory
+        .note("The checks of the owner's work are red, and the hosting fails to give their log.");
+    factory.ok(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "checked",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "Fix the alert.",
+    ]);
+    let show = show_until(
+        &factory,
+        "status: waiting for the owner's answer at Build\n",
+    );
+    assert!(show.contains("rounds used: 1 of 1"), "{show}");
+    let report = scene_file(&factory, "2.report");
+    assert!(
+        report.contains("\n(the log of this job could not be read)\n"),
+        "{report}"
+    );
+    let log = read(&factory.path("factory-engine.log"));
+    let line = "factory-engine: w1 wait-for-checks visit 1: retrying in 1 s: GET /repos/owner/api/actions/jobs/1/logs answered 502: ";
+    assert!(log.contains(line), "{log}");
 }
 
 const NO_IDENTITY: &str = "status: stopped at Note: the machine has no commit identity";
@@ -2789,6 +2962,12 @@ printf '{"verdict":"passed"}' > "$result"
         "{}",
         run.stdout
     );
+    let log = read(&factory.path("factory-engine.log"));
+    for visit in 1..=2 {
+        let line =
+            format!("factory-engine: w1 open-pull-request visit {visit}: 0 hosting requests in ");
+        assert!(log.contains(&line), "{log}");
+    }
 }
 
 #[test]

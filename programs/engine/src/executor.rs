@@ -95,9 +95,14 @@ impl LocalExecutor {
             clock: &mut clock,
             waiting: self.waiting,
             branch: &branch,
+            log: &|problem| self.log_failure(request, problem),
         }
         .run(operation, request)
         .map(escaped_end);
+        // a turn that only waits says nothing new, and a failure has its own line
+        if !matches!(end, Ok(StepEnd::Handed(_) | StepEnd::Stopped(_))) {
+            return end;
+        }
         let rate = github.rate_limit().map_or_else(
             || "unknown".to_string(),
             |rate| {
@@ -123,14 +128,24 @@ impl LocalExecutor {
         exchange(&self.channel, order)
     }
 
+    // A step that is tried again shows no more than `running`, so the log says why.
+    fn log_failure(&self, request: &StepRequest, problem: &str) {
+        eprintln!(
+            "factory-engine: {} {} visit {}: retrying in {} s: {}",
+            request.work,
+            request.step,
+            request.visit,
+            self.waiting.interval.as_secs(),
+            contracts::escaped(problem)
+        );
+    }
+
     // The checks of the harness and of the machine and the refresh of the mirrors before a session,
-    // with the heads of the base branches, or the stop of the work.
-    // shortcut: a transient failure of a refresh is ordered again within the turn and holds the thread of
-    // its step, as the operations do, so `end` waits for it; a transient failure that ends the turn ends that
+    // with the heads of the base branches, or the end of the turn before the session.
     fn prepare(
         &self,
         request: &StepRequest,
-    ) -> Result<Result<Vec<RepositoryCommit>, StopReason>, String> {
+    ) -> Result<Result<Vec<RepositoryCommit>, StepEnd>, String> {
         let order = Order::PrepareWork(PrepareOrder {
             work: request.work.clone(),
             harness: request.harness.clone(),
@@ -147,34 +162,28 @@ impl LocalExecutor {
             toolchains: request.toolchains.clone(),
             host_tools: request.host_tools.clone(),
         });
-        loop {
-            match self.exchange::<PrepareReport>(&order)? {
-                PrepareReport::Prepared { heads } => return Ok(Ok(heads)),
-                PrepareReport::Stopped { stop } => {
-                    // a stop added here is added to `before_session` of the fold too, or its retry starts a new visit
-                    return Ok(Err(match stop {
-                        MachineStop::NoCommitIdentity => StopReason::NoCommitIdentity,
-                        MachineStop::ToolchainInstallFailed { toolchain, cause } => {
-                            StopReason::ToolchainInstallFailed { toolchain, cause }
-                        }
-                        MachineStop::HostToolMissing { tool } => {
-                            StopReason::HostToolMissing { tool }
-                        }
-                        MachineStop::HostingRefused { cause } => {
-                            StopReason::HostingRefused { cause }
-                        }
-                    }));
-                }
-                PrepareReport::Failed { reason } => {
-                    eprintln!(
-                        "factory-engine: {}: the refresh of a mirror failed for a while, retrying: {reason}",
-                        request.work
-                    );
-                    std::thread::sleep(self.waiting.interval);
-                }
-                PrepareReport::Refused { failure } => return Err(failure.description),
+        Ok(match self.exchange::<PrepareReport>(&order)? {
+            PrepareReport::Prepared { heads } => Ok(heads),
+            PrepareReport::Stopped { stop } => {
+                // a stop added here is added to `before_session` of the fold too, or its retry starts a new visit
+                Err(StepEnd::Stopped(match stop {
+                    MachineStop::NoCommitIdentity => StopReason::NoCommitIdentity,
+                    MachineStop::ToolchainInstallFailed { toolchain, cause } => {
+                        StopReason::ToolchainInstallFailed { toolchain, cause }
+                    }
+                    MachineStop::HostToolMissing { tool } => StopReason::HostToolMissing { tool },
+                    MachineStop::HostingRefused { cause } => StopReason::HostingRefused { cause },
+                }))
             }
-        }
+            PrepareReport::Failed { reason } => {
+                let problem = format!("the refresh of a mirror failed for a while: {reason}");
+                self.log_failure(request, &problem);
+                Err(StepEnd::NotYet {
+                    after: self.waiting.interval,
+                })
+            }
+            PrepareReport::Refused { failure } => return Err(failure.description),
+        })
     }
 }
 
@@ -294,10 +303,9 @@ impl Publisher for ExecutorPublisher<'_> {
         match exchange::<PushReport>(self.channel, &order)? {
             PushReport::Pushed => Ok(Ok(())),
             PushReport::Rejected { reason } => Ok(Err(HostingError::Refused(reason))),
-            PushReport::Failed { reason } => {
-                eprintln!("factory-engine: the push failed for a while, retrying: {reason}");
-                Ok(Err(HostingError::Transient(reason)))
-            }
+            PushReport::Failed { reason } => Ok(Err(HostingError::Transient(format!(
+                "the push failed for a while: {reason}"
+            )))),
             PushReport::Refused { failure } => Err(failure.description),
         }
     }
@@ -376,6 +384,8 @@ impl Machine for LocalExecutor {
                 },
                 waiting: self.waiting,
                 branch: &branch,
+                // what the cleanup could not do stands in the view of the work
+                log: &|_| {},
             }
             .clean_up(work, repositories, cancelled)
             .iter()
@@ -399,7 +409,7 @@ impl Machine for LocalExecutor {
         };
         let heads = match self.prepare(&request)? {
             Ok(heads) => heads,
-            Err(stop) => return Ok(StepEnd::Stopped(stop)),
+            Err(end) => return Ok(end),
         };
         let mut starts = Vec::new();
         let mut repositories = Vec::new();
@@ -739,6 +749,7 @@ fn unfinished(reason: String) -> StepEnd {
 #[cfg(test)]
 mod tests {
     use std::io::Read;
+    use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixListener;
 
     use domain::RecordedPullRequest;
@@ -812,6 +823,10 @@ mod tests {
             std::env::temp_dir().join(format!("factory-engine-{name}-{}", std::process::id()));
         let channel = root.join("executor.sock");
         let listener = contracts::bind_private(&channel).unwrap();
+        // the limit of the socket holds for `accept` too: an order that never comes fails the test
+        let socket = UnixStream::from(OwnedFd::from(listener.try_clone().unwrap()));
+        let limit = Some(Duration::from_secs(5));
+        socket.set_read_timeout(limit).unwrap();
         let executor = LocalExecutor::from_env(channel, "main".into());
         (root, listener, executor)
     }
@@ -943,6 +958,56 @@ mod tests {
                 cause: None,
             })
         );
+    }
+
+    #[test]
+    fn a_refresh_that_fails_for_a_while_ends_the_turn_before_a_session_starts() {
+        let (root, listener, mut executor) = played("refresh");
+        let after = Duration::from_millis(1);
+        executor.waiting.interval = after;
+        let end = std::thread::scope(|scope| {
+            let step = scope.spawn(|| executor.run_step(request("w1"), &mut |_| panic!("started")));
+            let reason = "api: the network is down".into();
+            write_message(&mut ordered(&listener), &PrepareReport::Failed { reason }).unwrap();
+            // a turn that orders the refresh once more finds no executor
+            drop(listener);
+            step.join().unwrap()
+        });
+        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(end, Ok(StepEnd::NotYet { after }));
+    }
+
+    #[test]
+    fn a_push_that_failed_for_a_while_is_no_refusal_of_the_hosting() {
+        let (root, listener, executor) = played("push");
+        let repository = HostedRepository {
+            name: "api".into(),
+            slug: "owner/api".into(),
+            base: "main".into(),
+            branch: executor.branch("w1"),
+        };
+        let mut publisher = ExecutorPublisher {
+            channel: &executor.channel,
+        };
+        let mut pushed = |report: PushReport| {
+            std::thread::scope(|scope| {
+                let push = scope.spawn(|| publisher.push("w1", &repository, "1111"));
+                write_message(&mut ordered(&listener), &report).unwrap();
+                push.join().unwrap()
+            })
+        };
+        let reason = || "the remote end hung up".to_string();
+        assert_eq!(
+            pushed(PushReport::Failed { reason: reason() }),
+            Ok(Err(HostingError::Transient(
+                "the push failed for a while: the remote end hung up".into()
+            )))
+        );
+        assert_eq!(
+            pushed(PushReport::Rejected { reason: reason() }),
+            Ok(Err(HostingError::Refused(reason())))
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

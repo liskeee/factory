@@ -109,9 +109,15 @@ fn heads(options: &Options, order: &PrepareOrder) -> Result<Heads, (&'static str
                 refused: Vec::new(),
             },
         )
-        .map_err(|error| {
-            let context = format!("cannot refresh the mirror of {}", repository.name);
-            failed(&order.work, context, &error)
+        .or_else(|error| match sandbox::not_ready(&error) {
+            // the Git behind it never ran, so the hosting has refused nothing and a later order may pass
+            // shortcut: a mediator that can never be ready, as with a socket path over 107 bytes, is ordered again for
+            // good and the work shows no more than `running`; count it as an unfinished step once the owner decides so
+            Some(_) => Ok(Fetched::Failed(error.to_string())),
+            None => {
+                let context = format!("cannot refresh the mirror of {}", repository.name);
+                Err(failed(&order.work, context, &error))
+            }
         })?;
         let stop = |cause: String| PrepareReport::Stopped {
             stop: MachineStop::HostingRefused {
@@ -210,9 +216,13 @@ fn pushed(options: &Options, order: &PushOrder) -> Result<Pushed, (&'static str,
         },
     }
     .run()
-    .map_err(|error| {
-        let context = format!("cannot push {}", order.repository);
-        failed(&order.work, context, &error)
+    .or_else(|error| match sandbox::not_ready(&error) {
+        // as at a refresh
+        Some(_) => Ok(Pushed::Failed(error.to_string())),
+        None => {
+            let context = format!("cannot push {}", order.repository);
+            Err(failed(&order.work, context, &error))
+        }
     })?;
     eprintln!(
         "factory-executor: {} pushed {} to {} on {}: {:?}",
@@ -515,6 +525,90 @@ mod tests {
                     .into()
             )
         );
+    }
+
+    #[test]
+    fn a_mediator_that_is_not_ready_at_a_refresh_or_a_push_is_a_failure_for_a_while() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let mut options = crate::tests::options("not-ready");
+        fs::create_dir_all(&options.state).unwrap();
+        let Some(bin) = std::env::var_os("FACTORY_TEST_NOT_READY") else {
+            // this test once more, in a process whose `gh` is a program of the test
+            crate::tests::program(&options.state, "gh", "#!/bin/sh\necho token\n");
+            let name = "operation::tests::a_mediator_that_is_not_ready_at_a_refresh_or_a_push_is_a_failure_for_a_while";
+            let ran = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("FACTORY_TEST_NOT_READY", &options.state)
+                .env("PATH", format!("{}:/usr/bin:/bin", options.state.display()))
+                .output()
+                .unwrap();
+            let told = String::from_utf8_lossy(&ran.stdout);
+            assert!(told.contains("test result: ok. 1 passed"), "{told}");
+            return fs::remove_dir_all(&options.state).unwrap();
+        };
+        // it ends before it takes a connection, so no Git reaches the hosting
+        options.roles = "/usr/bin/false".into();
+        let reason = "the network mediator ended before it was ready: exit status: 1";
+        let refresh = PrepareOrder {
+            work: "w1".into(),
+            harness: session::STAND_IN.into(),
+            configuration: None,
+            repositories: vec![RepositoryToPrepare {
+                name: "web".into(),
+                address: "github:owner/web".into(),
+                base: "main".into(),
+            }],
+            toolchains: Vec::new(),
+            host_tools: Vec::new(),
+        };
+        let failed = PrepareReport::Failed {
+            reason: format!("web: {reason}"),
+        };
+        assert_eq!(heads(&options, &refresh), Ok(Err(failed)));
+
+        let api = crate::tests::mirror(&options);
+        let verification = options.state.join("works/w1/verification");
+        fs::create_dir_all(&verification).unwrap();
+        std::os::unix::fs::symlink(api.join(".git"), verification.join("api.git")).unwrap();
+        let handed = PushOrder {
+            work: "w1".into(),
+            repository: "api".into(),
+            commit: repositories::base_head(&api, "main").unwrap().unwrap(),
+            slug: "owner/api".into(),
+            branch: "factory/main/w1".into(),
+        };
+        let failed = PushReport::Failed {
+            reason: reason.into(),
+        };
+        assert_eq!(push(&options, &handed), failed);
+
+        // one that cannot be started at all is a fault of this machine, and the work shows it
+        options.roles = options.state.join("gone");
+        let gone = "cannot refresh the mirror of web: No such file or directory (os error 2)";
+        assert_eq!(
+            heads(&options, &refresh),
+            Err(("executor-failed", gone.into()))
+        );
+        assert!(matches!(
+            push(&options, &handed),
+            PushReport::Refused { .. }
+        ));
+
+        // a push of a commit that is not here and one with no login are refused, since neither passes by itself
+        let refused = |order: &PushOrder| {
+            let pushed = push(&options, order);
+            assert!(matches!(pushed, PushReport::Rejected { .. }), "{pushed:?}");
+        };
+        refused(&PushOrder {
+            commit: "1".repeat(40),
+            ..handed.clone()
+        });
+        crate::tests::program(Path::new(&bin), "gh", "#!/bin/sh\nexit 1\n");
+        refused(&handed);
+        fs::remove_dir_all(&options.state).unwrap();
     }
 
     #[test]

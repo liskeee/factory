@@ -1400,13 +1400,19 @@ fn wait_for_merge_lets_the_walker_go_between_its_polls_until_the_pull_request_is
         "{}",
         run.stdout
     );
-    let polls: Vec<u32> = stand_in
+    let polls: Vec<_> = stand_in
         .seen()
         .iter()
         .filter(|request| request.step == "wait-for-merge")
-        .map(|request| request.visit)
+        .map(|request| (request.visit, request.waited))
         .collect();
-    assert_eq!(polls, [1, 1, 1], "every poll is the same visit");
+    let [(1, first), (1, _), (1, last)] = polls[..] else {
+        panic!("every poll is the same visit: {polls:?}");
+    };
+    assert!(
+        last >= first + Duration::from_millis(100),
+        "the wait counts on from one poll to the next: {polls:?}"
+    );
 
     factory.note("A second work waits for a merge an hour away; the owner ends it meanwhile.");
     stand_in

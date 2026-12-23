@@ -355,7 +355,7 @@ impl Push<'_> {
         let told = format!("{} {}", stdout.trim(), stderr.trim());
         Ok(match ran.ended.exit {
             Exit::Code(0) => Pushed::Done,
-            _ if stdout.lines().any(|line| line.starts_with('!')) => Pushed::Rejected(told),
+            _ if stdout.lines().any(refuses) => Pushed::Rejected(told),
             _ if REFUSALS.iter().any(|refusal| stderr.contains(refusal)) => Pushed::Rejected(told),
             _ => Pushed::Failed(told),
         })
@@ -496,6 +496,19 @@ const REFUSALS: [&str; 5] = [
     "protected branch",
 ];
 
+// The reasons with which a push fails inside the hosting, as GitHub was seen to give them in an outage. `failed to update
+// ref` is none of them: Git says it also where another branch is in the way, which does not pass by itself.
+const OUTAGES: [&str; 3] = [
+    "(Internal Server Error)",
+    "(failure)",
+    "(remote failed to report status)",
+];
+
+// Whether a line of `git push --porcelain` says that the hosting refused the branch.
+fn refuses(line: &str) -> bool {
+    line.starts_with('!') && !OUTAGES.iter().any(|reason| line.ends_with(reason))
+}
+
 pub fn object_id(text: &str) -> io::Result<String> {
     let id = text.trim();
     let hex = id
@@ -635,6 +648,27 @@ mod tests {
         ] {
             assert!(!REFUSALS.iter().any(|refusal| told.contains(refusal)));
         }
+    }
+
+    #[test]
+    fn a_push_that_failed_inside_the_hosting_is_no_refusal() {
+        // the line of a branch as Git 2.47.3 was seen to print it
+        let refused = |said: &str| refuses(&format!("!\t1111:refs/heads/factory/main/w1\t{said}"));
+        for failure in [
+            "[remote rejected] (Internal Server Error)",
+            "[remote rejected] (failure)",
+            "[remote failure] (remote failed to report status)",
+        ] {
+            assert!(!refused(failure), "{failure}");
+        }
+        for refusal in [
+            "[rejected] (fetch first)",
+            "[remote rejected] (protected branch hook declined)",
+            "[remote rejected] (failed to update ref)",
+        ] {
+            assert!(refused(refusal), "{refusal}");
+        }
+        assert!(!refuses("Done"));
     }
 
     #[test]

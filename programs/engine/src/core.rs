@@ -1001,12 +1001,14 @@ exit 1";
         assert_eq!(fails(&mut core, "no executor"), 1);
         core.later.clear();
 
-        // so does the turn of an operation that passes
-        let request = step(&mut core).unwrap();
+        // so does a turn that is not over yet, and nothing limits how many come in a row
         let after = Duration::from_secs(3600);
-        core.finish(&request, Ok(StepEnd::NotYet { after }));
-        assert_eq!(waits(&mut core), None);
-        core.later.clear();
+        for _ in 0..20 {
+            let request = step(&mut core).unwrap();
+            core.finish(&request, Ok(StepEnd::NotYet { after }));
+            assert_eq!(waits(&mut core), None);
+            core.later.clear();
+        }
         assert_eq!(fails(&mut core, "no executor"), 1);
 
         // and the end of the work

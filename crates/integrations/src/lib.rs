@@ -90,32 +90,14 @@ impl GitHub {
                 reset,
             });
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs());
-        judged(method, path, answer, now)
+        judged(method, path, answer, now())
     }
 
-    fn log_of(&self, slug: &str, job: u64) -> String {
-        let located = self
-            .call(
-                "GET",
-                &format!("/repos/{slug}/actions/jobs/{job}/logs"),
-                None,
-            )
-            .ok()
-            .and_then(|answer| answer.header("location").map(str::to_string));
-        let Some(location) = located else {
-            return "(the log of this job could not be read)".into();
-        };
-        let Ok(location) = quoted(&location) else {
-            return "(the log of this job has an address that was refused)".into();
-        };
-        let config = format!("url = \"{location}\"\n");
-        match curl(&config) {
-            Ok(answer) if answer.status == 200 => tail(&String::from_utf8_lossy(&answer.body)),
-            _ => "(the log of this job could not be downloaded)".into(),
-        }
+    fn log_of(&self, slug: &str, job: u64, last: bool) -> Result<String, HostingError> {
+        let path = format!("/repos/{slug}/actions/jobs/{job}/logs");
+        log_from(&path, last, self.call("GET", &path, None), |location| {
+            curl(&format!("url = \"{location}\"\n"))
+        })
     }
 }
 
@@ -222,7 +204,12 @@ impl Hosting for GitHub {
         }
     }
 
-    fn checks(&self, repository: &HostedRepository, commit: &str) -> Result<Checks, HostingError> {
+    fn checks(
+        &self,
+        repository: &HostedRepository,
+        commit: &str,
+        last: bool,
+    ) -> Result<Checks, HostingError> {
         let slug = checked(repository)?.slug;
         let commit = commit_id(commit)?;
         let mut runs = Vec::new();
@@ -276,7 +263,8 @@ impl Hosting for GitHub {
                 check["output"]["title"].as_str().unwrap_or_default(),
                 check["id"]
                     .as_u64()
-                    .map(|job| self.log_of(&slug, job))
+                    .map(|job| self.log_of(&slug, job, last))
+                    .transpose()?
                     .unwrap_or_default()
             ));
         }
@@ -319,6 +307,37 @@ fn deleted(answer: Result<Answer, HostingError>) -> Result<(), HostingError> {
             Ok(())
         }
         other => other.map(|_| ()),
+    }
+}
+
+// The log of a red job for the report. A refusal leaves a sentence in its place, since the check is red all the same,
+// and so does a failure for a while at the `last` read.
+fn log_from(
+    path: &str,
+    last: bool,
+    located: Result<Answer, HostingError>,
+    download: impl FnOnce(&str) -> Result<Answer, HostingError>,
+) -> Result<String, HostingError> {
+    let left_out = |error: &HostingError| match error {
+        HostingError::Refused(_) => true,
+        HostingError::Transient(_) => last,
+        HostingError::Spent { .. } => false,
+    };
+    let location = match located {
+        Err(error) if left_out(&error) => None,
+        answer => answer?.header("location").map(str::to_string),
+    };
+    let Some(location) = location else {
+        return Ok("(the log of this job could not be read)".into());
+    };
+    let Ok(location) = quoted(&location) else {
+        return Ok("(the log of this job has an address that was refused)".into());
+    };
+    // a message names the path, since the address itself is signed
+    match download(&location).and_then(|answer| judged("GET", path, answer, now())) {
+        Ok(answer) if answer.status == 200 => Ok(tail(&String::from_utf8_lossy(&answer.body))),
+        Err(error) if !left_out(&error) => Err(error),
+        _ => Ok("(the log of this job could not be downloaded)".into()),
     }
 }
 
@@ -539,6 +558,13 @@ fn commit_id(commit: &str) -> Result<&str, HostingError> {
     }
 }
 
+// in seconds since the Unix epoch
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
 // The answer of the hosting at `now`, in seconds since the Unix epoch: a spent budget waits until the
 // time a secondary limit gives in `retry-after`, or else the reset of a primary limit with no request left.
 // A redirect is the answer of a repository renamed or moved, so a refusal. Only the log of a job,
@@ -584,13 +610,11 @@ fn judged(method: &str, path: &str, answer: Answer, now: u64) -> Result<Answer, 
 }
 
 fn transient(method: &str, path: &str, answer: &Answer) -> HostingError {
-    let problem = format!(
+    HostingError::Transient(format!(
         "{method} {path} answered {}: {}",
         answer.status,
         message(answer)
-    );
-    eprintln!("factory-engine: the hosting failed for a while, retrying: {problem}");
-    HostingError::Transient(problem)
+    ))
 }
 
 fn message(answer: &Answer) -> String {
@@ -685,15 +709,17 @@ mod tests {
     }
 
     #[test]
-    fn a_limit_with_no_time_is_retried_and_a_plain_403_refused() {
+    fn a_limit_with_no_time_is_retried_and_a_plain_401_or_403_refused() {
         assert!(matches!(
             judged_at(429, &[]),
             Err(HostingError::Transient(_))
         ));
-        assert!(matches!(
-            judged_at(403, &[("x-ratelimit-remaining", "12")]),
-            Err(HostingError::Refused(_))
-        ));
+        for status in [401, 403] {
+            assert!(matches!(
+                judged_at(status, &[("x-ratelimit-remaining", "12")]),
+                Err(HostingError::Refused(_))
+            ));
+        }
     }
 
     #[test]
@@ -751,6 +777,79 @@ mod tests {
                 "DELETE {path} answered 422: Cannot delete a protected branch"
             )))
         );
+    }
+
+    #[test]
+    fn a_log_of_a_red_check_is_left_out_for_a_refusal_and_at_the_last_read_for_a_failure() {
+        let path = "/repos/o/r/actions/jobs/1/logs";
+        let signed = "https://logs.example/1?signature=s";
+        let answered =
+            |status, headers: &[(&str, &str)]| judged("GET", path, answer(status, headers), 1_000);
+        let located = || answered(302, &[("location", signed)]);
+        let read_at = |last, located, downloaded| {
+            log_from(path, last, located, |location| {
+                assert_eq!(location, signed);
+                downloaded
+            })
+        };
+        let read = |located, downloaded| read_at(false, located, downloaded);
+        let sentence = |said: &str| Ok(format!("(the log of this job {said})"));
+
+        let log = Answer {
+            body: b"FAIL exists\n".to_vec(),
+            ..answer(200, &[])
+        };
+        assert_eq!(read(located(), Ok(log)), Ok("FAIL exists".into()));
+        assert_eq!(
+            read(answered(410, &[]), Ok(answer(200, &[]))),
+            sentence("could not be read")
+        );
+        // an address that leads on is not followed
+        for status in [302, 403, 404] {
+            assert_eq!(
+                read(located(), Ok(answer(status, &[]))),
+                sentence("could not be downloaded")
+            );
+        }
+        let forged = answered(302, &[("location", "https://logs.example/\u{1b}")]);
+        assert_eq!(
+            read(forged, Ok(answer(200, &[]))),
+            sentence("has an address that was refused")
+        );
+
+        // what passes by itself is asked for again, and no message holds the signed address
+        let failed = |problem: &str| Err(HostingError::Transient(problem.into()));
+        let down = format!("GET {path} answered 503: API rate limit exceeded");
+        assert_eq!(
+            read(answered(503, &[]), Ok(answer(200, &[]))),
+            failed(&down)
+        );
+        assert_eq!(read(located(), Ok(answer(503, &[]))), failed(&down));
+        let cut = "the hosting was not reached: timeout";
+        let unreached = || Err(HostingError::Transient(cut.into()));
+        assert_eq!(read(located(), unreached()), failed(cut));
+        let spent = [
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", "4600"),
+        ];
+        let waits = || Err(HostingError::Spent { resets_at: 4600 });
+        assert_eq!(read(answered(403, &spent), Ok(answer(200, &[]))), waits());
+        assert_eq!(read(located(), Ok(answer(429, &spent))), waits());
+
+        // nothing asks again after the last read, which only the budget holds up
+        let last = |located, downloaded| read_at(true, located, downloaded);
+        assert_eq!(
+            last(answered(503, &[]), Ok(answer(200, &[]))),
+            sentence("could not be read")
+        );
+        for downloaded in [unreached(), Ok(answer(503, &[]))] {
+            assert_eq!(
+                last(located(), downloaded),
+                sentence("could not be downloaded")
+            );
+        }
+        assert_eq!(last(answered(403, &spent), Ok(answer(200, &[]))), waits());
+        assert_eq!(last(located(), Ok(answer(429, &spent))), waits());
     }
 
     #[test]
