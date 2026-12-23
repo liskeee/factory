@@ -288,7 +288,16 @@ fn launch(execution: &Execution, stdio: impl FnOnce(&mut Command)) -> io::Result
         Err(error) => {
             let _ = child.kill();
             let status = child.wait()?;
-            Err(io::Error::other(format!("{error} ({status})")))
+            // what bubblewrap wrote names the cause; only what is there is read, since a process of the execution that
+            // has not ended yet may hold the pipe open
+            let mut told = Vec::new();
+            if let Some(mut stderr) = child.stderr.take()
+                && rustix::io::ioctl_fionbio(&stderr, true).is_ok()
+            {
+                let _ = stderr.read_to_end(&mut told);
+            }
+            let told = format!("{error} ({status}): {}", String::from_utf8_lossy(&told));
+            Err(io::Error::other(told.trim_end_matches([':', ' ', '\n'])))
         }
     }
 }
@@ -466,12 +475,12 @@ fn number(text: &str, key: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-fn pidfd(pid: i32) -> io::Result<OwnedFd> {
+pub(crate) fn pidfd(pid: i32) -> io::Result<OwnedFd> {
     let pid = Pid::from_raw(pid).ok_or_else(|| io::Error::other("bubblewrap reported pid 0"))?;
     Ok(rustix::process::pidfd_open(pid, PidfdFlags::empty())?)
 }
 
-fn signal(pidfd: &OwnedFd) -> io::Result<()> {
+pub(crate) fn signal(pidfd: &OwnedFd) -> io::Result<()> {
     match rustix::process::pidfd_send_signal(pidfd, Signal::KILL) {
         Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
         Err(error) => Err(error.into()),

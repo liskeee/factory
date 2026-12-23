@@ -9,7 +9,7 @@ const ORIGIN: &str = "/factory/origin";
 const VERIFICATION: &str = "/factory/verification";
 const BUNDLE_DIRECTORY: &str = "/factory/bundle";
 const BUNDLE: &str = "/factory/bundle/handed.bundle";
-const GIT: &str = "/usr/bin/git";
+pub const GIT: &str = "/usr/bin/git";
 const CREDENTIAL: &str = "/factory/credential";
 const GIT_ENVIRONMENT: [(&str, &str); 4] = [
     ("GIT_CONFIG_NOSYSTEM", "1"),

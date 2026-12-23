@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,6 +9,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::Duration;
 
+use contracts::{Greeting, Hello, ProtocolRange, Request, Response};
 use domain::{Asked, StepKind, Usage, Verdict};
 use workflow::{
     Budget, FileEntry, Machine, RunningTotal, StepEnd, StepOutcome, StepRepository, StepRequest,
@@ -775,6 +777,22 @@ impl Factory {
         };
         self.record(&shown(arguments), &run);
         run
+    }
+
+    // the answer of the engine to a request that no command of the CLI sends
+    pub fn exchange(&self, request: Request) -> Response {
+        let stream = UnixStream::connect(self.path("run/factory/engine.sock")).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let hello = Hello {
+            component: "test".into(),
+            version: "0".into(),
+            protocol: ProtocolRange::supported(),
+        };
+        contracts::write_message(&mut writer, &hello).unwrap();
+        let _: Greeting = contracts::read_message(&mut reader).unwrap();
+        contracts::write_message(&mut writer, &request).unwrap();
+        contracts::read_message(&mut reader).unwrap()
     }
 
     // a command that goes on in the background while the test runs others

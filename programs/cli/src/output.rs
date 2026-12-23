@@ -125,6 +125,16 @@ fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
             "{}",
             program.as_deref().unwrap_or("none named on this machine")
         )?,
+        Reply::Readiness { ready, checks } => {
+            for check in checks {
+                writeln!(
+                    out,
+                    "{:<7}  {}: {}",
+                    check.outcome, check.subject, check.description
+                )?;
+            }
+            writeln!(out, "{}", if *ready { "ready" } else { "not ready" })?;
+        }
     }
     Ok(())
 }

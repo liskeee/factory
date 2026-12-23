@@ -311,8 +311,7 @@ pub fn harness<'a>(
     harness: &str,
     configuration: Option<&str>,
 ) -> Result<Harness<'a>, String> {
-    let located =
-        |program: Option<&str>| crate::programs::located(&options.state, harness, program);
+    let located = |program: Option<&str>| crate::programs::located(options, harness, program);
     match harness {
         STAND_IN => {
             Ok(Harness::StandIn(options.harness.as_deref().ok_or(

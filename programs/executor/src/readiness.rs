@@ -1,0 +1,405 @@
+// The readiness check of this machine, `factory check`. It only reports: a fault it finds stops a work by a rule of its
+// own.
+
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::process::{Command, Output};
+use std::time::Duration;
+
+use contracts::{ReadinessCheck, Reply};
+use sandbox::{BUBBLEWRAP, Execution, Exit, Ran, run_unisolated, run_unisolated_within};
+
+use crate::operation::{HOST, gh_auth_token};
+use crate::{Options, programs, session};
+
+// the kernel and the bubblewrap of Ubuntu 24.04, the oldest system on which the isolation was tried, and the oldest Git
+// that reads GIT_CONFIG_GLOBAL
+const MINIMUM_KERNEL: &str = "6.8";
+const MINIMUM_BUBBLEWRAP: &str = "0.9.0";
+const MINIMUM_GIT: &str = "2.32.0";
+
+pub fn check(options: &Options) -> Reply {
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let empty = Execution {
+        program: "/usr/bin/true".into(),
+        ..Execution::default()
+    };
+    // shortcut: a program of the machine that does not end holds its check, and a thread of the executor, for good; give
+    // these programs a time limit once one is seen to hang
+    let answer = |program: &str| run_unisolated(Command::new(program).arg("--version"));
+    let git = answer("git");
+    let identity = match session::identity() {
+        Some((name, email)) => Ok(format!("{name} <{email}>")),
+        None if git.is_err() => Err("cannot be read without git".into()),
+        None => Err(
+            "none on this machine: set user.name and user.email in the global Git configuration"
+                .into(),
+        ),
+    };
+    // outside CI mise looks on the network for a newer version of itself and writes down what it found
+    let mise = run_unisolated(Command::new("mise").arg("--version").env("CI", "1"));
+    let gh = login(gh_auth_token(), || {
+        // a request that costs nothing of the budget, and to which `gh` itself sets no time limit
+        let arguments = ["api", "--hostname", HOST, "--silent", "rate_limit"];
+        run_unisolated_within(Command::new("gh").args(arguments), Duration::from_secs(60))
+    });
+    let subjects = [
+        (
+            "user namespaces",
+            user_namespaces(&release, || sandbox::run(&empty)),
+        ),
+        (
+            "bubblewrap",
+            present("bubblewrap", BUBBLEWRAP)
+                .and_then(|()| installed(answer(BUBBLEWRAP), MINIMUM_BUBBLEWRAP)),
+        ),
+        (
+            "git",
+            // the one that every operation on a repository runs
+            present("git", repositories::GIT).and_then(|()| installed(git, MINIMUM_GIT)),
+        ),
+        // any version of mise will do
+        ("mise", installed(mise, "0")),
+        ("gh", gh),
+        ("commit identity", identity),
+    ];
+    let checks: Vec<ReadinessCheck> = subjects
+        .map(|(subject, found)| (subject.to_string(), found))
+        .into_iter()
+        .chain(programs::checked(options))
+        .map(|(subject, found)| {
+            let (outcome, description) = match found {
+                Ok(description) => ("ok", description),
+                Err(fault) => ("failed", fault),
+            };
+            ReadinessCheck {
+                subject,
+                outcome: outcome.into(),
+                description: contracts::escaped(&description),
+            }
+        })
+        .collect();
+    Reply::Readiness {
+        ready: checks.iter().all(|check| check.outcome != "failed"),
+        checks,
+    }
+}
+
+// `probe` runs an empty isolated execution, which bubblewrap starts in a user namespace of its own.
+fn user_namespaces(
+    release: &str,
+    probe: impl FnOnce() -> io::Result<Ran>,
+) -> Result<String, String> {
+    let kernel = version(release).ok_or("the release of the kernel cannot be read")?;
+    if numbers(kernel) < numbers(MINIMUM_KERNEL) {
+        let [first, second, _] = numbers(kernel);
+        return Err(format!(
+            "kernel {first}.{second} is older than the minimum {MINIMUM_KERNEL}"
+        ));
+    }
+    match probe() {
+        Ok(ran) if ran.ended.exit == Exit::Code(0) => Ok("the kernel allows them".into()),
+        Ok(ran) => {
+            let told = String::from_utf8_lossy(&ran.stderr);
+            let exit = ran.ended.exit;
+            let end = format!("an empty isolated execution ended with {exit}: {told}");
+            Err(end.trim_end_matches([':', ' ', '\n']).into())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Err("cannot be verified without bubblewrap".into())
+        }
+        // an end that cannot be confirmed is only told too: the check has no order to refuse and stops nothing
+        Err(error) => Err(format!("an empty isolated execution failed: {error}")),
+    }
+}
+
+fn present(program: &str, path: &str) -> Result<(), String> {
+    match Path::new(path).is_file() {
+        true => Ok(()),
+        false => Err(format!("no {program} at {path}")),
+    }
+}
+
+// The version a program answers to `--version`, which is not below the minimum.
+fn installed(answer: io::Result<Output>, minimum: &str) -> Result<String, String> {
+    let output = answer.map_err(not_started)?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let version = version(&text)
+        .filter(|_| output.status.success())
+        .ok_or("`--version` gave no version")?;
+    match numbers(version) < numbers(minimum) {
+        true => Err(format!("{version} is older than the minimum {minimum}")),
+        false => Ok(version.into()),
+    }
+}
+
+// Judged as at every use of the hosting: by the token that `gh` gives, then by the answer of the hosting to it, which
+// `ask` fetches. A 401 alone is a login that does not work; a hosting that fails for a while stops no work.
+fn login(
+    token: io::Result<Output>,
+    ask: impl FnOnce() -> io::Result<Output>,
+) -> Result<String, String> {
+    let token = token.map_err(not_started)?;
+    contracts::login_token(Ok(token)).map_err(|_| "not logged in on this machine")?;
+    let said = match ask() {
+        Ok(answer) if answer.status.success() => return Ok("logged in on this machine".into()),
+        Ok(answer) => String::from_utf8_lossy(&answer.stderr).into_owned(),
+        Err(error) => error.to_string(),
+    };
+    if said.contains("HTTP 401") {
+        return Err("the hosting refuses the login on this machine".into());
+    }
+    let cause = said.trim().lines().next().unwrap_or("`gh` told no cause");
+    Ok(format!(
+        "logged in on this machine, but the hosting did not confirm it: {cause}"
+    ))
+}
+
+fn not_started(error: io::Error) -> String {
+    format!("cannot be started: {error}")
+}
+
+fn version(text: &str) -> Option<&str> {
+    let digit = |c: char| c.is_ascii_digit();
+    let word = text
+        .split_whitespace()
+        .find(|word| word.starts_with(digit))?;
+    let end = word.find(|c: char| !digit(c) && c != '.');
+    Some(word[..end.unwrap_or(word.len())].trim_end_matches('.'))
+}
+
+// The first three numbers of a version, 0 for one it does not have.
+fn numbers(version: &str) -> [u64; 3] {
+    let mut numbers = version.split('.').map(|number| number.parse().unwrap_or(0));
+    std::array::from_fn(|_| numbers.next().unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    use sandbox::Ended;
+
+    use super::*;
+
+    fn answered(status: i32, stdout: &str) -> io::Result<Output> {
+        Ok(Output {
+            status: ExitStatus::from_raw(status << 8),
+            stdout: stdout.into(),
+            stderr: Vec::new(),
+        })
+    }
+
+    fn missing<T>() -> io::Result<T> {
+        Err(io::Error::from_raw_os_error(2))
+    }
+
+    #[test]
+    fn a_version_is_the_leading_numbers_of_the_first_word_that_begins_with_one() {
+        for (said, read) in [
+            ("6.12.121+deb13-cloud-amd64\n", Some("6.12.121")),
+            ("bubblewrap 0.12.0\n", Some("0.12.0")),
+            ("git version 2.47.3\n", Some("2.47.3")),
+            ("git version 2.53.0.rc1\n", Some("2.53.0")),
+            ("2026.11.12 linux-x64 (2026-11-21)\n", Some("2026.11.12")),
+            ("no version", None),
+        ] {
+            assert_eq!(version(said), read, "{said}");
+        }
+    }
+
+    #[test]
+    fn a_program_is_there_from_its_minimum_on() {
+        let older = |version: &str, minimum: &str| {
+            Err(format!("{version} is older than the minimum {minimum}"))
+        };
+        for (said, minimum, found) in [
+            ("bubblewrap 0.9.0", MINIMUM_BUBBLEWRAP, Ok("0.9.0".into())),
+            ("bubblewrap 0.12.0", MINIMUM_BUBBLEWRAP, Ok("0.12.0".into())),
+            (
+                "bubblewrap 0.8.11",
+                MINIMUM_BUBBLEWRAP,
+                older("0.8.11", "0.9.0"),
+            ),
+            ("git version 2.32.0", MINIMUM_GIT, Ok("2.32.0".into())),
+            ("git version 3.0", MINIMUM_GIT, Ok("3.0".into())),
+            ("git version 2.31.8", MINIMUM_GIT, older("2.31.8", "2.32.0")),
+            ("git version 2.9.5", MINIMUM_GIT, older("2.9.5", "2.32.0")),
+        ] {
+            assert_eq!(installed(answered(0, said), minimum), found, "{said}");
+        }
+        assert_eq!(present("git", "/usr/bin/true"), Ok(()));
+        assert_eq!(
+            present("git", "/nowhere/git"),
+            Err("no git at /nowhere/git".into())
+        );
+        let nothing = Err("`--version` gave no version".to_string());
+        assert_eq!(installed(answered(0, "usage"), MINIMUM_GIT), nothing);
+        assert_eq!(installed(answered(1, "2.47.3"), MINIMUM_GIT), nothing);
+        assert_eq!(
+            installed(missing(), MINIMUM_GIT),
+            Err("cannot be started: No such file or directory (os error 2)".into())
+        );
+    }
+
+    #[test]
+    fn a_kernel_below_the_minimum_fails_the_user_namespaces_with_no_probe() {
+        let probed = || panic!("the check started an execution");
+        assert_eq!(
+            user_namespaces("6.7.12-generic\n", probed),
+            Err("kernel 6.7 is older than the minimum 6.8".into())
+        );
+        assert_eq!(
+            user_namespaces("", probed),
+            Err("the release of the kernel cannot be read".into())
+        );
+    }
+
+    #[test]
+    fn an_empty_execution_that_fails_fails_the_user_namespaces_with_its_cause() {
+        let ended = |exit, stderr: &str| {
+            Ok(Ran {
+                ended: Ended { exit, lost: None },
+                stdout: Vec::new(),
+                stderr: stderr.into(),
+            })
+        };
+        let not_started = "bubblewrap did not start the execution (exit status: 1): bwrap: No permissions to create new namespace";
+        for (probe, found) in [
+            (
+                ended(Exit::Code(0), ""),
+                Ok("the kernel allows them".to_string()),
+            ),
+            (missing(), Err("cannot be verified without bubblewrap".into())),
+            (
+                Err(io::Error::other(not_started)),
+                Err(format!("an empty isolated execution failed: {not_started}")),
+            ),
+            (
+                ended(
+                    Exit::Code(1),
+                    "bwrap: setting up uid map: Permission denied\n",
+                ),
+                Err("an empty isolated execution ended with exit status 1: bwrap: setting up uid map: Permission denied".into()),
+            ),
+            (
+                ended(Exit::Signal(9), ""),
+                Err("an empty isolated execution ended with signal 9".into()),
+            ),
+            (
+                Err(io::Error::other(sandbox::Unresolved { namespace: 1 })),
+                Err("an empty isolated execution failed: unresolved execution: processes of pid namespace 1 are still alive".into()),
+            ),
+        ] {
+            assert_eq!(user_namespaces("6.8.0-45-generic\n", || probe), found);
+        }
+    }
+
+    #[test]
+    fn the_check_judges_the_machine_it_runs_on() {
+        let options = crate::tests::options("machine");
+        if std::env::var_os("FACTORY_TEST_MACHINE").is_some() {
+            return println!("{}", serde_json::to_string(&check(&options)).unwrap());
+        }
+        if !sandbox::available() {
+            eprintln!("skipped: {BUBBLEWRAP} is missing");
+            return;
+        }
+        let state = options.state;
+        fs::create_dir_all(&state).unwrap();
+        // only a start under the launch guard takes GIT_DIR away
+        let bwrap = "#!/bin/sh\necho bubblewrap ${GIT_DIR-0.8.0}\n";
+        crate::tests::program(&state, "bwrap", bwrap);
+        for (release, fault) in [
+            ("6.7.0", "kernel 6.7 is older than the minimum 6.8"),
+            (
+                "6.8.0",
+                "an empty isolated execution failed: bubblewrap did not start the execution (exit status: 0)",
+            ),
+        ] {
+            fs::write(state.join("osrelease"), release).unwrap();
+            // this test once more, on a machine where these files stand in for its own
+            let ran = Command::new(BUBBLEWRAP)
+                .current_dir(&state)
+                .args(["--dev-bind", "/", "/"])
+                .args(["--ro-bind", "osrelease", "/proc/sys/kernel/osrelease"])
+                .args(["--ro-bind", "bwrap", BUBBLEWRAP])
+                .args(["--ro-bind", "/dev/null", repositories::GIT])
+                .arg(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("readiness::tests::the_check_judges_the_machine_it_runs_on")
+                .env("FACTORY_TEST_MACHINE", "")
+                .env("GIT_DIR", "/nowhere")
+                .env("PATH", &state)
+                .output()
+                .unwrap();
+            let told = String::from_utf8_lossy(&ran.stdout);
+            for (subject, description) in [
+                ("user namespaces", fault),
+                ("bubblewrap", "0.8.0 is older than the minimum 0.9.0"),
+                ("git", "no git at /usr/bin/git"),
+                (
+                    "mise",
+                    "cannot be started: No such file or directory (os error 2)",
+                ),
+            ] {
+                let failed = format!(
+                    r#"{{"subject":"{subject}","outcome":"failed","description":"{description}"}}"#
+                );
+                assert!(told.contains(&failed), "{failed} is missing in {told}");
+            }
+        }
+        fs::remove_dir_all(&state).unwrap();
+    }
+
+    #[test]
+    fn a_gh_that_cannot_be_started_is_told_from_one_that_gives_no_token() {
+        let asked = || panic!("the check asked the hosting with no token");
+        for no_token in [answered(1, ""), answered(0, "")] {
+            let found = login(no_token, asked);
+            assert_eq!(found, Err("not logged in on this machine".into()));
+        }
+        assert_eq!(
+            login(missing(), asked),
+            Err("cannot be started: No such file or directory (os error 2)".into())
+        );
+    }
+
+    #[test]
+    fn a_login_works_where_gh_has_a_token_that_the_hosting_does_not_answer_with_401() {
+        let failed = |stderr: &str| {
+            answered(1, "").map(|output| Output {
+                stderr: stderr.into(),
+                ..output
+            })
+        };
+        let refused = || Err("the hosting refuses the login on this machine".to_string());
+        let unconfirmed = |said: &str| {
+            Ok(format!(
+                "logged in on this machine, but the hosting did not confirm it: {said}"
+            ))
+        };
+        for (answer, found) in [
+            (answered(0, ""), Ok("logged in on this machine".into())),
+            (failed("gh: Bad credentials (HTTP 401)\n"), refused()),
+            // an answer with no JSON
+            (failed("gh: HTTP 401\n"), refused()),
+            (failed("gh: HTTP 503\n"), unconfirmed("gh: HTTP 503")),
+            (failed(""), unconfirmed("`gh` told no cause")),
+            (
+                failed(
+                    "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n",
+                ),
+                unconfirmed("error connecting to api.github.com"),
+            ),
+            (
+                Err(io::ErrorKind::TimedOut.into()),
+                unconfirmed("timed out"),
+            ),
+        ] {
+            assert_eq!(login(answered(0, "gho_abc123\n"), || answer), found);
+        }
+    }
+}

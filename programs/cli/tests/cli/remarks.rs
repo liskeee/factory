@@ -1,7 +1,4 @@
-use std::io::BufReader;
-use std::os::unix::net::UnixStream;
-
-use contracts::{Greeting, Hello, ProtocolRange, Request, Response, SentFile};
+use contracts::{Request, Response, SentFile};
 use domain::StartReason;
 use workflow::StepRequest;
 
@@ -341,16 +338,6 @@ fn a_command_with_an_attachment_that_cannot_enter_is_refused_as_a_whole() {
 
     factory.note("The engine holds the limit itself, for a client that does not.");
     let sent = |attachments| {
-        let stream = UnixStream::connect(factory.path("run/factory/engine.sock")).unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut writer = stream;
-        let hello = Hello {
-            component: "test".into(),
-            version: "0".into(),
-            protocol: ProtocolRange::supported(),
-        };
-        contracts::write_message(&mut writer, &hello).unwrap();
-        let _: Greeting = contracts::read_message(&mut reader).unwrap();
         let request = Request::FileWork {
             project: "bookshop".into(),
             flow: None,
@@ -360,8 +347,7 @@ fn a_command_with_an_attachment_that_cannot_enter_is_refused_as_a_whole() {
             request: " ".into(),
             attachments,
         };
-        contracts::write_message(&mut writer, &request).unwrap();
-        match contracts::read_message(&mut reader).unwrap() {
+        match factory.exchange(request) {
             Response::Refused(failure) => failure
                 .problems
                 .into_iter()

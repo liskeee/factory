@@ -1,7 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 
 use contracts::{
     EndOrder, EndReport, FOLDER_LIMIT, Failure, FolderFile, MachineStop, PrepareOrder,
@@ -34,8 +34,13 @@ pub fn mirror_of(state: &Path, address: &str) -> Result<(std::path::PathBuf, Str
 
 // The token of the login of `gh` on this machine, asked at every use and kept nowhere.
 fn hosting_token() -> Result<String, String> {
+    contracts::login_token(gh_auth_token())
+}
+
+// The question alone, which the readiness check asks too and whose answer it words itself.
+pub fn gh_auth_token() -> io::Result<Output> {
     let arguments = ["auth", "token", "--hostname", HOST];
-    contracts::login_token(sandbox::run_unisolated(Command::new("gh").args(arguments)))
+    sandbox::run_unisolated(Command::new("gh").args(arguments))
 }
 
 // The checks of the harness and of the machine before a session of the work, then the refresh of its mirrors.
@@ -451,7 +456,7 @@ mod tests {
             refused(),
             "no location of the program of claude-code is named on this machine: name it with `factory harness program claude-code <path>`"
         );
-        crate::programs::name(&options.state, &order.harness, "/usr/bin/true").unwrap();
+        crate::programs::name(&options, &order.harness, "/usr/bin/true").unwrap();
         assert_eq!(
             refused(),
             format!(
@@ -468,7 +473,7 @@ mod tests {
         let release = options.state.join("release");
         fs::create_dir(&release).unwrap();
         fs::write(release.join("opencode"), "").unwrap();
-        crate::programs::name(&options.state, "opencode", release.to_str().unwrap()).unwrap();
+        crate::programs::name(&options, "opencode", release.to_str().unwrap()).unwrap();
         let harness = "opencode".into();
         let report = prepare(&options, &PrepareOrder { harness, ..order });
         assert!(

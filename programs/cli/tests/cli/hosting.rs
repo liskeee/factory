@@ -567,6 +567,33 @@ fn a_refusal_by_the_hosting_stops_the_work_and_a_retry_runs_the_step_again() {
 }
 
 #[test]
+fn the_check_tells_a_login_the_hosting_takes_from_one_it_refuses() {
+    if Sandbox::from_env("check").is_none() {
+        return;
+    }
+    // a token that GitHub never gave
+    let made_up = "gho_000000000000000000000000000000000000";
+    for (name, login, line) in [
+        (
+            "hosting-login",
+            ("GH_CONFIG_DIR", machine_login()),
+            "ok       gh: logged in on this machine\n",
+        ),
+        (
+            "hosting-refused-login",
+            ("GH_TOKEN", made_up.into()),
+            "failed   gh: the hosting refuses the login on this machine\n",
+        ),
+    ] {
+        let Some(factory) = Factory::start_processes_with(name, &[login], &[]) else {
+            return;
+        };
+        let check = factory.ok(&["check"]);
+        assert!(check.contains(line), "{check}");
+    }
+}
+
+#[test]
 fn two_works_filed_together_where_no_mirror_is_yet_both_reach_their_first_session() {
     let Some(run) = start("two-works", "900", None) else {
         return;

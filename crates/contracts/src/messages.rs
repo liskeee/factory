@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 16;
-pub const PROTOCOL_MAX: u32 = 16;
+pub const PROTOCOL_MIN: u32 = 17;
+pub const PROTOCOL_MAX: u32 = 17;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -232,7 +232,7 @@ pub enum Request {
     ShowHarness {
         harness: String,
     },
-    // the two requests of the executor's control channel, which the engine refuses
+    // the three requests of the executor's control channel, which the engine refuses
     NameHarnessProgram {
         harness: String,
         path: String,
@@ -240,6 +240,7 @@ pub enum Request {
     ShowHarnessProgram {
         harness: String,
     },
+    CheckReadiness,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,6 +340,18 @@ pub enum Reply {
     HarnessProgram {
         program: Option<String>,
     },
+    Readiness {
+        ready: bool,
+        checks: Vec<ReadinessCheck>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadinessCheck {
+    pub subject: String,
+    // `ok`, `warning` or `failed`
+    pub outcome: String,
+    pub description: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -695,5 +708,24 @@ mod tests {
         assert!(serde_json::from_str::<Request>(unknown_command).is_err());
         let unknown_field = r#"{"command":"show-work","work":"w1","force":true}"#;
         assert!(serde_json::from_str::<Request>(unknown_field).is_err());
+    }
+
+    #[test]
+    fn the_readiness_check_has_the_form_of_part_10() {
+        let request = r#"{"command":"check-readiness"}"#;
+        let request: Request = serde_json::from_str(request).unwrap();
+        assert_eq!(request, Request::CheckReadiness);
+        let reply = Response::Ok(Reply::Readiness {
+            ready: false,
+            checks: vec![ReadinessCheck {
+                subject: "gh".into(),
+                outcome: "failed".into(),
+                description: "not logged in on this machine".into(),
+            }],
+        });
+        assert_eq!(
+            serde_json::to_string(&reply).unwrap(),
+            r#"{"ok":{"reply":"readiness","ready":false,"checks":[{"subject":"gh","outcome":"failed","description":"not logged in on this machine"}]}}"#
+        );
     }
 }

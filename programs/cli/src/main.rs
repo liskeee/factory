@@ -40,6 +40,7 @@ Entry points:
   factory work file <project> [--flow <flow>] [--harness <harness>] <request>
   factory work list [--project <project>] [--all]
   factory work show|files|read|export <work> ...
+  factory check                            the readiness of this machine
   factory pending                          decisions waiting for the owner
   factory answer <work> <text>             answer a question or decline a flow proposal
   factory consent <work> pass|fail         end a consent step
@@ -291,6 +292,7 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
             }
         }
         "work" => work_plan(arguments)?,
+        "check" => send(Request::CheckReadiness, String::new()),
         "pending" => {
             let project = arguments.option("--project");
             send(Request::Pending { project }, String::new())

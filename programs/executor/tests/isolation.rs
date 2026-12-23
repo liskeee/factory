@@ -520,6 +520,31 @@ fn a_session_cannot_start_when_a_grant_is_missing() {
 }
 
 #[test]
+fn an_empty_execution_ends_with_its_program_and_one_bubblewrap_gives_up_tells_why() {
+    let Some(_root) = root("empty") else {
+        return;
+    };
+    // what the readiness check starts: no grant, no home and no mediator
+    let mut execution = Execution {
+        program: "/usr/bin/true".into(),
+        ..Execution::default()
+    };
+    let ran = sandbox::run(&execution).unwrap();
+    let told = String::from_utf8_lossy(&ran.stderr);
+    assert_eq!(ran.ended.exit, Exit::Code(0), "{told}");
+
+    // a name bubblewrap cannot set, at which it ends before it makes a namespace
+    execution.environment.push(("A=B".into(), String::new()));
+    let error = sandbox::run(&execution).err().unwrap().to_string();
+    assert!(
+        error.starts_with(
+            "bubblewrap did not start the execution (exit status: 1): bwrap: setenv failed"
+        ),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_host_the_session_refuses_is_refused_by_the_mediator_before_any_lookup() {
     let Some(root) = root("refused-host") else {
         return;

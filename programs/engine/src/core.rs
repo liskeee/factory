@@ -653,13 +653,14 @@ impl Core {
                     &self.taken(),
                 )))
             }
-            Request::NameHarnessProgram { .. } | Request::ShowHarnessProgram { .. } => {
+            Request::NameHarnessProgram { .. }
+            | Request::ShowHarnessProgram { .. }
+            | Request::CheckReadiness => {
                 return Err(Refusal::Problems(vec![workflow::Problem {
                     code: "wrong-channel",
                     field: None,
                     description:
-                        "the location of a harness program belongs to the executor of its machine"
-                            .into(),
+                        "the programs and the readiness of a machine belong to its executor".into(),
                 }]));
             }
         })

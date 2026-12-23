@@ -1,12 +1,13 @@
 mod locks;
 mod operation;
 mod programs;
+mod readiness;
 mod session;
 
 use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -88,39 +89,44 @@ fn run() -> Result<(), String> {
             options.state.display()
         )
     })?;
+    let options = Arc::new(options);
     let control = contracts::bind_private(&options.control).map_err(|error| error.to_string())?;
-    let state = options.state.clone();
+    let of_control = Arc::clone(&options);
     // the control channel is served beside the engine's
     std::thread::spawn(move || {
-        for stream in control.incoming() {
-            if let Err(error) = stream.and_then(|stream| programs::serve(&state, stream)) {
-                eprintln!("factory-executor: a connection of the control channel failed: {error}");
-            }
-        }
+        listen(&control, &of_control, "control channel", programs::serve);
     });
     let listener = contracts::bind_private(&options.channel).map_err(|error| error.to_string())?;
-    let options = Arc::new(options);
-    for stream in listener.incoming() {
-        let options = Arc::clone(&options);
-        // one thread has an order from its connection to its report: an isolated execution dies with the thread that
-        // started it
-        let served = std::thread::Builder::new().spawn(move || {
-            if let Err(error) = stream.and_then(|stream| serve(&options, stream)) {
-                failed_connection(&error);
-            }
-        });
-        if let Err(error) = served {
-            failed_connection(&error);
-        }
-    }
+    listen(&listener, &options, "engine", serve);
     Ok(())
 }
 
-fn failed_connection(error: &io::Error) {
+// One thread has an order or a readiness check from its connection to its report: an isolated execution dies with the
+// thread that started it.
+fn listen(
+    listener: &UnixListener,
+    options: &Arc<Options>,
+    peer: &'static str,
+    serve: fn(&Options, UnixStream) -> io::Result<()>,
+) {
+    for stream in listener.incoming() {
+        let options = Arc::clone(options);
+        let served = std::thread::Builder::new().spawn(move || {
+            if let Err(error) = stream.and_then(|stream| serve(&options, stream)) {
+                failed_connection(peer, &error);
+            }
+        });
+        if let Err(error) = served {
+            failed_connection(peer, &error);
+        }
+    }
+}
+
+fn failed_connection(peer: &str, error: &io::Error) {
     // `eprintln` would panic on a full log, here before the executor ends after an end it could not confirm
     let _ = writeln!(
         io::stderr(),
-        "factory-executor: a connection of the engine failed: {error}"
+        "factory-executor: a connection of the {peer} failed: {error}"
     );
 }
 
@@ -233,7 +239,7 @@ fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Res
 // when its report reaches no engine, as where the engine is gone.
 fn status_after(written: io::Result<()>, refused: Option<Failure>) -> Option<i32> {
     if let Err(error) = written {
-        failed_connection(&error);
+        failed_connection("engine", &error);
     }
     let failure = refused.filter(|failure| failure.code == UNRESOLVED_EXECUTION)?;
     let _ = writeln!(

@@ -3,6 +3,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use contracts::{Request, Response};
 use domain::{LimitWindow, StopReason, Usage};
 use serde_json::Value;
 use workflow::{StepEnd, StepOutcome};
@@ -113,6 +114,14 @@ fn the_owner_adds_a_harness_by_configuration_and_sees_every_harness() {
         "executor-unreachable",
     );
     assert!(unreachable.contains("no executor at "), "{unreachable}");
+    let unreachable: Value = serde_json::from_str(&factory.exits(1, &["check", "--json"])).unwrap();
+    assert_eq!(unreachable["refused"]["code"], "executor-unreachable");
+    assert_eq!(unreachable["refused"]["retry_safe"], true);
+    let asked = factory.exchange(Request::CheckReadiness);
+    assert!(
+        matches!(&asked, Response::Refused(failure) if failure.code == "wrong-channel"),
+        "{asked:?}"
+    );
 
     factory.note(
         "A configuration that takes a built-in name or breaks the bounds of a login is refused.",
@@ -414,6 +423,15 @@ fn the_owner_names_the_program_of_a_harness_on_this_machine_and_an_added_harness
         &["harness", "program", "kilo", "nowhere"],
         "program-missing",
     );
+    let home = refused(
+        &factory,
+        &["harness", "program", "kilo", "home"],
+        "program-missing",
+    );
+    assert!(
+        home.contains("/home is the home directory or a directory above it\n"),
+        "{home}"
+    );
 
     factory.note("The owner names the release directory of Codex by a relative path; the executor keeps it made absolute.");
     factory.write("codex/0.170.0/codex", "");
@@ -501,6 +519,20 @@ fn a_work_on_a_harness_with_no_program_named_waits_with_no_session_and_walks_on_
     let harness = factory.ok(&["harness", "show", "fake"]);
     assert!(harness.contains("sessions: 0 of 3\n"), "{harness}");
     let events = || read(&factory.path("data/factory/workspace/events.jsonl"));
+    assert!(!events().contains("session-started"), "{}", events());
+
+    factory.note(
+        "A location written by hand names the whole home directory, and the work goes on waiting.",
+    );
+    let home = factory.path("home").display().to_string();
+    std::fs::create_dir(factory.path("state/factory/harness-programs")).unwrap();
+    factory.write("state/factory/harness-programs/fake", &format!("{home}\n"));
+    show_until(
+        &factory,
+        &format!(
+            "status: waiting for an executor at Write: the program of fake: {home} is the home directory or a directory above it\nrounds used: "
+        ),
+    );
     assert!(!events().contains("session-started"), "{}", events());
 
     factory.note("The owner names the program, and the work walks on with no other command.");

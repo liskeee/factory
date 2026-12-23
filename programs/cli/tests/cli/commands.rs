@@ -19,7 +19,14 @@ fn without_engine() -> Command {
 fn a_bare_invocation_prints_help_without_an_engine() {
     let output = without_engine().output().unwrap();
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("factory pending"));
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("factory pending"));
+    assert!(
+        help.contains(
+            "\n  factory check                            the readiness of this machine\n"
+        ),
+        "{help}"
+    );
 }
 
 #[test]
@@ -133,6 +140,8 @@ fn an_option_a_command_does_not_take_and_a_flag_given_twice_are_usage_errors() {
             "--unfinished",
         ),
         (&["--json", "work", "show", "w1", "--json"], "--json"),
+        (&["check", "--wait"], "--wait"),
+        (&["check", "codex"], "codex"),
     ] {
         let output = without_engine().args(line).output().unwrap();
         let written = [output.stdout, output.stderr].concat();
