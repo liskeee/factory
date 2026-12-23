@@ -94,7 +94,8 @@ impl LocalExecutor {
             waiting: self.waiting,
             branch: &branch,
         }
-        .run(operation, request);
+        .run(operation, request)
+        .map(escaped_stop);
         let rate = self.github.rate_limit().map_or_else(
             || "unknown".to_string(),
             |rate| {
@@ -681,6 +682,20 @@ fn handed_over(
     }))
 }
 
+// The hosting's answers reach the owner's terminal with the reason of a stop.
+fn escaped_stop(end: StepEnd) -> StepEnd {
+    let StepEnd::Stopped(mut reason) = end else {
+        return end;
+    };
+    if let StopReason::HostingRefused { cause }
+    | StopReason::ChecksWithoutResult { cause }
+    | StopReason::MergeIncomplete { cause, .. } = &mut reason
+    {
+        *cause = contracts::escaped(cause);
+    }
+    StepEnd::Stopped(reason)
+}
+
 fn invalid(problem: String) -> StepEnd {
     StepEnd::Unfinished {
         reason: format!(
@@ -690,5 +705,40 @@ fn invalid(problem: String) -> StepEnd {
         known: true,
         usage: None,
         stop: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_answers_of_the_hosting_are_escaped_in_the_reason_of_a_stop() {
+        let stops = |cause: &str| {
+            [
+                StopReason::ChecksWithoutResult {
+                    cause: cause.into(),
+                },
+                StopReason::HostingRefused {
+                    cause: cause.into(),
+                },
+                StopReason::MergeIncomplete {
+                    repository: "api".into(),
+                    cause: cause.into(),
+                },
+            ]
+        };
+        let said = stops("bu\u{1b}[2Jild cancelled\ntakes: pass");
+        let shown = stops("bu\\u{1b}[2Jild cancelled\\u{a}takes: pass");
+        for (said, shown) in said.into_iter().zip(shown) {
+            assert_eq!(
+                escaped_stop(StepEnd::Stopped(said)),
+                StepEnd::Stopped(shown)
+            );
+        }
+        let waits = StepEnd::NotYet {
+            after: Duration::from_secs(30),
+        };
+        assert_eq!(escaped_stop(waits.clone()), waits);
     }
 }

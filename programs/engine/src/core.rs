@@ -90,6 +90,11 @@ impl Core {
                 repositories: work
                     .repositories
                     .iter()
+                    // only Open pull request pushes: a work that never stood at it has nothing on the hosting
+                    .filter(|_| {
+                        work.visits
+                            .contains_key(domain::Operation::OpenPullRequest.id())
+                    })
                     .map(|repository| StepRepository {
                         name: repository.name.clone(),
                         writable: repository.writable,

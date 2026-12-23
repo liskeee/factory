@@ -1272,6 +1272,110 @@ printf '{"verdict":"passed"}' > "$result"
     );
 }
 
+const COMMITTED: &str = r#"cd "$(repository api)"
+printf 'fn alert() {}\n' > alert.rs
+git commit --quiet --all --message 'fix the alert'
+mkdir -p "$folder/steps/pull-request"
+printf 'Fix the alert\n' > "$folder/steps/pull-request/api.md"
+printf '{"verdict":"passed"}' > "$result"
+"#;
+
+fn file_fix_work(factory: &Factory, request: &str) -> Run {
+    factory.run(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "fix",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "--read-only",
+        "web",
+        "--wait",
+        request,
+    ])
+}
+
+#[test]
+fn a_build_that_commits_nothing_goes_back_from_open_pull_request_at_the_cost_of_a_round() {
+    let Some(factory) = Factory::start_processes("executor-no-commit") else {
+        return;
+    };
+    set_up(&factory);
+    factory.add_skills(&["fix"]);
+    scene(
+        &factory,
+        1,
+        r#"mkdir "$folder/steps/pull-request"
+printf 'Fix the alert\n' > "$folder/steps/pull-request/api.md"
+printf '{"verdict":"passed"}' > "$result"
+"#,
+    );
+    scene(
+        &factory,
+        2,
+        &format!("cp \"$folder/factory/open-pull-request.md\" \"$scenes/2.report\"\n{COMMITTED}"),
+    );
+
+    factory.note("The owner files a fix work whose Build describes a pull request and commits nothing; its second Build commits.");
+    let run = file_fix_work(&factory, "Fix the alert.");
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(
+        history_line(&run.stdout, "open-pull-request visit 1")
+            .contains("not passed, report factory/open-pull-request.md"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("rounds used: 1 of 3"), "{}", run.stdout);
+    assert_eq!(
+        scene_file(&factory, "2.report"),
+        "No repository of the work has a recorded commit, so there is no branch to publish.\n"
+    );
+    // with a commit the operation goes to the hosting, where no scenario has a login
+    assert!(
+        run.stdout
+            .contains("stopped at open-pull-request: the hosting refused"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn the_cleanup_asks_the_hosting_only_about_a_work_that_stood_at_open_pull_request() {
+    let Some(factory) = Factory::start_processes("executor-cleanup-hosting") else {
+        return;
+    };
+    set_up(&factory);
+    factory.add_skills(&["fix"]);
+    scene(
+        &factory,
+        1,
+        r#"printf '{"verdict":"question","questions":[{"question":"Which alert?"}]}' > "$result"
+"#,
+    );
+    scene(&factory, 2, COMMITTED);
+
+    factory.note("The owner ends a work that writes to api before it reached Open pull request: nothing of it is on the hosting.");
+    let run = file_fix_work(&factory, "Fix an alert.");
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    assert!(ended.contains("status: ended by the owner\n"), "{ended}");
+    assert!(!ended.contains("cleanup left"), "{ended}");
+
+    factory.note("The owner ends a work that stood at Open pull request: the cleanup asks the hosting, where no scenario has a login.");
+    let run = file_fix_work(&factory, "Fix the alert.");
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    let ended = factory.exits(0, &["work", "end", "--wait", "w2"]);
+    assert!(
+        ended.contains(
+            "cleanup left: the branch factory/main/w2 of api stayed: the hosting login of `gh` on this machine does not work"
+        ),
+        "{ended}"
+    );
+}
+
 fn show_until(factory: &Factory, wanted: &str) -> String {
     for _ in 0..500 {
         // the filing that `begin` started may not have reached the engine yet

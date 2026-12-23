@@ -119,9 +119,14 @@ impl Work {
             Entry::Command { command, .. } => *command == Command::Back,
             _ => false,
         });
-        // every repository with a recorded commit has its pull request once Open pull request passed
+        // every repository with a commit beyond its start commit has its pull request once Open pull request passed
+        let published = self
+            .commits
+            .iter()
+            .filter(|(repository, commit)| self.starts.get(*repository) != Some(*commit))
+            .count();
         match merged && !fixed {
-            true => self.commits.len() as u64,
+            true => published as u64,
             false => 0,
         }
     }
@@ -308,6 +313,10 @@ mod tests {
     #[test]
     fn a_merged_pull_request_counts_without_a_fix_only_with_no_way_back_after_it_opened() {
         const HOSTED: &str = "flow hosted\nrounds 3\nsession Build class=standard\noperation open-pull-request back=Build\noperation wait-for-checks back=Build\nconsent Approve back=Build\noperation wait-for-merge\n";
+        let recorded = |repository: &str, commit: &str| crate::event::RecordedCommit {
+            repository: repository.into(),
+            commit: commit.into(),
+        };
         let end = |step, passed: bool| Event::StepEnded {
             work: "w1".into(),
             step,
@@ -317,13 +326,11 @@ mod tests {
             },
             files: Vec::new(),
             removed: Vec::new(),
-            commits: (step == 0)
-                .then(|| crate::event::RecordedCommit {
-                    repository: "api".into(),
-                    commit: "built".into(),
-                })
-                .into_iter()
-                .collect(),
+            // Build commits in api alone: web keeps its start commit and gets no pull request
+            commits: match step {
+                0 => vec![recorded("api", "built"), recorded("web", "base")],
+                _ => Vec::new(),
+            },
             conflicts: Vec::new(),
             usage: None,
         };
@@ -334,18 +341,29 @@ mod tests {
             remark: None,
         };
         let merged = |events: Vec<Event>| {
-            let mut records = vec![(
-                0,
-                Event::WorkFiled {
-                    work: "w1".into(),
-                    project: "shop".into(),
-                    flow: HOSTED.into(),
-                    harness: "claude-code".into(),
-                    earlier: None,
-                    repositories: Vec::new(),
-                    toolchains: Vec::new(),
-                },
-            )];
+            let mut records = vec![
+                (
+                    0,
+                    Event::WorkFiled {
+                        work: "w1".into(),
+                        project: "shop".into(),
+                        flow: HOSTED.into(),
+                        harness: "claude-code".into(),
+                        earlier: None,
+                        repositories: Vec::new(),
+                        toolchains: Vec::new(),
+                    },
+                ),
+                (
+                    0,
+                    Event::SessionStarted {
+                        work: "w1".into(),
+                        step: 0,
+                        reason: StartReason::FirstRun,
+                        starts: vec![recorded("api", "base"), recorded("web", "base")],
+                    },
+                ),
+            ];
             records.extend(events.into_iter().map(|event| (0, event)));
             fold(&records).works[0].outcome().merged_without_fix
         };

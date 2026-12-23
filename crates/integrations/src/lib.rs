@@ -65,6 +65,17 @@ impl GitHub {
     }
 
     fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Answer, HostingError> {
+        self.answered(method, path, body, false)
+    }
+
+    // `redirect` for a request whose answer of success is a redirect
+    fn answered(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        redirect: bool,
+    ) -> Result<Answer, HostingError> {
         let token = (self.credential)().map_err(HostingError::Refused)?;
         let mut config = format!(
             "url = \"{}\"\nrequest = \"{method}\"\nheader = \"Authorization: Bearer {token}\"\nheader = \"Accept: application/vnd.github+json\"\nheader = \"X-GitHub-Api-Version: 2022-11-28\"\nheader = \"User-Agent: factory\"\n",
@@ -93,15 +104,16 @@ impl GitHub {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
-        judged(method, path, answer, now)
+        judged(method, path, answer, now, redirect)
     }
 
     fn log_of(&self, slug: &str, job: u64) -> String {
         let located = self
-            .call(
+            .answered(
                 "GET",
                 &format!("/repos/{slug}/actions/jobs/{job}/logs"),
                 None,
+                true,
             )
             .ok()
             .and_then(|answer| answer.header("location").map(str::to_string));
@@ -255,27 +267,17 @@ impl Hosting for GitHub {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        let (red, without) = match seen(&runs, total, &statuses) {
+        let red = match seen(&runs, total, &statuses) {
             Seen::Pending => return Ok(Checks::Pending),
             Seen::Unlisted => return Ok(Checks::Unlisted),
-            Seen::Ended { red, without } => (red, without),
+            Seen::Green => return Ok(Checks::Green),
+            Seen::NoResult(checks) => return Ok(Checks::NoResult { checks }),
+            Seen::Red(red) => red,
         };
-        if red.is_empty() {
-            return Ok(match without.is_empty() {
-                true => Checks::Green,
-                false => Checks::NoResult {
-                    checks: without.join(", "),
-                },
-            });
-        }
         let mut log = String::new();
         for check in red {
             if let Some(context) = check["context"].as_str() {
-                log.push_str(&format!(
-                    "## {context} (commit status failure)\n\n{}\n{}\n\n",
-                    check["target_url"].as_str().unwrap_or_default(),
-                    check["description"].as_str().unwrap_or_default(),
-                ));
+                log.push_str(&status_section(context, check));
                 continue;
             }
             log.push_str(&format!(
@@ -316,21 +318,40 @@ impl Hosting for GitHub {
     fn delete_branch(&self, repository: &HostedRepository) -> Result<(), HostingError> {
         let Checked { slug, branch, .. } = checked(repository)?;
         let path = format!("/repos/{slug}/git/refs/heads/{branch}");
-        match self.call("DELETE", &path, None) {
-            Err(HostingError::Refused(refusal)) if refusal.contains("answered 422") => Ok(()),
-            other => other.map(|_| ()),
-        }
+        deleted(self.call("DELETE", &path, None))
     }
 }
 
+// A branch that is gone already is deleted. The hosting answers 422 for a branch it protects too.
+fn deleted(answer: Result<Answer, HostingError>) -> Result<(), HostingError> {
+    match answer {
+        Err(HostingError::Refused(refusal))
+            if refusal.ends_with("answered 422: Reference does not exist") =>
+        {
+            Ok(())
+        }
+        other => other.map(|_| ()),
+    }
+}
+
+// The section of a red commit status in the report, which has no log.
+fn status_section(context: &str, status: &Value) -> String {
+    format!(
+        "## {context} (failure)\n\n{}\n{}\n\n",
+        status["target_url"].as_str().unwrap_or_default(),
+        status["description"].as_str().unwrap_or_default(),
+    )
+}
+
+#[derive(Debug, PartialEq)]
 enum Seen<'a> {
     Pending,
     Unlisted,
-    // the red check runs and commit statuses, and the name and outcome of each check with no result
-    Ended {
-        red: Vec<&'a Value>,
-        without: Vec<String>,
-    },
+    Green,
+    // the name and outcome of each check with no result
+    NoResult(String),
+    // the red check runs and commit statuses
+    Red(Vec<&'a Value>),
 }
 
 fn seen<'a>(runs: &'a [Value], total: Option<u64>, statuses: &'a [Value]) -> Seen<'a> {
@@ -363,7 +384,12 @@ fn seen<'a>(runs: &'a [Value], total: Option<u64>, statuses: &'a [Value]) -> See
             )),
         }
     }
-    Seen::Ended { red, without }
+    // red wins over no result
+    match (red.is_empty(), without.is_empty()) {
+        (false, _) => Seen::Red(red),
+        (true, false) => Seen::NoResult(without.join(", ")),
+        (true, true) => Seen::Green,
+    }
 }
 
 fn pull_of(pull: &Value) -> Result<PullRequest, HostingError> {
@@ -527,7 +553,14 @@ fn commit_id(commit: &str) -> Result<&str, HostingError> {
 
 // The answer of the hosting at `now`, in seconds since the Unix epoch: a spent budget waits until the
 // time a secondary limit gives in `retry-after`, or else the reset of a primary limit with no request left.
-fn judged(method: &str, path: &str, answer: Answer, now: u64) -> Result<Answer, HostingError> {
+// A redirect is the answer of a repository renamed or moved, so a refusal, unless the request asks for one.
+fn judged(
+    method: &str,
+    path: &str,
+    answer: Answer,
+    now: u64,
+    redirect: bool,
+) -> Result<Answer, HostingError> {
     let number = |name: &str| {
         answer
             .header(name)
@@ -539,7 +572,8 @@ fn judged(method: &str, path: &str, answer: Answer, now: u64) -> Result<Answer, 
         _ => None,
     };
     match (answer.status, spent) {
-        (200..=399, _) => Ok(answer),
+        (200..=299, _) => Ok(answer),
+        (300..=399, _) if redirect => Ok(answer),
         (403 | 429, Some(resets_at)) => {
             eprintln!(
                 "factory-engine: {method} {path} answered {}: the request budget is spent until {resets_at}",
@@ -636,7 +670,14 @@ mod tests {
     }
 
     fn judged_at(status: u16, headers: &[(&str, &str)]) -> Result<Answer, HostingError> {
-        judged("GET", "/repos/o/r", answer(status, headers), 1_000)
+        judged("GET", "/repos/o/r", answer(status, headers), 1_000, false)
+    }
+
+    fn said(status: u16, message: &str) -> Answer {
+        Answer {
+            body: json!({"message": message}).to_string().into_bytes(),
+            ..answer(status, &[])
+        }
     }
 
     #[test]
@@ -673,11 +714,14 @@ mod tests {
     #[test]
     fn a_merge_into_a_base_that_just_moved_is_tried_again_and_any_other_405_refused() {
         let merge = |message: &str| {
-            let answer = Answer {
-                body: json!({"message": message}).to_string().into_bytes(),
-                ..answer(405, &[])
-            };
-            judged("PUT", "/repos/o/r/pulls/1/merge", answer, 1_000).err()
+            judged(
+                "PUT",
+                "/repos/o/r/pulls/1/merge",
+                said(405, message),
+                1_000,
+                false,
+            )
+            .err()
         };
         assert!(matches!(
             merge("Base branch was modified. Review and try the merge again."),
@@ -687,6 +731,66 @@ mod tests {
             merge("Merge commits are not allowed on this repository."),
             Some(HostingError::Refused(_))
         ));
+    }
+
+    #[test]
+    fn a_redirect_is_a_refusal_by_the_hosting_unless_the_request_asks_for_one() {
+        // a renamed repository answers a read with 301 and a write with 307
+        let base = "/repos/old/api/git/ref/heads/release/logs";
+        assert_eq!(
+            judged("GET", base, said(301, "Moved Permanently"), 1_000, false).err(),
+            Some(HostingError::Refused(format!(
+                "GET {base} answered 301: Moved Permanently"
+            )))
+        );
+        let merge = "/repos/old/api/pulls/7/merge";
+        assert_eq!(
+            judged("PUT", merge, said(307, "Temporary Redirect"), 1_000, false).err(),
+            Some(HostingError::Refused(format!(
+                "PUT {merge} answered 307: Temporary Redirect"
+            )))
+        );
+        // the log of a job is answered with the address to download it from
+        let located = answer(302, &[("location", "https://logs.example/1")]);
+        let log = judged(
+            "GET",
+            "/repos/o/r/actions/jobs/1/logs",
+            located,
+            1_000,
+            true,
+        );
+        assert_eq!(
+            log.ok().unwrap().header("location"),
+            Some("https://logs.example/1")
+        );
+    }
+
+    #[test]
+    fn only_a_branch_that_is_gone_counts_as_deleted_among_the_refusals_of_a_deletion() {
+        let path = "/repos/o/r/git/refs/heads/factory/main/w1";
+        let answered =
+            |message: &str| deleted(judged("DELETE", path, said(422, message), 1_000, false));
+        assert_eq!(answered("Reference does not exist"), Ok(()));
+        assert_eq!(
+            answered("Cannot delete a protected branch"),
+            Err(HostingError::Refused(format!(
+                "DELETE {path} answered 422: Cannot delete a protected branch"
+            )))
+        );
+    }
+
+    #[test]
+    fn the_section_of_a_red_commit_status_holds_its_address_and_its_description() {
+        let status = json!({
+            "context": "ci/deploy",
+            "state": "failure",
+            "target_url": "https://ci.example/builds/1",
+            "description": "The deployment failed",
+        });
+        assert_eq!(
+            status_section("ci/deploy", &status),
+            "## ci/deploy (failure)\n\nhttps://ci.example/builds/1\nThe deployment failed\n\n"
+        );
     }
 
     #[test]
@@ -756,13 +860,6 @@ mod tests {
         json!({"context": "ci/deploy", "state": state})
     }
 
-    fn ended(seen: Seen) -> (usize, Vec<String>) {
-        match seen {
-            Seen::Ended { red, without } => (red.len(), without),
-            other => panic!("not ended: {}", matches!(other, Seen::Pending)),
-        }
-    }
-
     #[test]
     fn checks_are_judged_only_when_every_run_was_listed_and_every_check_ended() {
         let queued = run("queued", None);
@@ -782,25 +879,23 @@ mod tests {
         assert!(matches!(seen(&[], Some(0), &[]), Seen::Unlisted));
         assert!(matches!(seen(&[], None, &[]), Seen::Unlisted));
         assert_eq!(
-            ended(seen(
+            seen(
                 &[done("success"), done("skipped"), done("neutral")],
                 Some(3),
                 &[status("success")]
-            )),
-            (0, Vec::new())
+            ),
+            Seen::Green
         );
-        assert_eq!(
-            ended(seen(&[], Some(0), &[status("success")])),
-            (0, Vec::new())
-        );
+        assert_eq!(seen(&[], Some(0), &[status("success")]), Seen::Green);
     }
 
     #[test]
     fn red_no_result_and_green_come_from_check_runs_and_commit_statuses_alike() {
         let runs = [done("failure"), done("timed_out"), done("success")];
+        let failed = [status("failure")];
         assert_eq!(
-            ended(seen(&runs, Some(3), &[status("failure")])),
-            (3, Vec::new())
+            seen(&runs, Some(3), &failed),
+            Seen::Red(vec![&runs[0], &runs[1], &failed[0]])
         );
         let runs = [
             done("cancelled"),
@@ -809,21 +904,27 @@ mod tests {
             done("something-new"),
         ];
         assert_eq!(
-            ended(seen(&runs, Some(4), &[status("error")])),
-            (
-                0,
-                vec![
-                    "build cancelled".to_string(),
-                    "build action_required".into(),
-                    "build stale".into(),
-                    "build something-new".into(),
-                    "ci/deploy error".into(),
-                ]
+            seen(&runs, Some(4), &[status("error")]),
+            Seen::NoResult(
+                "build cancelled, build action_required, build stale, build something-new, ci/deploy error"
+                    .into()
             )
         );
         // red wins over no result
-        let (red, without) = ended(seen(&[done("cancelled")], Some(1), &[status("failure")]));
-        assert_eq!((red, without.len()), (1, 1));
+        assert_eq!(
+            seen(&runs[..1], Some(1), &failed),
+            Seen::Red(vec![&failed[0]])
+        );
+    }
+
+    #[test]
+    fn a_log_keeps_no_more_than_its_last_20_000_bytes() {
+        let kept = tail(&format!(
+            "{}é{}",
+            "x".repeat(10_000),
+            "y".repeat(LOG_BYTES - 1)
+        ));
+        assert_eq!(kept, "y".repeat(LOG_BYTES - 1), "cut at a whole character");
     }
 
     #[test]
