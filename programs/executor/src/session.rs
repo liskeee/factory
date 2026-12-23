@@ -475,8 +475,14 @@ fn run_session(
     }
     let factory_files = layout.folder.join(FACTORY_FILES);
     if !first {
-        // the files of steps stay as the session before left them, and what the owner sent since is here
-        fresh_directory(&factory_files)?;
+        // the files of steps stay as the session before left them, and what the owner sent since is here;
+        // `factory/` rests in the root of the work folder, which the session may have left with no write
+        // permission, and is then made once more in a mended folder
+        if fresh_directory(&factory_files).is_err() {
+            make_writable(&layout.folder)
+                .map_err(|error| format!("{}: {error}", layout.folder.display()))?;
+            fresh_directory(&factory_files)?;
+        }
         let sent = order.folder.iter();
         let sent = sent.filter(|file| file.path.starts_with("factory/"));
         write_files(&layout.folder, sent.map(|file| (Path::new(""), file)))?;
@@ -1048,10 +1054,13 @@ fn prepare_clones(
                     clone.put_back_read_only(&start)
                 }
             };
-            // a directory with no write permission holds Git, which then runs once more on a writable tree
+            // a directory with no write permission holds Git, and so does the lock of the index that a
+            // killed Git left; Git then runs once more
             match put_back() {
                 Err(error) if sandbox::unresolved(&error).is_none() => {
-                    make_writable(clone.path()).and_then(|()| put_back())
+                    let writable = make_writable(clone.path());
+                    remove_index_lock(clone.path());
+                    writable.and_then(|()| put_back())
                 }
                 put => put,
             }
@@ -1159,6 +1168,17 @@ fn make_writable(path: &Path) -> io::Result<()> {
         make_writable(&entry?.path())?;
     }
     Ok(())
+}
+
+// The lock of the index that a Git killed with its session, or with the executor, left behind; no Git
+// of the work runs now. A session may have put a link in place of `.git`, and nothing outside the
+// clone is removed.
+// shortcut: the lock of a reference still refuses the start, remove those too once one is met.
+fn remove_index_lock(clone: &Path) {
+    let git = clone.join(".git");
+    if git.symlink_metadata().is_ok_and(|found| found.is_dir()) {
+        let _ = fs::remove_file(git.join("index.lock"));
+    }
 }
 
 fn remove_file(path: &Path) -> Result<(), String> {
@@ -1378,6 +1398,25 @@ mod tests {
         remove_tree(&tree).unwrap();
         assert!(!tree.exists());
         assert_eq!(mode(&outside), 0o500);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_lock_of_an_index_is_removed_only_where_git_is_a_directory_and_no_link() {
+        let root = std::env::temp_dir().join(format!("index-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (clone, linked, outside) = (root.join("clone"), root.join("linked"), root.join("out"));
+        for directory in [&clone.join(".git"), &linked, &outside] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, linked.join(".git")).unwrap();
+        for directory in [&clone.join(".git"), &outside] {
+            fs::write(directory.join("index.lock"), "").unwrap();
+        }
+        remove_index_lock(&clone);
+        remove_index_lock(&linked);
+        assert!(!clone.join(".git/index.lock").exists());
+        assert!(outside.join("index.lock").exists());
         fs::remove_dir_all(&root).unwrap();
     }
 

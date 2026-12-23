@@ -404,10 +404,19 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
             let mut conflicts = Vec::new();
             for (target, number) in targets.iter().zip(&numbers) {
                 let hosted = &target.hosted;
-                let pull = match self.retried(|hosting| hosting.pull_request(hosted, *number)) {
+                let mut pull = match self.retried(|hosting| hosting.pull_request(hosted, *number)) {
                     Ok(pull) => pull,
                     Err(refusal) => return Ok(refused(hosted, &refusal)),
                 };
+                // the hosting works out a conflict after it is asked, so the answer that only asked is
+                // read once more: it ends no wait at the limit
+                if pull.state == PullState::Open && pull.conflicts.is_none() {
+                    self.clock.sleep(self.waiting.interval);
+                    pull = match self.retried(|hosting| hosting.pull_request(hosted, *number)) {
+                        Ok(pull) => pull,
+                        Err(refusal) => return Ok(refused(hosted, &refusal)),
+                    };
+                }
                 match pull.state {
                     PullState::Merged => continue,
                     PullState::Closed => return Ok(closed(hosted)),
@@ -426,7 +435,6 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
                     }
                     continue;
                 }
-                // the hosting works out a conflict after it is asked
                 if pull.conflicts.is_none() {
                     pending.push(hosted.name.clone());
                     continue;
@@ -1090,6 +1098,19 @@ mod tests {
         assert_eq!(verdict(&end), &Verdict::Passed);
         assert_eq!(publisher.pushed, [(BRANCH.into(), COMMIT.into())]);
         assert_eq!(hosting.opened.borrow().len(), 1);
+
+        // a refused opening beside it stays a refusal: only an open pull request is reused
+        let hosting = FakeHosting {
+            open_refusal: Some("422 No commits between main and factory/main/w1".into()),
+            ..merged("9999999999999999999999999999999999999999")
+        };
+        let end = run(
+            &hosting,
+            &mut publisher,
+            &mut FakeClock::default(),
+            &request,
+        );
+        assert!(refusal(&end).contains("422 No commits between"));
     }
 
     #[test]
@@ -1337,7 +1358,7 @@ mod tests {
         );
 
         let (end, _) = waiting(vec![
-            Ok((unknown, Checks::Green)),
+            Ok((unknown.clone(), Checks::Green)),
             Ok((conflicting(COMMIT), Checks::Green)),
         ]);
         assert_eq!(
@@ -1345,6 +1366,27 @@ mod tests {
             &Verdict::NotPassed {
                 report: Some("conflicts/api.md".into())
             }
+        );
+
+        // a limit that ran out before the first poll ends no wait on the answer that only asked
+        let (end, clock) = waiting_after(
+            vec![
+                Ok((unknown.clone(), Checks::Green)),
+                Ok((open(COMMIT), Checks::Green)),
+            ],
+            60,
+            60,
+        );
+        assert_eq!(verdict(&end), &Verdict::Passed);
+        assert_eq!(clock.sleeps, 1);
+
+        let (end, _) = waiting(vec![Ok((unknown, Checks::Green))]);
+        assert_eq!(
+            stop(&end),
+            &StopReason::ChecksWithoutResult {
+                cause: "the checks of api did not end within the limit of 60 s".into()
+            },
+            "a conflict that stays unknown"
         );
     }
 

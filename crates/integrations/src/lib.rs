@@ -65,17 +65,6 @@ impl GitHub {
     }
 
     fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Answer, HostingError> {
-        self.answered(method, path, body, false)
-    }
-
-    // `redirect` for a request whose answer of success is a redirect
-    fn answered(
-        &self,
-        method: &str,
-        path: &str,
-        body: Option<Value>,
-        redirect: bool,
-    ) -> Result<Answer, HostingError> {
         let token = (self.credential)().map_err(HostingError::Refused)?;
         let mut config = format!(
             "url = \"{}\"\nrequest = \"{method}\"\nheader = \"Authorization: Bearer {token}\"\nheader = \"Accept: application/vnd.github+json\"\nheader = \"X-GitHub-Api-Version: 2022-11-28\"\nheader = \"User-Agent: factory\"\n",
@@ -104,16 +93,15 @@ impl GitHub {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
-        judged(method, path, answer, now, redirect)
+        judged(method, path, answer, now)
     }
 
     fn log_of(&self, slug: &str, job: u64) -> String {
         let located = self
-            .answered(
+            .call(
                 "GET",
                 &format!("/repos/{slug}/actions/jobs/{job}/logs"),
                 None,
-                true,
             )
             .ok()
             .and_then(|answer| answer.header("location").map(str::to_string));
@@ -553,14 +541,9 @@ fn commit_id(commit: &str) -> Result<&str, HostingError> {
 
 // The answer of the hosting at `now`, in seconds since the Unix epoch: a spent budget waits until the
 // time a secondary limit gives in `retry-after`, or else the reset of a primary limit with no request left.
-// A redirect is the answer of a repository renamed or moved, so a refusal, unless the request asks for one.
-fn judged(
-    method: &str,
-    path: &str,
-    answer: Answer,
-    now: u64,
-    redirect: bool,
-) -> Result<Answer, HostingError> {
+// A redirect is the answer of a repository renamed or moved, so a refusal. Only the log of a job,
+// `/repos/<owner>/<name>/actions/jobs/<job>/logs`, is answered with the address to download it from.
+fn judged(method: &str, path: &str, answer: Answer, now: u64) -> Result<Answer, HostingError> {
     let number = |name: &str| {
         answer
             .header(name)
@@ -573,7 +556,9 @@ fn judged(
     };
     match (answer.status, spent) {
         (200..=299, _) => Ok(answer),
-        (300..=399, _) if redirect => Ok(answer),
+        (300..=399, _) if path.split('/').nth(4) == Some("actions") && path.ends_with("/logs") => {
+            Ok(answer)
+        }
         (403 | 429, Some(resets_at)) => {
             eprintln!(
                 "factory-engine: {method} {path} answered {}: the request budget is spent until {resets_at}",
@@ -670,7 +655,7 @@ mod tests {
     }
 
     fn judged_at(status: u16, headers: &[(&str, &str)]) -> Result<Answer, HostingError> {
-        judged("GET", "/repos/o/r", answer(status, headers), 1_000, false)
+        judged("GET", "/repos/o/r", answer(status, headers), 1_000)
     }
 
     fn said(status: u16, message: &str) -> Answer {
@@ -714,14 +699,7 @@ mod tests {
     #[test]
     fn a_merge_into_a_base_that_just_moved_is_tried_again_and_any_other_405_refused() {
         let merge = |message: &str| {
-            judged(
-                "PUT",
-                "/repos/o/r/pulls/1/merge",
-                said(405, message),
-                1_000,
-                false,
-            )
-            .err()
+            judged("PUT", "/repos/o/r/pulls/1/merge", said(405, message), 1_000).err()
         };
         assert!(matches!(
             merge("Base branch was modified. Review and try the merge again."),
@@ -738,38 +716,34 @@ mod tests {
         // a renamed repository answers a read with 301 and a write with 307
         let base = "/repos/old/api/git/ref/heads/release/logs";
         assert_eq!(
-            judged("GET", base, said(301, "Moved Permanently"), 1_000, false).err(),
+            judged("GET", base, said(301, "Moved Permanently"), 1_000).err(),
             Some(HostingError::Refused(format!(
                 "GET {base} answered 301: Moved Permanently"
             )))
         );
         let merge = "/repos/old/api/pulls/7/merge";
         assert_eq!(
-            judged("PUT", merge, said(307, "Temporary Redirect"), 1_000, false).err(),
+            judged("PUT", merge, said(307, "Temporary Redirect"), 1_000).err(),
             Some(HostingError::Refused(format!(
                 "PUT {merge} answered 307: Temporary Redirect"
             )))
         );
         // the log of a job is answered with the address to download it from
         let located = answer(302, &[("location", "https://logs.example/1")]);
-        let log = judged(
-            "GET",
-            "/repos/o/r/actions/jobs/1/logs",
-            located,
-            1_000,
-            true,
-        );
+        let log = judged("GET", "/repos/o/r/actions/jobs/1/logs", located, 1_000);
         assert_eq!(
             log.ok().unwrap().header("location"),
             Some("https://logs.example/1")
         );
+        // another request to the same part of the hosting is refused like the rest
+        let runs = "/repos/old/api/actions/runs";
+        assert!(judged("GET", runs, said(301, "Moved Permanently"), 1_000).is_err());
     }
 
     #[test]
     fn only_a_branch_that_is_gone_counts_as_deleted_among_the_refusals_of_a_deletion() {
         let path = "/repos/o/r/git/refs/heads/factory/main/w1";
-        let answered =
-            |message: &str| deleted(judged("DELETE", path, said(422, message), 1_000, false));
+        let answered = |message: &str| deleted(judged("DELETE", path, said(422, message), 1_000));
         assert_eq!(answered("Reference does not exist"), Ok(()));
         assert_eq!(
             answered("Cannot delete a protected branch"),

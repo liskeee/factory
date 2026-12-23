@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -394,6 +395,53 @@ printf '{"verdict":"passed"}' > "$result"
 }
 
 #[test]
+fn the_lock_of_the_index_that_a_killed_git_left_does_not_hold_the_next_first_start() {
+    let Some(factory) = Factory::start_processes("executor-index-lock") else {
+        return;
+    };
+    set_up(&factory);
+    // as a Git that held the lock when the end of the session killed it: a commit that waits in its editor
+    scene(
+        &factory,
+        1,
+        &format!(": > \"$(repository api)/.git/index.lock\"\n{PASSED}\n"),
+    );
+    scene(&factory, 2, PASSED);
+    scene(&factory, 3, PASSED);
+
+    factory.note("A session leaves the lock of the index of its clone behind.");
+    let run = file_build_work(&factory, REQUEST);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains("stopped at open-pull-request"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn the_work_folder_itself_left_with_no_write_permission_does_not_hold_the_fresh_start() {
+    let Some(factory) = Factory::start_processes("executor-read-only-folder") else {
+        return;
+    };
+    set_up(&factory);
+    scene(&factory, 1, "chmod 555 \"$folder\"\nexit 4\n");
+    for session in 2..=4 {
+        scene(&factory, session, PASSED);
+    }
+
+    factory
+        .note("A session takes the write permission from its work folder and ends with no result.");
+    let run = file_build_work(&factory, REQUEST);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(
+        history_line(&run.stdout, "Plan visit 1: passed").contains("session strong, fresh start, "),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
 fn the_owner_reads_the_files_of_an_unfinished_step_also_while_another_session_runs() {
     let Some(mut factory) = Factory::start_processes("executor-unfinished-files") else {
         return;
@@ -768,6 +816,22 @@ session Note class=fast
 consent Approve back=Note
 ";
 
+fn file_asking_work(factory: &Factory) -> Run {
+    factory.run(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "asking",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "--wait",
+        "Greet the readers.",
+    ])
+}
+
 #[test]
 fn a_step_that_asks_twice_keeps_its_clone_and_every_session_is_told_why_it_starts() {
     let Some(factory) = Factory::start_processes("executor-questions") else {
@@ -811,24 +875,9 @@ printf '{"verdict":"passed"}' > "$result"
 printf '{"verdict":"passed"}' > "$result"
 "#,
     );
-    let file = |request: &str| {
-        factory.run(&[
-            "work",
-            "file",
-            "bookshop",
-            "--flow",
-            "asking",
-            "--harness",
-            "stand-in",
-            "--repository",
-            "api",
-            "--wait",
-            request,
-        ])
-    };
 
     factory.note("The owner files a work and sends it back from the consent with a remark.");
-    file("Greet the readers.");
+    file_asking_work(&factory);
     factory.run(&[
         "consent",
         "--remark",
@@ -1335,8 +1384,19 @@ printf '{"verdict":"passed"}' > "$result"
     let run = factory.run(&["consent", "--wait", "w1", "pass"]);
     assert_eq!(run.status, 12, "{}{}", run.stdout, run.stderr);
 
-    factory.note("The program is named and the engine starts again: Ship starts fresh, from the recorded commit.");
+    factory.note(
+        "The program is named, and the fresh start fails while the executor puts the clone back.",
+    );
+    let head = factory.path("state/factory/works/w1/repositories/api/.git/HEAD");
+    let away = head.with_extension("away");
+    fs::rename(&head, &away).unwrap();
     start_executor_again(&mut factory, true);
+    factory.kill("factory-engine");
+    factory.start_again("factory-engine");
+    show_until(&factory, "waiting for an executor at Ship: repository api");
+
+    factory.note("The clone is whole and the engine starts again: Ship starts fresh, from the recorded commit.");
+    fs::rename(&away, &head).unwrap();
     factory.kill("factory-engine");
     factory.start_again("factory-engine");
     let show = show_until(&factory, "status: ended");
@@ -1350,6 +1410,88 @@ printf '{"verdict":"passed"}' > "$result"
         "the commit of the checking step is in the clone of the next step"
     );
     assert_eq!(scene_file(&factory, "3.api-files"), "alert.rs\n");
+}
+
+#[test]
+fn a_start_after_an_answer_that_fails_on_the_executor_loses_no_file_of_steps() {
+    let Some(mut factory) = Factory::start_processes("executor-answer-cut") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    scene(
+        &factory,
+        1,
+        r#"printf 'kept\n' > "$folder/steps/note.md"
+printf '{"verdict":"question","questions":[{"question":"hello.txt or hi.txt?"}]}' > "$result"
+"#,
+    );
+    scene(&factory, 2, PASSED);
+
+    factory.note("Note writes a file of steps and asks the owner.");
+    let run = file_asking_work(&factory);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+
+    factory.note("The directory of the work takes no write, so the start after the answer fails on the executor.");
+    // shortcut: root writes into a directory of any mode, so as root this start passes and the scenario
+    // fails; fail the start another way once the scenarios run as root
+    let work = factory.path("state/factory/works/w1");
+    fs::set_permissions(&work, fs::Permissions::from_mode(0o555)).unwrap();
+    let run = factory.run(&["answer", "--wait", "w1", "hello.txt"]);
+    fs::set_permissions(&work, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(run.status, 12, "{}{}", run.stdout, run.stderr);
+
+    factory.note("The engine starts again: the step starts fresh, and its file of steps is still in the work folder.");
+    factory.kill("factory-engine");
+    factory.start_again("factory-engine");
+    show_until(&factory, "consent at Approve");
+    let files = factory.ok(&["work", "files", "w1"]);
+    assert!(files.contains("steps/note.md"), "{files}");
+}
+
+#[test]
+fn a_fresh_start_after_a_refused_order_does_not_get_the_clone_as_the_visit_before_left_it() {
+    let Some(mut factory) = Factory::start_processes("executor-unprepared-visit") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    scene(
+        &factory,
+        1,
+        &format!("printf 'left\\n' > \"$(repository api)/left.txt\"\n{PASSED}\n"),
+    );
+    scene(
+        &factory,
+        2,
+        &format!("ls \"$(repository api)\" > \"$scenes/2.api-files\"\n{PASSED}\n"),
+    );
+
+    factory.note("Note leaves a file in its clone and passes.");
+    let run = file_asking_work(&factory);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+
+    factory.note("The owner sends the work back, and the executor refuses the first order of the second visit before it prepares anything.");
+    start_executor_again(&mut factory, false);
+    let run = factory.run(&["consent", "--remark", "Once more.", "--wait", "w1", "fail"]);
+    assert_eq!(run.status, 12, "{}{}", run.stdout, run.stderr);
+
+    factory.note("The program is named and the engine starts again: the second visit starts fresh, from the recorded commit.");
+    start_executor_again(&mut factory, true);
+    factory.kill("factory-engine");
+    factory.start_again("factory-engine");
+    let show = show_until(&factory, "Note visit 2: passed");
+    assert!(
+        history_line(&show, "Note visit 2: passed").contains("session fast, fresh start, "),
+        "{show}"
+    );
+    assert_eq!(
+        scene_file(&factory, "2.api-files"),
+        "alert.rs\n",
+        "what the visit before left is in the clone of this visit"
+    );
 }
 
 #[test]

@@ -4,6 +4,7 @@ mod interrupt;
 mod output;
 
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -113,8 +114,8 @@ fn main() -> ExitCode {
     match done {
         Ok(code) => code,
         Err(Fault::Usage(usage)) => {
+            // a failure that cannot be written, to either stream, is told by the status alone
             if json {
-                // a failure that cannot be written is told by the status alone
                 let _ = output::json(&Response::Refused(Failure {
                     code: "usage".into(),
                     description: usage,
@@ -122,7 +123,7 @@ fn main() -> ExitCode {
                     problems: Vec::new(),
                 }));
             } else {
-                eprintln!("factory: {usage}\n\n{HELP}");
+                let _ = writeln!(io::stderr(), "factory: {usage}\n\n{HELP}");
             }
             ExitCode::from(2)
         }
@@ -135,13 +136,20 @@ fn main() -> ExitCode {
             if json {
                 let _ = output::json(&Response::Refused(failure));
             } else {
-                eprintln!(
+                let _ = writeln!(
+                    io::stderr(),
                     "factory: refused ({}): {}",
-                    failure.code, failure.description
+                    failure.code,
+                    failure.description
                 );
                 for problem in &failure.problems {
                     let field = problem.field.as_deref().unwrap_or("-");
-                    eprintln!("  {field}: {} ({})", problem.description, problem.code);
+                    let _ = writeln!(
+                        io::stderr(),
+                        "  {field}: {} ({})",
+                        problem.description,
+                        problem.code
+                    );
                 }
             }
             ExitCode::from(status)

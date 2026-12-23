@@ -40,6 +40,12 @@ impl Store {
             root: root.to_path_buf(),
             _lock: lock,
         };
+        // an attributes file among the files of a work or a skill changes no byte the store keeps: this one outranks it
+        fs::create_dir_all(root.join(".git/info"))?;
+        fs::write(
+            root.join(".git/info/attributes"),
+            "* -text -ident -filter -working-tree-encoding\n",
+        )?;
         let recorded = git_command(root, &["rev-parse", "--verify", "--quiet", "HEAD"])
             .output()?
             .status
@@ -258,6 +264,17 @@ fn git_command(root: &Path, arguments: &[&str]) -> Command {
     if let Some(above) = real.as_deref().and_then(Path::parent) {
         command.env("GIT_CEILING_DIRECTORIES", above);
     }
+    // nor in one that the environment of the engine names: Git sets these for a hook and for `rebase --exec`
+    for variable in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+    ] {
+        command.env_remove(variable);
+    }
     command
 }
 
@@ -372,6 +389,52 @@ mod tests {
         assert_eq!(
             store.read_at(1, "works/w1/zażółć.png").unwrap().unwrap(),
             b"*\n"
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_attributes_file_among_the_files_of_a_work_changes_no_byte_the_store_keeps() {
+        let root = temporary("attributes");
+        let store = Store::open(&root).unwrap();
+        // a filter driver, as the environment of the engine may configure one
+        git(&root, &["config", "filter.upper.clean", "tr a-z A-Z"]).unwrap();
+        let attributes =
+            b"* text eol=crlf ident filter=upper working-tree-encoding=UTF-16\n".to_vec();
+        let notes = b"one\r\ntwo\n$Id: mine $\n".to_vec();
+        store
+            .record(
+                &[
+                    ("works/w1/steps/.gitattributes".into(), attributes),
+                    ("works/w1/steps/notes.md".into(), notes.clone()),
+                ],
+                &[],
+                &[removed(1)],
+                "first",
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .read_at(1, "works/w1/steps/notes.md")
+                .unwrap()
+                .unwrap(),
+            notes
+        );
+        let refused = store.record(
+            &[
+                ("works/w1/steps/notes.md".into(), b"changed".to_vec()),
+                ("works/../x".into(), Vec::new()),
+            ],
+            &[],
+            &[removed(2)],
+            "refused",
+        );
+        assert!(refused.is_err());
+        assert_eq!(
+            store.read("works/w1/steps/notes.md").unwrap().unwrap(),
+            notes,
+            "the rollback put other bytes back"
         );
         drop(store);
         fs::remove_dir_all(root).unwrap();
@@ -555,6 +618,19 @@ mod tests {
     }
 
     #[test]
+    fn a_store_that_cannot_put_its_tree_back_does_not_open() {
+        let root = temporary("stale");
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "--quiet", "--initial-branch=main"]).unwrap();
+        let record_0 = ["commit", "--quiet", "--allow-empty", "--message", "0"];
+        git(&root, &record_0).unwrap();
+        // the lock a git killed in the store left
+        fs::write(root.join(".git/index.lock"), "").unwrap();
+        assert!(Store::open(&root).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_store_cut_before_its_record_0_gets_it_when_it_opens_again() {
         let root = temporary("unborn");
         fs::create_dir_all(&root).unwrap();
@@ -596,6 +672,65 @@ mod tests {
         let log = git(&above, &["log", "--format=%s"]).unwrap();
         assert_eq!(log, "above\n");
         fs::remove_dir_all(above).unwrap();
+    }
+
+    #[test]
+    fn the_git_of_the_store_works_in_no_repository_that_the_environment_names() {
+        // the child this test starts below: an engine that opens its store and records
+        if let Some(root) = std::env::var_os("FACTORY_TEST_STORE") {
+            let store = Store::open(Path::new(&root)).unwrap();
+            // the bytes of a file of the named repository, whose object could stand in for the store's own
+            let files = [("works/w1/kept.txt".to_string(), b"committed".to_vec())];
+            store.record(&files, &[], &[removed(1)], "first").unwrap();
+            return;
+        }
+        let named = temporary("named");
+        fs::create_dir_all(&named).unwrap();
+        git(&named, &["init", "--quiet", "--initial-branch=main"]).unwrap();
+        fs::write(named.join("kept.txt"), "committed").unwrap();
+        git(&named, &["add", "--all"]).unwrap();
+        git(&named, &["commit", "--quiet", "--message", "named"]).unwrap();
+        fs::write(named.join("kept.txt"), "not yet committed").unwrap();
+        // the repository of a store, made here with no store opened: a lock this process took could
+        // outlive its store in a child that another test starts, and refuse the child below
+        let root = temporary("naming");
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "--quiet", "--initial-branch=main"]).unwrap();
+        let record_0 = ["commit", "--quiet", "--allow-empty", "--message", "0"];
+        git(&root, &record_0).unwrap();
+        // what Git exports to a hook and to `rebase --exec`, and what a shell for dotfiles holds
+        let name = "tests::the_git_of_the_store_works_in_no_repository_that_the_environment_names";
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("FACTORY_TEST_STORE", &root)
+            .env("GIT_DIR", named.join(".git"))
+            .env("GIT_WORK_TREE", &named)
+            .env("GIT_INDEX_FILE", named.join(".git/index"))
+            .env("GIT_OBJECT_DIRECTORY", named.join(".git/objects"))
+            .env(
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                named.join(".git/objects"),
+            )
+            .env("GIT_COMMON_DIR", named.join(".git"))
+            .output()
+            .unwrap();
+        // the named repository is as it was: its file, its branch and its index
+        assert_eq!(
+            fs::read_to_string(named.join("kept.txt")).unwrap(),
+            "not yet committed"
+        );
+        assert_eq!(git(&named, &["log", "--format=%s"]).unwrap(), "named\n");
+        let status = git(&named, &["status", "--porcelain"]).unwrap();
+        assert_eq!(status, " M kept.txt\n");
+        // and the store recorded in its own, where every object of the record rests
+        let told = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{told}");
+        let log = git(&root, &["log", "--format=%s"]).unwrap();
+        assert_eq!(log, "record 1: first\n0\n");
+        let kept = git(&root, &["show", "HEAD:works/w1/kept.txt"]).unwrap();
+        assert_eq!(kept, "committed");
+        fs::remove_dir_all(named).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

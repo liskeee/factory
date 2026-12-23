@@ -148,7 +148,7 @@ fn a_failed_write_to_standard_output_fails_the_command_and_a_reader_that_is_gone
             file("tail.txt", "no end of line"),
         ]),
     );
-    factory.ok(&[
+    let filing = [
         "work",
         "file",
         "bookshop",
@@ -158,7 +158,8 @@ fn a_failed_write_to_standard_output_fails_the_command_and_a_reader_that_is_gone
         "stand-in",
         "--wait",
         "A request.",
-    ]);
+    ];
+    factory.ok(&filing);
     let run = |line: &[&str], stdout: Stdio| {
         let output = factory.command(line).stdout(stdout).output().unwrap();
         (
@@ -185,6 +186,10 @@ fn a_failed_write_to_standard_output_fails_the_command_and_a_reader_that_is_gone
     ] {
         assert_eq!(run(line, full()), (Some(1), String::new()), "{line:?}");
     }
+    // a waiting command writes the view it returns with
+    factory.stand_in.then("Build", passed(Vec::new()));
+    let waiting = [&["--json"][..], &filing].concat();
+    assert_eq!(run(&waiting, full()), (Some(1), String::new()));
 
     let gone = || {
         let (reader, writer) = std::io::pipe().unwrap();
@@ -199,6 +204,15 @@ fn a_failed_write_to_standard_output_fails_the_command_and_a_reader_that_is_gone
         (&[], 0),
     ] {
         assert_eq!(run(line, gone()), (Some(status), String::new()), "{line:?}");
+    }
+}
+
+#[test]
+fn a_failed_write_to_standard_error_leaves_the_command_its_status() {
+    for (line, status) in [(&["work", "shout"][..], 2), (&["pending"], 1)] {
+        let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let output = without_engine().args(line).stderr(full).output().unwrap();
+        assert_eq!(output.status.code(), Some(status), "{line:?}");
     }
 }
 
@@ -323,6 +337,14 @@ fn a_refused_filing_names_every_problem_at_once() {
             run.stdout
         );
     }
+    // the lines of the problems that cannot be written leave the refusal its status
+    let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
+    let unwritten = factory
+        .command(&["work", "file", "bookshop", "A request."])
+        .stderr(full)
+        .status()
+        .unwrap();
+    assert_eq!(unwritten.code(), Some(1));
 }
 
 #[test]
@@ -461,4 +483,13 @@ fn a_project_that_forbids_merge_refuses_a_flow_that_merges_and_keeps_the_waiting
         "stand-in",
         "A request.",
     ]);
+}
+
+#[test]
+fn a_scenario_that_passed_leaves_no_root() {
+    // no work is filed: an idle engine writes nothing once `start` returned, so nothing comes back into the root
+    let factory = Factory::start("leaves-no-root");
+    let root = factory.root.clone();
+    drop(factory);
+    assert!(!root.exists(), "{} stayed", root.display());
 }
