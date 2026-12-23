@@ -45,6 +45,17 @@ pub struct Conflict {
     pub commit: String,
 }
 
+// A pull request of a work, as an operation read it on the hosting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedPullRequest {
+    pub repository: String,
+    pub number: u64,
+    pub url: String,
+    // whether its checks are green, where Wait for checks read a result of them
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub green: Option<bool>,
+}
+
 // One window of the limit state of a harness: its share used and its reset time.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LimitWindow {
@@ -151,6 +162,9 @@ pub enum Event {
         // an operation that did not pass for a conflict alone, which uses no round
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         conflicts: Vec<Conflict>,
+        // those Open pull request opened or found, and those whose checks Wait for checks read
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pull_requests: Vec<RecordedPullRequest>,
         // the usage the report of the session carried; none for an operation
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,

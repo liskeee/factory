@@ -19,6 +19,8 @@ use crate::executor::lock;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct Options {
+    // the name of the instance in the branch of every work, `main` for the default one
+    pub instance: String,
     pub workspace: PathBuf,
     pub channel: PathBuf,
 }
@@ -30,11 +32,16 @@ impl Options {
             None => PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?)
                 .join(".local/share"),
         };
-        let directory = match std::env::var("FACTORY_INSTANCE") {
-            Ok(instance) if !instance.is_empty() => format!("factory-{instance}"),
-            _ => "factory".to_string(),
+        // shortcut: any value of FACTORY_INSTANCE is taken; the check of its form comes with the lifecycle of instances
+        let instance = std::env::var("FACTORY_INSTANCE")
+            .ok()
+            .filter(|instance| !instance.is_empty());
+        let directory = match &instance {
+            Some(instance) => format!("factory-{instance}"),
+            None => "factory".to_string(),
         };
         Ok(Options {
+            instance: instance.unwrap_or_else(|| "main".into()),
             workspace: data.join(directory).join("workspace"),
             channel: contracts::channel_path()?,
         })
@@ -60,6 +67,7 @@ impl Engine {
 pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<Engine> {
     let store = workspace::Store::open(&options.workspace)?;
     let core = Core::new(
+        options.instance,
         store,
         machine.stopper(),
         machine.running_total(),

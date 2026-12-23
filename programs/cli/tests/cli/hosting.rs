@@ -318,6 +318,14 @@ git commit --quiet --message 'remove FAIL'
     logs(factory);
     assert_eq!(filed.status, 0, "{}{}", filed.stdout, filed.stderr);
     assert!(show.contains("ended"), "{show}");
+    let published = format!(
+        "\nbranch: {}\npull request: tiny https://github.com/",
+        run.sandbox.branch()
+    );
+    assert!(
+        show.contains(&published) && show.contains(", checks green\n"),
+        "{show}"
+    );
     let checks = read(&factory.path("scenes/4.checks"));
     factory.attach("the report Build read in round 2", &checks);
     assert!(checks.contains("are red"), "{checks}");

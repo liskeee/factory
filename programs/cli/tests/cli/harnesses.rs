@@ -234,7 +234,8 @@ fn a_harness_of_another_version_runs_with_a_warning_and_shows_its_last_limit_sta
     let warning = format!(
         "warning: claude-code 2.1.999 is installed and the adapter was run against {installed}\n"
     );
-    assert!(factory.ok(&["work", "show", "w2"]).ends_with(&warning));
+    let work = factory.ok(&["work", "show", "w2"]);
+    assert!(work.contains(&format!("\n{warning}history:\n")), "{work}");
     let show = factory.ok(&["harness", "show", "claude-code"]);
     assert!(
         show.contains(&format!(

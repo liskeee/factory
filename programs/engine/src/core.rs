@@ -32,6 +32,8 @@ pub enum Task {
 }
 
 pub struct Core {
+    // the name of the instance in the branch of every work
+    instance: String,
     factory: Factory<GitStore>,
     // works whose step failed with no session started: why, which their status shows until a try passes, and the
     // wait before the next try
@@ -51,6 +53,7 @@ pub struct Core {
 
 impl Core {
     pub fn new(
+        instance: String,
         store: workspace::Store,
         stop_session: Stopper,
         running_total: RunningTotal,
@@ -65,6 +68,7 @@ impl Core {
             ))
         })?;
         Ok(Core {
+            instance,
             factory,
             waiting: BTreeMap::new(),
             later: BTreeMap::new(),
@@ -120,14 +124,7 @@ impl Core {
                         work.visits
                             .contains_key(domain::Operation::OpenPullRequest.id())
                     })
-                    .map(|repository| StepRepository {
-                        name: repository.name.clone(),
-                        writable: repository.writable,
-                        address: repository.address.clone(),
-                        base: repository.base.clone(),
-                        start: work.starts.get(&repository.name).cloned(),
-                        commit: work.commits.get(&repository.name).cloned(),
-                    })
+                    .map(|repository| StepRepository::of(work, repository))
                     .collect(),
             });
         }
@@ -441,6 +438,7 @@ impl Core {
                 let tokens = (self.running_total)(&work.id);
                 Reply::Work(Box::new(views::work_view(
                     work,
+                    workflow::work_branch(&self.instance, &work.id),
                     self.waits(&work.id),
                     (self.budget)(&work.id),
                     tokens,
@@ -708,7 +706,7 @@ mod tests {
     use std::sync::Arc;
 
     use contracts::{StatusView, WorkView};
-    use domain::{StopReason, Verdict};
+    use domain::{RecordedPullRequest, StopReason, Verdict};
     use workflow::Start;
 
     use super::*;
@@ -729,7 +727,7 @@ mod tests {
     fn started(root: &Path) -> io::Result<Core> {
         let store = workspace::Store::open(root).unwrap();
         let none = || Arc::new(|_: &str| None);
-        Core::new(store, Arc::new(|_| {}), none(), none())
+        Core::new("main".into(), store, Arc::new(|_| {}), none(), none())
     }
 
     // the core of an engine on a store of its own, which holds the work w1 at the first step of its flow
@@ -793,6 +791,7 @@ mod tests {
             removed: Vec::new(),
             commits: Vec::new(),
             conflicts: Vec::new(),
+            pull_requests: Vec::new(),
             usage: None,
         })
     }
@@ -846,6 +845,40 @@ exit 1";
             "the engine looks again after a while, not at once"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_cleanup_of_a_work_gets_the_pull_request_the_work_recorded() {
+        let (root, mut core) = core_with_w1("cleanup-pull-request");
+        core.handle(Request::End { work: "w1".into() });
+        assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
+        core.handle(Request::AddFlow {
+            project: None,
+            text:
+                "flow quick\nrounds 1\nsession Build class=standard\noperation open-pull-request\n"
+                    .into(),
+        });
+        core.handle(filing());
+        let request = step(&mut core).expect("the Build of w2 is due");
+        core.record_start(&request, &[]).unwrap();
+        core.finish(&request, Ok(passed()));
+
+        let request = step(&mut core).expect("open-pull-request is due");
+        let mut opened = passed();
+        if let StepEnd::Handed(outcome) = &mut opened {
+            outcome.pull_requests.push(RecordedPullRequest {
+                repository: "api".into(),
+                number: 7,
+                url: "https://hosting/pull/7".into(),
+                green: None,
+            });
+        }
+        core.finish(&request, Ok(opened));
+        let Some(Task::CleanUp { repositories, .. }) = core.next_task() else {
+            panic!("w2 walked its flow to the end");
+        };
+        assert_eq!(repositories[0].pull_request, Some(7));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

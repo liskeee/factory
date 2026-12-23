@@ -323,6 +323,7 @@ pub fn passed(files: Vec<FileEntry>) -> StepOutcome {
         removed: Vec::new(),
         commits: Vec::new(),
         conflicts: Vec::new(),
+        pull_requests: Vec::new(),
         usage: None,
     }
 }
@@ -336,6 +337,7 @@ pub fn not_passed(report: &str, files: Vec<FileEntry>) -> StepOutcome {
         removed: Vec::new(),
         commits: Vec::new(),
         conflicts: Vec::new(),
+        pull_requests: Vec::new(),
         usage: None,
     }
 }
@@ -359,6 +361,7 @@ pub fn questions(asked: &[(&str, Option<&str>)]) -> StepOutcome {
         removed: Vec::new(),
         commits: Vec::new(),
         conflicts: Vec::new(),
+        pull_requests: Vec::new(),
         usage: None,
     }
 }
@@ -372,6 +375,7 @@ pub fn proposal(report: &str, files: Vec<FileEntry>) -> StepOutcome {
         removed: Vec::new(),
         commits: Vec::new(),
         conflicts: Vec::new(),
+        pull_requests: Vec::new(),
         usage: None,
     }
 }
@@ -530,6 +534,7 @@ impl Factory {
         let root = fresh_root(name);
         let stand_in = StandIn::default();
         let options = factory_engine::Options {
+            instance: "main".into(),
             workspace: root.join("data/factory/workspace"),
             channel: root.join("run/factory/engine.sock"),
         };

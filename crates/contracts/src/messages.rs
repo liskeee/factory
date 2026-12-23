@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 13;
-pub const PROTOCOL_MAX: u32 = 13;
+pub const PROTOCOL_MIN: u32 = 14;
+pub const PROTOCOL_MAX: u32 = 14;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -479,6 +479,9 @@ pub struct WorkView {
     pub session: Option<RunningSessionView>,
     pub usage: UsageView,
     pub outcome: OutcomeView,
+    // none for a work that writes to no repository
+    pub branch: Option<String>,
+    pub pull_requests: Vec<PullRequestView>,
     // such as a harness of another version than the adapter or the configuration was run against
     pub warnings: Vec<String>,
 }
@@ -573,6 +576,14 @@ pub struct RepositoryCommit {
     pub commit: String,
 }
 
+// `checks` is `green`, `red` or `unknown`, on the recorded commit of the repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestView {
+    pub repository: String,
+    pub url: String,
+    pub checks: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "entry", rename_all = "kebab-case")]
 pub enum EntryView {
@@ -624,6 +635,7 @@ pub struct ConsentView {
     pub round_limit: u32,
     pub rounds_used_by: Vec<ReportView>,
     pub changed_files: Vec<String>,
+    pub deleted_files: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,10 +1,12 @@
 use std::time::Duration;
 
-use domain::{Conflict, RecordedCommit, StopReason, Verdict};
+use domain::{Conflict, RecordedCommit, RecordedPullRequest, StopReason, Verdict};
+use serde_json::{Value, json};
 use workflow::{StepEnd, StepOutcome};
 
+use crate::executor::origin;
 use crate::support::{
-    Factory, file, holds, not_passed, passed, proposal, question, questions, read,
+    Factory, file, holds, not_passed, passed, proposal, question, questions, read, used,
 };
 
 const SPECIFICATION_FLOW: &str = "flow specification
@@ -152,6 +154,13 @@ fn walk_specification(factory: &Factory) {
         "{answered}"
     );
     assert!(answered.contains("steps/mock.html"), "{answered}");
+    // the work writes to no repository
+    assert!(!answered.contains("branch: "), "{answered}");
+    let shown = factory.ok(&["--json", "work", "show", "w1"]);
+    assert!(
+        shown.contains(r#""branch":null,"pull_requests":[]"#),
+        "{shown}"
+    );
 
     let after_answer = stand_in.last_seen("Specification");
     assert!(
@@ -858,6 +867,7 @@ fn a_consent_step_shows_the_last_report_of_each_checking_step_and_operation() {
     open-pull-request visit 1: no report
   rounds used: 1 of 1
     Check visit 1: steps/faults.md
+  branch: factory/main/w1
   files changed since the previous consent:
 ";
     for lines in [
@@ -1038,6 +1048,188 @@ fn outcomes_of_the_hosting_outside_the_change_stop_the_work_for_the_owner() {
     assert!(run.stdout.contains("status: ended\n"), "{}", run.stdout);
     assert!(run.stdout.contains("rounds used: 0 of 3"), "{}", run.stdout);
     assert!(stand_in.script_is_spent());
+}
+
+#[test]
+fn a_work_shows_its_branch_and_its_pull_request_with_the_checks_of_the_recorded_commit() {
+    let factory = Factory::start("pull-request-views");
+    set_up(&factory);
+    let flow = "flow approved
+rounds 1
+session Build class=standard
+consent Look back=Build
+operation open-pull-request back=Build
+operation wait-for-checks back=Build
+consent Approve back=Build
+";
+    factory.write("approved.flow", flow);
+    factory.ok(&["flow", "add", "approved.flow"]);
+    // the outcome of an operation that read these pull requests, each with whether its checks are green
+    let reading = |pulls: &[(&str, u64, Option<bool>)], outcome| StepOutcome {
+        pull_requests: pulls
+            .iter()
+            .map(|&(repository, number, green)| RecordedPullRequest {
+                repository: repository.into(),
+                number,
+                url: format!("https://github.com/owner/{repository}/pull/{number}"),
+                green,
+            })
+            .collect(),
+        ..outcome
+    };
+    let opened = || reading(&[("api", 7, None), ("web", 9, None)], passed(Vec::new()));
+    // each Build commits in api, and in web only the first does
+    let built = |commit: &str, files| StepOutcome {
+        commits: [("api", commit), ("web", "3")]
+            .map(|(repository, commit)| RecordedCommit {
+                repository: repository.into(),
+                commit: commit.repeat(40),
+            })
+            .into(),
+        ..passed(files)
+    };
+    let published = |indent: &str, [api, web]: [&str; 2]| {
+        format!(
+            "{indent}branch: factory/main/w1
+{indent}pull request: api https://github.com/owner/api/pull/7, checks {api}
+{indent}pull request: web https://github.com/owner/web/pull/9, checks {web}
+"
+        )
+    };
+    let shows = |shown: &str, checks, commit: &str| {
+        let lines = format!(
+            " pull requests merged without a fix\n{}recorded commit: api {}\nrecorded commit: web {}\n",
+            published("", checks),
+            commit.repeat(40),
+            "3".repeat(40)
+        );
+        assert!(shown.contains(&lines), "{lines} in {shown}");
+    };
+    // the end of what a consent step shows
+    let files = |checks, files: &str| {
+        format!(
+            "\n    wait-for-checks visit 1: factory/checks/api.md\n{}  files changed since the previous consent:\n{files}",
+            published("  ", checks)
+        )
+    };
+    let stand_in = &factory.stand_in;
+
+    factory.note("Before the work has a pull request its consent step shows the branch alone.");
+    stand_in.then("Build", built("1", vec![file("notes.md", "To do.\n")]));
+    let filing = [
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "approved",
+        "--harness",
+        "claude-code",
+        "--repository",
+        "api",
+        "--repository",
+        "web",
+        "--wait",
+        "Add price alerts.",
+    ];
+    let shown = factory.exits(10, &filing);
+    let block = "\n  branch: factory/main/w1\n  files changed since the previous consent:\n    steps/notes.md\n";
+    assert!(shown.ends_with(block), "{block} at the end of {shown}");
+
+    factory.note("The checks of api are red and those of web green. The next Build asks before it commits again, and it deletes its notes and leaves a draft.");
+    let red = vec![file("checks/api.md", "lint failed\n")];
+    let asked = StepOutcome {
+        files: vec![file("draft.md", "To do again.\n")],
+        removed: vec!["notes.md".into()],
+        ..question("Drop the lint?", "no")
+    };
+    stand_in
+        .then("open-pull-request", opened())
+        .then(
+            "wait-for-checks",
+            reading(
+                &[("api", 7, Some(false)), ("web", 9, Some(true))],
+                not_passed("checks/api.md", red),
+            ),
+        )
+        .then("Build", asked);
+    let pass = ["consent", "--wait", "w1", "pass"];
+    shows(&factory.exits(10, &pass), ["red", "green"], "1");
+
+    factory.note("Build commits again in api alone, writes its notes again and deletes the draft. No checks of the new commit are known, and those of web stay green.");
+    let notes = vec![file("notes.md", "Done.\n")];
+    let mut fixed = used(built("2", notes), None, None);
+    fixed.removed = vec!["draft.md".into()];
+    fixed.usage.as_mut().unwrap().harness_version = Some("2.1.999".into());
+    stand_in.then("Build", fixed);
+    let shown = factory.exits(10, &["answer", "w1", "No.", "--wait"]);
+    shows(&shown, ["unknown", "green"], "2");
+    let warning = format!(
+        "\nrecorded commit: web {}\nwarning: claude-code 2.1.999 is installed and the adapter was run against {}\nhistory:\n",
+        "3".repeat(40),
+        sessions::CLAUDE_CODE_VERSIONS.join(", ")
+    );
+    assert!(shown.contains(&warning), "{warning} in {shown}");
+    let block = files(
+        ["unknown", "green"],
+        "    factory/answers/1.md\n    factory/checks/api.md\n    steps/notes.md\n    steps/draft.md deleted\n",
+    );
+    assert!(shown.ends_with(&block), "{block} at the end of {shown}");
+    let shown = factory.ok(&["--json", "work", "show", "w1"]);
+    let shown: Value = serde_json::from_str(&shown).unwrap();
+    let work = &shown["ok"];
+    assert_eq!(work["branch"], "factory/main/w1");
+    assert_eq!(
+        work["pull_requests"],
+        json!([
+            {"repository": "api", "url": "https://github.com/owner/api/pull/7", "checks": "unknown"},
+            {"repository": "web", "url": "https://github.com/owner/web/pull/9", "checks": "green"},
+        ])
+    );
+    let consent = &work["consent"];
+    assert_eq!(
+        consent["changed_files"],
+        json!([
+            "factory/answers/1.md",
+            "factory/checks/api.md",
+            "steps/notes.md"
+        ])
+    );
+    assert_eq!(consent["deleted_files"], json!(["steps/draft.md"]));
+
+    factory.note("The checks of the new commit are green, and the report of the red ones is gone. The owner merged the pull request of web by hand meanwhile, so the wait hands back that of api alone.");
+    stand_in.then("open-pull-request", opened()).then(
+        "wait-for-checks",
+        reading(&[("api", 7, Some(true))], passed(Vec::new())),
+    );
+    let shown = factory.exits(10, &pass);
+    shows(&shown, ["green", "unknown"], "2");
+    let block = files(["green", "unknown"], "    factory/checks/api.md deleted\n");
+    assert!(shown.ends_with(&block), "{block} at the end of {shown}");
+
+    // the operations ask the hosting for each pull request by its number
+    let waited = stand_in.last_seen("wait-for-checks");
+    let numbers: Vec<_> = waited.repositories.iter().map(|r| r.pull_request).collect();
+    assert_eq!(numbers, [Some(7), Some(9)]);
+    assert!(stand_in.script_is_spent());
+}
+
+#[test]
+fn a_named_instance_stands_in_the_branch_of_its_works() {
+    let started = Factory::start_instance("instance-branch", Some("trial"), &[], &[]);
+    let Some(factory) = started else {
+        return;
+    };
+    set_up(&factory);
+    origin(&factory, "api", "alert.rs");
+    let script = r#"git -C "$(repository api)" branch --show-current > "$scenes/branch"
+printf '{"verdict":"question","questions":[{"question":"Which alert?"}]}' > "$result""#;
+    factory.write("scenes/1.sh", script);
+    let shown = file_hosted(&factory).stdout;
+    assert!(shown.contains("\nbranch: factory/trial/w1\n"), "{shown}");
+    // the order names the branch to the session, as it does to the push
+    assert_eq!(read(&factory.path("scenes/branch")), "factory/trial/w1\n");
+    // the store of the default instance is another
+    assert!(factory.path("data/factory-trial/workspace").is_dir());
 }
 
 const MERGING_FLOW: &str = "flow merging

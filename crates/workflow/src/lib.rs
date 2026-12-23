@@ -12,8 +12,8 @@ use sessions::AcpConfiguration;
 
 use domain::{
     Command, Conflict, Entry, Event, FACTORY_PART, Flow, Operation, Project, ProjectData,
-    ProjectRepository, REQUEST_FILE, RecordedCommit, STEPS_PART, StartReason, State, Status,
-    StepKind, StopReason, Usage, Verdict, Work, WorkRepository,
+    ProjectRepository, REQUEST_FILE, RecordedCommit, RecordedPullRequest, STEPS_PART, StartReason,
+    State, Status, StepKind, StopReason, Usage, Verdict, Work, WorkRepository,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +31,25 @@ pub struct StepRepository {
     // the start commit, once the first session of the work started
     pub start: Option<String>,
     pub commit: Option<String>,
+    // the number of the pull request of the work, once an operation recorded it
+    pub pull_request: Option<u64>,
+}
+
+impl StepRepository {
+    pub fn of(work: &Work, repository: &WorkRepository) -> StepRepository {
+        StepRepository {
+            name: repository.name.clone(),
+            writable: repository.writable,
+            address: repository.address.clone(),
+            base: repository.base.clone(),
+            start: work.starts.get(&repository.name).cloned(),
+            commit: work.commits.get(&repository.name).cloned(),
+            pull_request: work
+                .pull_requests
+                .get(&repository.name)
+                .map(|pull| pull.number),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +97,8 @@ pub struct StepOutcome {
     pub commits: Vec<RecordedCommit>,
     // an operation that did not pass for a conflict alone names each one
     pub conflicts: Vec<Conflict>,
+    // those Open pull request opened or found, and those whose checks Wait for checks read
+    pub pull_requests: Vec<RecordedPullRequest>,
     // what the report of a session carried; none for an operation
     pub usage: Option<Usage>,
 }
@@ -1116,14 +1137,7 @@ impl<S: Store> Factory<S> {
             repositories: work
                 .repositories
                 .iter()
-                .map(|repository| StepRepository {
-                    name: repository.name.clone(),
-                    writable: repository.writable,
-                    address: repository.address.clone(),
-                    base: repository.base.clone(),
-                    start: work.starts.get(&repository.name).cloned(),
-                    commit: work.commits.get(&repository.name).cloned(),
-                })
+                .map(|repository| StepRepository::of(work, repository))
                 .collect(),
             toolchains: work.toolchains.clone(),
             host_tools: project.data.host_tools.clone(),
@@ -1229,6 +1243,7 @@ impl<S: Store> Factory<S> {
             removed,
             commits,
             conflicts: outcome.conflicts,
+            pull_requests: outcome.pull_requests,
             usage: outcome.usage,
         };
         Ok(self.store.record(&files, &stored, &[event], &message)?)

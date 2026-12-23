@@ -580,26 +580,40 @@ fn work(view: &WorkView) -> String {
         outcome.red_checks,
         outcome.merged_without_fix
     ));
+    let published = published(view);
+    text.extend(published.iter().map(|line| format!("{line}\n")));
     for recorded in &view.commits {
         text.push_str(&format!(
             "recorded commit: {} {}\n",
             recorded.repository, recorded.commit
         ));
     }
+    for warning in &view.warnings {
+        text.push_str(&format!("warning: {warning}\n"));
+    }
     text.push_str("history:\n");
     for item in &view.history {
         text.push_str(&format!("  {}\n", entry(item)));
     }
     if let Some(consent) = &view.consent {
-        text.push_str(&consent_text(consent));
-    }
-    for warning in &view.warnings {
-        text.push_str(&format!("warning: {warning}\n"));
+        text.push_str(&consent_text(consent, &published));
     }
     text
 }
 
-fn consent_text(consent: &ConsentView) -> String {
+// the branch of the work and its pull requests, which a consent step shows too
+fn published(view: &WorkView) -> Vec<String> {
+    let branch = view.branch.iter().map(|branch| format!("branch: {branch}"));
+    let pull_requests = view.pull_requests.iter().map(|pull| {
+        format!(
+            "pull request: {} {}, checks {}",
+            pull.repository, pull.url, pull.checks
+        )
+    });
+    branch.chain(pull_requests).collect()
+}
+
+fn consent_text(consent: &ConsentView, published: &[String]) -> String {
     let mut text = format!(
         "consent {} shows:\n  walked since the previous consent:\n",
         consent.step
@@ -623,9 +637,13 @@ fn consent_text(consent: &ConsentView) -> String {
     for item in &consent.rounds_used_by {
         text.push_str(&format!("    {}\n", report(item)));
     }
+    text.extend(published.iter().map(|line| format!("  {line}\n")));
     text.push_str("  files changed since the previous consent:\n");
     for file in &consent.changed_files {
         text.push_str(&format!("    {file}\n"));
+    }
+    for file in &consent.deleted_files {
+        text.push_str(&format!("    {file} deleted\n"));
     }
     text
 }

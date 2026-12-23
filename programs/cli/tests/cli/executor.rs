@@ -26,7 +26,7 @@ const PASSED: &str = r#"printf '{"verdict":"passed"}' > "$result""#;
 
 // the mirror of github:owner/<name> with no remote, which the executor takes as it is
 pub fn origin(factory: &Factory, name: &str, file: &str) {
-    let directory = mirror(name);
+    let directory = mirror(name).replacen("factory", &factory.directory(), 1);
     fs::create_dir_all(factory.path(&directory)).unwrap();
     factory.git(&directory, &["init", "--quiet", "--initial-branch=main"]);
     fs::write(factory.path(&format!("{directory}/{file}")), "base\n").unwrap();

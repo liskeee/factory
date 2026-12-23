@@ -240,6 +240,7 @@ mod tests {
             removed: Vec::new(),
             commits: Vec::new(),
             conflicts: Vec::new(),
+            pull_requests: Vec::new(),
             usage: usage(tokens),
         };
         vec![
@@ -346,6 +347,7 @@ mod tests {
                 _ => Vec::new(),
             },
             conflicts: Vec::new(),
+            pull_requests: Vec::new(),
             usage: None,
         };
         let consent = |passed| Event::ConsentGiven {

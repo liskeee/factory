@@ -54,7 +54,7 @@ fn hosting() -> GitHub {
 }
 
 impl LocalExecutor {
-    pub fn from_env(channel: PathBuf) -> LocalExecutor {
+    pub fn from_env(channel: PathBuf, instance: String) -> LocalExecutor {
         let seconds = |name: &str, default: u64| {
             Duration::from_secs(
                 std::env::var(name)
@@ -65,11 +65,7 @@ impl LocalExecutor {
         };
         LocalExecutor {
             channel,
-            // shortcut: any value of FACTORY_INSTANCE is taken; the check of its form comes with the lifecycle of instances
-            instance: std::env::var("FACTORY_INSTANCE")
-                .ok()
-                .filter(|instance| !instance.is_empty())
-                .unwrap_or_else(|| "main".into()),
+            instance,
             waiting: Waiting {
                 interval: seconds("FACTORY_POLL_SECONDS", 30),
                 limit: seconds("FACTORY_CHECKS_SECONDS", 3600),
@@ -101,7 +97,7 @@ impl LocalExecutor {
             branch: &branch,
         }
         .run(operation, request)
-        .map(escaped_stop);
+        .map(escaped_end);
         let rate = github.rate_limit().map_or_else(
             || "unknown".to_string(),
             |rate| {
@@ -692,22 +688,27 @@ fn handed_over(
             })
             .collect(),
         conflicts: Vec::new(),
+        pull_requests: Vec::new(),
         usage: None,
     }))
 }
 
-// The hosting's answers reach the owner's terminal with the reason of a stop.
-fn escaped_stop(end: StepEnd) -> StepEnd {
-    let StepEnd::Stopped(mut reason) = end else {
-        return end;
-    };
-    if let StopReason::HostingRefused { cause }
-    | StopReason::ChecksWithoutResult { cause }
-    | StopReason::MergeIncomplete { cause, .. } = &mut reason
-    {
-        *cause = contracts::escaped(cause);
+// The hosting's answers reach the owner's terminal with the reason of a stop and the address of a pull request.
+fn escaped_end(mut end: StepEnd) -> StepEnd {
+    match &mut end {
+        StepEnd::Stopped(
+            StopReason::HostingRefused { cause }
+            | StopReason::ChecksWithoutResult { cause }
+            | StopReason::MergeIncomplete { cause, .. },
+        ) => *cause = contracts::escaped(cause),
+        StepEnd::Handed(outcome) => {
+            for pull in &mut outcome.pull_requests {
+                pull.url = contracts::escaped(&pull.url);
+            }
+        }
+        _ => {}
     }
-    StepEnd::Stopped(reason)
+    end
 }
 
 fn invalid(problem: String) -> String {
@@ -732,6 +733,8 @@ mod tests {
     use std::io::Read;
     use std::os::unix::net::UnixListener;
 
+    use domain::RecordedPullRequest;
+
     use super::*;
 
     #[test]
@@ -753,15 +756,34 @@ mod tests {
         let said = stops("bu\u{1b}[2Jild cancelled\ntakes: pass");
         let shown = stops("bu\\u{1b}[2Jild cancelled\\u{a}takes: pass");
         for (said, shown) in said.into_iter().zip(shown) {
-            assert_eq!(
-                escaped_stop(StepEnd::Stopped(said)),
-                StepEnd::Stopped(shown)
-            );
+            assert_eq!(escaped_end(StepEnd::Stopped(said)), StepEnd::Stopped(shown));
         }
         let waits = StepEnd::NotYet {
             after: Duration::from_secs(30),
         };
-        assert_eq!(escaped_stop(waits.clone()), waits);
+        assert_eq!(escaped_end(waits.clone()), waits);
+    }
+
+    #[test]
+    fn the_address_of_a_pull_request_is_escaped_as_it_reaches_the_engine() {
+        let opened = |url: &str| {
+            let result = br#"{"verdict":"passed"}"#;
+            let end = handed_over(result, Vec::new(), Vec::new(), Vec::new()).unwrap();
+            let StepEnd::Handed(mut outcome) = end else {
+                panic!("{end:?}");
+            };
+            outcome.pull_requests.push(RecordedPullRequest {
+                repository: "api".into(),
+                number: 7,
+                url: url.into(),
+                green: None,
+            });
+            StepEnd::Handed(outcome)
+        };
+        assert_eq!(
+            escaped_end(opened("https://hosting/7\u{1b}[2J\nstatus: ended")),
+            opened("https://hosting/7\\u{1b}[2J\\u{a}status: ended")
+        );
     }
 
     #[test]
@@ -782,7 +804,8 @@ mod tests {
             std::env::temp_dir().join(format!("factory-engine-{name}-{}", std::process::id()));
         let channel = root.join("executor.sock");
         let listener = contracts::bind_private(&channel).unwrap();
-        (root, listener, LocalExecutor::from_env(channel))
+        let executor = LocalExecutor::from_env(channel, "main".into());
+        (root, listener, executor)
     }
 
     // the executor's end of the next connection of the engine, which waits for an order
@@ -976,7 +999,8 @@ mod tests {
             let since = SystemTime::now().duration_since(UNIX_EPOCH);
             since.unwrap().as_secs()
         };
-        let executor = LocalExecutor::from_env(PathBuf::from("/nonexistent/executor.sock"));
+        let channel = PathBuf::from("/nonexistent/executor.sock");
+        let executor = LocalExecutor::from_env(channel, "main".into());
         let budget = Machine::budget(&executor);
         let resets_at = seconds() + 1;
         let shown = std::thread::scope(|scope| {

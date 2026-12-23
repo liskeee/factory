@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use contracts::{
     ClassView, ConsentView, ContextSpread, CostView, EntryView, FileView, FlowView, HarnessView,
     LimitWindow, LimitsView, OutcomeView, PendingDecision, ProjectRepositoryView, ProjectView,
-    ReportView, RepositoryChoice, RepositoryCommit, RunningSessionView, SessionView, Spread,
-    StatusView, TokensSpread, UsageView, WorkLine, WorkView,
+    PullRequestView, ReportView, RepositoryChoice, RepositoryCommit, RunningSessionView,
+    SessionView, Spread, StatusView, TokensSpread, UsageView, WorkLine, WorkView,
 };
 use domain::{
     Asked, Command, Cost, Entry, Origin, Project, Session, StartReason, State, Status, StepKind,
@@ -94,6 +94,7 @@ fn status_view(work: &Work, waiting: Option<&str>, budget: Option<u64>) -> Statu
 // `tokens` is the running total of the running session, `now` the engine's time in seconds
 pub fn work_view(
     work: &Work,
+    branch: String,
     waiting: Option<&str>,
     budget: Option<u64>,
     tokens: Option<u64>,
@@ -159,6 +160,25 @@ pub fn work_view(
                 merged_without_fix: outcome.merged_without_fix,
             }
         },
+        branch: work
+            .repositories
+            .iter()
+            .any(|repository| repository.writable)
+            .then_some(branch),
+        pull_requests: work
+            .pull_requests
+            .values()
+            .map(|pull| PullRequestView {
+                repository: pull.repository.clone(),
+                url: pull.url.clone(),
+                checks: match pull.green {
+                    Some(true) => "green",
+                    Some(false) => "red",
+                    None => "unknown",
+                }
+                .into(),
+            })
+            .collect(),
         warnings: harnesses
             .iter()
             .find(|harness| harness.name == work.harness)
@@ -520,13 +540,13 @@ fn consent_view(work: &Work, consent: usize) -> ConsentView {
         })
         .collect();
     let walked = work.since_last_consent();
-    let mut changed_files = BTreeSet::new();
+    let mut touched = BTreeSet::new();
     for entry in walked {
         match entry {
-            Entry::Step(run) => changed_files.extend(run.files.iter().cloned()),
+            Entry::Step(run) => touched.extend(run.files.iter().chain(&run.removed).cloned()),
             Entry::Answer { file } | Entry::Remark { file, .. } => {
-                changed_files.insert(file.clone());
-                changed_files.extend(work.attachments.get(file).into_iter().flatten().cloned());
+                touched.insert(file.clone());
+                touched.extend(work.attachments.get(file).into_iter().flatten().cloned());
             }
             Entry::Consent { .. }
             | Entry::Unfinished { .. }
@@ -534,6 +554,10 @@ fn consent_view(work: &Work, consent: usize) -> ConsentView {
             | Entry::Command { .. } => {}
         }
     }
+    let files = work.files();
+    let (changed_files, deleted_files) = touched
+        .into_iter()
+        .partition(|file| files.contains_key(file));
     let history = work.moves();
     let rounds_used_by = history
         .iter()
@@ -570,7 +594,8 @@ fn consent_view(work: &Work, consent: usize) -> ConsentView {
         rounds_used: work.rounds_used,
         round_limit: work.flow.rounds,
         rounds_used_by,
-        changed_files: changed_files.into_iter().collect(),
+        changed_files,
+        deleted_files,
     }
 }
 

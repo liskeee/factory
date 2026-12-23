@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::event::{
-    Asked, Conflict, Event, ProjectData, ProjectRepository, RecordedCommit, Usage, Verdict,
-    WorkRepository,
+    Asked, Conflict, Event, ProjectData, ProjectRepository, RecordedCommit, RecordedPullRequest,
+    Usage, Verdict, WorkRepository,
 };
 use crate::flow::{Flow, LIBRARY, Operation, StepKind};
 
@@ -287,6 +287,8 @@ pub struct Work {
     pub starts: BTreeMap<String, String>,
     // the commit of the base branch each repository last conflicted with
     pub conflicts: BTreeMap<String, String>,
+    // the pull request of each repository, with its checks as the last Wait for checks read them on the recorded commit
+    pub pull_requests: BTreeMap<String, RecordedPullRequest>,
     pub status: Status,
     // what the cleanup of the ended work left, once it ran
     pub cleanup: Option<Vec<String>>,
@@ -485,6 +487,12 @@ impl Work {
         self.ready_at = self.last_at;
         if let Some(next) = self.flow.steps.get(step) {
             *self.visits.entry(next.name.clone()).or_default() += 1;
+            // the checks are read again
+            if next.kind == StepKind::Operation(Operation::WaitForChecks) {
+                for pull in self.pull_requests.values_mut() {
+                    pull.green = None;
+                }
+            }
         }
         self.status = match self.flow.steps.get(step) {
             None => Status::Ended { by_owner: false },
@@ -516,8 +524,14 @@ impl Work {
                 .insert(conflict.repository.clone(), conflict.commit.clone());
         }
         for recorded in &run.commits {
-            self.commits
+            let before = self
+                .commits
                 .insert(recorded.repository.clone(), recorded.commit.clone());
+            if before.as_ref() != Some(&recorded.commit)
+                && let Some(pull) = self.pull_requests.get_mut(&recorded.repository)
+            {
+                pull.green = None;
+            }
         }
         self.history.push(Entry::Step(run));
         match verdict {
@@ -752,6 +766,7 @@ impl State {
                     commits: BTreeMap::new(),
                     starts: BTreeMap::new(),
                     conflicts: BTreeMap::new(),
+                    pull_requests: BTreeMap::new(),
                     status: Status::Ended { by_owner: false },
                     cleanup: None,
                     red_checks: 0,
@@ -770,10 +785,17 @@ impl State {
                 removed,
                 commits,
                 conflicts,
+                pull_requests,
                 usage,
             } => {
                 let at = self.at;
                 if let Some(work) = self.work_mut(&work) {
+                    for mut pull in pull_requests {
+                        let known = work.pull_requests.get(&pull.repository);
+                        // Open pull request reads no checks
+                        pull.green = pull.green.or(known.and_then(|known| known.green));
+                        work.pull_requests.insert(pull.repository.clone(), pull);
+                    }
                     let session = work.end_session(step, usage, at);
                     work.end_step(
                         step,
@@ -1003,6 +1025,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             conflicts: Vec::new(),
+            pull_requests: Vec::new(),
             usage: None,
         }
     }
@@ -1288,6 +1311,7 @@ mod tests {
                     base: "main".into(),
                     commit: commit.into(),
                 }],
+                pull_requests: Vec::new(),
                 usage: None,
             },
         ]
@@ -1303,6 +1327,64 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_request_keeps_the_checks_the_last_wait_read_until_another_commit_is_recorded() {
+        let built = |commit: &str| {
+            let mut built = ended(0, PASSED);
+            if let Event::StepEnded { commits, .. } = &mut built {
+                commits[0].commit = commit.into();
+            }
+            built
+        };
+        // an operation that ends with the pull request of api as it read it
+        let read = |step, verdict, number, green| {
+            let mut read = ended(step, verdict);
+            if let Event::StepEnded { pull_requests, .. } = &mut read {
+                pull_requests.push(RecordedPullRequest {
+                    repository: "api".into(),
+                    number,
+                    url: format!("https://hosting/pull/{number}"),
+                    green,
+                });
+            }
+            read
+        };
+        let consent = |step, passed| Event::ConsentGiven {
+            work: "w1".into(),
+            step,
+            passed,
+            remark: None,
+        };
+        let mut events = filed();
+        if let Event::WorkFiled { flow, .. } = &mut events[0] {
+            *flow = "flow build\nrounds 1\nsession Build class=standard\noperation open-pull-request back=Build\nconsent Look back=Build\noperation wait-for-checks back=Build\nconsent Approve back=Build\n".into();
+        }
+        for (event, known) in [
+            (built("one"), vec![]),
+            (read(1, PASSED, 7, None), vec![(7, None)]),
+            (consent(2, true), vec![(7, None)]),
+            (
+                read(3, not_passed(), 7, Some(false)),
+                vec![(7, Some(false))],
+            ),
+            // Build leaves the commit as it was, and Open pull request reads no checks
+            (built("one"), vec![(7, Some(false))]),
+            (read(1, PASSED, 7, None), vec![(7, Some(false))]),
+            // the wait that begins reads them again
+            (consent(2, true), vec![(7, None)]),
+            (read(3, PASSED, 7, Some(true)), vec![(7, Some(true))]),
+            (consent(4, false), vec![(7, Some(true))]),
+            (built("two"), vec![(7, None)]),
+            // #7 was merged meanwhile, so the new commit got a pull request of its own
+            (read(1, PASSED, 8, None), vec![(8, None)]),
+        ] {
+            events.push(event);
+            let pulls = fold(&events).pull_requests;
+            let pulls: Vec<_> = pulls.values().map(|p| (p.number, p.green)).collect();
+            assert_eq!(pulls, known, "after {:?}", events.last());
+        }
+    }
+
+    #[test]
     fn a_conflict_with_the_base_sends_the_work_back_and_uses_no_round() {
         let mut red = hosted(&[]);
         red.extend([ended(0, PASSED), ended(1, PASSED)]);
@@ -1314,6 +1396,7 @@ mod tests {
             removed: Vec::new(),
             commits: Vec::new(),
             conflicts: Vec::new(),
+            pull_requests: Vec::new(),
             usage: None,
         });
         assert!(fold(&red).files().contains_key("factory/checks/api.md"));
