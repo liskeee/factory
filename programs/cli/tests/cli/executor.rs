@@ -1679,9 +1679,142 @@ fn the_machine_stops_a_work_for_its_identity_a_host_tool_and_a_toolchain_until_t
     );
     let show = factory.ok(&["work", "show", "w1"]);
     let base = trimmed(factory.git(&mirror("api"), &["rev-parse", "HEAD"]));
+    // no session of Plan ran before the three stops, so none of the retries made a visit or a repeated session
     assert!(
-        history_line(&show, "Plan visit 4").contains(&format!("recorded api {base}")),
+        history_line(&show, "Plan visit 1")
+            .contains(&format!("recorded api {base}; session strong, first, ")),
         "{show}"
+    );
+}
+
+const NO_IDENTITY: &str = "status: stopped at Note: the machine has no commit identity";
+
+#[test]
+fn a_session_after_an_answer_and_a_stop_of_the_machine_gets_the_answer_and_the_clone_as_left() {
+    let Some(factory) = Factory::start_processes("executor-machine-answer") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    scene(
+        &factory,
+        1,
+        r#"printf 'first\n' > "$(repository api)/draft.txt"
+printf '{"verdict":"question","questions":[{"question":"hello.txt or hi.txt?"}]}' > "$result"
+"#,
+    );
+    scene(
+        &factory,
+        2,
+        &format!("ls \"$(repository api)\" > \"$scenes/2.api-files\"\n{PASSED}\n"),
+    );
+
+    factory.note("Note leaves an uncommitted file in its clone and asks the owner.");
+    let run = file_asking_work(&factory);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+
+    factory.note("The machine loses its commit identity, so the answer starts no session.");
+    let identity = factory.path("gitconfig");
+    let away = identity.with_extension("away");
+    fs::rename(&identity, &away).unwrap();
+    let run = factory.run(&["answer", "--wait", "w1", "hello.txt"]);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains(NO_IDENTITY), "{}", run.stdout);
+
+    factory.note("The owner sets the identity again and retries: the session after the answer starts, in the visit that asked.");
+    fs::rename(&away, &identity).unwrap();
+    let run = factory.run(&["work", "retry", "w1", "--wait"]);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    let message = scene_file(&factory, "2.message");
+    assert!(
+        message.contains("They are settled: do not ask them again.\nQuestion: hello.txt or hi.txt?\n\nAnswer: hello.txt\nThe work folder"),
+        "{message}"
+    );
+    assert_eq!(
+        scene_file(&factory, "2.api-files"),
+        "alert.rs\ndraft.txt\n",
+        "the clone is as the session that asked left it"
+    );
+    assert!(
+        history_line(&run.stdout, "Note visit 1: passed").contains("session fast, after answer, "),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_fresh_start_after_a_stop_of_the_machine_gets_the_clone_and_the_files_of_steps_as_left() {
+    let Some(factory) = Factory::start_processes("executor-machine-fresh") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    scene(
+        &factory,
+        1,
+        r#"printf 'first\n' > "$(repository api)/draft.txt"
+printf 'kept\n' > "$folder/steps/note.md"
+touch "$scenes/1.ready"
+while [ ! -e "$scenes/1.go" ]; do sleep 0.05; done
+exit 4
+"#,
+    );
+    scene(
+        &factory,
+        2,
+        &format!(
+            "ls \"$(repository api)\" > \"$scenes/2.api-files\"\nls \"$folder/steps\" > \"$scenes/2.steps\"\n{PASSED}\n"
+        ),
+    );
+
+    factory.note("The machine loses its commit identity while the first session runs, which then ends with no result.");
+    let filing = factory.begin(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "asking",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "--wait",
+        "Greet the readers.",
+    ]);
+    wait_for_file(&factory, "1.ready");
+    let identity = factory.path("gitconfig");
+    let away = identity.with_extension("away");
+    fs::rename(&identity, &away).unwrap();
+    factory.write("scenes/1.go", "");
+    let run = filing.finish(&factory);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains(NO_IDENTITY), "{}", run.stdout);
+
+    factory.note("The owner sets the identity again and retries: the step starts fresh, in the visit that was interrupted.");
+    fs::rename(&away, &identity).unwrap();
+    let run = factory.run(&["work", "retry", "w1", "--wait"]);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    let message = scene_file(&factory, "2.message");
+    assert!(
+        message.contains(
+            "This step was interrupted: the session exited with status 4 and no result file."
+        ),
+        "{message}"
+    );
+    assert_eq!(
+        (
+            scene_file(&factory, "2.api-files").as_str(),
+            scene_file(&factory, "2.steps").as_str()
+        ),
+        ("alert.rs\ndraft.txt\n", "note.md\n"),
+        "the clone and the files of steps are as the interrupted session left them"
+    );
+    assert!(
+        history_line(&run.stdout, "Note visit 1: passed").contains("session fast, fresh start, "),
+        "{}",
+        run.stdout
     );
 }
 

@@ -147,6 +147,7 @@ impl LocalExecutor {
             match self.exchange::<PrepareReport>(&order)? {
                 PrepareReport::Prepared { heads } => return Ok(Ok(heads)),
                 PrepareReport::Stopped { stop } => {
+                    // a stop added here is added to `before_session` of the fold too, or its retry starts a new visit
                     return Ok(Err(match stop {
                         MachineStop::NoCommitIdentity => StopReason::NoCommitIdentity,
                         MachineStop::ToolchainInstallFailed { toolchain, cause } => {

@@ -304,13 +304,50 @@ impl Work {
             .unwrap_or(0)
     }
 
-    // The history without the remarks sent to the work: they moved nothing, so what reads the
-    // history by the place of its entries reads this.
+    // The history without what moved nothing: the remarks sent to the work, and a stop before a
+    // session with the retry that answers it. What reads the history by the place of its entries
+    // reads this.
     pub fn moves(&self) -> Vec<&Entry> {
+        let mut stopped = false;
         self.history
             .iter()
-            .filter(|entry| !matches!(entry, Entry::Remark { sent: true, .. }))
+            .filter(|entry| match entry {
+                Entry::Remark { sent: true, .. } => false,
+                Entry::Stop { step, reason } if self.before_session(step, reason) => {
+                    stopped = true;
+                    false
+                }
+                Entry::Command {
+                    command: Command::Retry,
+                    ..
+                } if stopped => {
+                    stopped = false;
+                    false
+                }
+                _ => {
+                    stopped = false;
+                    true
+                }
+            })
             .collect()
+    }
+
+    // Whether the machine raised the stop while it prepared a session of the step, so that no
+    // session ran. A refusal by the hosting also stops an operation, which did run. A stop of an
+    // earlier flow may read wrong here: it lies before the change of the flow, and what reads the
+    // last moves does not look past that.
+    fn before_session(&self, step: &str, reason: &StopReason) -> bool {
+        matches!(
+            reason,
+            StopReason::HostingRefused { .. }
+                | StopReason::NoCommitIdentity
+                | StopReason::ToolchainInstallFailed { .. }
+                | StopReason::HostToolMissing { .. }
+        ) && self
+            .flow
+            .steps
+            .iter()
+            .any(|known| known.name == step && matches!(known.kind, StepKind::Session { .. }))
     }
 
     // why the next session of the step the work is ready at starts
@@ -828,9 +865,15 @@ impl State {
                             work.rounds_used += 1;
                             work.enter(back);
                         }
-                        _ => {
+                        (reason, _) => {
                             work.command(Command::Retry, step, String::new());
-                            work.enter(step);
+                            // no session ran, so the visit goes on with its fresh starts
+                            if work.before_session(&work.name(step), &reason) {
+                                work.ready_at = work.last_at;
+                                work.status = Status::Ready { step };
+                            } else {
+                                work.enter(step);
+                            }
                         }
                     }
                 }
@@ -1577,6 +1620,137 @@ mod tests {
         let work = fold(&events);
         assert_eq!(work.start_reason(0), StartReason::AfterAnswer);
         assert_eq!(work.fresh_starts, 1);
+    }
+
+    #[test]
+    fn a_stop_before_a_session_and_the_retry_that_answers_it_move_nothing() {
+        let mut answered = filed();
+        answered.extend([
+            started(0, StartReason::FirstRun),
+            ended(
+                0,
+                Verdict::Question {
+                    questions: vec![Asked {
+                        question: "Which?".into(),
+                        recommendation: None,
+                    }],
+                },
+            ),
+            Event::QuestionAnswered {
+                work: "w1".into(),
+                file: "factory/answers/1.md".into(),
+            },
+        ]);
+        let mut interrupted = filed();
+        interrupted.extend([
+            started(0, StartReason::FirstRun),
+            unfinished(0, true),
+            started(0, StartReason::FreshStart),
+            unfinished(0, true),
+        ]);
+        let stops = [
+            StopReason::NoCommitIdentity,
+            StopReason::ToolchainInstallFailed {
+                toolchain: "node@22.23.5".into(),
+                cause: "no such version".into(),
+            },
+            StopReason::HostToolMissing {
+                tool: "python3".into(),
+            },
+            StopReason::HostingRefused {
+                cause: "the mirror of api was refused".into(),
+            },
+        ];
+        for (events, reason) in [
+            (filed(), StartReason::FirstRun),
+            (reviews_not_passed(1), StartReason::Round),
+            (answered, StartReason::AfterAnswer),
+            (interrupted, StartReason::FreshStart),
+        ] {
+            let before = fold(&events);
+            assert_eq!(before.start_reason(0), reason);
+            for stop in &stops {
+                let mut events = events.clone();
+                events.push(Event::StepStopped {
+                    work: "w1".into(),
+                    step: 0,
+                    reason: stop.clone(),
+                });
+                assert_eq!(fold(&events).status, stopped(0, stop.clone()));
+                // what the owner sends at the stop does not part it from its retry
+                events.push(Event::RemarkSent {
+                    work: "w1".into(),
+                    file: "factory/remarks/9.md".into(),
+                });
+                events.push(Event::WorkRetried {
+                    work: "w1".into(),
+                    rounds: None,
+                });
+                let work = fold(&events);
+                assert_eq!(
+                    (work.status.clone(), work.ready_at),
+                    (Status::Ready { step: 0 }, 10 * (events.len() as u64 - 1)),
+                    "the retry sets the work at its step again"
+                );
+                assert_eq!(
+                    (
+                        work.moves(),
+                        &work.visits,
+                        work.fresh_starts,
+                        work.start_reason(0)
+                    ),
+                    (before.moves(), &before.visits, before.fresh_starts, reason),
+                    "after {reason:?} and {stop:?}"
+                );
+                assert_eq!(
+                    work.history[before.history.len()],
+                    Entry::Stop {
+                        step: "Build".into(),
+                        reason: stop.clone()
+                    },
+                    "the owner still reads the stop"
+                );
+                assert_eq!(commands(&work).last(), Some(&(Command::Retry, "Build", "")));
+            }
+        }
+
+        // the owner answers such a stop with a change of the flow: a later retry answers another stop
+        let mut events = filed();
+        events.extend([
+            Event::StepStopped {
+                work: "w1".into(),
+                step: 0,
+                reason: StopReason::NoCommitIdentity,
+            },
+            flow_changed(FIX, 0),
+            ended(0, not_passed()),
+            Event::WorkRetried {
+                work: "w1".into(),
+                rounds: None,
+            },
+        ]);
+        assert_eq!(fold(&events).start_reason(0), StartReason::OwnerCommand);
+    }
+
+    #[test]
+    fn a_retry_at_a_refusal_by_the_hosting_at_an_operation_runs_it_in_a_new_visit() {
+        let mut events = hosted(&[]);
+        events.push(ended(0, Verdict::Passed));
+        events.push(Event::StepStopped {
+            work: "w1".into(),
+            step: 1,
+            reason: StopReason::HostingRefused {
+                cause: "no right to push".into(),
+            },
+        });
+        events.push(Event::WorkRetried {
+            work: "w1".into(),
+            rounds: None,
+        });
+        let work = fold(&events);
+        assert_eq!(work.status, Status::Ready { step: 1 });
+        assert_eq!(work.visit(1), 2, "the operation ran and runs again");
+        assert_eq!(work.moves().len(), work.history.len());
     }
 
     #[test]
