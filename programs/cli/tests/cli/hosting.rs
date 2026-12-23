@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::support::{Factory, Run, read};
+use crate::support::{Factory, Run, host_git, read};
 
 const BUILD_FLOW: &str = "flow build
 rounds 3
@@ -195,7 +195,7 @@ fn start(scenario: &str, limit: &str, base: Option<&str>) -> Option<Run25> {
         run.sandbox.run,
         run.sandbox.base()
     ));
-    let clone = Command::new("git")
+    let clone = host_git(&factory.root)
         .args([
             "clone",
             "--quiet",
@@ -208,7 +208,6 @@ fn start(scenario: &str, limit: &str, base: Option<&str>) -> Option<Run25> {
             &format!("https://github.com/{slug}.git"),
             "hand/tiny",
         ])
-        .current_dir(&factory.root)
         .status()
         .unwrap();
     assert!(clone.success());
@@ -369,9 +368,8 @@ fn a_conflict_with_the_base_branch_uses_no_round_and_stops_the_work_when_it_retu
             }
             thread::sleep(Duration::from_millis(200));
         }
-        let pushed = Command::new("git")
+        let pushed = host_git(&hand)
             .args(["push", "--quiet", "origin", &moved])
-            .current_dir(&hand)
             .status()
             .unwrap();
         fs::write(scenes.join("base-moved"), "").unwrap();

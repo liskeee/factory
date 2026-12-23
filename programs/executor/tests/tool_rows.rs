@@ -1,8 +1,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use sandbox::{Ended, Execution, Exit, Grant, MEDIATOR_LOG, Mediation};
@@ -67,6 +66,18 @@ impl Root {
             ),
         );
         ran.ended
+    }
+
+    // the work becomes a clone of a checkout of the machine; this Git works in no repository that the environment
+    // of the test names
+    fn clone_of(&self, checkout: &Path) {
+        let work = self.path("work");
+        fs::remove_dir(&work).unwrap();
+        let (checkout, work) = (checkout.to_str().unwrap(), work.to_str().unwrap());
+        let arguments = ["clone", "--quiet", "--no-hardlinks", checkout, work];
+        let ran = sandbox::run_unisolated("git", &arguments, Path::new("."), &[]).unwrap();
+        let told = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "{told}");
     }
 }
 
@@ -193,16 +204,7 @@ fn a_product_frontend_builds_without_a_backend_or_a_token() {
     let (Some(node), Some(checkout)) = (node_on_path(), toolchain("FACTORY_NEXT_CHECKOUT")) else {
         return;
     };
-    fs::remove_dir(root.path("work")).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["clone", "--quiet", "--no-hardlinks"])
-            .arg(&checkout)
-            .arg(root.path("work"))
-            .status()
-            .unwrap()
-            .success()
-    );
+    root.clone_of(&checkout);
     let script = "corepack --version\nyarn --version\nyarn install --immutable\nyarn build";
     let ended = root.run("next-product", &root.session(script, vec![node]));
 
@@ -336,16 +338,7 @@ fn a_pnpm_monorepo_runs_its_rows_on_the_toolchain_layout() {
     ) else {
         return;
     };
-    fs::remove_dir(root.path("work")).unwrap();
-    assert!(
-        Command::new("git")
-            .args(["clone", "--quiet", "--no-hardlinks"])
-            .arg(&origin)
-            .arg(root.path("work"))
-            .status()
-            .unwrap()
-            .success()
-    );
+    root.clone_of(&origin);
     fs::create_dir_all(root.path("cache")).unwrap();
     let mut failed = Vec::new();
     // Each row is "## title" and the lines of its script; every row is a session with a fresh home.

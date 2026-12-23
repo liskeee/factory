@@ -525,9 +525,8 @@ impl Factory {
     }
 
     pub fn git(&self, directory: &str, arguments: &[&str]) -> String {
-        let output = Command::new("git")
+        let output = host_git(&self.root.join(directory))
             .args(arguments)
-            .current_dir(self.root.join(directory))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_AUTHOR_NAME", "owner")
@@ -654,6 +653,24 @@ impl Factory {
             file.write_all(text.as_bytes()).unwrap();
         }
     }
+}
+
+// Git of the test itself, which works in the repository at `directory` and never in one that the environment of
+// the test names: Git sets these for a hook and for `rebase --exec`, and the Git of both programs leaves the same out
+pub fn host_git(directory: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(directory);
+    for variable in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+    ] {
+        command.env_remove(variable);
+    }
+    command
 }
 
 fn fresh_root(name: &str) -> PathBuf {

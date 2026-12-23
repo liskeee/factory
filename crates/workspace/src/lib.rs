@@ -20,7 +20,15 @@ struct Record {
 
 pub struct Store {
     root: PathBuf,
-    _lock: File,
+    lock: File,
+}
+
+// closing the lock file frees the store only once no copy of its descriptor is left, and a child that another
+// thread starts holds one from its fork to its exec
+impl Drop for Store {
+    fn drop(&mut self) {
+        let _ = self.lock.unlock();
+    }
 }
 
 impl Store {
@@ -38,7 +46,7 @@ impl Store {
         })?;
         let store = Store {
             root: root.to_path_buf(),
-            _lock: lock,
+            lock,
         };
         // an attributes file among the files of a work or a skill changes no byte the store keeps: this one outranks it
         fs::create_dir_all(root.join(".git/info"))?;
@@ -264,7 +272,8 @@ fn git_command(root: &Path, arguments: &[&str]) -> Command {
     if let Some(above) = real.as_deref().and_then(Path::parent) {
         command.env("GIT_CEILING_DIRECTORIES", above);
     }
-    // nor in one that the environment of the engine names: Git sets these for a hook and for `rebase --exec`
+    // nor in one that the environment of the engine names: Git sets these for a hook and for `rebase --exec`,
+    // and the host Git of the executor and of the scenarios leaves the same out
     for variable in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -691,13 +700,9 @@ mod tests {
         git(&named, &["add", "--all"]).unwrap();
         git(&named, &["commit", "--quiet", "--message", "named"]).unwrap();
         fs::write(named.join("kept.txt"), "not yet committed").unwrap();
-        // the repository of a store, made here with no store opened: a lock this process took could
-        // outlive its store in a child that another test starts, and refuse the child below
+        // a store that was open before: the child puts its working tree back as it opens
         let root = temporary("naming");
-        fs::create_dir_all(&root).unwrap();
-        git(&root, &["init", "--quiet", "--initial-branch=main"]).unwrap();
-        let record_0 = ["commit", "--quiet", "--allow-empty", "--message", "0"];
-        git(&root, &record_0).unwrap();
+        drop(Store::open(&root).unwrap());
         // what Git exports to a hook and to `rebase --exec`, and what a shell for dotfiles holds
         let name = "tests::the_git_of_the_store_works_in_no_repository_that_the_environment_names";
         let child = Command::new(std::env::current_exe().unwrap())
@@ -726,7 +731,7 @@ mod tests {
         let told = String::from_utf8_lossy(&child.stdout);
         assert!(child.status.success(), "{told}");
         let log = git(&root, &["log", "--format=%s"]).unwrap();
-        assert_eq!(log, "record 1: first\n0\n");
+        assert_eq!(log, "record 1: first\nrecord 0: open the store\n");
         let kept = git(&root, &["show", "HEAD:works/w1/kept.txt"]).unwrap();
         assert_eq!(kept, "committed");
         fs::remove_dir_all(named).unwrap();
@@ -765,6 +770,18 @@ mod tests {
         let store = Store::open(&root).unwrap();
         assert!(Store::open(&root).is_err());
         drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_dropped_store_is_free_while_another_descriptor_of_its_lock_file_is_open() {
+        let root = temporary("dropped");
+        let store = Store::open(&root).unwrap();
+        // what a child that another thread starts holds from its fork to its exec
+        let copy = store.lock.try_clone().unwrap();
+        drop(store);
+        let store = Store::open(&root).unwrap();
+        drop((store, copy));
         fs::remove_dir_all(root).unwrap();
     }
 }

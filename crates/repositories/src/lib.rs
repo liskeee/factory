@@ -577,6 +577,46 @@ mod tests {
     }
 
     #[test]
+    fn the_host_git_works_in_no_repository_that_the_environment_names() {
+        // the child this test starts below runs the other tests of this file
+        if std::env::var_os("FACTORY_TEST_NAMED").is_some() {
+            return;
+        }
+        let Some(root) = root("named") else {
+            return;
+        };
+        // a repository with a remote and a staged change, as one whose hook starts an executor or runs these tests
+        let named = origin(&root);
+        let remote = "https://github.com/owner/named.git";
+        host_git(&named, &["remote", "add", "origin", remote]).unwrap();
+        fs::write(named.join("staged.md"), "staged\n").unwrap();
+        host_git(&named, &["add", "--all"]).unwrap();
+        // what Git exports to a hook and to `rebase --exec`, and what a shell for dotfiles holds
+        let child = Command::new(std::env::current_exe().unwrap())
+            .env("FACTORY_TEST_NAMED", "1")
+            .env("GIT_DIR", named.join(".git"))
+            .env("GIT_WORK_TREE", &named)
+            .env("GIT_INDEX_FILE", named.join(".git/index"))
+            .env("GIT_OBJECT_DIRECTORY", named.join(".git/objects"))
+            .env(
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                named.join(".git/objects"),
+            )
+            .env("GIT_COMMON_DIR", named.join(".git"))
+            .output()
+            .unwrap();
+        // the child read and wrote its own mirrors and clones: a mirror with no remote asked no token
+        let told = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{told}");
+        // and the named repository is as it was: its branch and its index
+        let log = host_git(&named, &["log", "--format=%s"]).unwrap();
+        assert_eq!(log, "base\n");
+        let status = host_git(&named, &["status", "--porcelain"]).unwrap();
+        assert_eq!(status, "A  staged.md\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn put_back_returns_to_the_recorded_commit_and_keeps_ignored_files() {
         let Some(root) = root("put-back") else {
             return;
@@ -713,12 +753,9 @@ mod tests {
     }
 
     fn plain_git_says_it_descends(clone: &WorkClone, start: &str, commit: &str) -> bool {
-        Command::new("git")
-            .args(["merge-base", "--is-ancestor", start, commit])
-            .current_dir(clone.path())
-            .status()
-            .unwrap()
-            .success()
+        let arguments = ["merge-base", "--is-ancestor", start, commit];
+        let ran = sandbox::run_unisolated("git", &arguments, clone.path(), &[]).unwrap();
+        ran.status.success()
     }
 
     #[test]
@@ -726,11 +763,8 @@ mod tests {
         let Some((root, clone, built, orphan)) = rewritten_history("replace") else {
             return;
         };
-        Command::new("git")
-            .args(["replace", "--graft", &orphan, &built])
-            .current_dir(clone.path())
-            .status()
-            .unwrap();
+        let graft = ["replace", "--graft", &orphan, &built];
+        sandbox::run_unisolated("git", &graft, clone.path(), &[]).unwrap();
         assert!(plain_git_says_it_descends(&clone, &built, &orphan));
 
         let handed = clone.handed_back("factory/w1", &built).unwrap();

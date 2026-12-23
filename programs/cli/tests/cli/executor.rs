@@ -289,6 +289,47 @@ printf '{"verdict":"passed"}' > "$result"
 }
 
 #[test]
+fn a_scenario_and_its_programs_work_in_no_repository_that_the_environment_names() {
+    let factory = Factory::start("executor-named");
+    // a repository with a remote and a staged change, as one whose hook runs the scenarios; the change has the
+    // bytes of a file of the mirrors, whose object could stand in for their own
+    let named = factory.path("named");
+    fs::create_dir_all(&named).unwrap();
+    factory.git("named", &["init", "--quiet", "--initial-branch=main"]);
+    let first = ["commit", "--quiet", "--allow-empty", "--message", "named"];
+    factory.git("named", &first);
+    let remote = "https://github.com/owner/named.git";
+    factory.git("named", &["remote", "add", "origin", remote]);
+    factory.write("named/staged.md", "base\n");
+    factory.git("named", &["add", "--all"]);
+    // the child runs one scenario under what Git exports to a hook and to `rebase --exec`, and what a shell for
+    // dotfiles holds
+    let name = "executor::the_build_flow_walks_on_the_executor_and_drops_what_the_review_changed";
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env("GIT_DIR", named.join(".git"))
+        .env("GIT_WORK_TREE", &named)
+        .env("GIT_INDEX_FILE", named.join(".git/index"))
+        .env("GIT_OBJECT_DIRECTORY", named.join(".git/objects"))
+        .env(
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            named.join(".git/objects"),
+        )
+        .env("GIT_COMMON_DIR", named.join(".git"))
+        .env_remove("FACTORY_TRANSCRIPT")
+        .output()
+        .unwrap();
+    // the scenario made its own mirrors, and its executor and its engine worked in their own repositories
+    let told = String::from_utf8_lossy(&child.stdout);
+    assert!(told.contains("test result: ok. 1 passed"), "{told}");
+    // and the named repository is as it was: its branch and its index
+    let log = factory.git("named", &["log", "--format=%s"]);
+    assert_eq!(log, "named\n");
+    let status = factory.git("named", &["status", "--porcelain"]);
+    assert_eq!(status, "A  staged.md\n");
+}
+
+#[test]
 fn a_step_that_never_finishes_stops_after_one_reminder_and_two_fresh_starts() {
     let Some(factory) = Factory::start_processes("executor-unfinished") else {
         return;

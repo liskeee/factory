@@ -171,16 +171,29 @@ pub fn run_unisolated(
     directory: &Path,
     environment: &[(&str, &str)],
 ) -> io::Result<Output> {
+    let mut command = Command::new(program);
+    // the program is Git, which works in the repository at `directory` and never in one that the environment of
+    // the executor names: Git sets these for a hook and for `rebase --exec`, and the store's Git leaves the same out
+    for variable in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+    ] {
+        command.env_remove(variable);
+    }
+    command
+        .args(arguments)
+        .current_dir(directory)
+        .envs(environment.iter().copied())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let child = {
         let _spawning = bubblewrap::spawning();
-        Command::new(program)
-            .args(arguments)
-            .current_dir(directory)
-            .envs(environment.iter().copied())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?
+        command.spawn()?
     };
     child.wait_with_output()
 }
