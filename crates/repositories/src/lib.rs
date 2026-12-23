@@ -573,6 +573,7 @@ mod tests {
             mirror(&root.join("missing.git"), remote, none, mediation).unwrap(),
             Fetched::Rejected("no login".into())
         );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

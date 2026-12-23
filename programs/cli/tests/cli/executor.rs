@@ -399,12 +399,16 @@ fn the_owner_reads_the_files_of_an_unfinished_step_also_while_another_session_ru
         return;
     };
     set_up(&factory);
-    let leaves = r#"printf 'half a plan\n' > "$folder/steps/plan.md"
+    // the link names the secret by its path on the host, where the executor reads the folder
+    let leaves = &format!(
+        r#"printf 'half a plan\n' > "$folder/steps/plan.md"
 mkdir -p "$folder/steps/notes"
 printf 'a note\n' > "$folder/steps/notes/one.md"
-ln -sf "$scenes/../secret" "$folder/steps/key"
+ln -sf '{}' "$folder/steps/key"
 exit 4
-"#;
+"#,
+        factory.path("secret").display()
+    );
     scene(&factory, 1, leaves);
     scene(&factory, 2, "exit 4\n");
     scene(
@@ -519,12 +523,16 @@ fn a_link_in_the_work_folder_never_reaches_the_store() {
     };
     set_up(&factory);
     factory.write("secret", "a host key\n");
+    // the link names the secret by its path on the host, where the executor reads the folder
     scene(
         &factory,
         1,
-        r#"ln -s "$scenes/../secret" "$folder/steps/key"
-printf '{"verdict":"passed"}' > "$result"
+        &format!(
+            r#"ln -s '{}' "$folder/steps/key"
+printf '{{"verdict":"passed"}}' > "$result"
 "#,
+            factory.path("secret").display()
+        ),
     );
     after_remark(
         &factory,
@@ -1538,7 +1546,7 @@ fn ending_a_work_stops_its_running_session_and_removes_its_files_on_the_executor
         &factory,
         1,
         r#"printf 'ready\n' > "$scenes/1.ready"
-sleep 30
+for i in $(seq 300); do [ -e "$scenes/1.go" ] && break; sleep 0.1; done
 printf 'after\n' > "$scenes/1.after"
 printf '{"verdict":"passed"}' > "$result"
 "#,
@@ -1576,6 +1584,8 @@ printf '{"verdict":"passed"}' > "$result"
     );
     let run = filing.finish(&factory);
     assert_eq!(run.status, 13, "{}{}", run.stdout, run.stderr);
+    // a session that lived on goes past its wait now
+    factory.write("scenes/1.go", "");
     thread::sleep(Duration::from_secs(1));
     assert!(
         !factory.path("scenes/1.after").exists(),

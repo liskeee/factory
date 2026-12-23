@@ -741,4 +741,41 @@ mod tests {
         };
         assert_eq!(escaped_stop(waits.clone()), waits);
     }
+
+    #[test]
+    fn a_spent_request_budget_marks_its_work_alone_until_one_second_past_the_reset() {
+        let seconds = || {
+            let since = SystemTime::now().duration_since(UNIX_EPOCH);
+            since.unwrap().as_secs()
+        };
+        let executor = LocalExecutor::from_env(PathBuf::from("/nonexistent/executor.sock"));
+        let budget = Machine::budget(&executor);
+        let resets_at = seconds() + 1;
+        let shown = std::thread::scope(|scope| {
+            let mut clock = SystemClock {
+                start: Instant::now(),
+                work: "w1",
+                budget: &executor.budget,
+            };
+            let waiting = scope.spawn(move || clock.wait_for_budget(resets_at));
+            // what the views of two works read while the clock waits
+            loop {
+                let shown = (budget("w1"), budget("w2"));
+                if shown != (None, None) || waiting.is_finished() {
+                    break shown;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        assert_eq!(
+            shown,
+            (Some(resets_at), None),
+            "the work that waits shows the reset, and no other work"
+        );
+        assert!(
+            seconds() > resets_at,
+            "the wait ended before one second past the reset"
+        );
+        assert_eq!(budget("w1"), None, "the mark is gone after the wait");
+    }
 }

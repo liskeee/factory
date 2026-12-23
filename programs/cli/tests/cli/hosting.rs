@@ -1,6 +1,7 @@
 use std::fs;
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -63,38 +64,41 @@ impl Sandbox {
     }
 
     fn gh(&self, arguments: &[&str]) -> String {
-        let output = Command::new("gh").args(arguments).output().unwrap();
-        assert!(
-            output.status.success(),
-            "gh {arguments:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).into_owned()
+        asked("gh", arguments).unwrap_or_else(|said| panic!("gh {arguments:?}: {said}"))
     }
 
     fn pull_requests(&self) -> Vec<String> {
-        self.gh(&[
-            "pr",
-            "list",
-            "--repo",
-            &self.slug,
-            "--state",
-            "open",
-            "--head",
-            &self.branch(),
-            "--json",
-            "number",
-            "--jq",
-            ".[].number",
-        ])
-        .lines()
-        .map(str::to_string)
-        .collect()
+        self.listed()
+            .unwrap_or_else(|said| panic!("gh pr list: {said}"))
     }
 
-    fn remote_branches(&self) -> Vec<String> {
-        let output = Command::new("git")
-            .args([
+    // the open pull requests of the run, or what gh said: the teardown must not panic
+    fn listed(&self) -> Result<Vec<String>, String> {
+        let listed = asked(
+            "gh",
+            &[
+                "pr",
+                "list",
+                "--repo",
+                &self.slug,
+                "--state",
+                "open",
+                "--head",
+                &self.branch(),
+                "--json",
+                "number",
+                "--jq",
+                ".[].number",
+            ],
+        )?;
+        Ok(listed.lines().map(str::to_string).collect())
+    }
+
+    // the branches of the run on the hosting, or what git said: a failed listing is no empty one
+    fn remote_branches(&self) -> Result<Vec<String>, String> {
+        let listed = asked(
+            "git",
+            &[
                 "-c",
                 "credential.helper=",
                 "-c",
@@ -102,15 +106,26 @@ impl Sandbox {
                 "ls-remote",
                 "--heads",
                 &format!("https://github.com/{}.git", self.slug),
-            ])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&output.stdout)
+            ],
+        )?;
+        Ok(listed
             .lines()
             .filter_map(|line| line.split_once("refs/heads/"))
             .map(|(_, branch)| branch.to_string())
             .filter(|branch| branch.contains(&self.run) || *branch == self.branch())
-            .collect()
+            .collect())
+    }
+}
+
+// what the program printed, or what it said when it failed
+fn asked(program: &str, arguments: &[&str]) -> Result<String, String> {
+    let output = Command::new(program)
+        .args(arguments)
+        .output()
+        .map_err(|error| error.to_string())?;
+    match output.status.success() {
+        true => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
+        false => Err(String::from_utf8_lossy(&output.stderr).into_owned()),
     }
 }
 
@@ -119,14 +134,16 @@ struct Run25 {
     sandbox: Sandbox,
 }
 
+// A panic here during the unwind of a failed scenario would abort the test process and take the
+// teardown of every other scenario with it.
 impl Drop for Run25 {
     fn drop(&mut self) {
-        for number in self.sandbox.pull_requests() {
+        for number in self.sandbox.listed().unwrap_or_default() {
             let _ = Command::new("gh")
                 .args(["pr", "close", &number, "--repo", &self.sandbox.slug])
                 .output();
         }
-        for branch in self.sandbox.remote_branches() {
+        for branch in self.sandbox.remote_branches().unwrap_or_default() {
             let _ = Command::new("gh")
                 .args([
                     "api",
@@ -137,7 +154,7 @@ impl Drop for Run25 {
                 .output();
         }
         let left = self.sandbox.remote_branches();
-        let open = self.sandbox.pull_requests();
+        let open = self.sandbox.listed();
         self.factory.attach(
             "teardown",
             &format!(
@@ -341,8 +358,15 @@ fn a_conflict_with_the_base_branch_uses_no_round_and_stops_the_work_when_it_retu
     let hand = factory.path("hand/tiny");
     let scenes = factory.path("scenes");
     let moved = format!("moved:refs/heads/{base}");
+    let returned = Arc::new(AtomicBool::new(false));
+    let filing_returned = Arc::clone(&returned);
+    // whether the base was moved under a running Plan
     let mover = thread::spawn(move || {
         while !scenes.join("plan-running").exists() {
+            // the work stopped before Plan ran: the test fails with what the filing said
+            if filing_returned.load(Ordering::SeqCst) {
+                return false;
+            }
             thread::sleep(Duration::from_millis(200));
         }
         let pushed = Command::new("git")
@@ -351,7 +375,7 @@ fn a_conflict_with_the_base_branch_uses_no_round_and_stops_the_work_when_it_retu
             .status()
             .unwrap();
         fs::write(scenes.join("base-moved"), "").unwrap();
-        assert!(pushed.success());
+        pushed.success()
     });
     let conflicting = format!(
         r#"cd "$(repository tiny)"
@@ -382,10 +406,16 @@ while [ ! -e "$scenes/base-moved" ]; do sleep 1; done
     );
     scene(factory, 5, PASSED);
     let filed = file(factory);
-    mover.join().unwrap();
+    returned.store(true, Ordering::SeqCst);
+    let base_moved = mover.join().unwrap();
     let show = factory.ok(&["work", "show", "w1"]);
     logs(factory);
     assert_eq!(filed.status, 11, "{}{}", filed.stdout, filed.stderr);
+    assert!(
+        base_moved,
+        "the base was not moved under Plan: {}{}",
+        filed.stdout, filed.stderr
+    );
     assert!(
         show.contains(&format!("the conflict with {base} in tiny returned")),
         "{show}"
@@ -590,9 +620,8 @@ fn a_pull_request_merged_by_hand_ends_wait_for_merge_and_the_cleanup_deletes_its
     // the cleanup of a walked work runs after the waiting command returned
     let deleted = (0..60).any(|_| {
         thread::sleep(Duration::from_secs(1));
-        !run.sandbox
-            .remote_branches()
-            .contains(&run.sandbox.branch())
+        let listed = run.sandbox.remote_branches();
+        listed.is_ok_and(|branches| !branches.contains(&run.sandbox.branch()))
     });
     assert!(
         deleted,
@@ -658,9 +687,8 @@ fn merge_merges_the_verified_commit_with_a_merge_commit_and_the_cleanup_deletes_
     // the cleanup of a walked work runs after the waiting command returned
     let deleted = (0..60).any(|_| {
         thread::sleep(Duration::from_secs(1));
-        !run.sandbox
-            .remote_branches()
-            .contains(&run.sandbox.branch())
+        let listed = run.sandbox.remote_branches();
+        listed.is_ok_and(|branches| !branches.contains(&run.sandbox.branch()))
     });
     assert!(
         deleted,

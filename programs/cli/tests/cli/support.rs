@@ -18,7 +18,8 @@ use workflow::{
 pub struct StandIn {
     script: Arc<Mutex<VecDeque<(String, StepEnd)>>>,
     seen: Arc<Mutex<Vec<StepRequest>>>,
-    cleaned: Arc<Mutex<Vec<String>>>,
+    // each work the engine had cleaned up, with the `cancelled` of the order
+    cleaned: Arc<Mutex<Vec<(String, bool)>>>,
     left: Arc<Mutex<Vec<String>>>,
     stopped: Arc<Mutex<Vec<String>>>,
     held: Arc<AtomicBool>,
@@ -93,15 +94,22 @@ impl StandIn {
         self.script.lock().unwrap().is_empty()
     }
 
-    // the cleanup runs after the command that ended the work returned
     pub fn cleaned(&self, work: &str) -> bool {
+        self.cancelled(work).is_some()
+    }
+
+    // whether the engine ordered the cleanup of the work as that of a work the owner ended;
+    // the cleanup runs after the command that ended the work returned
+    pub fn cancelled(&self, work: &str) -> Option<bool> {
         for _ in 0..500 {
-            if self.cleaned.lock().unwrap().iter().any(|w| w == work) {
-                return true;
+            let cleaned = self.cleaned.lock().unwrap();
+            if let Some((_, cancelled)) = cleaned.iter().find(|(id, _)| id == work) {
+                return Some(*cancelled);
             }
+            drop(cleaned);
             thread::sleep(Duration::from_millis(10));
         }
-        false
+        None
     }
 }
 
@@ -136,8 +144,9 @@ impl Machine for StandIn {
         }
     }
 
-    fn end_work(&mut self, work: &str, _: &[StepRepository], _: bool) -> Vec<String> {
-        self.cleaned.lock().unwrap().push(work.to_string());
+    fn end_work(&mut self, work: &str, _: &[StepRepository], cancelled: bool) -> Vec<String> {
+        let ordered = (work.to_string(), cancelled);
+        self.cleaned.lock().unwrap().push(ordered);
         self.left.lock().unwrap().clone()
     }
 
@@ -313,6 +322,12 @@ impl Drop for Factory {
         for process in &mut self.processes {
             let _ = process.child.kill();
             let _ = process.child.wait();
+        }
+        // a failed scenario keeps its root with the logs of its programs
+        // shortcut: the engine of `start` runs on in the test process, and what it writes while its root is
+        // removed stays; stop it first once an engine can be stopped
+        if !thread::panicking() {
+            let _ = fs::remove_dir_all(&self.root);
         }
     }
 }

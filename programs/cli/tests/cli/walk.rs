@@ -492,7 +492,11 @@ fn a_limit_of_three_rounds_stops_at_the_fourth_red_and_the_owner_answers_the_sto
         run.stdout
     );
     assert!(stand_in.script_is_spent());
-    assert!(stand_in.cleaned("w1"));
+    assert_eq!(
+        stand_in.cancelled("w1"),
+        Some(false),
+        "the cleanup of a work that walked its flow leaves its pull requests to the owner"
+    );
     for (command, code) in [
         ("retry", "no-retry"),
         ("pass", "no-pass"),
@@ -577,7 +581,11 @@ fn a_stop_refuses_the_commands_it_does_not_take_and_the_owner_ends_a_work_in_any
     assert!(show.contains("  owner: end at Plan\n"), "{show}");
     assert_eq!(factory.ok(&["pending"]), "nothing waits for the owner\n");
     refused(&["answer", "w1", "The price page."], "no-question");
-    assert!(stand_in.cleaned("w1"));
+    assert_eq!(
+        stand_in.cancelled("w1"),
+        Some(true),
+        "the cleanup of a work the owner ended closes its pull requests"
+    );
     assert!(stand_in.script_is_spent());
 }
 
@@ -742,6 +750,69 @@ fn a_step_proposes_a_change_of_the_flow_the_owner_declines_it_and_then_changes_t
     );
     assert!(run.contains("rounds used: 0 of 1"), "{run}");
     refused(&["work", "flow", "w1", "build"], "not-waiting");
+    assert!(stand_in.script_is_spent());
+}
+
+#[test]
+fn a_change_of_flow_goes_on_at_the_step_of_the_same_name_and_at_the_step_the_owner_names() {
+    let factory = Factory::start("flow-at");
+    set_up(&factory);
+    factory.write("fix.flow", FIX_FLOW);
+    factory.ok(&["flow", "add", "fix.flow"]);
+    factory.write(
+        "checked.flow",
+        "flow checked\nrounds 1\nsession Prepare class=fast\nsession Build class=standard\nsession Check class=strong back=Build\n",
+    );
+    factory.ok(&["flow", "add", "checked.flow"]);
+    let stand_in = &factory.stand_in;
+    let proposed = || {
+        proposal(
+            "proposal.md",
+            vec![file("proposal.md", "Another flow suits it.\n")],
+        )
+    };
+    stand_in
+        .then("Build", passed(Vec::new()))
+        .then("Check", proposed());
+    let run = factory.run(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "fix",
+        "--harness",
+        "stand-in",
+        "--wait",
+        "Fix the typo on the price page.",
+    ]);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+
+    factory.note("The owner changes to a flow that holds Check as its third step, and the work goes on at Check.");
+    stand_in.then("Check", proposed());
+    let run = factory.run(&["work", "flow", "--wait", "w1", "checked"]);
+    assert!(
+        run.stdout
+            .contains("  owner: changed the flow at Check to checked at Check\n"),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+
+    factory.note("The build flow holds no Check; the owner names its third step with --at.");
+    stand_in
+        .then("Review", passed(Vec::new()))
+        .then("open-pull-request", passed(Vec::new()))
+        .then("wait-for-checks", passed(Vec::new()));
+    let run = factory.run(&["work", "flow", "--wait", "w1", "build", "--at", "Review"]);
+    assert!(
+        run.stdout
+            .contains("  owner: changed the flow at Check to build at Review\n"),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.status, 0, "{}{}", run.stdout, run.stderr);
     assert!(stand_in.script_is_spent());
 }
 
@@ -942,6 +1013,21 @@ fn wait_for_merge_lets_the_walker_go_between_its_polls_until_the_pull_request_is
         stand_in.cleaned("w2"),
         "the walker was let go for the cleanup"
     );
+
+    factory.note("A third work is filed with no waiting command, and the walker comes back to its poll by itself.");
+    stand_in
+        .then("Build", built())
+        .then("open-pull-request", passed(Vec::new()))
+        .then_end("wait-for-merge", not_yet(Duration::from_millis(50)))
+        .then("wait-for-merge", passed(Vec::new()));
+    file_merging(false);
+    // no command reaches the engine between the filing and the cleanup of the walked work
+    assert!(
+        stand_in.cleaned("w3"),
+        "the walker never came back to wait-for-merge by itself"
+    );
+    let show = factory.ok(&["work", "show", "w3"]);
+    assert!(show.contains("status: ended\n"), "{show}");
 }
 
 #[test]

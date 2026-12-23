@@ -311,13 +311,14 @@ const FAKE_AGENT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../executor/tests
 
 // the executor of the scenario runs with its own home, which holds the login of the fake agent
 fn start_with_fake_agent(name: &str) -> Option<Factory> {
-    let home = std::env::temp_dir().join(format!("factory-{name}-home-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(home.join("login")).unwrap();
-    std::fs::create_dir_all(home.join("data")).unwrap();
-    std::fs::write(home.join("login/auth.json"), "{}").unwrap();
+    // in the root the factory makes for the scenario, so it goes with it
+    let home = std::env::temp_dir().join(format!("factory-{name}-{}/home", std::process::id()));
     let factory =
         Factory::start_processes_with(name, &[("HOME", home.display().to_string())], &[])?;
+    // the executor reads its home only when a session starts
+    std::fs::create_dir_all(factory.path("home/login")).unwrap();
+    std::fs::create_dir_all(factory.path("home/data")).unwrap();
+    factory.write("home/login/auth.json", "{}");
     origin(&factory, "api", "alert.rs");
     set_up(&factory);
     Some(factory)
@@ -465,7 +466,7 @@ fn an_added_harness_with_no_place_for_skills_finds_its_skill_where_the_first_mes
 }
 
 #[test]
-fn an_added_harness_gets_its_tools_installed_and_on_path_after_the_toolchains() {
+fn an_added_harness_gets_its_tools_installed_and_on_path() {
     if std::env::var_os("FACTORY_MISE").is_none_or(|value| value.is_empty()) {
         eprintln!(
             "skipped: FACTORY_MISE must be set; the executor downloads a harness tool with mise"
@@ -507,5 +508,49 @@ fn an_added_harness_gets_its_tools_installed_and_on_path_after_the_toolchains() 
         factory
             .path("state/factory/toolchains/installs/node/22.23.5/bin/node")
             .exists()
+    );
+}
+
+#[test]
+fn the_tools_of_a_harness_stand_on_path_after_the_toolchains() {
+    let Some(factory) = start_with_fake_agent("harness-tools-order") else {
+        return;
+    };
+    // made beforehand, so that mise is not asked; by name the tool of the harness would sort first
+    for installed in ["of-the-project/1.0", "of-the-harness/2.0"] {
+        let bin = format!("state/factory/toolchains/installs/{installed}/bin");
+        std::fs::create_dir_all(factory.path(&bin)).unwrap();
+    }
+    factory.ok(&["project", "toolchains", "bookshop", "of-the-project@1.0"]);
+    factory.write(
+        "fake.json",
+        &FAKE.replace(
+            "\"login\"",
+            "\"tools\": [\"of-the-harness@2.0\"], \"login\"",
+        ),
+    );
+    factory.ok(&["harness", "add", "fake.json"]);
+    factory.ok(&["harness", "program", "fake", FAKE_AGENT]);
+    factory.exits(
+        10,
+        &[
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "note",
+            "--harness",
+            "fake",
+            "--read-only",
+            "api",
+            "--wait",
+            "Write it down.",
+        ],
+    );
+    let home = read(&factory.path("state/factory/works/w1/folder/home.json"));
+    let home: Value = serde_json::from_str(home.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        home["path"],
+        "/factory/toolchains/of-the-project/bin:/factory/harness-tools/of-the-harness/bin:/usr/local/bin:/usr/bin:/bin"
     );
 }
