@@ -348,6 +348,20 @@ fn the_build_flow_walks_with_a_review_that_sends_the_work_back() {
         "steps/review.md",
     ]);
     assert_eq!(first_review, "The alert email has no unsubscribe link.\n");
+    factory.note("A directory, a path through a file and a path out of the work name no file.");
+    for path in [
+        "steps/pull-request",
+        "steps/pull-request/api.md/x",
+        "../w1/steps/mock.html",
+    ] {
+        let run = factory.run(&["work", "read", "w2", path]);
+        assert_eq!((run.status, run.stdout.as_str()), (1, ""), "{path}");
+        assert!(
+            run.stderr.starts_with("factory: refused (unknown-file): "),
+            "{path}: {}",
+            run.stderr
+        );
+    }
     assert!(stand_in.script_is_spent());
 }
 

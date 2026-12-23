@@ -591,7 +591,8 @@ fn work_plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
     })
 }
 
-// Every regular file under the directory of a skill, with its path inside it; links and special files stay behind.
+// Every regular file under the directory of a skill, with its path inside it; links and special files stay behind,
+// and so does the `.git` of a checkout, which the store cannot keep.
 fn skill_files(directory: &Path, prefix: &str, files: &mut Vec<SentFile>) -> Result<(), Failure> {
     let failed = |error| unreadable(&directory.display().to_string(), error);
     let mut entries: Vec<_> = fs::read_dir(directory)
@@ -606,6 +607,9 @@ fn skill_files(directory: &Path, prefix: &str, files: &mut Vec<SentFile>) -> Res
                 directory.display()
             ))
         })?;
+        if name == ".git" {
+            continue;
+        }
         let path = match prefix {
             "" => name.to_string(),
             _ => format!("{prefix}/{name}"),

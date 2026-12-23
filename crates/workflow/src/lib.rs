@@ -397,11 +397,15 @@ impl<S: Store> Factory<S> {
         }
         let invalid =
             |description: String| Err(Refusal::one("skill-invalid", "skill", description));
+        // Git keeps no file under a `.git`, in any case of its letters
         let plain = |path: &str| {
             !path.is_empty()
-                && path
-                    .split('/')
-                    .all(|part| !part.is_empty() && part != "." && part != "..")
+                && path.split('/').all(|part| {
+                    !part.is_empty()
+                        && part != "."
+                        && part != ".."
+                        && !part.eq_ignore_ascii_case(".git")
+                })
         };
         if !plain(skill) || skill.contains('/') {
             return invalid(format!("`{skill}` is not the name of a skill"));

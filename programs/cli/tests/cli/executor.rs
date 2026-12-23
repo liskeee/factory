@@ -490,6 +490,57 @@ printf 'a plan\n' > "$folder/steps/plan.md"
 }
 
 #[test]
+fn a_git_repository_among_the_files_of_steps_gets_a_remark_and_never_reaches_the_store() {
+    let Some(factory) = Factory::start_processes("executor-repository") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    scene(
+        &factory,
+        1,
+        r#"mkdir "$folder/steps/mock"
+cd "$folder/steps/mock"
+git init --quiet --initial-branch=main
+printf '<h1>mock</h1>\n' > index.html
+git add --all
+git commit --quiet --message 'the mock'
+printf '{"verdict":"passed"}' > "$result"
+"#,
+    );
+    after_remark(&factory, 1, "rm -rf \"$folder/steps/mock/.git\"\n");
+
+    factory.note("A session leaves a Git repository among the files of steps.");
+    let run = factory.run(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "asking",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "--wait",
+        "Mock the page.",
+    ]);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    assert_eq!(
+        factory.git(
+            "data/factory/workspace",
+            &["ls-tree", "-r", "--name-only", "HEAD", "works"]
+        ),
+        "works/w1/factory/request.md\nworks/w1/steps/mock/index.html\n",
+        "the store keeps the files and no repository"
+    );
+    assert_eq!(
+        scene_file(&factory, "1.remarks"),
+        "steps/mock/.git is named .git, which the work folder cannot keep\n"
+    );
+}
+
+#[test]
 fn a_session_mends_a_bad_result_and_a_rewritten_history_after_one_remark_each() {
     let Some(factory) = Factory::start_processes("executor-remarks") else {
         return;

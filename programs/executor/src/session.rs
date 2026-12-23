@@ -1206,6 +1206,12 @@ fn list(directory: &Path, prefix: &str, found: &mut Vec<String>) -> Result<(), S
             ));
         }
         let path = format!("{prefix}/{file_name}");
+        // the store is a Git repository: it keeps nothing of this name, and its Git would work inside it
+        if file_name.eq_ignore_ascii_case(".git") {
+            return Err(format!(
+                "{path} is named .git, which the work folder cannot keep"
+            ));
+        }
         let metadata = entry
             .path()
             .symlink_metadata()

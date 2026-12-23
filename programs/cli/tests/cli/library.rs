@@ -161,3 +161,76 @@ fn a_work_gets_the_skills_its_step_names_from_the_store_and_the_library_starts_w
             .contains("skill=plan")
     );
 }
+
+#[test]
+fn a_skill_that_is_a_git_checkout_is_added_with_its_files_and_without_its_repository() {
+    let factory = Factory::start("library-checkout");
+    factory.ok(&[
+        "project",
+        "add",
+        "bookshop",
+        "--repository",
+        "api=github:owner/api",
+        "--base",
+        "main",
+    ]);
+    factory.ok(&["project", "harness", "bookshop", "stand-in"]);
+    factory.write(
+        "review.flow",
+        "flow review\nrounds 1\nsession Review class=strong skill=review\n",
+    );
+    factory.ok(&["flow", "add", "review.flow"]);
+
+    factory.note("The owner adds a skill from a checkout of its repository.");
+    skill(
+        &factory,
+        "checkout/review",
+        &[
+            ("SKILL.md", "# review\n"),
+            ("prompts/round.md", "one at a time\n"),
+        ],
+    );
+    factory.git(
+        "checkout/review",
+        &["init", "--quiet", "--initial-branch=main"],
+    );
+    factory.git("checkout/review", &["add", "--all"]);
+    factory.git(
+        "checkout/review",
+        &["commit", "--quiet", "--message", "the skill"],
+    );
+    assert_eq!(
+        factory.ok(&["skill", "add", "checkout/review"]),
+        "added skill review\n"
+    );
+    factory.stand_in.then("Review", passed(Vec::new()));
+    factory.ok(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "review",
+        "--wait",
+        "Review it.",
+    ]);
+    let delivered: Vec<String> = factory
+        .stand_in
+        .last_seen("Review")
+        .skills
+        .into_iter()
+        .map(|file| file.path)
+        .collect();
+    assert_eq!(delivered, ["review/SKILL.md", "review/prompts/round.md"]);
+
+    factory.note("The engine refuses a name that Git keeps in no case.");
+    skill(
+        &factory,
+        "odd/review",
+        &[("SKILL.md", "# review\n"), (".GIT/config", "odd\n")],
+    );
+    let odd = refused(&factory, &["skill", "add", "odd/review"], "skill-invalid");
+    assert!(
+        odd.contains("`.GIT/config` is not a path inside the skill"),
+        "{odd}"
+    );
+}
