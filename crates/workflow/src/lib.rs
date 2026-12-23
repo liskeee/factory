@@ -89,7 +89,7 @@ pub enum StepEnd {
         reason: String,
         known: bool,
         usage: Option<Usage>,
-        // a session the step cannot start again stops the work with this in place of `unfinished`
+        // a session the step cannot start again stops the work with this in place of `unfinished` and `unknown-end`
         stop: Option<StopReason>,
     },
     // an operation met a cause outside the change

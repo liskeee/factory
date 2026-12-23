@@ -2,7 +2,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use sandbox::{Execution, Grant, Mediation};
+use sandbox::{Execution, Exit, Grant, Mediation};
 use sessions::{ClaudeCode, ClaudeCodeSession, ClaudeLaunch, HarnessSession, Observation};
 
 const ROLES: &str = env!("CARGO_BIN_EXE_factory-executor");
@@ -82,7 +82,10 @@ printf '%s' "${@: -1}" > /factory/folder/argument
         };
         let message = "a".repeat(bytes);
         let mut session = start(&root, &message).unwrap();
-        assert_eq!(session.observe().unwrap(), Observation::Exited(Some(0)));
+        assert_eq!(
+            session.observe().unwrap(),
+            Observation::Exited(Exit::Code(0))
+        );
         let argument = fs::read_to_string(root.path("folder/argument")).unwrap();
         let file = fs::read_to_string(root.path("folder/file")).ok();
         if in_a_file {
@@ -117,4 +120,18 @@ sleep 60
                 .into()
         )
     );
+}
+
+#[test]
+fn a_killed_claude_code_gives_its_signal_and_nothing_of_its_terminal() {
+    let script = "printf 'out of memory'\nkill -KILL $$\n";
+    let Some(root) = root("killed", script) else {
+        return;
+    };
+    let mut session = start(&root, "Write the result file.").unwrap();
+    assert_eq!(
+        session.observe().unwrap(),
+        Observation::Exited(Exit::Signal(9))
+    );
+    assert_eq!(session.log_file(), None);
 }

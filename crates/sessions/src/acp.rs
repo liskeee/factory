@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -242,7 +242,7 @@ impl AcpSession {
         execution.program = release.join(&configuration.program);
         execution.arguments = configuration.arguments.clone();
         execution.directory = launch.directory.to_path_buf();
-        let log = File::create(launch.private.join(format!("{}.log", configuration.name)))?;
+        let log = launch.private.join(format!("{}.log", configuration.name));
         let session = AcpSession {
             lines: JsonLines::start(&execution, log, CAPS)?,
             agent: Agent {
@@ -477,6 +477,10 @@ impl HarnessSession for AcpSession {
 
     fn killer(&self) -> sandbox::Killer {
         self.lines.isolated.killer()
+    }
+
+    fn log_file(&mut self) -> Option<PathBuf> {
+        self.lines.log_file()
     }
 
     fn usage(&mut self) -> Usage {

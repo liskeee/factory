@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::messages::{Asked, Failure, ProtocolRange, RepositoryCommit};
 
-pub const MACHINE_PROTOCOL_MIN: u32 = 11;
-pub const MACHINE_PROTOCOL_MAX: u32 = 11;
+pub const MACHINE_PROTOCOL_MIN: u32 = 12;
+pub const MACHINE_PROTOCOL_MAX: u32 = 12;
 pub const FILE_LIMIT: u64 = 20_000_000;
 pub const FOLDER_LIMIT: u64 = 200_000_000;
 
@@ -309,6 +309,8 @@ pub enum SessionReport {
         commits: Vec<RepositoryCommit>,
         usage: SessionUsage,
     },
+    // a harness killed from outside the factory has no `known` reason: `reason` is then the name of the signal
+    // and the end of the harness's log, where it has one
     Unfinished {
         reason: String,
         known: bool,

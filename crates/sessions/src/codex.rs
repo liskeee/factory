@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -119,9 +119,8 @@ impl CodexSession {
         execution.program = PROGRAM.into();
         execution.arguments = vec!["app-server".into()];
         execution.directory = launch.directory.to_path_buf();
-        let log = File::create(launch.private.join(LOG))?;
         let session = CodexSession {
-            lines: JsonLines::start(&execution, log, CAPS)?,
+            lines: JsonLines::start(&execution, launch.private.join(LOG), CAPS)?,
             server: AppServer::new(THREADS),
             next_id: 0,
             turns_reported: 0,
@@ -320,6 +319,10 @@ impl HarnessSession for CodexSession {
 
     fn killer(&self) -> sandbox::Killer {
         self.lines.isolated.killer()
+    }
+
+    fn log_file(&mut self) -> Option<PathBuf> {
+        self.lines.log_file()
     }
 
     fn usage(&mut self) -> Usage {

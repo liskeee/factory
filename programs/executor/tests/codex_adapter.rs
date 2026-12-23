@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use sandbox::{Execution, Grant, Mediation};
+use sandbox::{Execution, Exit, Grant, Mediation};
 use serde_json::Value;
 use sessions::{
     Codex, CodexLaunch, CodexSession, HarnessSession, Limit, LiveQuestion, Observation,
@@ -121,7 +121,7 @@ fn a_session_on_the_app_server_ends_turns_takes_remarks_asks_and_stops() {
         used_percent: 31,
         resets_at: 1_795_600_000,
     }));
-    assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
 
     let requests = root.lines("requests.jsonl");
     let methods: Vec<&str> = requests
@@ -209,7 +209,7 @@ fn a_turn_failed_as_unauthorized_ends_the_session_as_a_login_that_does_not_work(
         refused.to_string(),
         format!("Codex has no working login on this machine: {SENTENCE}")
     );
-    assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
 }
 
 #[test]
@@ -221,5 +221,22 @@ fn an_app_server_that_sends_nothing_for_the_silence_limit_is_silent() {
     assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
     // the fake waits for the next turn and sends nothing meanwhile
     assert_eq!(session.observe().unwrap(), Observation::Silent);
-    assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
+}
+
+#[test]
+fn a_killed_app_server_gives_its_signal_and_its_error_output_to_the_last_word() {
+    let Some(root) = root("killed", None) else {
+        return;
+    };
+    fs::write(root.path("private/app-server.log"), "an earlier session").unwrap();
+    let mut session = start(&root).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    session.remark("Be killed.").unwrap();
+    assert_eq!(
+        session.observe().unwrap(),
+        Observation::Exited(Exit::Signal(9))
+    );
+    let log = fs::read_to_string(session.log_file().unwrap()).unwrap();
+    assert_eq!(log, "out of memory");
 }

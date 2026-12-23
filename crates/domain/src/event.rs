@@ -173,7 +173,7 @@ pub enum Event {
         // none where the session never reached its report
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
-        // the stop of a session the step cannot start again, in place of `unfinished`
+        // the stop of a session the step cannot start again, in place of `unfinished` and `unknown-end`
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop: Option<StopReason>,
         // written by an engine that started again: when the session ended, or whether one ran, it cannot say

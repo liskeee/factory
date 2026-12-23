@@ -1,10 +1,11 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
 use std::process::ChildStdin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use sandbox::{Execution, Isolated};
@@ -119,6 +120,8 @@ pub(crate) struct JsonLines {
     writer: Option<SyncSender<Vec<u8>>>,
     lines: Receiver<Line>,
     errors_over: Arc<AtomicBool>,
+    // the thread that writes the log gives its path out only as it ends, so that no one reads it without its last words
+    log: Option<JoinHandle<PathBuf>>,
     failure: Option<Broken>,
     closed_since: Option<Instant>,
     heard: Instant,
@@ -126,7 +129,9 @@ pub(crate) struct JsonLines {
 }
 
 impl JsonLines {
-    pub fn start(execution: &Execution, log: File, caps: Caps) -> io::Result<JsonLines> {
+    // `log` keeps the error output of the harness, written anew for every session
+    pub fn start(execution: &Execution, log: PathBuf, caps: Caps) -> io::Result<JsonLines> {
+        let file = File::create(&log)?;
         let mut isolated = sandbox::start_piped(execution)?;
         let (stdin, stdout, stderr) = match (
             isolated.take_stdin(),
@@ -142,12 +147,16 @@ impl JsonLines {
         thread::spawn(move || write_lines(stdin, written));
         let errors_over = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&errors_over);
-        thread::spawn(move || drain(stderr, log, caps.errors, flag));
+        let log = thread::spawn(move || {
+            drain(stderr, file, caps.errors, flag);
+            log
+        });
         Ok(JsonLines {
             isolated,
             writer: Some(writer),
             lines,
             errors_over,
+            log: Some(log),
             failure: None,
             closed_since: None,
             heard: Instant::now(),
@@ -169,6 +178,10 @@ impl JsonLines {
 
     pub fn close_input(&mut self) {
         drop(self.writer.take());
+    }
+
+    pub fn log_file(&mut self) -> Option<PathBuf> {
+        self.log.take()?.join().ok()
     }
 
     pub fn fail(&mut self, over: OverLimit) -> io::Error {

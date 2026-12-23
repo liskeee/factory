@@ -2,6 +2,7 @@
 import glob
 import json
 import os
+import signal
 import sys
 import time
 
@@ -68,6 +69,10 @@ for line in sys.stdin:
             chosen[message["params"]["configId"]] = message["params"]["value"]
         update("ses_1", {"sessionUpdate": "config_option_update", "configOptions": options()})
         send({"id": ident, "result": {"configOptions": options()}})
+    elif method == "session/prompt" and "Be killed." in message["params"]["prompt"][0]["text"]:
+        sys.stderr.write("out of memory\n\x1b[31mgiving up\n")
+        sys.stderr.flush()
+        os.kill(os.getpid(), signal.SIGKILL)
     elif method == "session/prompt":
         prompts += 1
         if prompts == 1:

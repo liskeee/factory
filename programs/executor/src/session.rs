@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ use contracts::{
     SessionOrder, SessionReport, SessionStart, SessionUsage, write_message,
 };
 use repositories::{Handed, WorkClone};
-use sandbox::{Execution, Grant, Killer, Mediation, Role, SESSION_HOME};
+use sandbox::{Execution, Exit, Grant, Killer, Mediation, Role, SESSION_HOME};
 use sessions::{
     Acp, AcpConfiguration, AcpLaunch, AcpSession, Capability, ClassEntry, ClaudeCode,
     ClaudeCodeSession, ClaudeLaunch, Codex, CodexLaunch, CodexSession, FirstMessage,
@@ -34,6 +35,9 @@ const RESULT_LIMIT: u64 = 1_000_000;
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 const ASKED_QUESTION_CHARS: usize = 100_000;
 const ASKED_RECOMMENDATION_CHARS: usize = 10_000;
+// the end of the log of a harness that a reason quotes, and the last bytes of the file it is read from
+const LOG_END_CHARS: usize = 300;
+const LOG_END_BYTES: u64 = 4096;
 const FOLDER: &str = "/factory/folder";
 const INPUTS: &str = "/factory/inputs";
 const RESULT_DIRECTORY: &str = "/factory/result";
@@ -757,7 +761,15 @@ impl Supervised<'_> {
             }
             if self.layout.result_file.symlink_metadata().is_ok() {
                 if observation != Observation::TurnEnded {
-                    return self.hand_over(None);
+                    let report = self.hand_over(None)?;
+                    return Ok(match (observation, report) {
+                        // a killed harness may leave half a result: the kill is the reason, not the refusal
+                        (
+                            Observation::Exited(Exit::Signal(signal)),
+                            SessionReport::Unfinished { .. },
+                        ) => self.killed(signal),
+                        (_, report) => report,
+                    });
                 }
                 // checked while the session lives, so that it may put a fault right; the check after its end counts alone
                 let fault = match handed_back(self.layout, &self.order.folder, None) {
@@ -796,18 +808,13 @@ impl Supervised<'_> {
                         true,
                     ));
                 }
-                Observation::Exited(Some(status)) => {
+                Observation::Exited(Exit::Code(status)) => {
                     return Ok(self.unfinished(
                         format!("the session exited with status {status} and no result file"),
                         true,
                     ));
                 }
-                Observation::Exited(None) => {
-                    return Ok(self.unfinished(
-                        "the session ended with no known reason and no result file".into(),
-                        false,
-                    ));
-                }
+                Observation::Exited(Exit::Signal(signal)) => return Ok(self.killed(signal)),
                 Observation::Silent => {
                     self.stop()?;
                     self.log(&format!("ended the session: {SILENT}"));
@@ -901,6 +908,12 @@ impl Supervised<'_> {
         )
     }
 
+    // a fresh start does not mend what killed the harness, so the work stops for the owner at once
+    fn killed(&mut self, signal: i32) -> SessionReport {
+        let reason = killed_by(signal, self.session.log_file().as_deref());
+        self.unfinished(reason, false)
+    }
+
     fn unfinished(&mut self, reason: String, known: bool) -> SessionReport {
         SessionReport::Unfinished {
             reason,
@@ -908,6 +921,31 @@ impl Supervised<'_> {
             usage: self.usage(),
         }
     }
+}
+
+// What the owner reads of a harness killed from outside: the name of the signal and the end of the log.
+fn killed_by(signal: i32, log: Option<&Path>) -> String {
+    // shown as `signal: 9 (SIGKILL)`, and with no name as `signal: 40`
+    let shown = ExitStatus::from_raw(signal).to_string();
+    let name = shown.split(['(', ')']).nth(1).unwrap_or(&shown);
+    // a log that cannot be read leaves the name alone and holds up no stop
+    let end = log.and_then(|log| log_end(log).ok()).unwrap_or_default();
+    match end.is_empty() {
+        true => name.into(),
+        false => format!("{name}: {}", contracts::escaped(&end)),
+    }
+}
+
+fn log_end(log: &Path) -> io::Result<String> {
+    let mut file = File::open(log)?;
+    let length = file.metadata()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(LOG_END_BYTES)))?;
+    let mut end = Vec::new();
+    file.read_to_end(&mut end)?;
+    let end = String::from_utf8_lossy(&end);
+    let end = end.trim();
+    let before = end.chars().count().saturating_sub(LOG_END_CHARS);
+    Ok(end.chars().skip(before).collect())
 }
 
 // One question result for one call of the question tool: every question, each with its own recommended option.
@@ -1500,7 +1538,7 @@ exit 1
         fn stop(&mut self) -> io::Result<Observation> {
             match self.0 {
                 Some(namespace) => Err(io::Error::other(sandbox::Unresolved { namespace })),
-                None => Ok(Observation::Exited(Some(0))),
+                None => Ok(Observation::Exited(Exit::Code(0))),
             }
         }
 
@@ -1525,6 +1563,40 @@ exit 1
             stopped(error(), &mut Stopping(None)),
             Err(Failed::Other(description)) if description == "the session: no valid UTF-8"
         ));
+    }
+
+    #[test]
+    fn a_killed_harness_is_told_by_its_signal_and_the_escaped_end_of_its_log() {
+        assert_eq!(killed_by(9, None), "SIGKILL");
+        assert_eq!(
+            killed_by(40, None),
+            "signal: 40",
+            "a signal with no name is told by its number"
+        );
+
+        let log = std::env::temp_dir().join(format!("killed-{}.log", std::process::id()));
+        let _ = fs::remove_file(&log);
+        assert_eq!(
+            killed_by(9, Some(&log)),
+            "SIGKILL",
+            "a log that is gone holds up no stop"
+        );
+        fs::write(&log, "\n").unwrap();
+        assert_eq!(killed_by(15, Some(&log)), "SIGTERM");
+        fs::write(
+            &log,
+            format!("{}\u{1b}[31mout\nof memory\n", "é".repeat(5_000)),
+        )
+        .unwrap();
+        // 18 of the 300 characters are the last words, and the newline that ends the log is none of them
+        assert_eq!(
+            killed_by(9, Some(&log)),
+            format!(
+                "SIGKILL: {}\\u{{1b}}[31mout\\u{{a}}of memory",
+                "é".repeat(282)
+            )
+        );
+        fs::remove_file(&log).unwrap();
     }
 
     #[test]

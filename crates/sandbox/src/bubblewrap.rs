@@ -611,3 +611,21 @@ impl Drop for Watcher {
         self.stop();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_kill_of_the_program_and_a_kill_of_the_sandbox_itself_both_read_as_the_signal() {
+        // a raw status holds a signal in its low bits and an exit status in the byte above them
+        let exit = |raw| exit_of(ExitStatus::from_raw(raw));
+        assert_eq!(
+            exit(137 << 8),
+            Exit::Signal(9),
+            "the entry of the session passes the kill of its program on as 128 + 9"
+        );
+        assert_eq!(exit(9), Exit::Signal(9), "the sandbox itself was killed");
+        assert_eq!(exit(4 << 8), Exit::Code(4));
+    }
+}

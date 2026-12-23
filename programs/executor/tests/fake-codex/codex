@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 import json
 import os
+import signal
 import sys
 
 FOLDER = "/factory/folder"
@@ -56,6 +57,10 @@ for line in sys.stdin:
         send({"id": ident, "result": {"thread": {"id": "main"}, "model": "gpt-6-luna"}})
     elif method == "account/rateLimits/read":
         send({"id": ident, "result": {"rateLimits": {"primary": {"usedPercent": 7, "windowDurationMins": 300, "resetsAt": 1795000000}, "secondary": {"usedPercent": 31, "windowDurationMins": 10080, "resetsAt": 1795600000}}}})
+    elif method == "turn/start" and message["params"]["input"][0]["text"] == "Be killed.":
+        sys.stderr.write("out of memory")
+        sys.stderr.flush()
+        os.kill(os.getpid(), signal.SIGKILL)
     elif method == "turn/start":
         turns += 1
         turn = "turn-%d" % turns

@@ -160,6 +160,9 @@ pub enum StopReason {
     HostToolMissing { tool: String },
     // a call of the question tool the adapter cannot read; the entry of the session names the tool and the input
     UnreadableQuestion,
+    // a harness killed by a signal from outside the factory; the entry of the session names it and quotes the log,
+    // where the harness has one
+    UnknownEnd,
 }
 
 impl StopReason {
@@ -177,6 +180,7 @@ impl StopReason {
             StopReason::ToolchainInstallFailed { .. } => "toolchain-install-failed",
             StopReason::HostToolMissing { .. } => "host-tool-missing",
             StopReason::UnreadableQuestion => "unreadable-question",
+            StopReason::UnknownEnd => "unknown-end",
         }
     }
 
@@ -190,7 +194,8 @@ impl StopReason {
             | StopReason::Unfinished
             | StopReason::ConflictReturned { .. }
             | StopReason::PullRequestClosed { .. }
-            | StopReason::UnreadableQuestion => &[Command::Retry, Command::Back, Command::End],
+            | StopReason::UnreadableQuestion
+            | StopReason::UnknownEnd => &[Command::Retry, Command::Back, Command::End],
             StopReason::HostingRefused { .. }
             | StopReason::MergeIncomplete { .. }
             | StopReason::NoCommitIdentity
@@ -829,7 +834,9 @@ impl State {
                     // with a known reason and a fresh start left the work stays ready at the step
                     if let Some(stop) = stop {
                         work.stop(step, stop);
-                    } else if !known || work.fresh_starts >= FRESH_STARTS {
+                    } else if !known {
+                        work.stop(step, StopReason::UnknownEnd);
+                    } else if work.fresh_starts >= FRESH_STARTS {
                         work.stop(step, StopReason::Unfinished);
                     }
                 }
@@ -1592,10 +1599,40 @@ mod tests {
 
     #[test]
     fn a_session_ended_with_no_known_reason_stops_the_work_at_once() {
+        let unknown = StopReason::UnknownEnd;
+        assert_eq!(unknown.id(), "unknown-end");
+        assert_eq!(
+            unknown.takes(),
+            [Command::Retry, Command::Back, Command::End]
+        );
+
         let mut events = filed();
         events.push(started(0, StartReason::FirstRun));
         events.push(unfinished(0, false));
-        assert_eq!(fold(&events).status, stopped(0, StopReason::Unfinished));
+        let work = fold(&events);
+        assert_eq!(work.status, stopped(0, unknown.clone()));
+        assert_eq!(work.fresh_starts, 0, "no fresh start was tried");
+
+        events.push(Event::WorkRetried {
+            work: "w1".into(),
+            rounds: None,
+        });
+        let work = fold(&events);
+        assert_eq!(work.status, Status::Ready { step: 0 });
+        assert_eq!(work.visit(0), 2, "the retry begins a new visit");
+        assert_eq!(work.start_reason(0), StartReason::OwnerCommand);
+
+        let mut spent = filed();
+        spent.push(started(0, StartReason::FirstRun));
+        for _ in 0..FRESH_STARTS {
+            spent.extend([unfinished(0, true), started(0, StartReason::FreshStart)]);
+        }
+        spent.push(unfinished(0, false));
+        assert_eq!(
+            fold(&spent).status,
+            stopped(0, unknown),
+            "the reason of the last end counts, not the fresh starts before it"
+        );
     }
 
     #[test]

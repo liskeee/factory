@@ -6,6 +6,8 @@ use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
+use serde_json::Value;
+
 use crate::support::{Factory, Run, read};
 
 const BUILD_FLOW: &str = "flow build
@@ -389,6 +391,79 @@ printf '{"verdict":"passed"}' > "$result"
     ));
     let pending = factory.ok(&["pending"]);
     assert!(pending.contains("w1: stopped at Plan"), "{pending}");
+}
+
+#[test]
+fn a_harness_killed_by_a_signal_stops_the_work_at_once_and_a_retry_is_a_new_visit() {
+    let Some(factory) = Factory::start_processes("executor-killed") else {
+        return;
+    };
+    set_up(&factory);
+    scene(&factory, 1, "kill -KILL $$\n");
+    scene(
+        &factory,
+        2,
+        "printf '{\"verdict\":\"pas' > \"$result\"\nkill -TERM $$\n",
+    );
+    scene(&factory, 3, &format!("{PASSED}\nkill -KILL $$\n"));
+    scene(&factory, 4, PASSED);
+    scene(&factory, 5, PASSED);
+
+    factory.note(
+        "The harness of the first Plan session is killed, as the kernel does when it has no memory left.",
+    );
+    let run = file_build_work(&factory, "Plan until the harness is killed.");
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    let show = factory.ok(&["work", "show", "w1"]);
+    assert!(
+        show.contains(
+            "status: stopped at Plan: the session ended with no known reason: SIGKILL\ntakes: retry, back, end\n"
+        ),
+        "{show}"
+    );
+    assert!(
+        history_line(&show, "Plan visit 1")
+            .contains("a session did not finish: SIGKILL; session strong, first, "),
+        "{show}"
+    );
+    assert!(
+        show.contains("stopped at Plan: the session ended with no known reason\n"),
+        "{show}"
+    );
+    let json: Value = serde_json::from_str(&factory.ok(&["work", "show", "w1", "--json"])).unwrap();
+    assert_eq!(json["ok"]["status"]["stop"], "unknown-end");
+    assert_eq!(
+        scene_file(&factory, "sessions").trim(),
+        "1",
+        "no fresh start was tried"
+    );
+
+    factory.note(
+        "The owner retries: the step runs in a new visit, whose harness is killed as it writes its result.",
+    );
+    let show = factory.exits(11, &["work", "retry", "w1", "--wait"]);
+    assert!(
+        show.contains("status: stopped at Plan: the session ended with no known reason: SIGTERM\n"),
+        "{show}"
+    );
+    assert!(
+        history_line(&show, "Plan visit 2")
+            .contains("a session did not finish: SIGTERM; session strong, owner command, "),
+        "{show}"
+    );
+    assert_eq!(scene_file(&factory, "sessions").trim(), "2");
+
+    factory
+        .note("The harness of the third visit is killed after it wrote its result, which stands.");
+    let show = factory.exits(11, &["work", "retry", "w1", "--wait"]);
+    assert!(
+        history_line(&show, "Plan visit 3").contains("Plan visit 3: passed, recorded api "),
+        "{show}"
+    );
+    assert!(
+        show.contains("status: stopped at open-pull-request: "),
+        "{show}"
+    );
 }
 
 #[test]

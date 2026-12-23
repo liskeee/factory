@@ -1,3 +1,5 @@
+use std::os::unix::fs::PermissionsExt;
+
 use domain::{LimitWindow, StopReason, Usage};
 use serde_json::Value;
 use workflow::StepEnd;
@@ -463,6 +465,83 @@ fn an_added_harness_with_no_place_for_skills_finds_its_skill_where_the_first_mes
         home["skills"],
         serde_json::json!(["/factory/skills/write/SKILL.md"])
     );
+}
+
+#[test]
+fn the_reason_of_a_killed_harness_ends_with_the_last_words_of_its_log_escaped() {
+    let Some(factory) = start_with_fake_agent("harness-killed") else {
+        return;
+    };
+    factory.write("fake.json", FAKE);
+    factory.ok(&["harness", "add", "fake.json"]);
+    factory.ok(&["harness", "program", "fake", FAKE_AGENT]);
+
+    factory.note("The fake agent writes its last words to its error output and is killed.");
+    let stopped = factory.exits(
+        11,
+        &[
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "note",
+            "--harness",
+            "fake",
+            "--read-only",
+            "api",
+            "--wait",
+            "Be killed.",
+        ],
+    );
+    assert!(
+        stopped.contains(
+            "status: stopped at Write: the session ended with no known reason: SIGKILL: out of memory\\u{a}\\u{1b}[31mgiving up\ntakes: retry, back, end\n"
+        ),
+        "{stopped}"
+    );
+}
+
+#[test]
+fn the_screen_of_a_killed_claude_code_reaches_neither_the_owner_nor_the_store() {
+    let Some(factory) = start_with_fake_agent("harness-killed-screen") else {
+        return;
+    };
+    // a script stands in for Claude Code
+    factory.write(
+        "claude",
+        "#!/usr/bin/env bash\nprintf 'DATABASE_PASSWORD=hunter2'\nkill -KILL $$\n",
+    );
+    let executable = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(factory.path("claude"), executable).unwrap();
+    std::fs::create_dir_all(factory.path("home/.claude")).unwrap();
+    factory.write("home/.claude/.credentials.json", "{}");
+    factory.ok(&["harness", "program", "claude-code", "claude"]);
+
+    factory.note("Claude Code is killed with a secret on its screen, which no reason quotes.");
+    let stopped = factory.exits(
+        11,
+        &[
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "note",
+            "--harness",
+            "claude-code",
+            "--read-only",
+            "api",
+            "--wait",
+            "Write it down.",
+        ],
+    );
+    assert!(
+        stopped.contains(
+            "status: stopped at Write: the session ended with no known reason: SIGKILL\ntakes: retry, back, end\n"
+        ),
+        "{stopped}"
+    );
+    let store = factory.git("data/factory/workspace", &["log", "--all", "-p"]);
+    assert!(!store.contains("hunter2"), "{store}");
 }
 
 #[test]

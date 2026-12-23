@@ -390,14 +390,21 @@ fn stop_reason(work: &Work, reason: &StopReason) -> String {
             .map(|(fresh_starts, reason)| unfinished(fresh_starts, reason))
             .unwrap_or_else(|| "the step did not finish".into()),
         // the entry of the session names the tool and shows the input that came
-        StopReason::UnreadableQuestion => match last_unfinished(work) {
-            Some((_, problem)) => format!("{UNREADABLE}: {problem}"),
-            None => UNREADABLE.into(),
-        },
+        StopReason::UnreadableQuestion => with_cause(work, UNREADABLE),
+        // the entry of the session names the signal and quotes the end of the log, where the harness has one
+        StopReason::UnknownEnd => with_cause(work, UNKNOWN_END),
     }
 }
 
 const UNREADABLE: &str = "the harness asked a question the adapter cannot read";
+const UNKNOWN_END: &str = "the session ended with no known reason";
+
+fn with_cause(work: &Work, sentence: &str) -> String {
+    match last_unfinished(work) {
+        Some((_, cause)) => format!("{sentence}: {cause}"),
+        None => sentence.into(),
+    }
+}
 
 fn last_unfinished(work: &Work) -> Option<(u32, &str)> {
     work.history.iter().rev().find_map(|entry| match entry {
@@ -479,6 +486,7 @@ fn entry_view(work: &Work, entry: &Entry) -> EntryView {
             reason: match reason {
                 StopReason::Unfinished => "the step did not finish".into(),
                 StopReason::UnreadableQuestion => UNREADABLE.into(),
+                StopReason::UnknownEnd => UNKNOWN_END.into(),
                 other => stop_reason(work, other),
             },
         },

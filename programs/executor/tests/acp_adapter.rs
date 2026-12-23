@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use sandbox::{Execution, Grant, Mediation};
+use sandbox::{Execution, Exit, Grant, Mediation};
 use serde_json::{Value, json};
 use sessions::{
     Acp, AcpConfiguration, AcpLaunch, AcpSession, HarnessSession, LiveQuestion, Observation,
@@ -169,7 +169,7 @@ fn a_session_on_an_acp_agent_takes_its_model_ends_turns_asks_and_stops() {
         "inside a turn the sum of the turns that ended is no total of the session"
     );
     assert!(session.remark("Another remark.").is_err());
-    assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
 
     assert_eq!(
         root.methods(),
@@ -235,7 +235,7 @@ fn a_call_of_the_question_tool_in_another_shape_is_reported_and_not_waited_out()
                 .into()
         )
     );
-    assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
 }
 
 // the processor time this thread has used, in ticks of 10 ms
@@ -262,7 +262,7 @@ fn the_stop_of_a_session_past_a_cap_waits_for_its_end_and_does_not_spin() {
     assert!(sessions::over_limit(&over).is_some(), "{over}");
     // the agent lives on for a second, which the stop waits out
     let (ticks, began) = (processor_ticks(), Instant::now());
-    assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
     let (ticks, waited) = (processor_ticks() - ticks, began.elapsed());
     assert!(
         ticks * 40 < waited.as_millis() as u64,
@@ -290,5 +290,5 @@ fn an_acp_agent_that_sends_nothing_for_the_silence_limit_is_silent() {
     assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
     // the fake waits for the next prompt and sends nothing meanwhile
     assert_eq!(session.observe().unwrap(), Observation::Silent);
-    assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
 }

@@ -1,5 +1,6 @@
 use std::fmt;
 use std::io;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use sandbox::{Ended, Exit, Role};
@@ -28,7 +29,7 @@ pub enum Observation {
     Question(Vec<LiveQuestion>),
     // a call of the question tool the adapter cannot read, as the owner is told it
     Unreadable(String),
-    Exited(Option<i32>),
+    Exited(Exit),
     RoleLost(Role),
     // the harness sent no event at all for the silence limit
     Silent,
@@ -97,20 +98,37 @@ pub trait HarnessSession {
     fn stop(&mut self) -> io::Result<Observation>;
     fn usage(&mut self) -> Usage;
     fn killer(&self) -> sandbox::Killer;
+    // The log of the harness that a reason may quote: the file of its error output, where the adapter keeps one. The
+    // terminal output of Claude Code is no such log, since it never leaves the executor. Ask for it once, after the
+    // harness has ended: it waits until the file holds the last of that output.
+    fn log_file(&mut self) -> Option<PathBuf> {
+        None
+    }
 }
 
 pub(crate) fn ended(ended: Ended) -> Observation {
-    match ended {
-        Ended {
-            lost: Some(role), ..
-        } => Observation::RoleLost(role),
-        Ended {
-            exit: Exit::Code(code),
-            ..
-        } => Observation::Exited(Some(code)),
-        Ended {
-            exit: Exit::Signal(_),
-            ..
-        } => Observation::Exited(None),
+    match ended.lost {
+        Some(role) => Observation::RoleLost(role),
+        None => Observation::Exited(ended.exit),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_end_by_a_signal_keeps_the_number_of_the_signal() {
+        let end = |exit, lost| ended(Ended { exit, lost });
+        assert_eq!(
+            end(Exit::Signal(9), None),
+            Observation::Exited(Exit::Signal(9))
+        );
+        assert_eq!(end(Exit::Code(9), None), Observation::Exited(Exit::Code(9)));
+        assert_eq!(
+            end(Exit::Signal(9), Some(Role::Mediator)),
+            Observation::RoleLost(Role::Mediator),
+            "a session the executor killed for a lost role was not killed from outside"
+        );
     }
 }
