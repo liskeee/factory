@@ -2,11 +2,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use crate::app_server::live_question;
+use crate::app_server::{live_question, unreadable_question};
 use crate::harness::{Limit, LiveQuestion};
 
 pub(crate) const QUESTION_TOOL: &str = "AskUserQuestion";
 const SAID_CHARS: usize = 300;
+
+// a call of the question tool by its id: its questions, or what the owner is told of a call the adapter cannot read
+type Asked = (String, Result<Vec<LiveQuestion>, String>);
 
 #[derive(Default)]
 pub(crate) struct Transcript {
@@ -19,7 +22,7 @@ pub(crate) struct Transcript {
     // the input of the first model call of the main conversation, cache included
     pub(crate) context_at_start: Option<u64>,
     tokens: BTreeMap<String, u64>,
-    asked: Option<(String, Vec<LiveQuestion>)>,
+    asked: Option<Asked>,
     answered: BTreeSet<String>,
 }
 
@@ -84,7 +87,11 @@ impl Transcript {
             && call["tool_name"] == QUESTION_TOOL
         {
             let id = call["tool_use_id"].as_str().unwrap_or_default().to_string();
-            self.asked = Some((id, live_question(&call["tool_input"]).unwrap_or_default()));
+            let input = &call["tool_input"];
+            // the hook is handed a whole call, so one in another shape does not mend
+            let question =
+                live_question(input).ok_or_else(|| unreadable_question(QUESTION_TOOL, input));
+            self.asked = Some((id, question));
         }
     }
 
@@ -97,10 +104,10 @@ impl Transcript {
     }
 
     pub(crate) fn tokens(&self) -> u64 {
-        self.tokens.values().sum()
+        self.tokens.values().copied().fold(0, u64::saturating_add)
     }
 
-    pub(crate) fn pending_question(&self) -> Option<&(String, Vec<LiveQuestion>)> {
+    pub(crate) fn pending_question(&self) -> Option<&Asked> {
         self.asked
             .as_ref()
             .filter(|(id, _)| !self.answered.contains(id))
@@ -119,7 +126,7 @@ impl Transcript {
         ]
         .iter()
         .filter_map(|key| usage.get(*key).and_then(Value::as_u64))
-        .sum();
+        .fold(0, u64::saturating_add);
         self.tokens.insert(id.to_string(), total);
     }
 }
@@ -134,7 +141,7 @@ fn input(record: &Value) -> Option<u64> {
         ]
         .iter()
         .filter_map(|key| usage.get(*key).and_then(Value::as_u64))
-        .sum(),
+        .fold(0, u64::saturating_add),
     )
 }
 
@@ -158,7 +165,7 @@ pub(crate) fn limits(status: &str) -> Vec<Limit> {
         .filter_map(|(window, state)| {
             Some(Limit {
                 window: window.clone(),
-                used_percent: u32::try_from(state["used_percentage"].as_u64()?).ok()?,
+                used_percent: state["used_percentage"].as_f64()?.clamp(0.0, 100.0).round() as u32,
                 resets_at: state["resets_at"].as_u64()?,
             })
         })
@@ -213,6 +220,23 @@ mod tests {
     }
 
     #[test]
+    fn a_count_at_the_top_of_the_range_stops_every_sum_there() {
+        // a session writes its own transcripts, so a count in them is any number it likes
+        let entry = |id: &str| {
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"{id}","model":"claude-haiku-5-5","usage":{{"input_tokens":{},"cache_read_input_tokens":1,"output_tokens":1}}}}}}"#,
+                u64::MAX
+            )
+        };
+        let mut transcript = Transcript::default();
+        transcript.read_main(&entry("m1"));
+        assert_eq!(transcript.context_at_start, Some(u64::MAX));
+        assert_eq!(transcript.tokens(), u64::MAX);
+        transcript.read_subagent(&entry("s1"));
+        assert_eq!(transcript.tokens(), u64::MAX);
+    }
+
+    #[test]
     fn the_context_at_the_start_is_the_input_of_the_first_model_call_of_the_main_conversation() {
         let mut transcript = Transcript::default();
         transcript.read_subagent(&assistant("s1", 30, "[]"));
@@ -236,10 +260,10 @@ mod tests {
             transcript
                 .pending_question()
                 .map(|(_, question)| question.clone()),
-            Some(vec![LiveQuestion {
+            Some(Ok(vec![LiveQuestion {
                 question: "a.txt or b.txt?".into(),
                 recommendation: Some("a.txt".into()),
-            }])
+            }]))
         );
         transcript.read_main(
             r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"a.txt"}]}}"#,
@@ -248,15 +272,16 @@ mod tests {
     }
 
     #[test]
-    fn a_question_the_adapter_cannot_read_is_pending_with_no_question_in_it() {
+    fn a_call_of_the_question_tool_in_another_shape_is_pending_as_one_the_adapter_cannot_read() {
         let mut transcript = Transcript::default();
         transcript.read_question("not json");
         assert!(transcript.pending_question().is_none());
         transcript
             .read_question(r#"{"tool_name":"AskUserQuestion","tool_input":{},"tool_use_id":"t1"}"#);
+        let unreadable = "the question tool `AskUserQuestion` was called with an input the adapter cannot read: {}";
         assert_eq!(
             transcript.pending_question(),
-            Some(&("t1".to_string(), Vec::new()))
+            Some(&("t1".to_string(), Err(unreadable.to_string())))
         );
     }
 
@@ -272,6 +297,13 @@ mod tests {
             }]
         );
         assert!(limits("{}").is_empty());
+        // the example of the status line input in the documentation of Claude Code
+        let fractions = r#"{"rate_limits":{"five_hour":{"used_percentage":23.5,"resets_at":1738425600},"seven_day":{"used_percentage":41.2,"resets_at":1738857600}}}"#;
+        let shares: Vec<u32> = limits(fractions)
+            .iter()
+            .map(|limit| limit.used_percent)
+            .collect();
+        assert_eq!(shares, [24, 41]);
         assert!(
             limits(r#"{"rate_limits":{"seven\n\u001b[31m":{"used_percentage":1,"resets_at":1}}}"#)
                 .is_empty()

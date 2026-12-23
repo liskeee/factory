@@ -773,10 +773,15 @@ impl State {
                 known,
                 usage,
                 stop,
+                lost,
             } => {
                 let at = self.at;
                 if let Some(work) = self.work_mut(&work) {
-                    let session = work.end_session(step, usage, at);
+                    let mut session = work.end_session(step, usage, at);
+                    // shortcut: a session lost with the engine counts no time, though it may have run until the engine went; record it with no duration once the reply `work` can hold one.
+                    if let Some(session) = session.as_mut().filter(|_| lost) {
+                        session.seconds = 0;
+                    }
                     work.history.push(Entry::Unfinished {
                         step: work.name(step),
                         visit: work.visit(step),
@@ -819,7 +824,7 @@ impl State {
                             let rounds = if more == 1 { "round" } else { "rounds" };
                             work.command(Command::Retry, step, format!("{more} more {rounds}"));
                             // the way back the limit held is taken now and uses one of the new rounds
-                            work.flow.rounds += more;
+                            work.flow.rounds = work.flow.rounds.saturating_add(more);
                             work.rounds_used += 1;
                             work.enter(back);
                         }
@@ -1052,6 +1057,18 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_with_more_rounds_than_the_limit_can_count_leaves_the_limit_at_its_top() {
+        let mut events = reviews_not_passed(3);
+        events.push(Event::WorkRetried {
+            work: "w1".into(),
+            rounds: Some(u32::MAX),
+        });
+        let work = fold(&events);
+        assert_eq!(work.status, Status::Ready { step: 0 });
+        assert_eq!((work.rounds_used, work.flow.rounds), (3, u32::MAX));
+    }
+
+    #[test]
     fn a_retry_at_another_stop_runs_the_stopped_step_in_a_new_visit() {
         let mut events = filed();
         events.push(ended(0, not_passed()));
@@ -1094,6 +1111,7 @@ mod tests {
             known: true,
             usage: None,
             stop: None,
+            lost: false,
         });
         let mut retried = reviews_not_passed(3);
         retried.push(Event::WorkRetried {
@@ -1413,6 +1431,7 @@ mod tests {
             known,
             usage: None,
             stop: None,
+            lost: false,
         }
     }
 
@@ -1443,6 +1462,27 @@ mod tests {
         let work = fold(&events);
         assert_eq!(work.fresh_starts, 0, "a new visit has its own fresh starts");
         assert_eq!(work.start_reason(0), StartReason::OwnerCommand);
+    }
+
+    #[test]
+    fn a_session_lost_with_the_engine_counts_none_of_the_time_until_the_engine_is_back() {
+        let seconds = |lost: bool| {
+            let mut events = filed();
+            events.push(started(0, StartReason::FirstRun));
+            let mut end = unfinished(0, true);
+            if let Event::StepUnfinished {
+                lost: by_restart, ..
+            } = &mut end
+            {
+                *by_restart = lost;
+            }
+            events.push(end);
+            let work = fold(&events);
+            assert_eq!(work.status, Status::Ready { step: 0 });
+            work.sessions().map(|session| session.seconds).sum::<u64>()
+        };
+        assert_eq!(seconds(false), 10, "an end the engine heard of is the end");
+        assert_eq!(seconds(true), 0);
     }
 
     #[test]
@@ -1807,6 +1847,7 @@ mod tests {
             known: true,
             usage: None,
             stop: None,
+            lost: false,
         };
         let left = |events: &[Event]| {
             fold(events)

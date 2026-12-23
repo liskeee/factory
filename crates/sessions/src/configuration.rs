@@ -291,9 +291,10 @@ fn inside(path: &str) -> bool {
             .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
-// one is, holds or lies inside the other
+// one is, holds or lies inside the other; a leading `./` names the same place
 fn overlaps(one: &str, other: &str) -> bool {
-    let (one, other) = (Path::new(one), Path::new(other));
+    let plain = |path| Path::new(path).strip_prefix(".").unwrap_or(Path::new(path));
+    let (one, other) = (plain(one), plain(other));
     one.starts_with(other) || other.starts_with(one)
 }
 
@@ -374,6 +375,23 @@ mod tests {
                 ("tools", "`ripgrep` is no name@version".into()),
                 ("session_limit", "the session limit is a whole number from 1".into()),
                 ("versions", "a configuration names the versions it was run against".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_path_written_with_a_leading_dot_slash_is_bounded_like_the_plain_path() {
+        let text = with(
+            r#""files": {"./.gitconfig": "", "./.kilo/settings.json": "{}"}, "skills": "./.ssh/config""#,
+        )
+        .replace(r#"".local/share/kilo""#, r#""./.ssh", ".kilo""#);
+        assert_eq!(
+            faults(&text),
+            [
+                ("files", "the path `./.gitconfig` replaces a file the executor writes".to_string()),
+                ("skills", "the path `./.ssh/config` replaces a file the executor writes".into()),
+                ("login", "the login path `./.ssh` overlaps `.ssh/config`, which the factory writes in the session home".into()),
+                ("login", "the login path `.kilo` overlaps `./.kilo/settings.json`, which the factory writes in the session home".into()),
             ]
         );
     }

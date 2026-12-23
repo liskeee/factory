@@ -176,6 +176,9 @@ pub enum Event {
         // the stop of a session the step cannot start again, in place of `unfinished`
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop: Option<StopReason>,
+        // written by an engine that started again: when the session ended, or whether one ran, it cannot say
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lost: bool,
     },
     // an operation met a cause outside the change: the work stops for the owner
     StepStopped {

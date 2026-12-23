@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use sandbox::{Execution, Grant, SESSION_HOME};
 use serde_json::{Value, json};
 
-use crate::app_server::{ECHOED_ID_BYTES, REFUSAL, live_question};
+use crate::app_server::{ECHOED_ID_BYTES, REFUSAL, live_question, unreadable_question};
 use crate::configuration::AcpConfiguration;
 use crate::harness::{Capability, HarnessSession, LiveQuestion, Observation, Usage, ended};
 use crate::json_lines::{CAPS, JsonLines};
@@ -19,7 +19,6 @@ const HANDSHAKE: Duration = Duration::from_secs(60);
 const STOPPING: Duration = Duration::from_secs(10);
 const DRAINING: Duration = Duration::from_secs(2);
 const ID_BYTES: usize = 128;
-const UNREADABLE_CHARS: usize = 2_000;
 const LOGIN_REQUIRED: i64 = -32000;
 const LOGIN_REQUIRED_SAID: &str =
     "says a login is required: log in with the harness itself on this machine";
@@ -132,10 +131,7 @@ impl Agent {
             Some(question) => self.question = Some((call.to_string(), question)),
             // a call starts with an empty input; one that came in another shape does not mend on a repeat
             None if !input.is_null() && *input != json!({}) => {
-                let shown: String = input.to_string().chars().take(UNREADABLE_CHARS).collect();
-                self.unreadable = Some(format!(
-                    "the question tool `{tool}` was called with an input the adapter cannot read: {shown}"
-                ));
+                self.unreadable = Some(unreadable_question(&tool, input));
             }
             None => {}
         }
@@ -487,7 +483,11 @@ impl HarnessSession for AcpSession {
         let _ = self.pump_available();
         let started = self.agent.session.is_some();
         Usage {
-            tokens: self.agent.tokens.filter(|_| started),
+            // inside a turn the sum of the turns that ended is no total of the session
+            tokens: self
+                .agent
+                .tokens
+                .filter(|_| started && self.agent.prompt.is_none()),
             // ACP reports no usage per model call, whatever `usage_update` carries (ticket 59)
             context_at_start: None,
             model: self.model.clone().filter(|_| started),

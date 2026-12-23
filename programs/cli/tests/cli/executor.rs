@@ -1019,6 +1019,8 @@ exit 4
         "The engine is killed while the fresh Plan session runs, and starts again; the executor ends that session at once, so the next start does not wait out its 30 seconds.",
     );
     factory.kill("factory-engine");
+    // the engine stays down for a while, which is no time of the session
+    thread::sleep(Duration::from_secs(1));
     factory.start_again("factory-engine");
     let mut show = String::new();
     for _ in 0..500 {
@@ -1031,6 +1033,12 @@ exit 4
     assert!(
         show.contains(
             "stopped at Plan: the step did not finish after 2 fresh starts: the session exited with status 4 and no result file"
+        ),
+        "{show}"
+    );
+    assert!(
+        show.contains(
+            "a session did not finish: the engine stopped during the session; session strong, fresh start, 0 s, tokens unknown\n"
         ),
         "{show}"
     );

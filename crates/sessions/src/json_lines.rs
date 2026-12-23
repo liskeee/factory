@@ -210,7 +210,11 @@ impl JsonLines {
     }
 
     pub fn next(&mut self, wait: Duration) -> io::Result<Option<Value>> {
-        self.check()?;
+        // a reader that failed has no line to wait for: the wait is slept, so that a stop that polls on does not spin
+        if let Err(failed) = self.check() {
+            thread::sleep(wait);
+            return Err(failed);
+        }
         match self.lines.recv_timeout(wait) {
             Ok(line) => self.take(line).map(Some),
             Err(RecvTimeoutError::Timeout) => Ok(None),

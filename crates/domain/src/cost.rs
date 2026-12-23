@@ -74,9 +74,9 @@ impl Work {
             match session.usage.tokens {
                 None => usage.unknown_sessions += 1,
                 Some(tokens) => {
-                    usage.tokens += tokens;
+                    usage.tokens = usage.tokens.saturating_add(tokens);
                     if session.reason != StartReason::FirstRun {
-                        usage.repeated_tokens += tokens;
+                        usage.repeated_tokens = usage.repeated_tokens.saturating_add(tokens);
                     }
                 }
             }
@@ -265,6 +265,7 @@ mod tests {
                     known: true,
                     usage: usage(tokens[0]),
                     stop: None,
+                    lost: false,
                 },
             ),
             (at + 20, start(0, StartReason::FreshStart)),
@@ -308,6 +309,17 @@ mod tests {
         assert_eq!(session.class, "standard");
         assert_eq!(session.harness, "claude-code");
         assert_eq!(session.usage.context_at_start, Some(3));
+    }
+
+    #[test]
+    fn the_tokens_of_a_work_stop_at_the_top_of_the_range_a_session_reports_in() {
+        // the sum an adapter makes of one session stops there too
+        let mut records = work("w1", 100, [Some(u64::MAX), Some(u64::MAX), Some(1)]);
+        // Build starts fresh a second time
+        let again = records[2..4].to_vec();
+        records.splice(4..4, again);
+        let usage = fold(&records).works[0].usage(0);
+        assert_eq!((usage.tokens, usage.repeated_tokens), (u64::MAX, u64::MAX));
     }
 
     #[test]

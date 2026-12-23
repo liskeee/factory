@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import time
 
 FOLDER = "/factory/folder"
 HOME = os.environ["HOME"]
@@ -81,6 +82,11 @@ for line in sys.stdin:
             update("ses_1", {"sessionUpdate": "tool_call", "toolCallId": "c2", "title": "question", "kind": "other", "status": "pending", "rawInput": {}})
             update("ses_1", {"sessionUpdate": "tool_call_update", "toolCallId": "c2", "status": "in_progress", "rawInput": {"prompt": "hello.txt or hi.txt?"}})
             held = ident
+        elif "line over the limit" in message["params"]["prompt"][0]["text"]:
+            # one byte more than the adapter reads as a line, from an agent that lives on for a second
+            sys.stdout.write("x" * 4_000_001)
+            sys.stdout.flush()
+            time.sleep(1)
         else:
             update("ses_1", {"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "question", "kind": "other", "status": "pending", "rawInput": {}})
             update("ses_1", {"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "in_progress", "title": "Asked 1 question", "rawInput": {"questions": [{"question": "hello.txt or hi.txt?", "header": "Name", "options": [{"label": "hi.txt", "description": ""}, {"label": "hello.txt (Recommended)", "description": ""}]}]}})

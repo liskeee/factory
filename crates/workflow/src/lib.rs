@@ -1280,6 +1280,7 @@ impl<S: Store> Factory<S> {
             known,
             usage,
             stop,
+            lost: false,
         };
         let message = format!(
             "{} {} visit {} did not finish",
@@ -1303,6 +1304,7 @@ impl<S: Store> Factory<S> {
                     known: true,
                     usage: None,
                     stop: None,
+                    lost: true,
                 })
             })
             .collect();

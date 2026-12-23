@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sandbox::{Execution, Grant, Mediation};
 use serde_json::{Value, json};
@@ -163,6 +163,11 @@ fn a_session_on_an_acp_agent_takes_its_model_ends_turns_asks_and_stops() {
             recommendation: Some("hello.txt".into()),
         }])
     );
+    assert_eq!(
+        session.usage().tokens,
+        None,
+        "inside a turn the sum of the turns that ended is no total of the session"
+    );
     assert!(session.remark("Another remark.").is_err());
     assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
 
@@ -231,6 +236,38 @@ fn a_call_of_the_question_tool_in_another_shape_is_reported_and_not_waited_out()
         )
     );
     assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
+}
+
+// the processor time this thread has used, in ticks of 10 ms
+fn processor_ticks() -> u64 {
+    let stat = fs::read_to_string("/proc/thread-self/stat").unwrap();
+    let fields: Vec<&str> = stat
+        .rsplit(')')
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+}
+
+#[test]
+fn the_stop_of_a_session_past_a_cap_waits_for_its_end_and_does_not_spin() {
+    let Some(root) = root("past-a-cap") else {
+        return;
+    };
+    let mut session = start(&root, Some("x/luna"), None).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    session.remark("Write a line over the limit.").unwrap();
+    let over = session.observe().unwrap_err();
+    assert!(sessions::over_limit(&over).is_some(), "{over}");
+    // the agent lives on for a second, which the stop waits out
+    let (ticks, began) = (processor_ticks(), Instant::now());
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
+    let (ticks, waited) = (processor_ticks() - ticks, began.elapsed());
+    assert!(
+        ticks * 40 < waited.as_millis() as u64,
+        "the stop used {ticks} ticks of the processor in {waited:?}"
+    );
 }
 
 #[test]

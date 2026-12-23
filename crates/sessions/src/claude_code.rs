@@ -32,6 +32,9 @@ pub const CLAUDE_CODE_LOGIN: &str = ".claude/.credentials.json";
 const SKILLS: &str = "skills";
 const STATUS: &str = "factory-status.json";
 const QUESTION: &str = "factory-question.json";
+const FIRST_MESSAGE: &str = "factory-first-message.md";
+// Linux refuses one argument of 131 072 bytes or more
+const ARGUMENT_BYTES: usize = 131_071;
 const ROWS: u16 = 50;
 const COLUMNS: u16 = 200;
 const POLL: Duration = Duration::from_millis(200);
@@ -332,7 +335,16 @@ impl ClaudeCodeSession {
             arguments.push(added.to_string_lossy().into_owned());
         }
         arguments.push("--".into());
-        arguments.push(launch.first_message.into());
+        if launch.first_message.len() > ARGUMENT_BYTES {
+            // shortcut: no real session has read its message from this file yet; find another way in if Claude Code is seen to skip or cut it.
+            fs::write(configuration.join(FIRST_MESSAGE), launch.first_message)?;
+            arguments.push(format!(
+                "Your first message is too long for a command line and rests in the file {}. Read that file whole before anything else, in parts where a tool cuts it, and do what it says.",
+                inside_home.join(CONFIGURATION).join(FIRST_MESSAGE).display()
+            ));
+        } else {
+            arguments.push(launch.first_message.into());
+        }
         execution.program = PROGRAM.into();
         execution.arguments = arguments;
         execution.directory = launch.directory.to_path_buf();
@@ -457,7 +469,7 @@ impl HarnessSession for ClaudeCodeSession {
             {
                 let question = question.clone();
                 self.question_reported = Some(id.clone());
-                return Ok(Observation::Question(question));
+                return Ok(question.map_or_else(Observation::Unreadable, Observation::Question));
             }
             if self.main.is_none() && self.started.elapsed() > STARTUP {
                 return Err(io::Error::other(
