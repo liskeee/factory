@@ -10,6 +10,7 @@ use domain::{
     Asked, Command, Cost, Entry, Origin, Project, Session, StartReason, State, Status, StepKind,
     StopReason, Verdict, Work,
 };
+use workflow::Wait;
 
 pub fn project_view(project: &Project) -> ProjectView {
     let data = &project.data;
@@ -47,23 +48,28 @@ pub fn work_line(work: &Work, status: StatusView) -> WorkLine {
     }
 }
 
-// `waiting` is why the work waits for an executor, `budget` the reset of the request budget it waits out, and `place`
-// the harness it waits for a free place on
+// `waiting` is why the work waits for an executor, `budget` the reset of the request budget it waits out, and `wait` what
+// it waits for on the harness of its step
 pub fn status_view(
     work: &Work,
     waiting: Option<&str>,
     budget: Option<u64>,
-    place: Option<&str>,
+    wait: Option<Wait>,
 ) -> StatusView {
     let name = |step: usize| work.flow.steps[step].name.clone();
     match &work.status {
-        Status::Ready { step } => match (waiting, budget, place) {
+        Status::Ready { step } => match (waiting, budget, wait) {
             // the try that waits for the budget has come past the reason of the one before
             (_, Some(resets_at), _) => StatusView::WaitingForBudget {
                 step: name(*step),
                 resets_at,
             },
-            (_, None, Some(harness)) => StatusView::WaitingForPlace {
+            (_, None, Some(Wait::Limit { harness, resets_at })) => StatusView::WaitingForLimit {
+                step: name(*step),
+                harness: harness.into(),
+                resets_at,
+            },
+            (_, None, Some(Wait::Place { harness })) => StatusView::WaitingForPlace {
                 step: name(*step),
                 harness: harness.into(),
             },

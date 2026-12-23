@@ -427,6 +427,17 @@ fn status(status: &StatusView) -> String {
         StatusView::WaitingForPlace { step, harness } => {
             format!("waiting for a free place on {harness} at {step}")
         }
+        StatusView::WaitingForLimit {
+            step,
+            harness,
+            resets_at,
+        } => {
+            let mut text = format!("waiting for the limit of {harness} to pass at {step}");
+            if let Some(resets_at) = resets_at {
+                text.push_str(&format!(", resets {}", utc(*resets_at)));
+            }
+            text
+        }
         StatusView::WaitingAnswer { step, questions } => {
             let mut text = format!("waiting for the owner's answer at {step}");
             for (index, asked) in questions.iter().enumerate() {

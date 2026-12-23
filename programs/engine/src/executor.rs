@@ -514,6 +514,7 @@ impl Machine for LocalExecutor {
                     known,
                     usage: Some(recorded(usage)),
                     stop: None,
+                    cause: None,
                 })
             }
             SessionReport::UnreadableQuestion { problem, usage } => {
@@ -523,6 +524,7 @@ impl Machine for LocalExecutor {
                     known: false,
                     usage: Some(recorded(usage)),
                     stop: Some(StopReason::UnreadableQuestion),
+                    cause: None,
                 })
             }
             SessionReport::Refused { failure } => Err(failure.description),
@@ -563,12 +565,14 @@ fn with_usage(end: StepEnd, usage: SessionUsage) -> StepEnd {
             reason,
             known,
             stop,
+            cause,
             ..
         } => StepEnd::Unfinished {
             reason,
             known,
             usage,
             stop,
+            cause,
         },
         other @ (StepEnd::Stopped(_) | StepEnd::NotYet { .. }) => other,
     }
@@ -728,6 +732,7 @@ fn unfinished(reason: String) -> StepEnd {
         known: true,
         usage: None,
         stop: None,
+        cause: None,
     }
 }
 
@@ -900,6 +905,7 @@ mod tests {
                 known: true,
                 usage: None,
                 stop: None,
+                cause: None,
             })
         );
         assert_eq!(
@@ -934,6 +940,7 @@ mod tests {
                 known: true,
                 usage: Some(recorded(usage)),
                 stop: None,
+                cause: None,
             })
         );
     }

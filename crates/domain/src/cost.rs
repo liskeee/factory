@@ -286,6 +286,7 @@ mod tests {
                     known: true,
                     usage: usage(tokens[0]),
                     stop: None,
+                    cause: None,
                     lost: false,
                 },
             ),
@@ -330,6 +331,15 @@ mod tests {
         assert_eq!(session.class, "standard");
         assert_eq!(session.harness, "claude-code");
         assert_eq!(session.usage.context_at_start, Some(3));
+    }
+
+    #[test]
+    fn a_session_started_after_a_limit_counts_among_the_repeated_ones() {
+        let mut records = work("w1", 100, [Some(30), Some(50), Some(70)]);
+        if let Event::SessionStarted { reason, .. } = &mut records[3].1 {
+            *reason = StartReason::AfterLimit;
+        }
+        assert_eq!(fold(&records).works[0].usage(0).repeated_tokens, 50);
     }
 
     #[test]

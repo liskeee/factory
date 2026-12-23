@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 17;
-pub const PROTOCOL_MAX: u32 = 17;
+pub const PROTOCOL_MIN: u32 = 18;
+pub const PROTOCOL_MAX: u32 = 18;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -561,6 +561,12 @@ pub enum StatusView {
     WaitingForPlace {
         step: String,
         harness: String,
+    },
+    // `resets_at` in seconds since the Unix epoch, `None` where the harness did not say when its limit passes
+    WaitingForLimit {
+        step: String,
+        harness: String,
+        resets_at: Option<u64>,
     },
     WaitingAnswer {
         step: String,

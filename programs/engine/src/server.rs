@@ -95,7 +95,8 @@ pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<En
 }
 
 // Starts every task that can start now on a thread of its own. It looks again at each request of a client but the
-// polled view, at the end of each task, when a work comes back to its step and a while after a look that failed.
+// polled view, at the end of each task, when a work comes back to its step, when the limit of a harness passes and a
+// while after a look that failed.
 fn dispatch(shared: &Arc<Shared>, machine: &Arc<impl Machine + 'static>) {
     let mut core = lock(&shared.core);
     loop {

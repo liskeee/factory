@@ -21,6 +21,9 @@ const LOOK_AGAIN: Duration = Duration::from_secs(1);
 // a row
 const FIRST_WAIT: Duration = Duration::from_secs(1);
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
+// how long the engine waits at most before it reads the clock again while a harness is limited: the limit passes at a time
+// of that clock, which runs on while the machine sleeps
+const READ_CLOCK: Duration = Duration::from_secs(60);
 
 // What a thread of the engine carries out: a step of a work, or the built-in cleanup of a work that ended.
 pub enum Task {
@@ -41,7 +44,7 @@ pub struct Core {
     waiting: BTreeMap<String, (String, Duration)>,
     // when a work comes back to its step, for its next try or the next poll of an operation; kept in memory
     later: BTreeMap<String, Instant>,
-    // when to look for a task again after a look that failed
+    // when to look for a task again after a look that failed, or whether the limit of a harness has passed
     look_again: Option<Instant>,
     // cleanups that ran and could not be recorded; tried again when the engine starts again
     unrecorded: BTreeSet<String>,
@@ -50,6 +53,8 @@ pub struct Core {
     // shortcut: an engine that starts again counts the places from zero, while the executor may still be ending the
     // sessions of the engine before it; count those the executor says it runs once a harness is seen past its limit
     in_flight: BTreeMap<String, Option<String>>,
+    // those of them whose start was refused, as their harness was in its limit
+    limited: BTreeSet<String>,
     stop_session: Stopper,
     running_total: RunningTotal,
     budget: Budget,
@@ -79,6 +84,7 @@ impl Core {
             look_again: None,
             unrecorded: BTreeSet::new(),
             in_flight: BTreeMap::new(),
+            limited: BTreeSet::new(),
             stop_session,
             running_total,
             budget,
@@ -92,8 +98,14 @@ impl Core {
     ) -> Result<StepRequest, String> {
         let request = self
             .factory
-            .record_start(request, starts)
-            .map_err(|refusal| failure(refusal).description)?;
+            .record_start(request, starts, now())
+            .map_err(|refusal| {
+                let failure = failure(refusal);
+                if failure.code == "harness-limited" {
+                    self.limited.insert(request.work.clone());
+                }
+                failure.description
+            })?;
         self.waiting.remove(&request.work);
         Ok(request)
     }
@@ -108,7 +120,7 @@ impl Core {
     // The next task that can start now, with its work marked as in flight until `finish`, `cleaned` or `hand_back`.
     pub fn next_task(&mut self) -> Option<Task> {
         let state = self.factory.state();
-        let now = Instant::now();
+        let (clock, now) = (now(), Instant::now());
         // the works whose orders failed are tried again together once the wait of one is over, so that a free place
         // goes to the one that became ready first and not to the one with the shortest wait
         let over = |(work, at): (&String, &Instant)| *at <= now && self.waiting.contains_key(work);
@@ -139,7 +151,6 @@ impl Core {
                     .collect(),
             });
         }
-        self.look_again = None;
         let state = match state {
             Ok(state) => state,
             Err(refusal) => {
@@ -151,10 +162,17 @@ impl Core {
                 return None;
             }
         };
+        self.look_again = state
+            .limits
+            .values()
+            .map(|limit| limit.over_at)
+            .filter(|at| *at > clock)
+            .min()
+            .map(|at| now + READ_CLOCK.min(Duration::from_secs(at - clock)));
         loop {
             let next = self
                 .factory
-                .next_request(&state, &self.skip(), &self.taken());
+                .next_request(&state, &self.skip(), &self.taken(), clock);
             match next {
                 Ok(request) => {
                     return request.map(|request| {
@@ -183,6 +201,12 @@ impl Core {
 
     pub fn finish(&mut self, request: &StepRequest, end: Result<StepEnd, String>) {
         self.in_flight.remove(&request.work);
+        // a start refused for the limit is no order that failed, also where the limit has passed since: the executor
+        // took the order, so the wait for it starts over
+        if self.limited.remove(&request.work) {
+            self.waiting.remove(&request.work);
+            return;
+        }
         // the session of a work the owner ended was stopped, and its end is dropped
         if self.work_is(&request.work, |work| work.status.is_ended()) {
             return;
@@ -193,6 +217,7 @@ impl Core {
             known: true,
             usage,
             stop: None,
+            cause: None,
         };
         let end = match end {
             // no session stands behind a start whose step failed: it did not finish, and the step starts fresh
@@ -232,9 +257,10 @@ impl Core {
                 known,
                 usage,
                 stop,
+                cause,
             } => self
                 .factory
-                .record_unfinished(request, &reason, known, usage, stop),
+                .record_unfinished(request, &reason, known, usage, stop, cause),
             StepEnd::Stopped(reason) => self.factory.stop_step(request, reason),
             StepEnd::NotYet { after } => {
                 self.later
@@ -274,7 +300,7 @@ impl Core {
             work,
             waiting.map(|(reason, _)| reason.as_str()),
             (self.budget)(&work.id),
-            workflow::waits_for_place(state, work, &self.skip(), &self.taken()),
+            workflow::waits_for(state, work, &self.skip(), &self.taken(), now()),
         )
     }
 
@@ -749,7 +775,7 @@ mod tests {
     use std::sync::Arc;
 
     use contracts::WorkView;
-    use domain::{RecordedPullRequest, StopReason, Verdict};
+    use domain::{Cause, RecordedPullRequest, StopReason, Verdict};
     use workflow::Start;
 
     use super::*;
@@ -845,6 +871,17 @@ mod tests {
             pull_requests: Vec::new(),
             usage: None,
         })
+    }
+
+    // the end of a session that the limit of its harness cut
+    fn cut(resets_at: Option<u64>) -> StepEnd {
+        StepEnd::Unfinished {
+            reason: "the usage limit is reached".into(),
+            known: true,
+            usage: None,
+            stop: None,
+            cause: Some(Cause::Limit { resets_at }),
+        }
     }
 
     // What Git runs around the commit of each record from now on. A shell writes it: had this process written it,
@@ -1073,6 +1110,173 @@ exit 1";
     }
 
     #[test]
+    fn the_engine_looks_again_by_itself_once_a_limit_passes_also_where_it_started_again() {
+        // when the engine that knows of the limit looks again by itself, and when one that starts after it does
+        let looks = |name: &str, resets_at: Option<u64>| {
+            let (root, mut core) = core_with_w1(name);
+            let request = step(&mut core).unwrap();
+            core.record_start(&request, &[]).unwrap();
+            core.finish(&request, Ok(cut(resets_at)));
+            let mut looks = Vec::new();
+            for _ in 0..2 {
+                assert!(step(&mut core).is_none(), "a step starts within the limit");
+                assert_eq!(
+                    w1(&mut core).status,
+                    StatusView::WaitingForLimit {
+                        step: "Build".into(),
+                        harness: "stand-in".into(),
+                        resets_at
+                    }
+                );
+                let wake = core
+                    .next_wake()
+                    .expect("w1 waits for a command of the owner");
+                looks.push(wake.saturating_duration_since(Instant::now()));
+                drop(core);
+                core = started(&root).unwrap();
+            }
+            fs::remove_dir_all(root).unwrap();
+            looks
+        };
+        let seconds = |from, to| Duration::from_secs(from)..=Duration::from_secs(to);
+        for wake in looks("limit-near", Some(now() + 40)) {
+            assert!(seconds(20, 41).contains(&wake), "{wake:?}");
+        }
+        // it reads the clock of the machine again each minute, which a sleeping machine does not hold up; a harness may
+        // name any reset
+        for (name, resets_at) in [
+            ("limit-far", Some(now() + 18_000)),
+            ("limit-never", Some(u64::MAX)),
+            ("limit-unknown", None),
+        ] {
+            for wake in looks(name, resets_at) {
+                assert!(seconds(40, 60).contains(&wake), "{name}: {wake:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn two_harnesses_have_a_limit_each_and_the_engine_looks_again_as_each_passes() {
+        let (root, mut core) = core_with_w1("two-limits");
+        let mut on_codex = filing();
+        if let Request::FileWork { harness, .. } = &mut on_codex {
+            *harness = Some("codex".into());
+        }
+        core.handle(on_codex);
+        let [first, second] = [(); 2].map(|()| step(&mut core).unwrap());
+        core.record_start(&first, &[]).unwrap();
+        core.record_start(&second, &[]).unwrap();
+        let late = now() + 18_000;
+        core.finish(&first, Ok(cut(Some(late))));
+        let soon = now() + 3;
+        core.finish(&second, Ok(cut(Some(soon))));
+        assert!(step(&mut core).is_none(), "a step starts within its limit");
+        for (work, harness, resets_at) in [("w1", "stand-in", late), ("w2", "codex", soon)] {
+            assert_eq!(
+                view(&mut core, work).status,
+                StatusView::WaitingForLimit {
+                    step: "Build".into(),
+                    harness: harness.into(),
+                    resets_at: Some(resets_at)
+                }
+            );
+        }
+        let wake = core
+            .next_wake()
+            .expect("both works wait for a command of the owner");
+        let wake = wake.saturating_duration_since(Instant::now());
+        assert!(wake < Duration::from_secs(10), "{wake:?}");
+
+        // the limit of codex passes, and that of the stand-in harness is still ahead
+        while now() <= soon {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let request = step(&mut core).expect("the Build of w2 is due");
+        assert_eq!(request.work, "w2");
+        assert!(step(&mut core).is_none(), "w1 starts within its limit");
+        assert!(
+            core.next_wake().is_some(),
+            "w1 waits for a command of the owner"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_step_prepared_as_its_harness_becomes_limited_starts_no_session_and_waits_for_the_limit() {
+        let (root, mut core) = core_with_w1("limit-prepared");
+        core.handle(filing());
+        core.handle(filing());
+        let [first, second, third] = [(); 3].map(|()| step(&mut core).unwrap());
+        core.record_start(&third, &[]).unwrap();
+        core.finish(&third, Ok(passed()));
+        core.record_start(&first, &[]).unwrap();
+        core.finish(&first, Ok(cut(Some(now() + 3600))));
+
+        // the step of w2 was handed out before the limit was known, and is prepared now
+        let refused = core.record_start(&second, &[]).unwrap_err();
+        assert_eq!(refused, "the harness `stand-in` is in its limit");
+        core.finish(&second, Err(refused));
+        let w2 = view(&mut core, "w2");
+        assert!(
+            matches!(w2.status, StatusView::WaitingForLimit { .. }),
+            "{:?}",
+            w2.status
+        );
+        assert!(w2.history.is_empty(), "{:?}", w2.history);
+
+        // the operation of w3 goes on, and waits for an executor where none takes its order
+        let request = step(&mut core).expect("wait-for-checks of w3 is due");
+        assert_eq!(request.work, "w3");
+        core.finish(&request, Err("no executor".into()));
+        let status = view(&mut core, "w3").status;
+        assert!(
+            matches!(status, StatusView::WaitingForExecutor { .. }),
+            "{status:?}"
+        );
+        assert!(step(&mut core).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_start_refused_for_a_limit_that_passes_before_its_thread_returns_waits_for_nothing() {
+        let (root, mut core) = core_with_w1("limit-passed-since");
+        core.handle(filing());
+        let [first, second] = [(); 2].map(|()| step(&mut core).unwrap());
+        // an order of w2 finds no executor, and the next one is prepared
+        core.finish(&second, Err("no executor".into()));
+        core.later.clear();
+        let second = step(&mut core).unwrap();
+        core.record_start(&first, &[]).unwrap();
+        let resets_at = now() + 3;
+        core.finish(&first, Ok(cut(Some(resets_at))));
+        let refused = core.record_start(&second, &[]).unwrap_err();
+        while now() <= resets_at {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        core.finish(&second, Err(refused));
+        assert_eq!(
+            view(&mut core, "w2").status,
+            StatusView::Running {
+                step: "Build".into()
+            }
+        );
+        let [again, second] = [(); 2].map(|()| step(&mut core).expect("w1 and w2 are due"));
+        assert_eq!([&again.work, &second.work], ["w1", "w2"]);
+
+        // the next start of w2 is refused by the store, and that is an order that failed, the first in a row
+        refuse_records(&root, 1);
+        let refused = core.record_start(&second, &[]).unwrap_err();
+        core.finish(&second, Err(refused));
+        let status = view(&mut core, "w2").status;
+        assert!(
+            matches!(&status, StatusView::WaitingForExecutor { reason, .. } if reason.contains("refused for a moment")),
+            "{status:?}"
+        );
+        assert_eq!(core.waiting["w2"].1, FIRST_WAIT);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn the_engine_looks_again_by_itself_after_a_state_it_cannot_read() {
         let (root, mut core) = core_with_w1("unreadable-state");
         // the log cannot be read while a link to itself stands in its place
@@ -1132,6 +1336,18 @@ exit 1";
         let request = step(&mut core).expect("the step of w1 is due");
         assert_eq!(request.work, "w1");
         assert_eq!(w1(&mut core).status, running, "before the start");
+
+        // that try fails too, once the limit of the harness has cut the session of another work
+        core.record_start(&others[1], &[]).unwrap();
+        core.finish(&others[1], Ok(cut(Some(now() + 3600))));
+        core.finish(&request, Err("no executor".into()));
+        assert_eq!(waits(&mut core).as_deref(), Some("no executor"));
+        core.later.clear();
+        let status = w1(&mut core).status;
+        assert!(
+            matches!(status, StatusView::WaitingForLimit { .. }),
+            "{status:?}"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1191,6 +1407,7 @@ exit 1";
             known: false,
             usage: None,
             stop,
+            cause: None,
         };
         // the status of w1 and the start it gets next, once the store refused this many records of the end
         let after = |name: &str, end: Result<StepEnd, String>, refusals: u32| {

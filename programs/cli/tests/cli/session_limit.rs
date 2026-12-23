@@ -24,7 +24,7 @@ operation wait-for-checks
 // a work that waits for the place of solo, with no session of its own
 const WAITS: &str = "status: waiting for a free place on solo at Build\nrounds used: ";
 
-fn set_up(factory: &Factory) {
+pub fn set_up(factory: &Factory) {
     factory.write("quick.flow", QUICK_FLOW);
     factory.write("checked.flow", CHECKED_FLOW);
     factory.write("solo.json", SOLO);
@@ -42,7 +42,7 @@ fn set_up(factory: &Factory) {
     factory.ok(&["harness", "add", "solo.json"]);
 }
 
-fn filing<'a>(flow: &'a str, harness: &'a str, wait: bool) -> Vec<&'a str> {
+pub fn filing<'a>(flow: &'a str, harness: &'a str, wait: bool) -> Vec<&'a str> {
     let mut arguments = vec!["work", "file", "bookshop", "--flow", flow];
     arguments.extend(["--harness", harness, "Add price alerts."]);
     arguments.extend(wait.then_some("--wait"));

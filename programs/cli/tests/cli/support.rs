@@ -241,6 +241,7 @@ impl StandIn {
                     known: true,
                     usage: None,
                     stop: None,
+                    cause: None,
                 })))
             }
         }

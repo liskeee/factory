@@ -1,5 +1,7 @@
 use std::fs;
 
+use crate::executor::show_until;
+use crate::hold::{cut, seconds_ahead};
 use crate::session_limit::SOLO;
 use crate::support::{Factory, file, not_passed, passed, question};
 
@@ -149,6 +151,40 @@ fn a_waiting_command_waits_on_in_silence_while_its_work_waits_for_a_free_place()
         run.stdout.starts_with("filed w2\nwork w2 ")
             && run.stdout.matches("status: ").count() == 1
             && run.stdout.contains("status: stopped at Build: ")
+            && run.stderr.is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+#[test]
+fn a_waiting_command_waits_on_in_silence_until_the_limit_of_its_harness_passes() {
+    let factory = Factory::start("wait-limit");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    stand_in.hold();
+    let mut waiting = factory.begin(&file_quick("Add price alerts."));
+    assert_eq!(waiting.accepted(), "filed w1\n");
+    stand_in.wait_running("Build");
+
+    factory.note("The limit of the harness cuts the session of w1 and passes 2 seconds later. The command returns once the session after it has ended.");
+    stand_in
+        .then_end("Build", cut(Some(seconds_ahead(2))))
+        .then("Build", passed(Vec::new()));
+    stand_in.release();
+    show_until(
+        &factory,
+        "status: waiting for the limit of stand-in to pass at Build, resets ",
+    );
+    let run = waiting.finish(&factory);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.starts_with("filed w1\nwork w1 ")
+            && run.stdout.matches("status: ").count() == 1
+            && run
+                .stdout
+                .contains("status: waiting for the owner's consent at Approve\n")
             && run.stderr.is_empty(),
         "{}{}",
         run.stdout,

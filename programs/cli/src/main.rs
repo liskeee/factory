@@ -805,7 +805,8 @@ fn exit_status(status: &StatusView, ending: bool) -> Option<u8> {
     Some(match status {
         StatusView::Running { .. }
         | StatusView::WaitingForBudget { .. }
-        | StatusView::WaitingForPlace { .. } => return None,
+        | StatusView::WaitingForPlace { .. }
+        | StatusView::WaitingForLimit { .. } => return None,
         StatusView::WaitingAnswer { .. }
         | StatusView::WaitingConsent { .. }
         | StatusView::WaitingProposal { .. } => 10,

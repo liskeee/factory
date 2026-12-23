@@ -5,6 +5,7 @@ mod codex;
 mod commands;
 mod executor;
 mod harnesses;
+mod hold;
 mod hosting;
 mod library;
 mod opencode;

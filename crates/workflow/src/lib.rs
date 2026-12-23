@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sessions::AcpConfiguration;
 
 use domain::{
-    Command, Conflict, Entry, Event, FACTORY_PART, Flow, Operation, Project, ProjectData,
+    Cause, Command, Conflict, Entry, Event, FACTORY_PART, Flow, Operation, Project, ProjectData,
     ProjectRepository, REQUEST_FILE, RecordedCommit, RecordedPullRequest, STEPS_PART, StartReason,
     State, Status, StepKind, StopReason, Usage, Verdict, Work, WorkRepository,
 };
@@ -112,6 +112,8 @@ pub enum StepEnd {
         usage: Option<Usage>,
         // a session the step cannot start again stops the work with this in place of `unfinished` and `unknown-end`
         stop: Option<StopReason>,
+        // why the harness ended the session, where the work waits for the harness and uses no fresh start
+        cause: Option<Cause>,
     },
     // an operation met a cause outside the change
     Stopped(StopReason),
@@ -1015,15 +1017,16 @@ impl<S: Store> Factory<S> {
         })
     }
 
-    // The request of the work whose step starts next, or that work and why its request cannot be made. `skip` names
-    // the works that start nothing now, and `taken` the harness of each place that is taken.
+    // The request of the work whose step starts next at `now`, or that work and why its request cannot be made. `skip`
+    // names the works that start nothing now, and `taken` the harness of each place that is taken.
     pub fn next_request(
         &self,
         state: &State,
         skip: &[String],
         taken: &[String],
+        now: u64,
     ) -> Result<Option<StepRequest>, (String, Refusal)> {
-        next_work(state, skip, taken)
+        next_work(state, skip, taken, now)
             .map(|(work, step)| {
                 self.request(state, work, step)
                     .map_err(|refusal| (work.id.clone(), refusal))
@@ -1282,16 +1285,25 @@ impl<S: Store> Factory<S> {
         self.record(&[], &[event], &message)
     }
 
-    // gives the request of the session that starts, with its inputs in the state of this moment
+    // gives the request of the session that starts at `now`, with its inputs in the state of this moment
     pub fn record_start(
         &self,
         request: &StepRequest,
         starts: &[RecordedCommit],
+        now: u64,
     ) -> Result<StepRequest, Refusal> {
         let state = self.state()?;
         let work = known_work(&state, &request.work)?;
         let step = running_step(work, request)?;
         let request = self.request(&state, work, step)?;
+        // the limit cut another session while this one was prepared
+        if state.limit(&request.harness, now).is_some() {
+            return Err(Refusal::one(
+                "harness-limited",
+                "harness",
+                format!("the harness `{}` is in its limit", request.harness),
+            ));
+        }
         let event = Event::SessionStarted {
             work: request.work.clone(),
             step,
@@ -1318,6 +1330,7 @@ impl<S: Store> Factory<S> {
         known: bool,
         usage: Option<Usage>,
         stop: Option<StopReason>,
+        cause: Option<Cause>,
     ) -> Result<(), Refusal> {
         let state = self.state()?;
         let step = running_step(known_work(&state, &request.work)?, request)?;
@@ -1328,6 +1341,7 @@ impl<S: Store> Factory<S> {
             known,
             usage,
             stop,
+            cause,
             lost: false,
         };
         let message = format!(
@@ -1352,6 +1366,7 @@ impl<S: Store> Factory<S> {
                     known: true,
                     usage: None,
                     stop: None,
+                    cause: None,
                     lost: true,
                 })
             })
@@ -1733,26 +1748,50 @@ fn due(work: &Work, skip: &[String]) -> Option<usize> {
     }
 }
 
-// The work whose step starts next: of those that are due and wait for no place, the one that became ready first.
-fn next_work<'a>(state: &'a State, skip: &[String], taken: &[String]) -> Option<(&'a Work, usize)> {
+// The work whose step starts next: of those that are due and wait for nothing, the one that became ready first.
+fn next_work<'a>(
+    state: &'a State,
+    skip: &[String],
+    taken: &[String],
+    now: u64,
+) -> Option<(&'a Work, usize)> {
     state
         .works
         .iter()
-        .filter(|work| waits_for_place(state, work, skip, taken).is_none())
+        .filter(|work| waits_for(state, work, skip, taken, now).is_none())
         .filter_map(|work| Some((work, due(work, skip)?)))
         .min_by_key(|(work, _)| work.ready_record)
 }
 
-// The harness a work that is due waits for a free place on, if it does. A free place goes to the work that became ready
-// first, so the works before it count like the places taken.
-pub fn waits_for_place<'a>(
+// What a work waits for on the harness of the step it is due at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait<'a> {
+    // `resets_at` in seconds since the Unix epoch, where the harness named it
+    Limit {
+        harness: &'a str,
+        resets_at: Option<u64>,
+    },
+    Place {
+        harness: &'a str,
+    },
+}
+
+// What the work waits for at `now`, in seconds since the Unix epoch, if it is due. A free place goes to the work that
+// became ready first, so the works before it count like the places taken.
+pub fn waits_for<'a>(
     state: &State,
     work: &'a Work,
     skip: &[String],
     taken: &[String],
-) -> Option<&'a str> {
+    now: u64,
+) -> Option<Wait<'a>> {
     let harness = work.harness_at(due(work, skip)?)?;
-    let limit = harness_descriptions(state)
+    // no free place helps while the harness is in its limit
+    if let Some(limit) = state.limit(harness, now) {
+        let resets_at = limit.resets_at;
+        return Some(Wait::Limit { harness, resets_at });
+    }
+    let places = harness_descriptions(state)
         .iter()
         .find(|known| known.name == harness)?
         .session_limit;
@@ -1763,7 +1802,7 @@ pub fn waits_for_place<'a>(
         .filter(|other| other.ready_record < work.ready_record)
         .filter(|other| due(other, skip).and_then(|step| other.harness_at(step)) == Some(harness))
         .count();
-    (taken + before >= limit as usize).then_some(harness)
+    (taken + before >= places as usize).then_some(Wait::Place { harness })
 }
 
 pub fn known_project<'a>(state: &'a State, project: &str) -> Result<&'a Project, Refusal> {
@@ -1829,17 +1868,34 @@ mod tests {
         State::fold(records.map(|(record, event)| (record as u64, 0, event)))
     }
 
-    // the harness each work waits for a free place on, and the work whose step starts next, with these places taken
+    // the end of a session of the Build of the work, cut by the limit of its harness
+    fn cut(work: &str, resets_at: u64) -> Event {
+        Event::StepUnfinished {
+            work: work.into(),
+            step: 0,
+            reason: "the usage limit is reached".into(),
+            known: true,
+            usage: None,
+            stop: None,
+            cause: Some(Cause::Limit {
+                resets_at: Some(resets_at),
+            }),
+            lost: false,
+        }
+    }
+
+    // what each work waits for, and the work whose step starts next, with these places taken
     fn decided<'a>(
         state: &'a State,
         skip: &[&str],
         taken: &[&str],
-    ) -> (Vec<Option<&'a str>>, Option<&'a str>) {
+        now: u64,
+    ) -> (Vec<Option<Wait<'a>>>, Option<&'a str>) {
         let owned =
             |words: &[&str]| -> Vec<String> { words.iter().map(|word| word.to_string()).collect() };
         let (skip, taken) = (owned(skip), owned(taken));
-        let waits = |work| waits_for_place(state, work, &skip, &taken);
-        let next = next_work(state, &skip, &taken);
+        let waits = |work| waits_for(state, work, &skip, &taken, now);
+        let next = next_work(state, &skip, &taken, now);
         (
             state.works.iter().map(waits).collect(),
             next.map(|(work, _)| work.id.as_str()),
@@ -1860,13 +1916,13 @@ mod tests {
                 file: "factory/answers/1.md".into(),
             },
         ]);
-        let solo = Some("solo");
-        assert_eq!(decided(&state, &[], &["solo"]), (vec![solo, solo], None));
+        let solo = Some(Wait::Place { harness: "solo" });
+        assert_eq!(decided(&state, &[], &["solo"], 0), (vec![solo, solo], None));
         // w1 was filed first and answered last: the one free place goes to w2
-        assert_eq!(decided(&state, &[], &[]), (vec![solo, None], Some("w2")));
+        assert_eq!(decided(&state, &[], &[], 0), (vec![solo, None], Some("w2")));
         // w2 comes back later, so nothing is before w1
         assert_eq!(
-            decided(&state, &["w2"], &[]),
+            decided(&state, &["w2"], &[], 0),
             (vec![None, None], Some("w1"))
         );
     }
@@ -1880,18 +1936,54 @@ mod tests {
             build_ended("w2", passed),
             filed("w3", "codex"),
         ]);
-        let solo = Some("solo");
+        let [solo, codex] = ["solo", "codex"].map(|harness| Some(Wait::Place { harness }));
         assert_eq!(
-            decided(&state, &[], &["solo", "codex", "codex"]),
+            decided(&state, &[], &["solo", "codex", "codex"], 0),
             (vec![solo, None, None], Some("w2"))
         );
         assert_eq!(
-            decided(&state, &["w2"], &["solo", "codex", "codex"]),
+            decided(&state, &["w2"], &["solo", "codex", "codex"], 0),
             (vec![solo, None, None], Some("w3"))
         );
         assert_eq!(
-            decided(&state, &["w2"], &["solo", "codex", "codex", "codex"]),
-            (vec![solo, None, Some("codex")], None)
+            decided(&state, &["w2"], &["solo", "codex", "codex", "codex"], 0),
+            (vec![solo, None, codex], None)
+        );
+    }
+
+    #[test]
+    fn a_limited_harness_holds_every_session_on_it_and_nothing_else() {
+        let passed = Verdict::Passed { report: None };
+        let state = state(&[
+            filed("w1", "solo"),
+            filed("w2", "solo"),
+            filed("w3", "codex"),
+            filed("w4", "solo"),
+            build_ended("w4", passed),
+            cut("w1", 100),
+        ]);
+        let limit = Some(Wait::Limit {
+            harness: "solo",
+            resets_at: Some(100),
+        });
+        // a free place helps neither w1 nor w2, and a place that is taken is not what they wait for
+        for taken in [&[][..], &["solo"]] {
+            assert_eq!(
+                decided(&state, &[], taken, 100),
+                (vec![limit, limit, None, None], Some("w3"))
+            );
+            // the session of w2 runs on, and so does that of w3
+            assert_eq!(
+                decided(&state, &["w2", "w3"], taken, 100),
+                (vec![limit, None, None, None], Some("w4"))
+            );
+            assert_eq!(decided(&state, &["w3", "w4"], taken, 100).1, None);
+        }
+        // the limit has passed: the one place goes to the work that became ready first
+        let place = Some(Wait::Place { harness: "solo" });
+        assert_eq!(
+            decided(&state, &["w3", "w4"], &[], 101),
+            (vec![None, place, None, None], Some("w1"))
         );
     }
 }

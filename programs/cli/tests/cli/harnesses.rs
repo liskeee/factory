@@ -340,6 +340,7 @@ fn a_question_the_adapter_cannot_read_stops_the_work_for_the_owner() {
             known: false,
             usage: usage("1.0.0", &[]),
             stop: Some(StopReason::UnreadableQuestion),
+            cause: None,
         },
     );
     let run = factory.run(&[

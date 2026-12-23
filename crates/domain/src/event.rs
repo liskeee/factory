@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::state::{StartReason, StopReason};
+use crate::state::{Cause, StartReason, StopReason};
 
 // A repository of a work, with the address and the base branch it recorded when it was filed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +192,9 @@ pub enum Event {
         // the stop of a session the step cannot start again, in place of `unfinished` and `unknown-end`
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop: Option<StopReason>,
+        // why the harness ended the session, where the work waits for the harness and uses no fresh start
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<Cause>,
         // written by an engine that started again: when the session ended, or whether one ran, it cannot say
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         lost: bool,
