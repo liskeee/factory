@@ -1,23 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use contracts::{
     ExportedFile, Failure, FieldProblem, Reply, Request, Response, SentFile, SkillView,
     StandingAnswerView,
 };
-use domain::{ProjectData, ProjectRepository, Status};
+use domain::{ProjectData, ProjectRepository, Status, Work};
 use workflow::{
     Budget, ChosenRepository, Factory, FileEntry, Filing, Keep, Problem, ProjectChange, Refusal,
-    RunningTotal, StepEnd, StepRepository, StepRequest, Stopper,
+    RunningTotal, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper,
 };
 
 use crate::store::GitStore;
 use crate::views;
 
-// shortcut: a step that cannot be prepared and a task that gets no thread are tried again every second and hold the
-// tasks after them meanwhile; a wait for each work, doubled up to 30 seconds, comes with the retry of the works that
-// wait for an executor
+// how long the engine waits where it could not read its state, or the system refused a thread for a task
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
+// how long a work whose step failed with no session started waits for the next try: doubled at each failure in a row
+const FIRST_WAIT: Duration = Duration::from_secs(1);
+const LONGEST_WAIT: Duration = Duration::from_secs(30);
 
 // What a thread of the engine carries out: a step of a work, or the built-in cleanup of a work that ended.
 pub enum Task {
@@ -31,8 +33,10 @@ pub enum Task {
 
 pub struct Core {
     factory: Factory<GitStore>,
-    waiting: BTreeMap<String, String>,
-    // works whose operation with no time limit comes back to its step at this time; kept in memory
+    // works whose step failed with no session started: why, which their status shows until a try passes, and the
+    // wait before the next try
+    waiting: BTreeMap<String, (String, Duration)>,
+    // when a work comes back to its step, for its next try or the next poll of an operation; kept in memory
     later: BTreeMap<String, Instant>,
     // when to look for a task again after a look that failed
     look_again: Option<Instant>,
@@ -51,15 +55,16 @@ impl Core {
         stop_session: Stopper,
         running_total: RunningTotal,
         budget: Budget,
-    ) -> Core {
+    ) -> io::Result<Core> {
         let factory = Factory::new(GitStore(store));
-        if let Err(refusal) = factory.close_lost_sessions() {
-            eprintln!(
-                "factory-engine: cannot end the sessions lost with the engine: {}",
+        // a work whose session has no recorded end gets no step, so an engine that cannot record it does not start
+        factory.close_lost_sessions().map_err(|refusal| {
+            io::Error::other(format!(
+                "cannot end the sessions lost with the engine: {}",
                 failure(refusal).description
-            );
-        }
-        Core {
+            ))
+        })?;
+        Ok(Core {
             factory,
             waiting: BTreeMap::new(),
             later: BTreeMap::new(),
@@ -69,17 +74,20 @@ impl Core {
             stop_session,
             running_total,
             budget,
-        }
+        })
     }
 
     pub fn record_start(
-        &self,
+        &mut self,
         request: &StepRequest,
         starts: &[domain::RecordedCommit],
     ) -> Result<StepRequest, String> {
-        self.factory
+        let request = self
+            .factory
             .record_start(request, starts)
-            .map_err(|refusal| failure(refusal).description)
+            .map_err(|refusal| failure(refusal).description)?;
+        self.waiting.remove(&request.work);
+        Ok(request)
     }
 
     pub fn handle(&mut self, request: Request) -> Response {
@@ -124,25 +132,28 @@ impl Core {
             });
         }
         self.look_again = None;
-        let skip: Vec<String> = self
-            .waiting
-            .keys()
-            .chain(self.later.keys())
-            .chain(&self.in_flight)
-            .cloned()
-            .collect();
-        match state.and_then(|state| self.factory.next_request(&state, &skip)) {
-            Ok(request) => request.map(|request| {
-                self.in_flight.insert(request.work.clone());
-                Task::Step(Box::new(request))
-            }),
+        let state = match state {
+            Ok(state) => state,
             Err(refusal) => {
                 eprintln!(
                     "factory-engine: cannot prepare a step: {}",
                     failure(refusal).description
                 );
                 self.look_again = Some(now + LOOK_AGAIN);
-                None
+                return None;
+            }
+        };
+        loop {
+            let skip: Vec<String> = self.later.keys().chain(&self.in_flight).cloned().collect();
+            match self.factory.next_request(&state, &skip) {
+                Ok(request) => {
+                    return request.map(|request| {
+                        self.in_flight.insert(request.work.clone());
+                        Task::Step(Box::new(request))
+                    });
+                }
+                // a step that cannot be prepared holds its own work alone
+                Err((work, refusal)) => self.try_later(&work, failure(refusal).description),
             }
         }
     }
@@ -161,32 +172,80 @@ impl Core {
     pub fn finish(&mut self, request: &StepRequest, end: Result<StepEnd, String>) {
         self.in_flight.remove(&request.work);
         // the session of a work the owner ended was stopped, and its end is dropped
-        if self.has_ended(&request.work) {
+        if self.work_is(&request.work, |work| work.status.is_ended()) {
             return;
         }
-        let handed = end.and_then(|end| {
-            match end {
-                StepEnd::Handed(outcome) => self.factory.hand_over(request, outcome),
-                StepEnd::Unfinished {
-                    reason,
-                    known,
-                    usage,
-                    stop,
-                } => self
-                    .factory
-                    .record_unfinished(request, &reason, known, usage, stop),
-                StepEnd::Stopped(reason) => self.factory.stop_step(request, reason),
-                StepEnd::NotYet { after } => {
-                    self.later
-                        .insert(request.work.clone(), Instant::now() + after);
-                    Ok(())
-                }
-            }
-            .map_err(|refusal| failure(refusal).description)
-        });
-        if let Err(reason) = handed {
-            self.waiting.insert(request.work.clone(), reason);
+        let open = |core: &Core| core.work_is(&request.work, |work| work.session.is_some());
+        let unfinished = |reason, usage| StepEnd::Unfinished {
+            reason,
+            known: true,
+            usage,
+            stop: None,
+        };
+        let end = match end {
+            // no session stands behind a start whose step failed: it did not finish, and the step starts fresh
+            Err(reason) if open(self) => Ok(unfinished(reason, None)),
+            end => end,
+        };
+        let mut recorded = self.record_end(request, end.clone());
+        // once more as it is: a store may refuse for a moment, and the end may hold a result or stop the work
+        if recorded.is_err() && open(self) {
+            recorded = self.record_end(request, end.clone());
         }
+        // a handover that is refused again is one the engine cannot take
+        if let (Err(reason), Ok(StepEnd::Handed(StepOutcome { usage, .. }))) = (&recorded, end)
+            && open(self)
+        {
+            recorded = self.record_end(request, Ok(unfinished(reason.clone(), usage)));
+        }
+        match recorded {
+            Ok(()) => {
+                self.waiting.remove(&request.work);
+            }
+            // shortcut: a work whose start still has no end, as the store refused every record of it, gets no second
+            // start and waits until the engine starts again; record the end at its next try once a store meets it
+            Err(reason) => self.try_later(&request.work, reason),
+        }
+    }
+
+    fn record_end(
+        &mut self,
+        request: &StepRequest,
+        end: Result<StepEnd, String>,
+    ) -> Result<(), String> {
+        match end? {
+            StepEnd::Handed(outcome) => self.factory.hand_over(request, outcome),
+            StepEnd::Unfinished {
+                reason,
+                known,
+                usage,
+                stop,
+            } => self
+                .factory
+                .record_unfinished(request, &reason, known, usage, stop),
+            StepEnd::Stopped(reason) => self.factory.stop_step(request, reason),
+            StepEnd::NotYet { after } => {
+                self.later
+                    .insert(request.work.clone(), Instant::now() + after);
+                Ok(())
+            }
+        }
+        .map_err(|refusal| failure(refusal).description)
+    }
+
+    // The status of the work shows the reason until a try passes, and each one that fails doubles the wait.
+    fn try_later(&mut self, work: &str, reason: String) {
+        let wait = self
+            .waiting
+            .get(work)
+            .map_or(FIRST_WAIT, |(_, last)| LONGEST_WAIT.min(*last * 2));
+        self.waiting.insert(work.to_string(), (reason, wait));
+        self.later.insert(work.to_string(), Instant::now() + wait);
+    }
+
+    // why the work waits for an executor, if it does
+    fn waits(&self, work: &str) -> Option<&str> {
+        self.waiting.get(work).map(|(reason, _)| reason.as_str())
     }
 
     pub fn cleaned(&mut self, work: &str, left: Vec<String>) {
@@ -200,10 +259,10 @@ impl Core {
         }
     }
 
-    fn has_ended(&self, work: &str) -> bool {
+    fn work_is(&self, work: &str, holds: impl Fn(&Work) -> bool) -> bool {
         self.factory
             .state()
-            .is_ok_and(|state| state.work(work).is_some_and(|work| work.status.is_ended()))
+            .is_ok_and(|state| state.work(work).is_some_and(holds))
     }
 
     // the step and the visit whose files rest on the executor, if any
@@ -382,7 +441,7 @@ impl Core {
                 let tokens = (self.running_total)(&work.id);
                 Reply::Work(Box::new(views::work_view(
                     work,
-                    &self.waiting,
+                    self.waits(&work.id),
                     (self.budget)(&work.id),
                     tokens,
                     now(),
@@ -400,7 +459,10 @@ impl Core {
                         .iter()
                         .filter(|work| all || !work.status.is_ended())
                         .filter(|work| project.as_ref().is_none_or(|name| *name == work.project))
-                        .map(|work| views::work_line(work, &self.waiting, (self.budget)(&work.id)))
+                        .map(|work| {
+                            let budget = (self.budget)(&work.id);
+                            views::work_line(work, self.waits(&work.id), budget)
+                        })
                         .collect(),
                 }
             }
@@ -487,6 +549,8 @@ impl Core {
             Request::End { work } => {
                 factory.end(&work)?;
                 (self.stop_session)(&work);
+                self.waiting.remove(&work);
+                self.later.remove(&work);
                 Reply::Done
             }
             Request::ChangeFlow { work, flow, at } => {
@@ -599,9 +663,10 @@ pub fn failure(refusal: Refusal) -> Failure {
                 })
                 .collect(),
         },
+        // an error of Git takes several lines and is told in one, also as the recorded reason of a session
         Refusal::Store(error) => Failure {
             code: "store-failed".into(),
-            description: error,
+            description: contracts::escaped(&error),
             retry_safe: false,
             problems: Vec::new(),
         },
@@ -637,16 +702,41 @@ fn change(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
+
+    use contracts::{StatusView, WorkView};
+    use domain::{StopReason, Verdict};
+    use workflow::Start;
 
     use super::*;
 
-    #[test]
-    fn a_task_that_got_no_thread_is_handed_out_again() {
-        let root = std::env::temp_dir().join(format!("factory-engine-core-{}", std::process::id()));
-        let store = workspace::Store::open(&root).unwrap();
+    fn filing() -> Request {
+        Request::FileWork {
+            project: "bookshop".into(),
+            flow: Some("quick".into()),
+            harness: Some("stand-in".into()),
+            earlier: None,
+            repositories: Vec::new(),
+            request: "Add price alerts.".into(),
+            attachments: Vec::new(),
+        }
+    }
+
+    // the core of an engine that starts on the store at the root
+    fn started(root: &Path) -> io::Result<Core> {
+        let store = workspace::Store::open(root).unwrap();
         let none = || Arc::new(|_: &str| None);
-        let mut core = Core::new(store, Arc::new(|_| {}), none(), none());
+        Core::new(store, Arc::new(|_| {}), none(), none())
+    }
+
+    // the core of an engine on a store of its own, which holds the work w1 at the first step of its flow
+    fn core_with_w1(name: &str) -> (PathBuf, Core) {
+        let root =
+            std::env::temp_dir().join(format!("factory-engine-{name}-{}", std::process::id()));
+        let mut core = started(&root).unwrap();
         for request in [
             Request::AddProject {
                 project: "bookshop".into(),
@@ -659,24 +749,80 @@ mod tests {
             },
             Request::AddFlow {
                 project: None,
-                text: "flow quick\nrounds 1\nsession Build class=standard\n".into(),
+                text: "flow quick\nrounds 1\nsession Build class=standard\noperation wait-for-checks\n"
+                    .into(),
             },
-            Request::FileWork {
-                project: "bookshop".into(),
-                flow: Some("quick".into()),
-                harness: Some("stand-in".into()),
-                earlier: None,
-                repositories: Vec::new(),
-                request: "Add price alerts.".into(),
-                attachments: Vec::new(),
-            },
+            filing(),
         ] {
             let response = core.handle(request);
             assert!(matches!(response, Response::Ok(_)), "{response:?}");
         }
-        let handed_out = |core: &mut Core| matches!(core.next_task(), Some(Task::Step(_)));
-        assert!(handed_out(&mut core));
-        assert!(!handed_out(&mut core), "the step of w1 is in flight");
+        (root, core)
+    }
+
+    // the step the engine takes at this look, if any
+    fn step(core: &mut Core) -> Option<Box<StepRequest>> {
+        match core.next_task() {
+            Some(Task::Step(request)) => Some(request),
+            Some(Task::CleanUp { work, .. }) => panic!("the cleanup of {work} came first"),
+            None => None,
+        }
+    }
+
+    fn w1(core: &mut Core) -> WorkView {
+        let work = "w1".to_string();
+        match core.handle(Request::ShowWork { work }) {
+            Response::Ok(Reply::Work(view)) => *view,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // why w1 waits for an executor, if it does
+    fn waits(core: &mut Core) -> Option<String> {
+        match w1(core).status {
+            StatusView::WaitingForExecutor { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
+
+    // the end of a step that passed and left nothing
+    fn passed() -> StepEnd {
+        StepEnd::Handed(StepOutcome {
+            verdict: Verdict::Passed { report: None },
+            files: Vec::new(),
+            removed: Vec::new(),
+            commits: Vec::new(),
+            conflicts: Vec::new(),
+            usage: None,
+        })
+    }
+
+    // What Git runs around the commit of each record from now on. A shell writes it: had this process written it,
+    // one that another test starts meanwhile would hold it open, and Git could not run it.
+    fn hook(root: &Path, name: &str, script: &str) {
+        let write = r##"mkdir -p .git/hooks && cd .git/hooks &&
+            printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod +x "$1""##;
+        let mut shell = std::process::Command::new("sh");
+        shell.args(["-c", write, "sh", name, script]);
+        assert!(shell.current_dir(root).status().unwrap().success());
+    }
+
+    // the store at the root refuses this many records from now on
+    fn refuse_records(root: &Path, times: u32) {
+        fs::write(root.join(".git/refusals"), times.to_string()).unwrap();
+        let script = "left=$(cat .git/refusals)
+[ $left = 0 ] && exit 0
+echo $((left - 1)) > .git/refusals
+echo 'refused for a moment' >&2
+exit 1";
+        hook(root, "pre-commit", script);
+    }
+
+    #[test]
+    fn a_task_that_got_no_thread_is_handed_out_again() {
+        let (root, mut core) = core_with_w1("no-thread");
+        assert!(step(&mut core).is_some());
+        assert!(step(&mut core).is_none(), "the step of w1 is in flight");
         assert_eq!(core.next_wake(), None);
 
         core.hand_back("w1");
@@ -684,22 +830,253 @@ mod tests {
             core.next_wake().is_some(),
             "the engine looks again by itself"
         );
-        let Some(Task::Step(request)) = core.next_task() else {
-            panic!("the step of w1 is in flight still");
-        };
+        let request = step(&mut core).expect("the step of w1 is in flight still");
         assert_eq!(core.next_wake(), None);
 
-        // the owner ends the work with its next poll due, and the cleanup gets no thread
+        // the next poll of w1 is due, and the cleanup of w2, which the owner ended, gets no thread
         let after = Duration::ZERO;
         core.finish(&request, Ok(StepEnd::NotYet { after }));
-        core.handle(Request::End { work: "w1".into() });
+        core.handle(filing());
+        core.handle(Request::End { work: "w2".into() });
         assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
         let refused = Instant::now();
-        core.hand_back("w1");
+        core.hand_back("w2");
         assert!(
             core.next_wake() >= Some(refused + LOOK_AGAIN),
             "the engine looks again after a while, not at once"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_work_whose_order_fails_is_tried_again_after_waits_that_double_up_to_30_seconds() {
+        let (root, mut core) = core_with_w1("waits");
+        // the seconds until the next try of the step, which fails now with no session started
+        let fails = |core: &mut Core, reason: &str| {
+            let request = step(core).expect("the step of w1 is due");
+            let failed = Instant::now();
+            core.finish(&request, Err(reason.into()));
+            assert!(
+                step(core).is_none(),
+                "the step of w1 is tried again at once"
+            );
+            assert_eq!(waits(core).as_deref(), Some(reason));
+            let next = core.next_wake().expect("w1 is tried again by itself");
+            (next - failed).as_secs()
+        };
+        for seconds in [1, 2, 4, 8, 16, 30, 30] {
+            let reason = format!("no executor, {seconds} s before the next try");
+            assert_eq!(fails(&mut core, &reason), seconds);
+            // the wait is over
+            core.later.clear();
+        }
+
+        // a session that starts forgets the wait, and a session that fails starts fresh at once
+        let request = step(&mut core).unwrap();
+        core.record_start(&request, &[]).unwrap();
+        assert_eq!(waits(&mut core), None);
+        core.finish(&request, Err("the session was lost".into()));
+        assert_eq!(fails(&mut core, "no executor"), 1);
+        core.later.clear();
+
+        // so does the turn of an operation that passes
+        let request = step(&mut core).unwrap();
+        let after = Duration::from_secs(3600);
+        core.finish(&request, Ok(StepEnd::NotYet { after }));
+        assert_eq!(waits(&mut core), None);
+        core.later.clear();
+        assert_eq!(fails(&mut core, "no executor"), 1);
+
+        // and the end of the work
+        core.handle(Request::End { work: "w1".into() });
+        assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
+        assert!(step(&mut core).is_none());
+        assert_eq!(core.next_wake(), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn each_work_that_waits_for_an_executor_holds_no_other_and_has_a_wait_of_its_own() {
+        let (root, mut core) = core_with_w1("own-waits");
+        core.handle(filing());
+        // the seconds until the next try of the work, whose step is due and fails now with no session started
+        let fails = |core: &mut Core, work: &str| {
+            core.later.remove(work);
+            let request = step(core).expect("a step is due");
+            assert_eq!(request.work, work);
+            let failed = Instant::now();
+            core.finish(&request, Err("no executor".into()));
+            (core.later[work] - failed).as_secs()
+        };
+        let waited = ["w1", "w2", "w1", "w1", "w2"].map(|work| fails(&mut core, work));
+        assert_eq!(waited, [1, 1, 2, 4, 2]);
+
+        // the wait of w2 is over before that of w1: its session starts, and then a turn of it passes
+        let wait_of_w1 = |core: &Core| {
+            (
+                core.waiting.get("w1").cloned(),
+                core.later.get("w1").copied(),
+            )
+        };
+        let kept = wait_of_w1(&core);
+        core.later.remove("w2");
+        let request = step(&mut core).expect("the step of w2 is due");
+        core.record_start(&request, &[]).unwrap();
+        assert_eq!(wait_of_w1(&core), kept);
+        let after = Duration::from_secs(3600);
+        core.finish(&request, Ok(StepEnd::NotYet { after }));
+        assert_eq!(wait_of_w1(&core), kept);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_engine_looks_again_by_itself_after_a_state_it_cannot_read() {
+        let (root, mut core) = core_with_w1("unreadable-state");
+        // the log cannot be read while a link to itself stands in its place
+        let (log, kept) = (root.join("events.jsonl"), root.join("kept"));
+        fs::rename(&log, &kept).unwrap();
+        symlink("events.jsonl", &log).unwrap();
+        assert!(step(&mut core).is_none());
+        assert!(
+            core.next_wake().is_some(),
+            "every work stands still until a command of the owner"
+        );
+        fs::rename(&kept, &log).unwrap();
+        assert!(step(&mut core).is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_try_that_waits_out_the_request_budget_is_not_shown_as_a_wait_for_an_executor() {
+        let (root, mut core) = core_with_w1("budget");
+        let request = step(&mut core).unwrap();
+        core.finish(&request, Err("no executor".into()));
+        assert_eq!(waits(&mut core).as_deref(), Some("no executor"));
+        // the next try has reached the hosting, whose budget is spent
+        core.budget = Arc::new(|_| Some(3600));
+        assert_eq!(waits(&mut core), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_session_whose_end_the_store_refuses_gets_no_second_start_over_it() {
+        let (root, mut core) = core_with_w1("refused-end");
+        let request = step(&mut core).unwrap();
+        core.record_start(&request, &[]).unwrap();
+        // the store takes no record while a lock that another Git left stands
+        let lock = root.join(".git/index.lock");
+        std::fs::write(&lock, "").unwrap();
+        core.finish(&request, Err("the session was lost".into()));
+        std::fs::remove_file(&lock).unwrap();
+
+        let reason = waits(&mut core).expect("w1 waits for an executor");
+        assert!(reason.contains("index.lock"), "{reason}");
+        core.later.clear();
+        assert!(step(&mut core).is_none(), "w1 was started again");
+        assert_eq!(core.next_wake(), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_end_the_store_refuses_for_a_moment_is_recorded_as_it_is() {
+        let killed = |stop| StepEnd::Unfinished {
+            reason: "killed by SIGKILL".into(),
+            known: false,
+            usage: None,
+            stop,
+        };
+        // the status of w1 and the start it gets next, once the store refused this many records of the end
+        let after = |name: &str, end: Result<StepEnd, String>, refusals: u32| {
+            let (root, mut core) = core_with_w1(&format!("moment-{name}-{refusals}"));
+            let request = step(&mut core).unwrap();
+            core.record_start(&request, &[]).unwrap();
+            refuse_records(&root, refusals);
+            core.finish(&request, end);
+            let next = match core.next_task() {
+                Some(Task::Step(request)) => Some(request.start),
+                _ => None,
+            };
+            let status = w1(&mut core).status;
+            fs::remove_dir_all(root).unwrap();
+            (status, next)
+        };
+        for (name, end) in [
+            ("passed", Ok(passed())),
+            ("failed", Err("the order was refused".into())),
+            ("killed", Ok(killed(None))),
+            ("question", Ok(killed(Some(StopReason::UnreadableQuestion)))),
+        ] {
+            assert_eq!(after(name, end.clone(), 1), after(name, end, 0), "{name}");
+        }
+
+        // a handover it refuses again is one it cannot take, and an end that stops the work never starts it fresh
+        let (_, next) = after("passed", Ok(passed()), 2);
+        assert!(
+            matches!(&next, Some(Start::Fresh { interrupted }) if interrupted.contains("refused for a moment")),
+            "{next:?}"
+        );
+        assert_eq!(after("killed", Ok(killed(None)), 2).1, None);
+    }
+
+    #[test]
+    fn an_operation_whose_end_the_store_refuses_waits_and_is_no_session_that_did_not_finish() {
+        let (root, mut core) = core_with_w1("refused-operation");
+        let request = step(&mut core).unwrap();
+        core.record_start(&request, &[]).unwrap();
+        core.finish(&request, Ok(passed()));
+        let request = step(&mut core).expect("wait-for-checks is due");
+        refuse_records(&root, 1);
+        core.finish(&request, Ok(passed()));
+        let history = w1(&mut core).history;
+        assert_eq!(history.len(), 1, "more than Build ended: {history:?}");
+        let reason = waits(&mut core).expect("w1 waits for the next try");
+        assert!(reason.contains("refused for a moment"), "{reason}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_end_git_records_before_it_is_killed_is_recorded_once_and_leaves_no_wait() {
+        let (root, mut core) = core_with_w1("killed-git");
+        let request = step(&mut core).unwrap();
+        core.record_start(&request, &[]).unwrap();
+        // Git is killed as it has made the commit
+        hook(&root, "post-commit", "rm \"$0\"; kill -KILL $PPID");
+        core.finish(&request, Err("the session was lost".into()));
+        assert!(!root.join(".git/hooks/post-commit").exists());
+        let history = w1(&mut core).history;
+        assert_eq!(history.len(), 1, "one start and more ends: {history:?}");
+        assert_eq!(waits(&mut core), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_engine_that_cannot_end_the_sessions_lost_with_it_does_not_start() {
+        let (root, mut core) = core_with_w1("lost-session");
+        let request = step(&mut core).unwrap();
+        core.record_start(&request, &[]).unwrap();
+        drop(core);
+        // the store opens and takes no record, as on a disk that is nearly full
+        refuse_records(&root, 100);
+        let refused = started(&root).map(drop).unwrap_err().to_string();
+        assert!(
+            refused.starts_with("cannot end the sessions lost with the engine: "),
+            "{refused}"
+        );
+
+        refuse_records(&root, 0);
+        let mut core = started(&root).unwrap();
+        let request = step(&mut core).expect("w1 goes on");
+        let interrupted = "the engine stopped during the session".to_string();
+        assert_eq!(request.start, Start::Fresh { interrupted });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_error_of_the_store_is_told_in_one_line() {
+        let error = "git add failed: error: invalid path 'git~1'\nfatal: adding files failed";
+        assert_eq!(
+            failure(Refusal::Store(error.into())).description,
+            "git add failed: error: invalid path 'git~1'\\u{a}fatal: adding files failed"
+        );
     }
 }

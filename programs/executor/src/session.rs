@@ -25,7 +25,6 @@ use sessions::{
 
 use crate::{Options, locks};
 
-pub const UNRESOLVED: &str = "unresolved-execution";
 const SILENT: &str = "the session showed no sign of life for 30 minutes";
 const STEPS: &str = "steps";
 const FACTORY_FILES: &str = "factory";
@@ -165,7 +164,7 @@ pub fn run(options: &Options, order: &SessionOrder, engine: &EngineWatch) -> Ses
         }
         Err(Failed::Unresolved(description)) => SessionReport::Refused {
             failure: Failure {
-                code: UNRESOLVED.into(),
+                code: contracts::UNRESOLVED_EXECUTION.into(),
                 description: format!("work {}: {description}", order.work),
                 retry_safe: false,
                 problems: Vec::new(),

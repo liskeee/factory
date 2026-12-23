@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
@@ -21,6 +22,8 @@ struct Record {
 pub struct Store {
     root: PathBuf,
     lock: File,
+    // the tree still holds what a refused record wrote
+    torn: Cell<bool>,
 }
 
 // closing the lock file frees the store only once no copy of its descriptor is left, and a child that another
@@ -47,6 +50,7 @@ impl Store {
         let store = Store {
             root: root.to_path_buf(),
             lock,
+            torn: Cell::new(false),
         };
         // an attributes file among the files of a work or a skill changes no byte the store keeps: this one outranks it
         fs::create_dir_all(root.join(".git/info"))?;
@@ -83,7 +87,8 @@ impl Store {
         removed: &[String],
         events: &[Event],
         message: &str,
-    ) -> io::Result<String> {
+    ) -> io::Result<Option<String>> {
+        self.put_back()?;
         let log = OpenOptions::new()
             .create(true)
             .append(true)
@@ -92,13 +97,23 @@ impl Store {
         if let Err(error) = self.write_record(&log, files, removed, events, message) {
             // the line of a refused record leaves the log also where git cannot put the tree back
             let _ = log.set_len(length);
-            // shortcut: where git cannot put the tree back, what the refused record changed in files of earlier
-            // records stays and enters the next record; refuse records until the tree is back once a store meets it
-            let _ = restore(&self.root);
+            self.torn.set(true);
+            let _ = self.put_back();
             return Err(error);
         }
-        // asked once the record is made: a failure here takes nothing back
-        Ok(git(&self.root, &["rev-parse", "HEAD"])?.trim().to_string())
+        // asked once the record is made: a failure here refuses nothing and leaves the revision untold
+        let revision = git(&self.root, &["rev-parse", "HEAD"]).ok();
+        Ok(revision.map(|revision| revision.trim().to_string()))
+    }
+
+    // Until Git can put the tree back after a refused record, the store takes no record and reads no file: the next
+    // record would keep what the refused one wrote, and a session would get it.
+    fn put_back(&self) -> io::Result<()> {
+        if self.torn.get() {
+            restore(&self.root)?;
+            self.torn.set(false);
+        }
+        Ok(())
     }
 
     fn write_record(
@@ -142,7 +157,7 @@ impl Store {
         writeln!(log, "{line}")?;
         // an ignore file among the files of a work hides none of them from the store
         git(&self.root, &["add", "--all", "--force"])?;
-        git(
+        let commit = git(
             &self.root,
             &[
                 "commit",
@@ -150,7 +165,11 @@ impl Store {
                 "--message",
                 &format!("record {record}: {message}"),
             ],
-        )?;
+        );
+        // a Git killed once it has made the commit refused nothing: the record is made where HEAD holds the new line
+        commit.or_else(|error| {
+            git(&self.root, &["diff", "--quiet", "HEAD", "--", EVENTS_FILE]).map_err(|_| error)
+        })?;
         Ok(())
     }
 
@@ -179,6 +198,7 @@ impl Store {
         let Ok(path) = checked(path) else {
             return Ok(None);
         };
+        self.put_back()?;
         match fs::read(self.root.join(path)) {
             Ok(content) => Ok(Some(content)),
             Err(error)
@@ -245,10 +265,14 @@ fn checked(path: &str) -> io::Result<&Path> {
 }
 
 // Puts the working tree back to what the last record left; a repository and what an ignore file names go too.
-// The reset comes last: it also takes back what a `git add` that outlived its engine staged meanwhile.
+// The hard reset comes last: it also takes back what a `git add` that outlived its engine staged meanwhile.
 fn restore(root: &Path) -> io::Result<()> {
+    // The hard reset removes each file whose time or staged content changed and writes it anew, for which a full disk
+    // has no room. The reset of the index before it compares contents, so a log whose line is gone already is left
+    // alone; with `--quiet` a Git before 2.36 compares nothing.
+    let index = git(root, &["reset", "HEAD", "--", "."]);
     let clean = git(root, &["clean", "--quiet", "-ffdx"]);
-    let reset = git(root, &["reset", "--quiet", "--hard", "HEAD"]);
+    let reset = index.and_then(|_| git(root, &["reset", "--quiet", "--hard", "HEAD"]));
     clean.and(reset).map(drop)
 }
 
@@ -258,6 +282,8 @@ fn git_command(root: &Path, arguments: &[&str]) -> Command {
         .current_dir(root)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        // in the locale of the engine Git may speak in a charset other than UTF-8, which `git` below refuses
+        .env("LC_ALL", "C")
         // the identity as variables: `-c user.name` gives way to the ones that the environment of the engine holds
         .env("GIT_AUTHOR_NAME", "factory")
         .env("GIT_AUTHOR_EMAIL", "factory@localhost")
@@ -299,6 +325,8 @@ fn git(root: &Path, arguments: &[&str]) -> io::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
     use super::*;
 
     fn temporary(name: &str) -> PathBuf {
@@ -316,6 +344,16 @@ mod tests {
     fn numbers(store: &Store) -> Vec<u64> {
         let records = store.records().unwrap();
         records.iter().map(|(record, ..)| *record).collect()
+    }
+
+    // What Git runs around the commit of each record from now on. A shell writes it: had this process written it,
+    // one that another test starts meanwhile would hold it open, and Git could not run it.
+    fn hook(root: &Path, name: &str, script: &str) {
+        let write = r##"mkdir -p .git/hooks && cd .git/hooks &&
+            printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod +x "$1""##;
+        let mut shell = Command::new("sh");
+        shell.args(["-c", write, "sh", name, script]);
+        assert!(shell.current_dir(root).status().unwrap().success());
     }
 
     #[test]
@@ -701,6 +739,9 @@ mod tests {
         // a store that was open before: the child puts its working tree back as it opens
         let root = temporary("naming");
         drop(Store::open(&root).unwrap());
+        // its Git takes no language from the environment either
+        let speaks = r#"echo "Git speaks $LC_ALL" >&2; [ "$LC_ALL" = C ]"#;
+        hook(&root, "pre-commit", speaks);
         // what Git exports to a hook and to `rebase --exec`, and what a shell for dotfiles holds
         let name = "tests::the_git_of_the_store_works_in_no_repository_that_the_environment_names";
         let child = Command::new(std::env::current_exe().unwrap())
@@ -720,6 +761,7 @@ mod tests {
             .env("GIT_AUTHOR_EMAIL", "owner@localhost")
             .env("GIT_COMMITTER_NAME", "owner")
             .env("GIT_COMMITTER_EMAIL", "owner@localhost")
+            .env("LC_ALL", "de_DE")
             .output()
             .unwrap();
         // the named repository is as it was: its file, its branch and its index
@@ -769,6 +811,88 @@ mod tests {
             store.list("works/w1").unwrap().is_empty(),
             "the file of the refused record entered a later one"
         );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_refused_record_never_has_the_log_written_anew() {
+        let root = temporary("refused");
+        let store = Store::open(&root).unwrap();
+        store.record(&[], &[], &[removed(1)], "first").unwrap();
+        let place = || fs::metadata(root.join(EVENTS_FILE)).unwrap().ino();
+        let before = place();
+        // the index of Git holds the line as the commit is refused
+        hook(&root, "pre-commit", "exit 1");
+        assert!(store.record(&[], &[], &[removed(2)], "second").is_err());
+        assert_eq!(numbers(&store), [1]);
+        assert_eq!(
+            place(),
+            before,
+            "Git removed the log and wrote another, for which a full disk has no room"
+        );
+        // With no room for the index either, the reset of it fails. Here every Git but the hard reset dies as it
+        // writes the index, and the log gets another time, for which a hard reset writes it anew.
+        let no_room = "[ $1 = 1 ] || { touch -d @0 events.jsonl; kill -KILL $PPID; }";
+        hook(&root, "post-index-change", no_room);
+        assert!(store.record(&[], &[], &[removed(2)], "second").is_err());
+        assert_eq!((numbers(&store), place()), (vec![1], before));
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_a_refused_record_wrote_enters_no_later_record_and_reaches_no_reader() {
+        let root = temporary("torn");
+        let store = Store::open(&root).unwrap();
+        let path = "works/w1/steps/plan.md";
+        let plan = |content: &str| [(path.to_string(), content.as_bytes().to_vec())];
+        store
+            .record(&plan("one"), &[], &[removed(1)], "first")
+            .unwrap();
+        // while the lock that a killed Git left stands, Git cannot put the tree back either
+        let lock = root.join(".git/index.lock");
+        let refused = || {
+            fs::write(&lock, "").unwrap();
+            let refused = store.record(&plan("two"), &[], &[removed(2)], "refused");
+            assert!(refused.is_err());
+            let read = store.read(path);
+            assert!(read.is_err(), "the refused plan was read: {read:?}");
+            fs::remove_file(&lock).unwrap();
+        };
+        refused();
+        store.record(&[], &[], &[removed(2)], "second").unwrap();
+        assert_eq!(store.read_at(2, path).unwrap().unwrap(), b"one");
+        refused();
+        assert_eq!(store.read(path).unwrap().unwrap(), b"one");
+        // a file of it that Git cannot remove enters none either
+        hook(&root, "pre-commit", "chmod a-w works/w1; exit 1");
+        let note = [("works/w1/note.md".to_string(), b"refused".to_vec())];
+        assert!(store.record(&note, &[], &[removed(3)], "refused").is_err());
+        hook(&root, "pre-commit", "exit 0");
+        // refused, but for root, whose Git removes the file whatever the mode of its directory
+        let _ = store.record(&[], &[], &[removed(3)], "third");
+        let kept = store.list("works/w1").unwrap();
+        fs::set_permissions(root.join("works/w1"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(kept, ["steps/plan.md"]);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_record_whose_commit_git_made_is_made_whatever_fails_after_it() {
+        let root = temporary("untold");
+        let store = Store::open(&root).unwrap();
+        // Git finds no repository after the commit and cannot tell its revision
+        hook(&root, "post-commit", "mv .git/HEAD .git/kept");
+        let made = store.record(&[], &[], &[removed(1)], "first");
+        fs::rename(root.join(".git/kept"), root.join(".git/HEAD")).unwrap();
+        assert!(made.is_ok(), "{made:?}");
+        // the Git of the commit itself is killed after it
+        hook(&root, "post-commit", "kill -KILL $PPID");
+        let made = store.record(&[], &[], &[removed(2)], "second");
+        assert!(made.is_ok(), "{made:?}");
+        assert_eq!(numbers(&store), [1, 2]);
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }

@@ -1493,11 +1493,15 @@ exit 4
     factory.kill("factory-executor");
     let run = filing.finish(&factory);
     assert_eq!(run.status, 12, "{}{}", run.stdout, run.stderr);
+    for part in [
+        "status: waiting for an executor at Plan: no executor at ",
+        "  Plan visit 1: a session did not finish: the executor stopped during the session; session strong, first, ",
+    ] {
+        assert!(run.stdout.contains(part), "{part} in {}", run.stdout);
+    }
 
-    factory.note("The executor is back, and the engine starts again, which a work waiting for an executor needs.");
+    factory.note("The executor is back, and the step starts fresh with no command of the owner.");
     factory.start_again("factory-executor");
-    factory.kill("factory-engine");
-    factory.start_again("factory-engine");
     wait_for_file(&factory, "2.ready");
     assert!(
         scene_file(&factory, "2.message")
@@ -1538,25 +1542,46 @@ exit 4
     assert_eq!(scene_file(&factory, "sessions").trim(), "3");
 }
 
-// the executor starts again, with the program of its harness named or not
-fn start_executor_again(factory: &mut Factory, harness: bool) {
-    factory.kill("factory-executor");
-    let none = (!harness).then_some("");
-    factory.set("factory-executor", "FACTORY_STAND_IN_HARNESS", none);
-    factory.start_again("factory-executor");
+// An executor whose `git` runs a scene of the test first: `scenes/prepare-<n>.sh` as the executor prepares the n-th
+// start of a session and `scenes/order-<n>.sh` as it takes its order. It reads the commit identity of the machine at
+// both, and a start that failed is followed at once by the next, which leaves the test no time to act in between.
+fn start_with_scenes_of_orders(name: &str) -> Option<Factory> {
+    let root = std::env::temp_dir().join(format!("factory-{name}-{}", std::process::id()));
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let factory = Factory::start_processes_with(name, &[("PATH", path)], &[])?;
+    fs::create_dir_all(factory.path("bin")).unwrap();
+    factory.write(
+        "bin/git",
+        r#"#!/bin/sh
+case "$*" in *user.name)
+    reads=$(cat scenes/reads 2>/dev/null || echo 0)
+    echo $((reads + 1)) > scenes/reads
+    [ $((reads % 2)) = 0 ] && scene=prepare || scene=order
+    scene=scenes/$scene-$((reads / 2 + 1)).sh
+    [ ! -e "$scene" ] || . "$scene"
+esac
+exec /usr/bin/git "$@"
+"#,
+    );
+    fs::set_permissions(factory.path("bin/git"), fs::Permissions::from_mode(0o755)).unwrap();
+    Some(factory)
 }
+
+// the scene of an order that the executor refuses before it touches a file of the work
+const REFUSED: &str = "exit 1\n";
+const REFUSAL: &str = "a session did not finish: this machine has no commit identity; session ";
 
 #[test]
 fn a_fresh_start_after_a_first_order_the_executor_refused_is_prepared_like_a_first_start() {
-    // as on a machine where the program of the harness is not named yet
-    let Some(mut factory) = Factory::start_processes_with(
-        "executor-unprepared",
-        &[("FACTORY_STAND_IN_HARNESS", String::new())],
-        &[],
-    ) else {
+    let Some(factory) = start_with_scenes_of_orders("executor-unprepared") else {
         return;
     };
     set_up(&factory);
+    factory.write("scenes/order-1.sh", REFUSED);
+    factory.write(
+        "scenes/prepare-2.sh",
+        "[ -e state/factory/works/w1 ] || touch scenes/nothing-held\n",
+    );
     scene(
         &factory,
         1,
@@ -1571,17 +1596,16 @@ printf '{"verdict":"passed"}' > "$result"
     scene(&factory, 2, PASSED);
     scene(&factory, 3, PASSED);
 
-    factory.note("The executor refuses the first order of the work before it holds a file of it.");
+    factory.note("The executor refuses the first order of the work before it holds a file of it, and the step starts fresh, with nothing left to it.");
     let run = file_build_work(&factory, REQUEST);
-    assert_eq!(run.status, 12, "{}{}", run.stdout, run.stderr);
-    assert!(!factory.path("state/factory/works/w1").exists());
-
-    factory.note("The program is named and the engine starts again: the step starts fresh, with nothing left to it.");
-    start_executor_again(&mut factory, true);
-    factory.kill("factory-engine");
-    factory.start_again("factory-engine");
-    let show = show_until(&factory, "status: stopped");
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    let show = run.stdout;
     assert!(show.contains("stopped at open-pull-request"), "{show}");
+    assert!(
+        history_line(&show, "Plan visit 1").contains(&format!("{REFUSAL}strong, first, ")),
+        "{show}"
+    );
+    assert!(factory.path("scenes/nothing-held").exists());
     assert!(
         history_line(&show, "Plan visit 1: passed").contains("session strong, fresh start, "),
         "{show}"
@@ -1600,7 +1624,7 @@ session Ship class=standard
 
 #[test]
 fn a_fresh_start_after_a_refused_order_does_not_get_the_clone_as_the_step_before_left_it() {
-    let Some(mut factory) = Factory::start_processes("executor-unprepared-later") else {
+    let Some(factory) = start_with_scenes_of_orders("executor-unprepared-later") else {
         return;
     };
     set_up(&factory);
@@ -1643,27 +1667,18 @@ printf '{"verdict":"passed"}' > "$result"
     ]);
     assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
 
-    factory.note("The executor refuses the first order of Ship before it prepares anything.");
-    start_executor_again(&mut factory, false);
-    let run = factory.run(&["consent", "--wait", "w1", "pass"]);
-    assert_eq!(run.status, 12, "{}{}", run.stdout, run.stderr);
-
-    factory.note(
-        "The program is named, and the fresh start fails while the executor puts the clone back.",
-    );
-    let head = factory.path("state/factory/works/w1/repositories/api/.git/HEAD");
-    let away = head.with_extension("away");
-    fs::rename(&head, &away).unwrap();
-    start_executor_again(&mut factory, true);
-    factory.kill("factory-engine");
-    factory.start_again("factory-engine");
-    show_until(&factory, "waiting for an executor at Ship: repository api");
-
-    factory.note("The clone is whole and the engine starts again: Ship starts fresh, from the recorded commit.");
-    fs::rename(&away, &head).unwrap();
-    factory.kill("factory-engine");
-    factory.start_again("factory-engine");
-    let show = show_until(&factory, "status: ended");
+    factory.note("The executor refuses the first order of Ship before it prepares anything, and the fresh start fails while the executor puts the clone back. The clone is whole again for the second fresh start, which runs from the recorded commit.");
+    factory.write("scenes/order-3.sh", REFUSED);
+    let head = "state/factory/works/w1/repositories/api/.git/HEAD";
+    factory.write("scenes/order-4.sh", &format!("mv {head} {head}.away\n"));
+    factory.write("scenes/prepare-5.sh", &format!("mv {head}.away {head}\n"));
+    let show = factory.exits(0, &["consent", "--wait", "w1", "pass"]);
+    for part in [
+        &format!("  Ship visit 1: {REFUSAL}standard, first, "),
+        "  Ship visit 1: a session did not finish: repository api",
+    ] {
+        assert!(show.contains(part), "{part} in {show}");
+    }
     assert!(
         history_line(&show, "Ship visit 1: passed").contains("session standard, fresh start, "),
         "{show}"
@@ -1678,7 +1693,7 @@ printf '{"verdict":"passed"}' > "$result"
 
 #[test]
 fn a_start_after_an_answer_that_fails_on_the_executor_loses_no_file_of_steps() {
-    let Some(mut factory) = Factory::start_processes("executor-answer-cut") else {
+    let Some(factory) = start_with_scenes_of_orders("executor-answer-cut") else {
         return;
     };
     set_up(&factory);
@@ -1697,26 +1712,25 @@ printf '{"verdict":"question","questions":[{"question":"hello.txt or hi.txt?"}]}
     let run = file_asking_work(&factory);
     assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
 
-    factory.note("The directory of the work takes no write, so the start after the answer fails on the executor.");
+    factory.note("The directory of the work takes no write, so the start after the answer fails on the executor. The step starts fresh, and its file of steps is still in the work folder.");
     // shortcut: root writes into a directory of any mode, so as root this start passes and the scenario
     // fails; fail the start another way once the scenarios run as root
-    let work = factory.path("state/factory/works/w1");
-    fs::set_permissions(&work, fs::Permissions::from_mode(0o555)).unwrap();
-    let run = factory.run(&["answer", "--wait", "w1", "hello.txt"]);
-    fs::set_permissions(&work, fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(run.status, 12, "{}{}", run.stdout, run.stderr);
-
-    factory.note("The engine starts again: the step starts fresh, and its file of steps is still in the work folder.");
-    factory.kill("factory-engine");
-    factory.start_again("factory-engine");
-    show_until(&factory, "consent at Approve");
+    let work = "state/factory/works/w1";
+    factory.write("scenes/order-2.sh", &format!("chmod 555 {work}\n"));
+    factory.write("scenes/prepare-3.sh", &format!("chmod 755 {work}\n"));
+    let show = factory.exits(10, &["answer", "--wait", "w1", "hello.txt"]);
+    let failed = show
+        .lines()
+        .find(|line| line.contains("Permission denied"))
+        .unwrap_or_else(|| panic!("{show}"));
+    assert!(failed.contains("; session fast, after answer, "), "{show}");
     let files = factory.ok(&["work", "files", "w1"]);
     assert!(files.contains("steps/note.md"), "{files}");
 }
 
 #[test]
 fn a_fresh_start_after_a_refused_order_does_not_get_the_clone_as_the_visit_before_left_it() {
-    let Some(mut factory) = Factory::start_processes("executor-unprepared-visit") else {
+    let Some(factory) = start_with_scenes_of_orders("executor-unprepared-visit") else {
         return;
     };
     set_up(&factory);
@@ -1737,16 +1751,16 @@ fn a_fresh_start_after_a_refused_order_does_not_get_the_clone_as_the_visit_befor
     let run = file_asking_work(&factory);
     assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
 
-    factory.note("The owner sends the work back, and the executor refuses the first order of the second visit before it prepares anything.");
-    start_executor_again(&mut factory, false);
-    let run = factory.run(&["consent", "--remark", "Once more.", "--wait", "w1", "fail"]);
-    assert_eq!(run.status, 12, "{}{}", run.stdout, run.stderr);
-
-    factory.note("The program is named and the engine starts again: the second visit starts fresh, from the recorded commit.");
-    start_executor_again(&mut factory, true);
-    factory.kill("factory-engine");
-    factory.start_again("factory-engine");
-    let show = show_until(&factory, "Note visit 2: passed");
+    factory.note("The owner sends the work back, and the executor refuses the first order of the second visit before it prepares anything. The second visit starts fresh, from the recorded commit.");
+    factory.write("scenes/order-2.sh", REFUSED);
+    let show = factory.exits(
+        10,
+        &["consent", "--remark", "Once more.", "--wait", "w1", "fail"],
+    );
+    assert!(
+        history_line(&show, "Note visit 2").contains(&format!("{REFUSAL}fast, round, ")),
+        "{show}"
+    );
     assert!(
         history_line(&show, "Note visit 2: passed").contains("session fast, fresh start, "),
         "{show}"
@@ -2338,7 +2352,7 @@ fn the_cleanup_asks_the_hosting_only_about_a_work_that_stood_at_open_pull_reques
     );
 }
 
-fn show_until(factory: &Factory, wanted: &str) -> String {
+pub fn show_until(factory: &Factory, wanted: &str) -> String {
     for _ in 0..500 {
         // the filing that `begin` started may not have reached the engine yet
         let show = factory.run(&["work", "show", "w1"]);
@@ -2351,7 +2365,8 @@ fn show_until(factory: &Factory, wanted: &str) -> String {
 }
 
 #[test]
-fn a_step_that_cannot_be_prepared_is_tried_again_every_second_and_not_at_every_view_of_its_work() {
+fn a_step_that_cannot_be_prepared_is_tried_again_after_its_wait_and_not_at_every_view_of_its_work()
+{
     let Some(factory) = Factory::start_processes("executor-not-prepared") else {
         return;
     };
@@ -2364,8 +2379,9 @@ fn a_step_that_cannot_be_prepared_is_tried_again_every_second_and_not_at_every_v
     fs::rename(&instructions, factory.path("kept.md")).unwrap();
     std::os::unix::fs::symlink("api.md", &instructions).unwrap();
 
-    factory.note("The engine cannot prepare the Note step of w1, which a waiting command would view every 20 ms.");
-    let started = std::time::Instant::now();
+    factory
+        .note("The engine cannot prepare the Note step of w1, and the state of the work says why.");
+    let filed_at = std::time::Instant::now();
     factory.ok(&[
         "work",
         "file",
@@ -2378,27 +2394,20 @@ fn a_step_that_cannot_be_prepared_is_tried_again_every_second_and_not_at_every_v
         "api",
         "Greet the readers.",
     ]);
-    for _ in 0..50 {
-        let show = factory.command(&["work", "show", "w1"]).output().unwrap();
-        assert!(show.status.success());
-    }
-    let log = read(&factory.path("factory-engine.log"));
-    let (tries, seconds) = (
-        log.matches("cannot prepare a step").count() as u64,
-        started.elapsed().as_secs(),
-    );
-    assert!(
-        (1..=seconds + 2).contains(&tries),
-        "{tries} tries in {seconds} s"
+    show_until(
+        &factory,
+        "status: waiting for an executor at Note: Too many levels of symbolic links (os error 40)\n",
     );
 
-    factory.note(
-        "The instructions can be read again, and the step runs with no command of the owner.",
-    );
+    factory.note("The instructions can be read again. The step runs with no command of the owner, and a view of its work does not hurry it.");
     fs::rename(factory.path("kept.md"), &instructions).unwrap();
     show_until(
         &factory,
         "status: waiting for the owner's consent at Approve",
+    );
+    assert!(
+        filed_at.elapsed() >= Duration::from_secs(1),
+        "the wait of the step was not held"
     );
 }
 

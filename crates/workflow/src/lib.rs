@@ -104,7 +104,8 @@ pub enum StepEnd {
 pub trait Machine: Send + Sync {
     // a session step calls `started` with the start commits it read, if the request had none,
     // before it sends the order, and sends nothing if it fails; the session gets the request that
-    // `started` gives back, which holds what the owner added while the step was prepared
+    // `started` gives back, which holds what the owner added while the step was prepared; an error
+    // before `started` leaves the work to its next try, and one after it ends the session
     fn run_step(
         &self,
         request: StepRequest,
@@ -975,17 +976,24 @@ impl<S: Store> Factory<S> {
         })
     }
 
+    // The request of the first work that is ready at a step, or that work and why its request cannot be made. A
+    // work whose session has no recorded end gets no second one.
     pub fn next_request(
         &self,
         state: &State,
         skip: &[String],
-    ) -> Result<Option<StepRequest>, Refusal> {
+    ) -> Result<Option<StepRequest>, (String, Refusal)> {
         let ready = state.works.iter().find_map(|work| match work.status {
-            Status::Ready { step } if !skip.contains(&work.id) => Some((work, step)),
+            Status::Ready { step } if work.session.is_none() && !skip.contains(&work.id) => {
+                Some((work, step))
+            }
             _ => None,
         });
         ready
-            .map(|(work, step)| self.request(state, work, step))
+            .map(|(work, step)| {
+                self.request(state, work, step)
+                    .map_err(|refusal| (work.id.clone(), refusal))
+            })
             .transpose()
     }
 

@@ -14,8 +14,19 @@ use workflow::{
     Stopper,
 };
 
-// The steps the engine is to run, in turn, each with its end; with none the thread of the step dies.
-type Script = VecDeque<(String, Option<StepEnd>)>;
+// What the stand-in does with the order of a step.
+enum Answer {
+    // refuses it before the session starts, as where no executor takes it
+    Refuses(String),
+    Ends(Box<StepEnd>),
+    // fails once the start of the session is recorded
+    Fails(String),
+    // the thread of the step dies, once the start of the session is recorded
+    Dies,
+}
+
+// The steps the engine is to run, in turn, each with its answer.
+type Script = VecDeque<(String, Answer)>;
 
 #[derive(Clone, Default)]
 pub struct StandIn {
@@ -53,22 +64,29 @@ impl StandIn {
     }
 
     pub fn then_end(&self, step: &str, end: StepEnd) -> &StandIn {
-        self.script(step, Some(end))
+        self.script(step, Answer::Ends(Box::new(end)))
     }
 
-    // the thread of the step dies
+    pub fn then_refusal(&self, step: &str, reason: &str) -> &StandIn {
+        self.script(step, Answer::Refuses(reason.to_string()))
+    }
+
+    pub fn then_failure(&self, step: &str, reason: &str) -> &StandIn {
+        self.script(step, Answer::Fails(reason.to_string()))
+    }
+
     pub fn then_death(&self, step: &str) -> &StandIn {
-        self.script(step, None)
+        self.script(step, Answer::Dies)
     }
 
-    fn script(&self, step: &str, end: Option<StepEnd>) -> &StandIn {
+    fn script(&self, step: &str, answer: Answer) -> &StandIn {
         let mut script = self.script.lock().unwrap();
         let queue = script.entry(self.work.clone()).or_default();
-        queue.push_back((step.to_string(), end));
+        queue.push_back((step.to_string(), answer));
         self
     }
 
-    // a step that starts while the stand-in is held runs until it is released
+    // a step that starts while the stand-in is held runs until it is released, and its answer is read then
     pub fn hold(&self) {
         self.held.lock().unwrap().insert(self.work.clone());
     }
@@ -155,7 +173,8 @@ impl StandIn {
         None
     }
 
-    // a second step of a work whose step still runs, a cleanup beside a step of its work, a second cleanup
+    // a second step of a work whose step still runs, a cleanup beside a step of its work, a second cleanup and a
+    // step after the cleanup
     pub fn faults(&self) -> Vec<String> {
         self.faults.lock().unwrap().clone()
     }
@@ -165,44 +184,61 @@ impl StandIn {
         fault
     }
 
+    // The answer the script has for the order; an order it refuses or has nothing for is an error. A held step has
+    // no answer before its release, but a refusal does not wait for one.
+    fn next_answer(&self, request: &StepRequest, held: bool) -> Result<Option<Answer>, String> {
+        let own = Some(request.work.clone());
+        let mut script = self.script.lock().unwrap();
+        // a work with no script of its own takes the next entry of the one queue
+        let queue = if script.contains_key(&own) { own } else { None };
+        let queue = script.entry(queue).or_default();
+        match queue.pop_front_if(|(_, answer)| !held || matches!(answer, Answer::Refuses(_))) {
+            Some((step, _)) if step != request.step => Err(format!(
+                "the stand-in expected {step}, the engine ran {}",
+                request.step
+            )),
+            Some((_, Answer::Refuses(reason))) => Err(reason),
+            Some((_, answer)) => Ok(Some(answer)),
+            None if held => Ok(None),
+            None => Err(format!("the stand-in has no result for {}", request.step)),
+        }
+    }
+
     fn scripted(
         &self,
         request: &StepRequest,
         started: &mut dyn FnMut(&[domain::RecordedCommit]) -> Result<StepRequest, String>,
-    ) -> Result<Option<StepEnd>, String> {
-        let seen = match request.kind {
-            StepKind::Session { .. } => started(&[])?,
-            _ => request.clone(),
-        };
-        self.seen.lock().unwrap().push(seen);
+    ) -> Result<Answer, String> {
         let own = Some(request.work.clone());
         let held = || {
             let held = self.held.lock().unwrap();
             held.contains(&None) || held.contains(&own)
         };
-        while held() && !self.stopped(&request.work) {
+        // an order that is refused starts no session
+        let mut answer = self.next_answer(request, held())?;
+        let seen = match request.kind {
+            StepKind::Session { .. } => started(&[])?,
+            _ => request.clone(),
+        };
+        self.seen.lock().unwrap().push(seen);
+        while answer.is_none() && !self.stopped(&request.work) {
             thread::sleep(Duration::from_millis(10));
+            if !held() {
+                answer = self.next_answer(request, false)?;
+            }
         }
-        if self.stopped(&request.work) {
-            // a stopped session takes a while to end, and no cleanup of its work begins before it has
-            thread::sleep(Duration::from_millis(50));
-            return Ok(Some(StepEnd::Unfinished {
-                reason: "the session was stopped".into(),
-                known: true,
-                usage: None,
-                stop: None,
-            }));
-        }
-        let mut script = self.script.lock().unwrap();
-        // a work with no script of its own takes the next entry of the one queue
-        let queue = if script.contains_key(&own) { own } else { None };
-        match script.entry(queue).or_default().pop_front() {
-            Some((step, end)) if step == request.step => Ok(end),
-            Some((step, _)) => Err(format!(
-                "the stand-in expected {step}, the engine ran {}",
-                request.step
-            )),
-            None => Err(format!("the stand-in has no result for {}", request.step)),
+        match answer {
+            Some(answer) if !self.stopped(&request.work) => Ok(answer),
+            _ => {
+                // a stopped session takes a while to end, and no cleanup of its work begins before it has
+                thread::sleep(Duration::from_millis(50));
+                Ok(Answer::Ends(Box::new(StepEnd::Unfinished {
+                    reason: "the session was stopped".into(),
+                    known: true,
+                    usage: None,
+                    stop: None,
+                })))
+            }
         }
     }
 }
@@ -214,16 +250,21 @@ impl Machine for StandIn {
         started: &mut dyn FnMut(&[domain::RecordedCommit]) -> Result<StepRequest, String>,
     ) -> Result<StepEnd, String> {
         let (work, step) = (request.work.clone(), request.step.clone());
+        let cleaned = self.cleaned.lock().unwrap().clone();
+        if cleaned.iter().any(|(id, _)| *id == work) {
+            return Err(self.fault(format!("the engine ran {step} of {work} after its cleanup")));
+        }
         if !self.running.lock().unwrap().insert(work.clone()) {
             return Err(self.fault(format!(
                 "the engine ran {step} of {work} while a step of {work} ran"
             )));
         }
-        let end = self.scripted(&request, started);
+        let answer = self.scripted(&request, started);
         self.running.lock().unwrap().remove(&work);
-        match end? {
-            Some(end) => Ok(end),
-            None => panic!("the stand-in died at {step} of {work}"),
+        match answer? {
+            Answer::Ends(end) => Ok(*end),
+            Answer::Refuses(reason) | Answer::Fails(reason) => Err(reason),
+            Answer::Dies => panic!("the stand-in died at {step} of {work}"),
         }
     }
 
@@ -586,13 +627,6 @@ impl Factory {
         let _ = fs::remove_file(self.root.join(&channel));
         let child = self.launch(name, &variables, &channel);
         self.process(name).child = child;
-    }
-
-    // a setting of the program from its next start on; with none it starts as in every scenario
-    pub fn set(&mut self, name: &str, variable: &str, value: Option<&str>) {
-        let variables = &mut self.process(name).variables;
-        variables.retain(|(known, _)| known != variable);
-        variables.extend(value.map(|value| (variable.to_string(), PathBuf::from(value))));
     }
 
     fn process(&mut self, name: &str) -> &mut Process {

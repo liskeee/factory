@@ -59,13 +59,14 @@ impl Engine {
 
 pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<Engine> {
     let store = workspace::Store::open(&options.workspace)?;
+    let core = Core::new(
+        store,
+        machine.stopper(),
+        machine.running_total(),
+        machine.budget(),
+    )?;
     let shared = Arc::new(Shared {
-        core: Mutex::new(Core::new(
-            store,
-            machine.stopper(),
-            machine.running_total(),
-            machine.budget(),
-        )),
+        core: Mutex::new(core),
         work_arrived: Condvar::new(),
         unfinished_files: machine.unfinished_files(),
     });

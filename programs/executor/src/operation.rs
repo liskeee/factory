@@ -5,7 +5,8 @@ use std::process::Command;
 
 use contracts::{
     EndOrder, EndReport, FOLDER_LIMIT, Failure, FolderFile, MachineStop, PrepareOrder,
-    PrepareReport, PushOrder, PushReport, RepositoryCommit, UnfinishedOrder, UnfinishedReport,
+    PrepareReport, PushOrder, PushReport, RepositoryCommit, UNRESOLVED_EXECUTION, UnfinishedOrder,
+    UnfinishedReport,
 };
 use repositories::{Fetched, Push, Pushed};
 use sandbox::Mediation;
@@ -314,7 +315,7 @@ fn refusal(description: String) -> Failure {
 fn failed(work: &str, context: String, error: &io::Error) -> (&'static str, String) {
     match sandbox::unresolved(error) {
         Some(_) => (
-            session::UNRESOLVED,
+            UNRESOLVED_EXECUTION,
             format!("work {work}: {context}: {error}"),
         ),
         None => ("executor-failed", format!("{context}: {error}")),
@@ -426,7 +427,7 @@ mod tests {
         assert_eq!(
             failed("w1", "cannot read the base of api".into(), &typed),
             (
-                session::UNRESOLVED,
+                UNRESOLVED_EXECUTION,
                 "work w1: cannot read the base of api: unresolved execution: processes of pid namespace 7 are still alive"
                     .into()
             )

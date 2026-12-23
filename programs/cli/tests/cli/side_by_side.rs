@@ -1,8 +1,12 @@
-use std::time::Duration;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::time::{Duration, Instant};
 
-use workflow::StepEnd;
+use domain::RecordedCommit;
+use workflow::{StepEnd, StepOutcome};
 
-use crate::support::{Factory, StandIn, file, not_passed, passed, question};
+use crate::executor::show_until;
+use crate::support::{Factory, StandIn, file, not_passed, passed, question, used};
 
 const QUICK_FLOW: &str = "flow quick
 rounds 1
@@ -52,6 +56,24 @@ fn polls(work: &StandIn) -> Vec<u32> {
         .iter()
         .filter(|request| request.step == "wait-for-merge")
         .map(|request| request.visit)
+        .collect()
+}
+
+// what the store recorded of the Build of w1, in order
+fn records_of_build(factory: &Factory) -> Vec<String> {
+    let log = ["log", "--reverse", "--format=%s"];
+    factory
+        .git("data/factory/workspace", &log)
+        .lines()
+        .filter_map(|line| line.split_once(": w1 Build visit 1 "))
+        .map(|(_, record)| record.to_string())
+        .collect()
+}
+
+// the lines of the history of w1 that tell of a session
+fn sessions_of(show: &str) -> Vec<&str> {
+    show.lines()
+        .filter_map(|line| line.strip_prefix("  Build visit 1: "))
         .collect()
 }
 
@@ -107,6 +129,7 @@ fn a_work_is_polled_and_ends_while_others_wait_for_the_owner_and_a_session_runs(
     );
     merging
         .then("Build", passed(Vec::new()))
+        .then_refusal("open-pull-request", "no executor at executor.sock")
         .then("open-pull-request", passed(Vec::new()))
         .then_end("wait-for-merge", not_yet(Duration::from_millis(100)))
         .then_end("wait-for-merge", not_yet(Duration::from_millis(100)))
@@ -117,7 +140,7 @@ fn a_work_is_polled_and_ends_while_others_wait_for_the_owner_and_a_session_runs(
     factory.exits(10, &filing("merging", "Add price alerts.", true));
     factory.exits(11, &filing("merging", "Add stock alerts.", true));
 
-    factory.note("The session of w4 runs while w3 waits for the merge of its pull request, which is polled twice before it is merged.");
+    factory.note("The session of w4 runs while w3 waits for the merge of its pull request, which no executor pushes at first and which is polled twice before it is merged.");
     // the session of w3 goes on only once that of w4 runs, so w4 runs through every poll of w3
     merging.hold();
     running.hold();
@@ -325,27 +348,230 @@ fn every_work_that_is_ready_as_the_engine_starts_runs_its_step_with_no_command_o
 }
 
 #[test]
-fn a_step_whose_thread_dies_leaves_its_work_waiting_for_an_executor_and_the_others_walking() {
+fn a_work_whose_order_is_refused_is_ordered_again_by_itself_after_waits_that_double() {
+    let factory = Factory::start("side-by-side-refused");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    let (first, second) = (stand_in.of("w1"), stand_in.of("w2"));
+    first
+        .then_refusal("Build", "no executor at executor.sock")
+        .then_refusal("Build", "the disk of the machine is full")
+        .then("Build", passed(Vec::new()));
+    second.then("Build", passed(Vec::new()));
+    first.hold();
+
+    factory.note("No executor takes the order of w1, and the waiting command says so. No session is recorded.");
+    let filed_at = Instant::now();
+    let filed = factory.exits(12, &filing("quick", "Add price alerts.", true));
+    assert!(
+        filed.contains(
+            "status: waiting for an executor at Build: no executor at executor.sock\nrounds used: "
+        ),
+        "{filed}"
+    );
+    let harness = factory.ok(&["harness", "show", "stand-in"]);
+    assert!(harness.contains("sessions: 0 of 3\n"), "{harness}");
+    assert_eq!(factory.ok(&["pending"]), "nothing waits for the owner\n");
+
+    factory.note("The second order of w1 is refused too, and its status gives the last reason.");
+    show_until(
+        &factory,
+        "status: waiting for an executor at Build: the disk of the machine is full\nrounds used: ",
+    );
+
+    factory.note("w2 is filed and walks meanwhile.");
+    factory.exits(10, &filing("quick", "Add stock alerts.", true));
+    assert!(first.seen().is_empty(), "w2 walked only once w1 ran");
+
+    factory.note("The third order is taken: the session of w1 runs with no command of the owner.");
+    first.wait_running("Build");
+    assert!(
+        filed_at.elapsed() >= Duration::from_secs(3),
+        "the waits of 1 and 2 seconds were not held"
+    );
+    let show = factory.ok(&["work", "show", "w1"]);
+    assert!(
+        show.contains("status: running Build\nsession: Build visit 1, standard, first, "),
+        "{show}"
+    );
+    first.release();
+    show_until(
+        &factory,
+        "status: waiting for the owner's consent at Approve\n",
+    );
+    assert_eq!(records_of_build(&factory), ["session started", "passed"]);
+    assert!(stand_in.script_is_spent());
+    assert_eq!(stand_in.faults(), NO_FAULTS);
+}
+
+#[test]
+fn a_step_that_fails_once_its_session_is_recorded_starts_fresh_twice_and_then_stops() {
+    let factory = Factory::start("side-by-side-failed");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    for _ in 0..3 {
+        stand_in.then_failure("Build", "the harness has no program");
+    }
+
+    factory.note("The order of w1 fails each time its session was recorded as started.");
+    let stopped = factory.exits(11, &filing("quick", "Add price alerts.", true));
+    assert!(
+        stopped.contains(
+            "status: stopped at Build: the step did not finish after 2 fresh starts: the harness has no program\ntakes: retry, back, end\nrounds used: "
+        ),
+        "{stopped}"
+    );
+    let sessions = sessions_of(&stopped);
+    let reasons = ["first", "fresh start", "fresh start"];
+    assert_eq!(sessions.len(), reasons.len(), "{stopped}");
+    for (session, reason) in sessions.iter().zip(reasons) {
+        assert!(
+            session.starts_with(&format!(
+                "a session did not finish: the harness has no program; session standard, {reason}, "
+            )),
+            "{stopped}"
+        );
+    }
+    let harness = factory.ok(&["harness", "show", "stand-in"]);
+    assert!(harness.contains("sessions: 0 of 3\n"), "{harness}");
+    let pending = factory.ok(&["pending"]);
+    assert!(pending.contains("factory work retry w1\n"), "{pending}");
+    assert_eq!(
+        records_of_build(&factory),
+        ["session started", "did not finish"].repeat(3)
+    );
+    assert!(stand_in.script_is_spent());
+}
+
+#[test]
+fn a_step_whose_thread_dies_ends_its_session_and_starts_fresh() {
     let factory = Factory::start("side-by-side-death");
     set_up(&factory);
     let stand_in = &factory.stand_in;
-    stand_in.of("w1").then_death("Build");
-    stand_in.of("w2").then("Build", passed(Vec::new()));
+    stand_in
+        .then_death("Build")
+        .then("Build", passed(Vec::new()));
 
-    factory.note("The thread of the Build of w1 dies.");
-    let died = factory.exits(12, &filing("quick", "Add price alerts.", true));
+    factory.note("The thread of the first Build of w1 dies, and the engine goes on.");
+    let walked = factory.exits(10, &filing("quick", "Add price alerts.", true));
+    let sessions = sessions_of(&walked);
     assert!(
-        died.contains(
-            "status: waiting for an executor at Build: the thread of the step died: the stand-in died at Build of w1\n"
+        matches!(
+            sessions.as_slice(),
+            [died, passed, ..] if died.starts_with(
+                "a session did not finish: the thread of the step died: the stand-in died at Build of w1; session standard, first, "
+            ) && passed.starts_with("passed; session standard, fresh start, ")
         ),
-        "{died}"
+        "{walked}"
     );
+    assert_eq!(
+        records_of_build(&factory),
+        [
+            "session started",
+            "did not finish",
+            "session started",
+            "passed"
+        ],
+        "no session starts over one whose end is not recorded"
+    );
+    assert_eq!(stand_in.faults(), NO_FAULTS);
+}
 
-    factory.note("The engine goes on: w2 walks, and the owner ends w1.");
-    factory.exits(10, &filing("quick", "Add stock alerts.", true));
+#[test]
+fn a_handover_the_engine_refuses_ends_the_session_as_unfinished_with_its_usage() {
+    let factory = Factory::start("side-by-side-handover");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    let foreign = StepOutcome {
+        commits: vec![RecordedCommit {
+            repository: "web".into(),
+            commit: "1".repeat(40),
+        }],
+        ..passed(Vec::new())
+    };
+    stand_in
+        .then("Build", used(foreign, Some(1500), None))
+        .then("Build", passed(Vec::new()));
+
+    factory
+        .note("The first Build of w1 hands over a commit in a repository that w1 does not write.");
+    let walked = factory.exits(10, &filing("quick", "Add price alerts.", true));
+    let refused = sessions_of(&walked)[0];
+    assert!(
+        refused.starts_with(
+            "a session did not finish: work `w1` does not write into repository `web`; session standard "
+        ) && refused.ends_with(", 1500 tokens"),
+        "{walked}"
+    );
+    assert!(stand_in.script_is_spent());
+}
+
+#[test]
+fn the_owner_ends_a_work_that_waits_for_an_executor_and_no_step_of_it_is_ordered_again() {
+    let factory = Factory::start("side-by-side-refused-end");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    let (first, second) = (stand_in.of("w1"), stand_in.of("w2"));
+    first.then_refusal("Build", "no executor at executor.sock");
+    second
+        .then_refusal("Build", "no executor at executor.sock")
+        .then("Build", passed(Vec::new()));
+    factory.exits(12, &filing("quick", "Add price alerts.", true));
+
+    factory.note("The owner ends w1 while it waits for its next try.");
     let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
     assert!(ended.contains("status: ended by the owner\n"), "{ended}");
     assert_eq!(stand_in.cancelled("w1"), Some(true));
+
+    factory.note("w2 is filed after it, refused as w1 was and walks after its wait, so that of w1 is over too.");
+    factory.exits(12, &filing("quick", "Add stock alerts.", true));
+    second.wait_running("Build");
+    assert_eq!(stand_in.faults(), NO_FAULTS);
+}
+
+#[test]
+fn a_work_whose_files_cannot_be_read_waits_alone_and_goes_on_once_they_can() {
+    let factory = Factory::start("side-by-side-unreadable");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    let (first, second) = (stand_in.of("w1"), stand_in.of("w2"));
+    first
+        .then("Build", question("Which alert?", "the price alert"))
+        .then("Build", passed(Vec::new()));
+    second.then("Build", passed(Vec::new()));
+    factory.exits(10, &filing("quick", "Add price alerts.", true));
+
+    factory.note("A file of w1 becomes a link to itself, which the store lists and cannot read.");
+    let steps = factory.path("data/factory/workspace/works/w1/steps");
+    let looped = steps.join("alert.md");
+    fs::create_dir_all(&steps).unwrap();
+    symlink("alert.md", &looped).unwrap();
+    let answered = factory.exits(12, &["answer", "--wait", "w1", "The price alert."]);
+    assert!(
+        answered.contains(
+            "status: waiting for an executor at Build: Too many levels of symbolic links (os error 40)\n"
+        ),
+        "{answered}"
+    );
+
+    factory.note("w2, filed after it, walks, and the list of the works says why w1 does not.");
+    factory.exits(10, &filing("quick", "Add stock alerts.", true));
+    let listed = factory.ok(&["work", "list"]);
+    assert!(
+        listed.starts_with(
+            "w1  bookshop  quick  stand-in  waiting for an executor at Build: Too many levels of symbolic links (os error 40)\n"
+        ),
+        "{listed}"
+    );
+
+    factory.note("The file can be read again, and w1 goes on with no command of the owner.");
+    fs::remove_file(&looped).unwrap();
+    fs::write(&looped, "The alert.\n").unwrap();
+    show_until(
+        &factory,
+        "status: waiting for the owner's consent at Approve\n",
+    );
+    assert!(stand_in.script_is_spent());
     assert_eq!(stand_in.faults(), NO_FAULTS);
 }
 

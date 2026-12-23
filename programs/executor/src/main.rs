@@ -12,8 +12,8 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use contracts::{
-    Failure, Hello, MachineGreeting, Order, PrepareReport, PushReport, SessionReport, read_message,
-    write_message,
+    Failure, Hello, MachineGreeting, Order, PrepareReport, PushReport, SessionReport,
+    UNRESOLVED_EXECUTION, read_message, write_message,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -231,7 +231,7 @@ fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Res
 // stops a session by closing the connection, and a gone engine leaves it closed.
 fn served(written: io::Result<()>, refused: Option<Failure>) -> io::Result<Served> {
     match refused {
-        Some(failure) if failure.code == session::UNRESOLVED => {
+        Some(failure) if failure.code == UNRESOLVED_EXECUTION => {
             if let Err(error) = written {
                 failed_connection(&error);
             }
@@ -342,11 +342,11 @@ mod tests {
         // the engine stops a session by closing the connection of its order
         let closed = || Err(io::Error::from(io::ErrorKind::BrokenPipe));
         assert!(matches!(
-            served(closed(), refused(session::UNRESOLVED)),
+            served(closed(), refused(UNRESOLVED_EXECUTION)),
             Ok(Served::Unresolved)
         ));
         assert!(matches!(
-            served(Ok(()), refused(session::UNRESOLVED)),
+            served(Ok(()), refused(UNRESOLVED_EXECUTION)),
             Ok(Served::Unresolved)
         ));
         assert!(matches!(

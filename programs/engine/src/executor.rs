@@ -197,7 +197,8 @@ impl Connection {
         read_message::<T>(&mut self.reader).map_err(|error| error.to_string())
     }
 
-    // a session order: any progress the executor sends goes to `progress`, until the report
+    // a session order: any progress the executor sends goes to `progress`, until the report; an executor that
+    // cannot confirm the end of the session stops, so it is lost as one whose connection breaks
     fn run_session(
         mut self,
         order: &Order,
@@ -209,9 +210,22 @@ impl Connection {
                 .map_err(|error| error.to_string())?
             {
                 SessionMessage::Progress(Progress { tokens }) => progress(tokens),
+                SessionMessage::Report(SessionReport::Refused { failure })
+                    if failure.code == contracts::UNRESOLVED_EXECUTION =>
+                {
+                    return Err(failure.description);
+                }
                 SessionMessage::Report(report) => return Ok(report),
             }
         }
+    }
+}
+
+// The executor ends a session once its connection closes, which the copy in `running` would hold open where the
+// thread of the step dies.
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let _ = self.writer.shutdown(Shutdown::Both);
     }
 }
 
@@ -469,15 +483,10 @@ impl Machine for LocalExecutor {
             // the executor ends a session it cannot report, so the step starts fresh
             Err(error) => {
                 eprintln!(
-                    "factory-engine: {} {} visit {}: the connection to the executor was lost: {error}",
+                    "factory-engine: {} {} visit {}: the executor was lost: {error}",
                     request.work, request.step, request.visit
                 );
-                return Ok(StepEnd::Unfinished {
-                    reason: "the executor stopped during the session".into(),
-                    known: true,
-                    usage: None,
-                    stop: None,
-                });
+                return Ok(unfinished("the executor stopped during the session".into()));
             }
         };
         match report {
@@ -489,7 +498,8 @@ impl Machine for LocalExecutor {
                 usage,
             } => {
                 log_usage(&request, &usage);
-                handed_over(&result, files, removed, commits).map(|end| with_usage(end, usage))
+                let end = handed_over(&result, files, removed, commits).unwrap_or_else(unfinished);
+                Ok(with_usage(end, usage))
             }
             SessionReport::Unfinished {
                 reason,
@@ -614,13 +624,13 @@ fn handed_over(
         let path = file.path.strip_prefix(STEPS_PART).ok_or_else(|| {
             format!(
                 "the executor handed back `{}`, not a file of steps",
-                file.path
+                contracts::escaped(&file.path)
             )
         })?;
         if file.content.len() as u64 > FILE_LIMIT {
             return Err(format!(
                 "the executor handed back `{}` over the limit",
-                file.path
+                contracts::escaped(&file.path)
             ));
         }
         entries.push(FileEntry {
@@ -643,25 +653,21 @@ fn handed_over(
     // executor may skip that
     let in_steps = |report: String| match report.strip_prefix(STEPS_PART) {
         Some(report) => Ok(contracts::escaped(report)),
-        None => Err(format!(
-            "the report `{}` is not a file of steps",
-            contracts::escaped(&report)
-        )),
+        None => Err(invalid(format!(
+            "the report `{report}` is not a file of steps"
+        ))),
     };
-    let verdict = match StepResult::read(result) {
-        Ok(StepResult::Passed { report }) => match report.map(in_steps).transpose() {
-            Ok(report) => Verdict::Passed { report },
-            Err(problem) => return Ok(invalid(problem)),
+    let verdict = match StepResult::read(result).map_err(invalid)? {
+        StepResult::Passed { report } => Verdict::Passed {
+            report: report.map(in_steps).transpose()?,
         },
-        Ok(StepResult::NotPassed { report }) => match in_steps(report) {
-            Ok(report) => Verdict::NotPassed { report },
-            Err(problem) => return Ok(invalid(problem)),
+        StepResult::NotPassed { report } => Verdict::NotPassed {
+            report: in_steps(report)?,
         },
-        Ok(StepResult::FlowProposal { report }) => match in_steps(report) {
-            Ok(report) => Verdict::FlowProposal { report },
-            Err(problem) => return Ok(invalid(problem)),
+        StepResult::FlowProposal { report } => Verdict::FlowProposal {
+            report: in_steps(report)?,
         },
-        Ok(StepResult::Question { questions }) => Verdict::Question {
+        StepResult::Question { questions } => Verdict::Question {
             questions: questions
                 .into_iter()
                 .map(|asked| Asked {
@@ -670,7 +676,6 @@ fn handed_over(
                 })
                 .collect(),
         },
-        Err(problem) => return Ok(invalid(problem)),
     };
     Ok(StepEnd::Handed(StepOutcome {
         verdict,
@@ -702,12 +707,17 @@ fn escaped_stop(end: StepEnd) -> StepEnd {
     StepEnd::Stopped(reason)
 }
 
-fn invalid(problem: String) -> StepEnd {
+fn invalid(problem: String) -> String {
+    format!(
+        "the result file is not valid: {}",
+        contracts::escaped(&problem)
+    )
+}
+
+// the end of a session that did not finish for a known reason, so its step starts fresh
+fn unfinished(reason: String) -> StepEnd {
     StepEnd::Unfinished {
-        reason: format!(
-            "the result file is not valid: {}",
-            contracts::escaped(&problem)
-        ),
+        reason,
         known: true,
         usage: None,
         stop: None,
@@ -716,6 +726,9 @@ fn invalid(problem: String) -> StepEnd {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+
     use super::*;
 
     #[test]
@@ -754,40 +767,49 @@ mod tests {
             let result = format!(r#"{{"verdict":"{verdict}","report":"factory/request.md"}}"#);
             assert_eq!(
                 handed_over(result.as_bytes(), Vec::new(), Vec::new(), Vec::new()),
-                Ok(StepEnd::Unfinished {
-                    reason: "the result file is not valid: the report `factory/request.md` is not a file of steps".into(),
-                    known: true,
-                    usage: None,
-                    stop: None,
-                }),
+                Err("the result file is not valid: the report `factory/request.md` is not a file of steps".into()),
                 "{verdict}"
             );
         }
     }
 
-    #[test]
-    fn a_stop_and_a_running_total_reach_the_session_of_their_work_alone() {
-        use std::io::Read;
-
+    // a machine whose executor the test plays: the root of its channel and the listener there
+    fn played(name: &str) -> (PathBuf, UnixListener, LocalExecutor) {
         let root =
-            std::env::temp_dir().join(format!("factory-engine-sessions-{}", std::process::id()));
+            std::env::temp_dir().join(format!("factory-engine-{name}-{}", std::process::id()));
         let channel = root.join("executor.sock");
         let listener = contracts::bind_private(&channel).unwrap();
-        let executor = LocalExecutor::from_env(channel);
-        // the executor's end of the next connection of the engine, once its order has come
-        let ordered = || {
-            let (mut writer, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(writer.try_clone().unwrap());
-            read_message::<Hello>(&mut reader).unwrap();
-            let welcome = MachineGreeting::Welcome {
-                executor_version: VERSION.into(),
-                protocol: contracts::MACHINE_PROTOCOL_MAX,
-            };
-            write_message(&mut writer, &welcome).unwrap();
-            read_message::<Order>(&mut reader).unwrap();
-            writer
+        (root, listener, LocalExecutor::from_env(channel))
+    }
+
+    // the executor's end of the next connection of the engine, which waits for an order
+    fn welcomed(listener: &UnixListener) -> UnixStream {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_message::<Hello>(&mut BufReader::new(&stream)).unwrap();
+        let welcome = MachineGreeting::Welcome {
+            executor_version: VERSION.into(),
+            protocol: contracts::MACHINE_PROTOCOL_MAX,
         };
-        let request = |work: &str| StepRequest {
+        write_message(&mut stream, &welcome).unwrap();
+        stream
+    }
+
+    // the same once its order has come
+    fn ordered(listener: &UnixListener) -> UnixStream {
+        let stream = welcomed(listener);
+        read_message::<Order>(&mut BufReader::new(&stream)).unwrap();
+        stream
+    }
+
+    // whether the engine closes its end of the connection
+    fn closed(stream: &mut UnixStream) -> bool {
+        let timeout = Some(Duration::from_secs(5));
+        stream.set_read_timeout(timeout).unwrap();
+        stream.read(&mut [0]).is_ok_and(|read| read == 0)
+    }
+
+    fn request(work: &str) -> StepRequest {
+        StepRequest {
             work: work.into(),
             project: "bookshop".into(),
             harness: "stand-in".into(),
@@ -813,7 +835,96 @@ mod tests {
             instructions: Vec::new(),
             earlier: Vec::new(),
             skills: Vec::new(),
+        }
+    }
+
+    // the end of a step whose session the executor answers with the report
+    fn ended_by(name: &str, report: SessionReport) -> Result<StepEnd, String> {
+        let (root, listener, executor) = played(name);
+        let end = std::thread::scope(|scope| {
+            let step = scope.spawn(|| executor.run_step(request("w1"), &mut |_| Ok(request("w1"))));
+            let heads = Vec::new();
+            write_message(&mut ordered(&listener), &PrepareReport::Prepared { heads }).unwrap();
+            write_message(&mut ordered(&listener), &report).unwrap();
+            step.join().unwrap()
+        });
+        let _ = std::fs::remove_dir_all(root);
+        end
+    }
+
+    #[test]
+    fn a_session_whose_end_the_executor_cannot_confirm_is_lost_with_the_executor() {
+        let refused = |code: &str| {
+            let failure = Failure {
+                code: code.into(),
+                description: "work w1: the session: processes of it are alive".into(),
+                retry_safe: false,
+                problems: Vec::new(),
+            };
+            ended_by(code, SessionReport::Refused { failure })
         };
+        assert_eq!(
+            refused("unresolved-execution"),
+            Ok(StepEnd::Unfinished {
+                reason: "the executor stopped during the session".into(),
+                known: true,
+                usage: None,
+                stop: None,
+            })
+        );
+        assert_eq!(
+            refused("executor-failed"),
+            Err("work w1: the session: processes of it are alive".into()),
+            "the code alone tells, not the text"
+        );
+    }
+
+    #[test]
+    fn a_handover_the_engine_cannot_take_ends_the_session_with_its_usage() {
+        let usage = SessionUsage {
+            tokens: Some(1500),
+            ..SessionUsage::default()
+        };
+        let handed_over = SessionReport::HandedOver {
+            result: br#"{"verdict":"passed"}"#.to_vec(),
+            files: vec![FolderFile {
+                path: "factory/request.md\nstatus: ended".into(),
+                content: Vec::new(),
+            }],
+            removed: Vec::new(),
+            commits: Vec::new(),
+            usage: usage.clone(),
+        };
+        assert_eq!(
+            ended_by("handover", handed_over),
+            Ok(StepEnd::Unfinished {
+                reason:
+                    "the executor handed back `factory/request.md\\u{a}status: ended`, not a file of steps"
+                        .into(),
+                known: true,
+                usage: Some(recorded(usage)),
+                stop: None,
+            })
+        );
+    }
+
+    #[test]
+    fn a_step_whose_thread_dies_leaves_no_session_running_on_the_executor() {
+        let (root, listener, executor) = played("dead");
+        std::thread::scope(|scope| {
+            let step = scope.spawn(|| executor.run_step(request("w1"), &mut |_| panic!("died")));
+            let heads = Vec::new();
+            write_message(&mut ordered(&listener), &PrepareReport::Prepared { heads }).unwrap();
+            let mut session = welcomed(&listener);
+            assert!(step.join().is_err(), "the thread of the step lives on");
+            assert!(closed(&mut session), "the session runs on");
+        });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_stop_and_a_running_total_reach_the_session_of_their_work_alone() {
+        let (root, listener, executor) = played("sessions");
         let total = Machine::running_total(&executor);
         let shows = |first, second| {
             let mut shown = (total("w1"), total("w2"));
@@ -826,12 +937,6 @@ mod tests {
             }
             panic!("w1 and w2 show {shown:?} and not {:?}", (first, second));
         };
-        // the engine closes the connection of a session it stops
-        let closed = |session: &mut UnixStream| {
-            let timeout = Some(Duration::from_secs(5));
-            session.set_read_timeout(timeout).unwrap();
-            session.read(&mut [0]).is_ok_and(|read| read == 0)
-        };
         std::thread::scope(|scope| {
             // a session that runs: the thread of its step and the executor's end of its connection
             let session = |work| {
@@ -840,8 +945,8 @@ mod tests {
                     executor.run_step(request.clone(), &mut |_| Ok(request.clone()))
                 });
                 let heads = Vec::new();
-                write_message(&mut ordered(), &PrepareReport::Prepared { heads }).unwrap();
-                (step, ordered())
+                write_message(&mut ordered(&listener), &PrepareReport::Prepared { heads }).unwrap();
+                (step, ordered(&listener))
             };
             let ((first, mut of_first), (second, mut of_second)) = (session("w1"), session("w2"));
             write_message(&mut of_first, &Progress { tokens: 1500 }).unwrap();

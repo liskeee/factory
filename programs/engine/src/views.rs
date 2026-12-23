@@ -35,7 +35,7 @@ pub fn project_view(project: &Project) -> ProjectView {
 }
 
 // one line of the list of works
-pub fn work_line(work: &Work, waiting: &BTreeMap<String, String>, budget: Option<u64>) -> WorkLine {
+pub fn work_line(work: &Work, waiting: Option<&str>, budget: Option<u64>) -> WorkLine {
     WorkLine {
         work: work.id.clone(),
         project: work.project.clone(),
@@ -47,17 +47,19 @@ pub fn work_line(work: &Work, waiting: &BTreeMap<String, String>, budget: Option
     }
 }
 
-fn status_view(work: &Work, waiting: &BTreeMap<String, String>, budget: Option<u64>) -> StatusView {
+// `waiting` is why the work waits for an executor, and `budget` the reset of the request budget it waits out
+fn status_view(work: &Work, waiting: Option<&str>, budget: Option<u64>) -> StatusView {
     let name = |step: usize| work.flow.steps[step].name.clone();
     match &work.status {
-        Status::Ready { step } => match (waiting.get(&work.id), budget) {
-            (Some(reason), _) => StatusView::WaitingForExecutor {
-                step: name(*step),
-                reason: reason.clone(),
-            },
-            (None, Some(resets_at)) => StatusView::WaitingForBudget {
+        Status::Ready { step } => match (waiting, budget) {
+            // the try that waits for the budget has come past the reason of the one before
+            (_, Some(resets_at)) => StatusView::WaitingForBudget {
                 step: name(*step),
                 resets_at,
+            },
+            (Some(reason), None) => StatusView::WaitingForExecutor {
+                step: name(*step),
+                reason: reason.into(),
             },
             (None, None) => StatusView::Running { step: name(*step) },
         },
@@ -92,7 +94,7 @@ fn status_view(work: &Work, waiting: &BTreeMap<String, String>, budget: Option<u
 // `tokens` is the running total of the running session, `now` the engine's time in seconds
 pub fn work_view(
     work: &Work,
-    waiting: &BTreeMap<String, String>,
+    waiting: Option<&str>,
     budget: Option<u64>,
     tokens: Option<u64>,
     now: u64,

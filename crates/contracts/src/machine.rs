@@ -292,6 +292,10 @@ pub enum SessionMessage {
     Progress(Progress),
 }
 
+// The code of a refusal where the executor could not confirm that what an order started has ended: it takes no
+// more work and stops.
+pub const UNRESOLVED_EXECUTION: &str = "unresolved-execution";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "session", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SessionReport {
