@@ -457,6 +457,13 @@ impl Factory {
         self.process(name).child = child;
     }
 
+    // a setting of the program from its next start on; with none it starts as in every scenario
+    pub fn set(&mut self, name: &str, variable: &str, value: Option<&str>) {
+        let variables = &mut self.process(name).variables;
+        variables.retain(|(known, _)| known != variable);
+        variables.extend(value.map(|value| (variable.to_string(), PathBuf::from(value))));
+    }
+
     fn process(&mut self, name: &str) -> &mut Process {
         self.processes
             .iter_mut()

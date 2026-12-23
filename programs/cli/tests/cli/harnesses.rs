@@ -412,6 +412,51 @@ fn the_owner_names_the_program_of_a_harness_on_this_machine_and_an_added_harness
 }
 
 #[test]
+fn an_added_harness_with_no_place_for_skills_finds_its_skill_where_the_first_message_names_it() {
+    let Some(factory) = start_with_fake_agent("harness-skills") else {
+        return;
+    };
+    factory.write("fake.json", FAKE);
+    factory.ok(&["harness", "add", "fake.json"]);
+    factory.ok(&["harness", "program", "fake", FAKE_AGENT]);
+    factory.add_skills(&["write"]);
+    factory.write(
+        "skilled.flow",
+        "flow skilled\nrounds 1\nsession Write class=fast skill=write\n",
+    );
+    factory.ok(&["flow", "add", "skilled.flow"]);
+
+    factory.note("The configuration of the fake agent names no place for skills, so the first message names the path of the skill.");
+    factory.exits(
+        10,
+        &[
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "skilled",
+            "--harness",
+            "fake",
+            "--read-only",
+            "api",
+            "--wait",
+            "Write it down.",
+        ],
+    );
+    let message = read(&factory.path("state/factory/works/w1/session/first-message.md"));
+    assert!(
+        message.contains("Read the skill at /factory/skills/write/SKILL.md before you start"),
+        "{message}"
+    );
+    let home = read(&factory.path("state/factory/works/w1/folder/home.json"));
+    let home: Value = serde_json::from_str(home.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        home["skills"],
+        serde_json::json!(["/factory/skills/write/SKILL.md"])
+    );
+}
+
+#[test]
 fn an_added_harness_gets_its_tools_installed_and_on_path_after_the_toolchains() {
     if std::env::var_os("FACTORY_MISE").is_none_or(|value| value.is_empty()) {
         eprintln!(

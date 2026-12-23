@@ -191,40 +191,84 @@ fn receive(options: &Options, stream: UnixStream) -> io::Result<Option<(Order, U
 }
 
 fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Result<Served> {
-    let refused = match order {
+    let (written, refused) = match order {
         Order::RunSession(order) => {
             let report = session::run(options, &order, &session::EngineWatch::start(&writer)?);
-            write_message(&mut writer, &report)?;
+            let written = write_message(&mut writer, &report);
             match report {
-                SessionReport::Refused { failure } => Some(failure),
-                _ => None,
+                SessionReport::Refused { failure } => (written, Some(failure)),
+                _ => (written, None),
             }
         }
         Order::PrepareWork(order) => {
             let report = operation::prepare(options, &order);
-            write_message(&mut writer, &report)?;
+            let written = write_message(&mut writer, &report);
             match report {
-                PrepareReport::Refused { failure } => Some(failure),
-                _ => None,
+                PrepareReport::Refused { failure } => (written, Some(failure)),
+                _ => (written, None),
             }
         }
         Order::PushBranch(order) => {
             let report = operation::push(options, &order);
-            write_message(&mut writer, &report)?;
+            let written = write_message(&mut writer, &report);
             match report {
-                PushReport::Refused { failure } => Some(failure),
-                _ => None,
+                PushReport::Refused { failure } => (written, Some(failure)),
+                _ => (written, None),
             }
         }
         Order::EndWork(order) => {
-            write_message(&mut writer, &operation::end(options, &order))?;
-            None
+            let report = operation::end(options, &order);
+            (write_message(&mut writer, &report), None)
         }
         // answered as it was received
-        Order::ReadUnfinished(_) => None,
+        Order::ReadUnfinished(_) => (Ok(()), None),
     };
-    Ok(match refused {
-        Some(failure) if failure.code == session::UNRESOLVED => Served::Unresolved,
-        _ => Served::Resolved,
-    })
+    served(written, refused)
+}
+
+// An end that could not be confirmed counts also when its report reaches no engine: the engine
+// stops a session by closing the connection, and a gone engine leaves it closed.
+fn served(written: io::Result<()>, refused: Option<Failure>) -> io::Result<Served> {
+    match refused {
+        Some(failure) if failure.code == session::UNRESOLVED => {
+            if let Err(error) = written {
+                failed_connection(&error);
+            }
+            Ok(Served::Unresolved)
+        }
+        _ => written.map(|()| Served::Resolved),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_end_that_could_not_be_confirmed_counts_also_when_the_engine_cannot_be_told() {
+        let refused = |code: &str| {
+            Some(Failure {
+                code: code.into(),
+                description: String::new(),
+                retry_safe: false,
+                problems: Vec::new(),
+            })
+        };
+        // the engine stops a session by closing the connection of its order
+        let closed = || Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        assert!(matches!(
+            served(closed(), refused(session::UNRESOLVED)),
+            Ok(Served::Unresolved)
+        ));
+        assert!(matches!(
+            served(Ok(()), refused(session::UNRESOLVED)),
+            Ok(Served::Unresolved)
+        ));
+        assert!(matches!(
+            served(Ok(()), refused("executor-failed")),
+            Ok(Served::Resolved)
+        ));
+        assert!(served(closed(), refused("executor-failed")).is_err());
+        assert!(served(closed(), None).is_err());
+    }
 }

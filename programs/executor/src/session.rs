@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -458,8 +458,14 @@ fn run_session(
         login: root.join("session").join("login"),
         skills: root.join("session").join("skills"),
     };
-    let first = order.start == SessionStart::First;
+    // a fresh start keeps what was prepared here for this visit of the step; where the order before it
+    // was refused or its preparation cut, there is none, and it is prepared like a first start
+    let prepared = root.join("prepared");
+    let visit = format!("{} {}\n", order.step, order.visit);
+    let first = order.start == SessionStart::First
+        || fs::read_to_string(&prepared).ok().as_deref() != Some(visit.as_str());
     if first {
+        remove_file(&prepared)?;
         replace(
             &layout.folder,
             order.folder.iter().map(|file| (Path::new(""), file)),
@@ -475,11 +481,13 @@ fn run_session(
         let sent = sent.filter(|file| file.path.starts_with("factory/"));
         write_files(&layout.folder, sent.map(|file| (Path::new(""), file)))?;
     }
-    for directory in [&factory_files, &layout.result, &layout.cache] {
+    for directory in [&factory_files, &layout.cache] {
         fs::create_dir_all(directory)
             .map_err(|error| format!("{}: {error}", directory.display()))?;
     }
     fresh_directory(&layout.home)?;
+    // it holds the result file and nothing else, whatever a session left at that path
+    fresh_directory(&layout.result)?;
     replace(
         &layout.skills,
         order.skills.iter().map(|file| (Path::new(""), file)),
@@ -503,8 +511,10 @@ fn run_session(
                 .map(|file| (Path::new(FOLDER).join(&file.path), factory_kind(&file.path))),
         )
         .collect();
-    remove_file(&layout.result_file)?;
     let clones = prepare_clones(options, order, &layout, first)?;
+    if first {
+        fs::write(&prepared, &visit).map_err(|error| format!("{}: {error}", prepared.display()))?;
+    }
     let repositories: Vec<SessionRepository> = clones
         .iter()
         .map(|clone| SessionRepository {
@@ -520,6 +530,10 @@ fn run_session(
         Grant::writable(&layout.result, RESULT_DIRECTORY),
         Grant::writable(&layout.cache, CACHE),
     ];
+    // a harness with no place of its own for skills reads them at the path its first message names
+    if let (Some(skills), false) = (skills, native_skills) {
+        grants.push(Grant::read_only(skills, SKILLS));
+    }
     for (name, place) in &toolchains {
         grants.push(Grant::read_only(place, Path::new(TOOLCHAINS).join(name)));
     }
@@ -557,7 +571,7 @@ fn run_session(
     // a diagnostic file on the executor alone, like the terminal output of an adapter
     fs::write(root.join("session").join("first-message.md"), &message)
         .map_err(|error| format!("the first message: {error}"))?;
-    let mut execution = Execution {
+    let execution = Execution {
         directory: SESSION_HOME.into(),
         grants,
         home: Some(layout.home.clone()),
@@ -589,9 +603,6 @@ fn run_session(
                 scenes: options.scenes.clone(),
                 silence: options.stand_in_silence,
             };
-            if let Some(skills) = skills {
-                execution.grants.push(Grant::read_only(skills, SKILLS));
-            }
             Box::new(
                 StandInSession::start(&stand_in, &message, execution)
                     .map_err(|error| failed("cannot start the stand-in harness", error))?,
@@ -673,9 +684,20 @@ fn run_session(
         identity: &identity,
         engine,
     };
-    let report = supervised.run();
-    if report.is_err() {
-        let _ = supervised.session.stop();
+    stopped(supervised.run(), supervised.session)
+}
+
+// An error of the session stops it. A stop that cannot confirm its end is then the error to report,
+// since the executor takes no more work after it.
+fn stopped(
+    report: Result<SessionReport, Failed>,
+    session: &mut dyn HarnessSession,
+) -> Result<SessionReport, Failed> {
+    if report.is_err()
+        && let Err(error) = session.stop()
+        && sandbox::unresolved(&error).is_some()
+    {
+        return Err(failed("the session", error));
     }
     report
 }
@@ -968,29 +990,26 @@ fn commits(
     let mut commits = Vec::new();
     for clone in clones.iter().filter(|clone| clone.writable) {
         let in_repository = |error: io::Error| failed(&format!("repository {}", clone.name), error);
+        // both faults carry text of the session: what Git says of its clone, and the names in its commits
+        let refused = |fault, problem: String| {
+            let problem: String = problem.chars().take(500).collect();
+            let problem = format!("repository {}: {problem}", clone.name);
+            Commits::Refused((fault, contracts::escaped(&problem)))
+        };
         let commit = match clone
             .clone
             .handed_back(&order.branch, &clone.start)
             .map_err(in_repository)?
         {
             Handed::Descends(commit) => commit,
-            Handed::Refused(problem) => {
-                return Ok(Commits::Refused((
-                    Fault::History,
-                    format!("repository {}: {problem}", clone.name),
-                )));
-            }
+            Handed::Refused(problem) => return Ok(refused(Fault::History, problem)),
         };
         if let Some(foreign) = clone
             .clone
             .foreign_commit(&commit, &clone.start, identity)
             .map_err(in_repository)?
         {
-            let foreign: String = foreign.chars().take(500).collect();
-            return Ok(Commits::Refused((
-                Fault::Identity,
-                contracts::escaped(&format!("repository {}: {foreign}", clone.name)),
-            )));
+            return Ok(refused(Fault::Identity, foreign));
         }
         commits.push(RepositoryCommit {
             repository: clone.name.clone(),
@@ -1022,12 +1041,34 @@ fn prepare_clones(
             _ => repository.start.clone(),
         };
         if first && !left {
-            if repository.writable {
-                clone.put_back(&order.branch, &start)
-            } else {
-                clone.put_back_read_only(&start)
+            let put_back = || {
+                if repository.writable {
+                    clone.put_back(&order.branch, &start)
+                } else {
+                    clone.put_back_read_only(&start)
+                }
+            };
+            // a directory with no write permission holds Git, which then runs once more on a writable tree
+            match put_back() {
+                Err(error) if sandbox::unresolved(&error).is_none() => {
+                    make_writable(clone.path()).and_then(|()| put_back())
+                }
+                put => put,
             }
             .map_err(in_repository)?;
+        } else if let Err(error) = clone.fetch() {
+            // a kept clone stays as the session left it, also where Git no longer runs in it
+            if sandbox::unresolved(&error).is_some() {
+                return Err(in_repository(error));
+            }
+            eprintln!(
+                "factory-executor: {} {} visit {}: the kept clone of {} did not take the heads of the mirror: {}",
+                order.work,
+                order.step,
+                order.visit,
+                repository.name,
+                contracts::escaped(&error.to_string())
+            );
         }
         clones.push(HeldClone {
             name: repository.name.clone(),
@@ -1085,12 +1126,39 @@ fn write_files<'a>(
 }
 
 fn fresh_directory(directory: &Path) -> Result<(), String> {
-    match fs::remove_dir_all(directory) {
+    match remove_tree(directory) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("{}: {error}", directory.display())),
     }
     fs::create_dir_all(directory).map_err(|error| format!("{}: {error}", directory.display()))
+}
+
+// A session runs as the user of the executor and may leave a directory that takes no write, as Go
+// leaves its module cache.
+pub fn remove_tree(directory: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(directory) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            make_writable(directory)?;
+            fs::remove_dir_all(directory)
+        }
+        removed => removed,
+    }
+}
+
+// Every directory of the tree, for the user alone; a link is neither followed nor changed.
+fn make_writable(path: &Path) -> io::Result<()> {
+    let found = fs::symlink_metadata(path)?;
+    if !found.is_dir() {
+        return Ok(());
+    }
+    let mut permissions = found.permissions();
+    permissions.set_mode(permissions.mode() | 0o700);
+    fs::set_permissions(path, permissions)?;
+    for entry in fs::read_dir(path)? {
+        make_writable(&entry?.path())?;
+    }
+    Ok(())
 }
 
 fn remove_file(path: &Path) -> Result<(), String> {
@@ -1251,6 +1319,67 @@ fn name(word: &str) -> Result<&str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // a session at its stop, whose end is confirmed or, with a namespace, is not
+    struct Stopping(Option<u64>);
+
+    impl HarnessSession for Stopping {
+        fn observe(&mut self) -> io::Result<Observation> {
+            unreachable!()
+        }
+
+        fn remark(&mut self, _: &str) -> io::Result<()> {
+            unreachable!()
+        }
+
+        fn stop(&mut self) -> io::Result<Observation> {
+            match self.0 {
+                Some(namespace) => Err(io::Error::other(sandbox::Unresolved { namespace })),
+                None => Ok(Observation::Exited(Some(0))),
+            }
+        }
+
+        fn usage(&mut self) -> Usage {
+            unreachable!()
+        }
+
+        fn killer(&self) -> Killer {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_stop_after_an_error_of_the_session_that_cannot_confirm_its_end_is_unresolved() {
+        let error = || Err(Failed::Other("the session: no valid UTF-8".into()));
+        assert!(matches!(
+            stopped(error(), &mut Stopping(Some(7))),
+            Err(Failed::Unresolved(description))
+                if description == "the session: unresolved execution: processes of pid namespace 7 are still alive"
+        ));
+        assert!(matches!(
+            stopped(error(), &mut Stopping(None)),
+            Err(Failed::Other(description)) if description == "the session: no valid UTF-8"
+        ));
+    }
+
+    #[test]
+    fn a_tree_with_a_directory_that_takes_no_write_is_removed_and_no_link_out_of_it_is_followed() {
+        let root = std::env::temp_dir().join(format!("remove-tree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (tree, outside) = (root.join("tree"), root.join("outside"));
+        fs::create_dir_all(tree.join("locked")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(tree.join("locked/file"), "left by a session").unwrap();
+        std::os::unix::fs::symlink(&outside, tree.join("locked/link")).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for directory in [&tree.join("locked"), &outside] {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        remove_tree(&tree).unwrap();
+        assert!(!tree.exists());
+        assert_eq!(mode(&outside), 0o500);
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn the_codex_login_is_the_file_a_link_points_to_in_a_directory_of_its_own() {

@@ -211,7 +211,7 @@ impl WorkClone {
     }
 
     // Always, so that `origin/<base>` in the clone is the base as the origin has it today.
-    fn fetch(&self) -> io::Result<()> {
+    pub fn fetch(&self) -> io::Result<()> {
         self.git(
             Access::WriteFromOrigin,
             &[

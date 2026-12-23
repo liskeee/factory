@@ -40,7 +40,7 @@ pub fn prepare(options: &Options, order: &PrepareOrder) -> PrepareReport {
     if let Some(tool) = order
         .host_tools
         .iter()
-        .find(|tool| single(tool).is_err() || !Path::new("/usr/bin").join(tool).is_file())
+        .find(|tool| component(tool).is_err() || !Path::new("/usr/bin").join(tool).is_file())
     {
         return stopped(MachineStop::HostToolMissing {
             tool: contracts::escaped(tool),
@@ -89,14 +89,8 @@ fn heads(options: &Options, order: &PrepareOrder) -> Result<Heads, (&'static str
             },
         )
         .map_err(|error| {
-            let code = match sandbox::unresolved(&error) {
-                Some(_) => crate::session::UNRESOLVED,
-                None => "executor-failed",
-            };
-            (
-                code,
-                format!("cannot refresh the mirror of {}: {error}", repository.name),
-            )
+            let context = format!("cannot refresh the mirror of {}", repository.name);
+            failed(&order.work, context, &error)
         })?;
         let stop = |cause: String| PrepareReport::Stopped {
             stop: MachineStop::HostingRefused {
@@ -130,10 +124,8 @@ fn heads(options: &Options, order: &PrepareOrder) -> Result<Heads, (&'static str
                 ))));
             }
             Err(error) => {
-                return Err(other(format!(
-                    "cannot read the base of {}: {error}",
-                    repository.name
-                )));
+                let context = format!("cannot read the base of {}", repository.name);
+                return Err(failed(&order.work, context, &error));
             }
         }
     }
@@ -164,7 +156,8 @@ fn pushed(options: &Options, order: &PushOrder) -> Result<Pushed, (&'static str,
         .state
         .join("works")
         .join(single(&order.work).map_err(other)?);
-    let verification = repositories::verification(&work, single(&order.repository).map_err(other)?);
+    let verification =
+        repositories::verification(&work, component(&order.repository).map_err(other)?);
     if !verification.join("HEAD").exists() {
         return Ok(Pushed::Rejected(format!(
             "no commit of {} was handed over on this machine",
@@ -197,11 +190,8 @@ fn pushed(options: &Options, order: &PushOrder) -> Result<Pushed, (&'static str,
     }
     .run()
     .map_err(|error| {
-        let code = match sandbox::unresolved(&error) {
-            Some(_) => crate::session::UNRESOLVED,
-            None => "executor-failed",
-        };
-        (code, format!("cannot push {}: {error}", order.repository))
+        let context = format!("cannot push {}", order.repository);
+        failed(&order.work, context, &error)
     })?;
     eprintln!(
         "factory-executor: {} pushed {} to {} on {}: {:?}",
@@ -213,7 +203,7 @@ fn pushed(options: &Options, order: &PushOrder) -> Result<Pushed, (&'static str,
 pub fn end(options: &Options, order: &EndOrder) -> EndReport {
     let removed = single(&order.work).and_then(|work| {
         let directory = options.state.join("works").join(work);
-        match fs::remove_dir_all(&directory) {
+        match session::remove_tree(&directory) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(format!("cannot remove {}: {error}", directory.display())),
@@ -310,6 +300,18 @@ fn refusal(description: String) -> Failure {
     }
 }
 
+// The refusal for an error of an isolated Git. An end that could not be confirmed is told by its
+// type alone and names the work.
+fn failed(work: &str, context: String, error: &io::Error) -> (&'static str, String) {
+    match sandbox::unresolved(error) {
+        Some(_) => (
+            session::UNRESOLVED,
+            format!("work {work}: {context}: {error}"),
+        ),
+        None => ("executor-failed", format!("{context}: {error}")),
+    }
+}
+
 fn single(word: &str) -> Result<&str, String> {
     let plain = !word.is_empty()
         && word
@@ -318,6 +320,19 @@ fn single(word: &str) -> Result<&str, String> {
         && word != "."
         && word != "..";
     match plain && Path::new(word).components().count() == 1 {
+        true => Ok(word),
+        false => Err(format!("refused the name `{}`", contracts::escaped(word))),
+    }
+}
+
+// one plain path component with no control character, as a host tool and a repository are named
+fn component(word: &str) -> Result<&str, String> {
+    let plain = !word.is_empty()
+        && word != "."
+        && word != ".."
+        && !word.contains('/')
+        && !word.contains(char::is_control);
+    match plain {
         true => Ok(word),
         false => Err(format!("refused the name `{}`", contracts::escaped(word))),
     }
@@ -341,6 +356,9 @@ pub fn branch(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -352,5 +370,66 @@ mod tests {
         assert!(!branch("factory/../main"));
         assert!(!branch("-f"));
         assert!(!branch("a b"));
+    }
+
+    #[test]
+    fn an_end_of_git_that_cannot_be_confirmed_is_unresolved_by_its_type_and_names_the_work() {
+        let typed = io::Error::other(sandbox::Unresolved { namespace: 7 });
+        assert_eq!(
+            failed("w1", "cannot read the base of api".into(), &typed),
+            (
+                session::UNRESOLVED,
+                "work w1: cannot read the base of api: unresolved execution: processes of pid namespace 7 are still alive"
+                    .into()
+            )
+        );
+        let said = io::Error::other(typed.to_string());
+        assert_eq!(
+            failed("w1", "cannot push api".into(), &said),
+            (
+                "executor-failed",
+                "cannot push api: unresolved execution: processes of pid namespace 7 are still alive"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_push_takes_a_repository_named_by_one_plain_path_component() {
+        let options = Options {
+            channel: PathBuf::new(),
+            control: PathBuf::new(),
+            // nothing was handed over here, so a push ends before it asks the hosting anything
+            state: std::env::temp_dir().join(format!("push-names-{}", std::process::id())),
+            harness: None,
+            scenes: None,
+            stand_in_silence: Duration::ZERO,
+            owner_home: None,
+            roles: PathBuf::new(),
+        };
+        let pushed = |repository: &str| {
+            push(
+                &options,
+                &PushOrder {
+                    work: "w1".into(),
+                    repository: repository.into(),
+                    commit: "0".repeat(40),
+                    slug: "owner/api".into(),
+                    branch: "factory/main/w1".into(),
+                },
+            )
+        };
+        assert_eq!(
+            pushed("c++"),
+            PushReport::Rejected {
+                reason: "no commit of c++ was handed over on this machine".into()
+            }
+        );
+        for name in ["", "..", "web/api", "api\n"] {
+            assert!(
+                matches!(pushed(name), PushReport::Refused { .. }),
+                "{name:?}"
+            );
+        }
     }
 }
