@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::messages::{Asked, Failure, ProtocolRange, RepositoryCommit};
 
-pub const MACHINE_PROTOCOL_MIN: u32 = 13;
-pub const MACHINE_PROTOCOL_MAX: u32 = 13;
+pub const MACHINE_PROTOCOL_MIN: u32 = 14;
+pub const MACHINE_PROTOCOL_MAX: u32 = 14;
 pub const FILE_LIMIT: u64 = 20_000_000;
 pub const FOLDER_LIMIT: u64 = 200_000_000;
 
@@ -212,6 +212,7 @@ pub struct SessionOrder {
     // the text of a configuration the owner added; none for a harness built into the factory
     pub configuration: Option<String>,
     pub class: String,
+    pub note: Option<String>,
     pub skill: Option<String>,
     pub skills: Vec<FolderFile>,
     pub request: String,
@@ -331,7 +332,7 @@ mod tests {
 
     #[test]
     fn an_order_with_an_unknown_field_is_rejected() {
-        let order = r#"{"order":"run-session","work":"w1","step":"Build","visit":1,"harness":"stand-in","configuration":null,"class":"fast","skill":null,"skills":[],"request":"","start":{"start":"first"},"branch":"factory/main/w1","toolchains":[],"reason":null,"answered":[],"repositories":[],"folder":[],"standing_answers":"","instructions":[],"earlier":[]}"#;
+        let order = r#"{"order":"run-session","work":"w1","step":"Build","visit":1,"harness":"stand-in","configuration":null,"class":"fast","note":null,"skill":null,"skills":[],"request":"","start":{"start":"first"},"branch":"factory/main/w1","toolchains":[],"reason":null,"answered":[],"repositories":[],"folder":[],"standing_answers":"","instructions":[],"earlier":[]}"#;
         assert!(serde_json::from_str::<Order>(order).is_ok());
         let unknown = order.replace(r#""visit":1"#, r#""visit":1,"login":"any""#);
         assert!(serde_json::from_str::<Order>(&unknown).is_err());

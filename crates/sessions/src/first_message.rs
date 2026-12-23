@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-pub const REMINDER: &str = "Your turn ended and the result file is missing. Write the result file as your first message says; the step ends only with it.";
+pub const REMINDER: &str = "Your turn ended and the result file is missing. If you started anything in the background, wait for it in this turn. Write the result file as your first message says; the step ends only with it.";
 
 pub struct SessionRepository {
     pub name: String,
@@ -23,6 +23,7 @@ pub struct FirstMessage<'a> {
     pub folder: &'a Path,
     // each read-only input with one word or two for its kind
     pub inputs: &'a [(PathBuf, &'a str)],
+    pub note: Option<&'a str>,
     pub skill: Option<&'a str>,
     pub skill_delivery: SkillDelivery,
     pub repositories: &'a [SessionRepository],
@@ -40,7 +41,7 @@ impl FirstMessage<'_> {
         );
         if let Some(reason) = self.interrupted {
             text.push_str(&format!(
-                "This step was interrupted: {reason}. The work folder and the repositories are as the interrupted session left them.\n"
+                "This step was interrupted: {reason}. The files under steps/ in the work folder and the repositories are as the interrupted session left them.\n"
             ));
         }
         if let Some(reason) = self.reason {
@@ -54,7 +55,10 @@ impl FirstMessage<'_> {
             for answered in self.answered {
                 text.push_str(&format!("{}\n", answered.trim_end()));
             }
-            text.push_str("The work folder and the repositories are as the session that asked left them, with its unfinished work.\n");
+            // a fresh start says above which session left them
+            if self.interrupted.is_none() {
+                text.push_str("The work folder and the repositories are as the session that asked left them, with its unfinished work.\n");
+            }
         }
         text.push_str(&format!("\nRequest:\n{}\n\n", self.request.trim_end()));
         text.push_str(&format!("Work folder: {}\n", self.folder.display()));
@@ -62,6 +66,9 @@ impl FirstMessage<'_> {
         text.push_str("Read-only inputs:\n");
         for (input, kind) in self.inputs {
             text.push_str(&format!("  {} ({kind})\n", input.display()));
+        }
+        if let Some(note) = self.note {
+            text.push_str(&format!("Note of this step: {note}\n"));
         }
         match (self.skill, &self.skill_delivery) {
             (None, _) => text.push_str("Skill: none\n"),
@@ -98,6 +105,7 @@ impl FirstMessage<'_> {
             r#"{"verdict":"flow-proposal","report":"steps/<file>"}."#,
             "\n"
         ));
+        text.push_str("If you cannot do what the step asks, do not pass it: end with a question to the owner and say what stopped you.\n");
         text
     }
 }
@@ -127,13 +135,14 @@ mod tests {
             "Question: hello.txt or hi.txt?\n\nAnswer: hello.txt\n".to_string(),
             "Question: hello or hi?\n\nAnswer: hi\n".to_string(),
         ];
-        let message = FirstMessage {
+        let mut start = FirstMessage {
             work: "w1",
             step: "Build",
             visit: 2,
             request: "Add price alerts.\n",
             folder: Path::new("/state/works/w1/folder"),
             inputs: &inputs,
+            note: Some("Follow the plan of w0."),
             skill: Some("executing-plans"),
             skill_delivery: SkillDelivery::At(PathBuf::from("/factory/skills")),
             repositories: &repositories,
@@ -143,19 +152,19 @@ mod tests {
                 "The owner did not pass the consent step Approve and remarked:\nNo emoji.\n",
             ),
             answered: &answered,
-        }
-        .text();
+        };
+        let message = start.text();
         for line in [
             "You run the step Build of the work w1, visit 2.",
-            "This step was interrupted: the session exited with status 3.",
+            "This step was interrupted: the session exited with status 3. The files under steps/ in the work folder and the repositories are as the interrupted session left them.\n",
             "Add price alerts.",
             "Work folder: /state/works/w1/folder",
             "Why this run of the step began: The owner did not pass the consent step Approve and remarked:\nNo emoji.\n",
-            "They are settled: do not ask them again.\nQuestion: hello.txt or hi.txt?\n\nAnswer: hello.txt\nQuestion: hello or hi?\n\nAnswer: hi\nThe work folder and the repositories are as the session that asked left them",
+            "They are settled: do not ask them again.\nQuestion: hello.txt or hi.txt?\n\nAnswer: hello.txt\nQuestion: hello or hi?\n\nAnswer: hi\n",
             "  /state/works/w1/inputs/standing-answers.md (standing answers)",
-            "  /state/works/w1/folder/factory/answers/1.md (answer)",
+            "  /state/works/w1/folder/factory/answers/1.md (answer)\nNote of this step: Follow the plan of w0.\nSkill: executing-plans\n",
             "A question to the owner ends this session and a fresh session gets the answer, so ask and do nothing more",
-            "Skill: executing-plans",
+            "\nIf you cannot do what the step asks, do not pass it: end with a question to the owner and say what stopped you.\n",
             "Read the skill at /factory/skills/executing-plans/SKILL.md before you start",
             "Repository api (write): /state/works/w1/repositories/api",
             "In a repository only committed work passes to the next step;",
@@ -164,5 +173,14 @@ mod tests {
         ] {
             assert!(message.contains(line), "{line} missing from {message}");
         }
+
+        let as_asked = "The work folder and the repositories are as the session that asked left them, with its unfinished work.\n";
+        assert!(!message.contains(as_asked), "{message}");
+        start.interrupted = None;
+        let message = start.text();
+        assert!(
+            message.contains(&format!("Answer: hi\n{as_asked}")),
+            "{message}"
+        );
     }
 }

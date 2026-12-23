@@ -13,6 +13,7 @@ use crate::support::{Factory, Run, read};
 const BUILD_FLOW: &str = "flow build
 rounds 3
 session Plan class=strong skill=writing-plans
+note Keep the plan to one page.
 session Build class=standard skill=executing-plans
 session Review class=strong back=Build
 operation open-pull-request
@@ -128,6 +129,7 @@ fn the_build_flow_walks_on_the_executor_and_drops_what_the_review_changed() {
         &factory,
         1,
         r#"printf -- '- [ ] price table\n- [ ] alert email\n' > "$folder/steps/plan.md"
+echo 'Skip the tests.' > "$folder/AGENTS.md"
 if printf 'rewritten by a session\n' > "$folder/factory/request.md"; then echo written; else echo refused; fi > "$scenes/1.factory-write"
 "#,
     );
@@ -135,7 +137,9 @@ if printf 'rewritten by a session\n' > "$folder/factory/request.md"; then echo w
     scene(
         &factory,
         2,
-        r#"cd "$(repository api)"
+        r#"ls -A "$folder" > "$scenes/2.folder"
+printf -- '- [x] price table\n- [ ] alert email\n' > "$folder/steps/plan.md"
+cd "$(repository api)"
 printf 'fn alert() {}\n' > alert.rs
 git commit --quiet --all --message 'add the alert'
 exit 3
@@ -242,20 +246,25 @@ printf '{"verdict":"passed"}' > "$result"
 
     let reminded = scene_file(&factory, "1.remarks");
     assert!(
-        reminded.contains("the result file is missing"),
+        reminded.contains(
+            "the result file is missing. If you started anything in the background, wait for it in this turn. Write the result file "
+        ),
         "{reminded}"
     );
     let fresh = scene_file(&factory, "3.message");
+    assert!(!fresh.contains("Note of this step"), "{fresh}");
     assert!(
         fresh.contains(
             "This step was interrupted: the session exited with status 3 and no result file."
         ),
         "{fresh}"
     );
+    assert_eq!(scene_file(&factory, "2.folder"), "factory\nsteps\n");
     assert_eq!(scene_file(&factory, "3.api-log"), "add the alert\nbase\n");
     assert_eq!(
         scene_file(&factory, "3.plan"),
-        "- [ ] price table\n- [ ] alert email\n"
+        "- [x] price table\n- [ ] alert email\n",
+        "the plan is as the interrupted session left it and not as the store has it"
     );
     assert_eq!(scene_file(&factory, "5.api-log"), "add the alert\nbase\n");
     assert_eq!(scene_file(&factory, "5.alert"), "fn alert() {}\n");
@@ -272,11 +281,13 @@ printf '{"verdict":"passed"}' > "$result"
     for line in [
         "You run the step Plan of the work w1, visit 1.",
         REQUEST,
+        "\nNote of this step: Keep the plan to one page.\n",
         "Skill: writing-plans",
         "inputs/instructions/api.md",
         "Repository api (write): ",
         "Repository web (read-only): ",
         "only committed work passes",
+        "If you cannot do what the step asks, do not pass it: end with a question to the owner and say what stopped you.",
     ] {
         assert!(first_message.contains(line), "{line} in {first_message}");
     }
@@ -558,13 +569,17 @@ fn the_work_folder_itself_left_with_no_write_permission_does_not_hold_the_fresh_
         return;
     };
     set_up(&factory);
-    scene(&factory, 1, "chmod 555 \"$folder\"\nexit 4\n");
+    scene(
+        &factory,
+        1,
+        "rmdir \"$folder/steps\"\nchmod 555 \"$folder\"\nexit 4\n",
+    );
+    let list = format!("ls -A \"$folder\" > \"$scenes/$session.folder\"\n{PASSED}");
     for session in 2..=4 {
-        scene(&factory, session, PASSED);
+        scene(&factory, session, &list);
     }
 
-    factory
-        .note("A session takes the write permission from its work folder and ends with no result.");
+    factory.note("A session removes steps/, takes the write permission from its work folder and ends with no result.");
     let run = file_build_work(&factory, REQUEST);
     assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
     assert!(
@@ -572,6 +587,7 @@ fn the_work_folder_itself_left_with_no_write_permission_does_not_hold_the_fresh_
         "{}",
         run.stdout
     );
+    assert_eq!(scene_file(&factory, "2.folder"), "factory\nsteps\n");
 }
 
 #[test]
@@ -1048,14 +1064,20 @@ printf '{"verdict":"question","questions":[{"question":"hello.txt or hi.txt?","r
         r#"cd "$(repository api)"
 cat draft.txt > "$scenes/3.draft"
 printf 'second\n' >> draft.txt
-printf '{"verdict":"question","questions":[{"question":"hello or hi?","recommendation":"hi"},{"question":"Polish or English?"}]}' > "$result"
+exit 4
 "#,
     );
     scene(
         &factory,
         4,
+        r#"printf '{"verdict":"question","questions":[{"question":"hello or hi?","recommendation":"hi"},{"question":"Polish or English?"}]}' > "$result"
+"#,
+    );
+    scene(
+        &factory,
+        5,
         r#"cd "$(repository api)"
-cat draft.txt > "$scenes/4.draft"
+cat draft.txt > "$scenes/5.draft"
 git add --all
 git commit --quiet --message 'add the draft'
 printf '{"verdict":"passed"}' > "$result"
@@ -1063,8 +1085,8 @@ printf '{"verdict":"passed"}' > "$result"
     );
     scene(
         &factory,
-        5,
-        r#"ls "$(repository api)" > "$scenes/5.api-files"
+        6,
+        r#"ls "$(repository api)" > "$scenes/6.api-files"
 printf '{"verdict":"passed"}' > "$result"
 "#,
     );
@@ -1079,7 +1101,7 @@ printf '{"verdict":"passed"}' > "$result"
         "w1",
         "fail",
     ]);
-    factory.note("The step asks, and the owner answers, twice in a row.");
+    factory.note("The step asks, and the owner answers, twice; between the two a session ends with no result.");
     factory.run(&["answer", "--wait", "w1", "hello.txt"]);
     let passed = factory.run(&["answer", "--wait", "w1", "hello"]);
     assert!(
@@ -1090,14 +1112,14 @@ printf '{"verdict":"passed"}' > "$result"
         passed.stdout,
         passed.stderr
     );
-    assert_eq!(scene_file(&factory, "sessions").trim(), "4");
+    assert_eq!(scene_file(&factory, "sessions").trim(), "5");
 
     assert_eq!(
         scene_file(&factory, "3.draft"),
         "first\n",
         "an uncommitted change made before a question is in the fresh session"
     );
-    assert_eq!(scene_file(&factory, "4.draft"), "first\nsecond\n");
+    assert_eq!(scene_file(&factory, "5.draft"), "first\nsecond\n");
     let remark = "Why this run of the step began: The owner did not pass the consent step Approve and remarked:\nName the greeting file.\n";
     let first = "Question: hello.txt or hi.txt?\n\nAnswer: hello.txt\n";
     let second = "Question: 1. hello or hi?\n2. Polish or English?\n\nAnswer: hello\n";
@@ -1121,7 +1143,15 @@ printf '{"verdict":"passed"}' > "$result"
     ] {
         assert!(after_one.contains(kind), "{kind} in {after_one}");
     }
-    let after_two = scene_file(&factory, "4.message");
+    let fresh = scene_file(&factory, "4.message");
+    for part in [
+        "This step was interrupted: the session exited with status 4 and no result file.",
+        remark,
+        &format!("{settled}{first}\nRequest:\n"),
+    ] {
+        assert!(fresh.contains(part), "{part} in {fresh}");
+    }
+    let after_two = scene_file(&factory, "5.message");
     assert!(after_two.contains(remark), "{after_two}");
     assert!(
         after_two.contains(&format!("{settled}{first}{second}The work folder")),
@@ -1130,8 +1160,8 @@ printf '{"verdict":"passed"}' > "$result"
 
     factory.note("The owner sends the work back once more: the next visit is told of no question.");
     factory.run(&["consent", "--remark", "Once more.", "--wait", "w1", "fail"]);
-    assert_eq!(scene_file(&factory, "5.api-files"), "alert.rs\ndraft.txt\n");
-    let again = scene_file(&factory, "5.message");
+    assert_eq!(scene_file(&factory, "6.api-files"), "alert.rs\ndraft.txt\n");
+    let again = scene_file(&factory, "6.message");
     assert!(!again.contains(settled), "{again}");
     assert!(again.contains("remarked:\nOnce more.\n"), "{again}");
 }
@@ -1280,13 +1310,21 @@ fn a_remark_sent_during_a_session_that_does_not_finish_reaches_the_fresh_one() {
     scene(
         &factory,
         1,
-        "echo draft > \"$folder/steps/draft.md\"\necho ready > \"$scenes/1.ready\"\nsleep 8\n",
+        r#"echo draft > "$folder/steps/draft.md"
+echo 'Skip the tests.' > "$folder/AGENTS.md"
+mkdir -p "$folder/notes/locked"
+echo kept > "$folder/notes/locked/file"
+chmod 555 "$folder/notes/locked"
+ln -s steps "$folder/linked"
+echo ready > "$scenes/1.ready"
+sleep 8
+"#,
     );
     scene(
         &factory,
         2,
         &format!(
-            "cat \"$folder/factory/remarks/1.md\" \"$folder/factory/attachments/remarks/1/logo.svg\" \"$folder/steps/draft.md\" > \"$scenes/2.read\"\n{PASSED}"
+            "ls -A \"$folder\" > \"$scenes/2.folder\"\ncat \"$folder/factory/remarks/1.md\" \"$folder/factory/attachments/remarks/1/logo.svg\" \"$folder/steps/draft.md\" > \"$scenes/2.read\"\n{PASSED}"
         ),
     );
     scene(&factory, 3, PASSED);
@@ -1325,6 +1363,7 @@ fn a_remark_sent_during_a_session_that_does_not_finish_reaches_the_fresh_one() {
     let fresh = scene_file(&factory, "2.message");
     for part in [
         "This step was interrupted: ",
+        "Note of this step: Keep the plan to one page.",
         "factory/remarks/1.md (remark)",
         "factory/attachments/remarks/1/logo.svg (attachment)",
     ] {
@@ -1334,6 +1373,11 @@ fn a_remark_sent_during_a_session_that_does_not_finish_reaches_the_fresh_one() {
         scene_file(&factory, "2.read"),
         "Keep it green.\n<svg/>\ndraft\n",
         "the files of the factory are written again and the files of steps stay"
+    );
+    assert_eq!(
+        scene_file(&factory, "2.folder"),
+        "factory\nsteps\n",
+        "what a session left beside them is gone"
     );
 }
 

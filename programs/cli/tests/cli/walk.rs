@@ -879,6 +879,54 @@ fn a_consent_step_shows_the_last_report_of_each_checking_step_and_operation() {
     assert!(stand_in.script_is_spent());
 }
 
+#[test]
+fn a_remark_of_a_passed_consent_is_a_file_of_the_next_step_and_no_reason_of_its_visit() {
+    let factory = Factory::start("passed-consent");
+    set_up(&factory);
+    factory.write(
+        "release.flow",
+        "flow release\nrounds 1\nsession Build class=standard\nconsent Approve back=Build\nsession Release class=fast\n",
+    );
+    factory.ok(&["flow", "add", "release.flow"]);
+    let stand_in = &factory.stand_in;
+    stand_in
+        .then("Build", passed(Vec::new()))
+        .then("Build", passed(Vec::new()))
+        .then("Release", passed(Vec::new()));
+    factory.exits(
+        10,
+        &[
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "release",
+            "--harness",
+            "stand-in",
+            "--wait",
+            REQUEST,
+        ],
+    );
+
+    factory.note("The owner does not pass the consent, and the remark is why Build runs again.");
+    let consent = ["consent", "--wait", "w1", "--remark"];
+    factory.exits(10, &[&consent[..], &["Name the price.", "fail"]].concat());
+    assert_eq!(
+        stand_in.last_seen("Build").reason.as_deref(),
+        Some("The owner did not pass the consent step Approve and remarked:\nName the price.")
+    );
+
+    factory.note("The owner passes the consent and adds a remark, which the next step finds among its files.");
+    factory.ok(&[&consent[..], &["Publish it on Monday.", "pass"]].concat());
+    let release = stand_in.last_seen("Release");
+    assert_eq!(release.reason, None);
+    assert_eq!(
+        holds(&release.folder, "factory/remarks/2.md").as_deref(),
+        Some("Publish it on Monday.\n")
+    );
+    assert!(stand_in.script_is_spent());
+}
+
 const HOSTED_FLOW: &str = "flow hosted
 rounds 3
 session Build class=standard

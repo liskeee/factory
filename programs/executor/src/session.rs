@@ -476,24 +476,22 @@ fn run_session(
             &layout.folder,
             order.folder.iter().map(|file| (Path::new(""), file)),
         )?;
-        let steps = layout.folder.join(STEPS);
-        fs::create_dir_all(&steps).map_err(|error| format!("{}: {error}", steps.display()))?;
-    }
-    let factory_files = layout.folder.join(FACTORY_FILES);
-    if !first {
-        // the files of steps stay as the session before left them, and what the owner sent since is here;
-        // `factory/` rests in the root of the work folder, which the session may have left with no write
-        // permission, and is then made once more in a mended folder
-        if fresh_directory(&factory_files).is_err() {
-            make_writable(&layout.folder)
-                .map_err(|error| format!("{}: {error}", layout.folder.display()))?;
-            fresh_directory(&factory_files)?;
-        }
+    } else {
+        // the files of steps stay as the session before left them, what it left beside them goes, and what the owner
+        // sent since is here; a work folder the session left with no write permission is mended for that
+        clear_root(&layout.folder)
+            .or_else(|_| {
+                make_writable(&layout.folder)?;
+                clear_root(&layout.folder)
+            })
+            .map_err(|error| format!("{}: {error}", layout.folder.display()))?;
         let sent = order.folder.iter();
         let sent = sent.filter(|file| file.path.starts_with("factory/"));
         write_files(&layout.folder, sent.map(|file| (Path::new(""), file)))?;
     }
-    for directory in [&factory_files, &layout.cache] {
+    let steps = layout.folder.join(STEPS);
+    let factory_files = layout.folder.join(FACTORY_FILES);
+    for directory in [&steps, &factory_files, &layout.cache] {
         fs::create_dir_all(directory)
             .map_err(|error| format!("{}: {error}", directory.display()))?;
     }
@@ -571,6 +569,7 @@ fn run_session(
         request: &order.request,
         folder: Path::new(FOLDER),
         inputs: &inputs,
+        note: order.note.as_deref(),
         skill: order.skill.as_deref(),
         skill_delivery,
         repositories: &repositories,
@@ -1206,6 +1205,19 @@ pub fn remove_tree(directory: &Path) -> io::Result<()> {
     }
 }
 
+// Removes everything at the root of a work folder but the directory `steps/`; a link in its place goes too.
+fn clear_root(folder: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            fs::remove_file(entry.path())?;
+        } else if entry.file_name() != STEPS {
+            remove_tree(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 // Every directory of the tree, for the user alone; a link is neither followed nor changed.
 fn make_writable(path: &Path) -> io::Result<()> {
     let found = fs::symlink_metadata(path)?;
@@ -1614,6 +1626,38 @@ exit 1
         remove_tree(&tree).unwrap();
         assert!(!tree.exists());
         assert_eq!(mode(&outside), 0o500);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_kept_work_folder_holds_its_files_of_steps_alone_and_no_link_out_of_it_is_followed() {
+        let root = std::env::temp_dir().join(format!("clear-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (folder, outside) = (root.join("folder"), root.join("outside"));
+        let steps = folder.join(STEPS);
+        for directory in [&steps, &folder.join(FACTORY_FILES), &outside] {
+            fs::create_dir_all(directory).unwrap();
+            fs::write(directory.join("kept.md"), "").unwrap();
+        }
+        fs::write(folder.join("AGENTS.md"), "").unwrap();
+        std::os::unix::fs::symlink(&outside, folder.join("linked")).unwrap();
+        let left = || -> Vec<_> {
+            let entries = fs::read_dir(&folder).unwrap();
+            entries.map(|entry| entry.unwrap().file_name()).collect()
+        };
+        clear_root(&folder).unwrap();
+        assert_eq!(left(), [STEPS]);
+        assert!(steps.join("kept.md").exists());
+
+        fs::remove_dir_all(&steps).unwrap();
+        std::os::unix::fs::symlink(&outside, &steps).unwrap();
+        clear_root(&folder).unwrap();
+        assert!(left().is_empty(), "a link in place of steps/ stayed");
+        assert!(outside.join("kept.md").exists());
+
+        fs::write(&steps, "").unwrap();
+        clear_root(&folder).unwrap();
+        assert!(left().is_empty(), "a file in place of steps/ stayed");
         fs::remove_dir_all(&root).unwrap();
     }
 

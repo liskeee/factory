@@ -1055,14 +1055,13 @@ impl<S: Store> Factory<S> {
                 "The owner sent the work back to this step and remarked:\n{}",
                 self.said(work, file)?
             )),
+            // the remark of a passed consent is a file for the later steps and no reason
             Some(Entry::Consent {
                 step: consent,
-                passed,
+                passed: false,
                 remark: Some(file),
             }) => Some(format!(
-                "The owner {} the consent step {} and remarked:\n{}",
-                if *passed { "passed" } else { "did not pass" },
-                consent,
+                "The owner did not pass the consent step {consent} and remarked:\n{}",
                 self.said(work, file)?
             )),
             Some(Entry::Step(run)) => match &run.verdict {

@@ -39,6 +39,8 @@ pub enum StepKind {
         skill: Option<String>,
         // the further skills delivered beside the skill of the step
         skills: Vec<String>,
+        // what the flow tells the session of this step, on one line
+        note: Option<String>,
     },
     Operation(Operation),
     Consent,
@@ -125,6 +127,20 @@ impl Flow {
                     let step = parse_step(keyword, &words, &steps).map_err(fail)?;
                     steps.push(step);
                 }
+                "note" => match steps.last_mut() {
+                    _ if words.is_empty() => return Err(fail("a note needs a text".into())),
+                    Some(Step {
+                        name: step,
+                        kind: StepKind::Session { note, .. },
+                        ..
+                    }) => {
+                        if note.is_some() {
+                            return Err(fail(format!("step `{step}` has two notes")));
+                        }
+                        *note = Some(words.join(" "));
+                    }
+                    _ => return Err(fail("a note follows a session step".into())),
+                },
                 other => return Err(fail(format!("unknown keyword `{other}`"))),
             }
         }
@@ -190,6 +206,7 @@ fn parse_step(keyword: &str, words: &[&str], earlier: &[Step]) -> Result<Step, S
                 class: class.ok_or_else(|| format!("session step `{name}` needs a class"))?,
                 skill,
                 skills,
+                note: None,
             }
         }
         "operation" => StepKind::Operation(
@@ -265,6 +282,49 @@ mod tests {
             alone.message,
             "session step `A` lists skills and names no skill"
         );
+    }
+
+    #[test]
+    fn a_note_belongs_to_the_session_step_above_it() {
+        let flow = Flow::parse(
+            "flow f\nsession Plan class=strong skill=plan\nrounds 1\n\n  note Keep  the\tplan to class=one page. \nsession Build class=standard\n",
+        )
+        .unwrap();
+        let note = |step: usize| match &flow.steps[step].kind {
+            StepKind::Session { note, .. } => note.as_deref(),
+            _ => None,
+        };
+        assert_eq!(note(0), Some("Keep the plan to class=one page."));
+        assert_eq!(note(1), None);
+    }
+
+    #[test]
+    fn refuses_a_note_with_no_text_with_no_session_step_above_it_and_a_second_one() {
+        for (lines, refusal) in [
+            (
+                "session A class=fast\nnote \n",
+                "line 4: a note needs a text",
+            ),
+            (
+                "note Be brief.\nsession A class=fast\n",
+                "line 3: a note follows a session step",
+            ),
+            (
+                "session A class=fast\noperation merge\nnote Be brief.\n",
+                "line 5: a note follows a session step",
+            ),
+            (
+                "session A class=fast\nconsent Approve back=A\nnote Be brief.\n",
+                "line 5: a note follows a session step",
+            ),
+            (
+                "session A class=fast\nnote Be brief.\nnote Be brief.\n",
+                "line 5: step `A` has two notes",
+            ),
+        ] {
+            let refused = Flow::parse(&format!("flow f\nrounds 1\n{lines}")).unwrap_err();
+            assert_eq!(refused.to_string(), refusal);
+        }
     }
 
     #[test]
