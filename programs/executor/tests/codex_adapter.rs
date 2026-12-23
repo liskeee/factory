@@ -52,10 +52,14 @@ fn root(name: &str, refused: Option<&str>) -> Option<Root> {
 }
 
 fn start(root: &Root) -> std::io::Result<CodexSession> {
-    start_silent_after(root, sessions::SILENCE)
+    start_within(root, sessions::HANDSHAKE, sessions::SILENCE)
 }
 
-fn start_silent_after(root: &Root, silence: Duration) -> std::io::Result<CodexSession> {
+fn start_within(
+    root: &Root,
+    handshake: Duration,
+    silence: Duration,
+) -> std::io::Result<CodexSession> {
     let login = root.path("owner/login/auth.json");
     fs::write(
         &login,
@@ -86,6 +90,7 @@ fn start_silent_after(root: &Root, silence: Duration) -> std::io::Result<CodexSe
     let mut session = CodexSession::start(
         &Codex {
             release: root.path("release"),
+            handshake,
             silence,
         },
         &launch,
@@ -215,11 +220,25 @@ fn a_turn_failed_as_unauthorized_ends_the_session_as_a_login_that_does_not_work(
 }
 
 #[test]
+fn an_app_server_that_does_not_answer_its_start_in_time_ends_the_start() {
+    let Some(root) = root("no-answer", None) else {
+        return;
+    };
+    fs::write(root.path("release/codex"), "#!/bin/sh\nexec sleep 20\n").unwrap();
+    let late = start_within(&root, Duration::from_secs(1), sessions::SILENCE).err();
+    assert_eq!(
+        late.unwrap().to_string(),
+        "Codex did not answer the start in time"
+    );
+}
+
+#[test]
 fn an_app_server_that_sends_nothing_for_the_silence_limit_is_silent() {
     let Some(root) = root("silent", None) else {
         return;
     };
-    let mut session = start_silent_after(&root, Duration::from_secs(1)).unwrap();
+    let silence = Duration::from_secs(1);
+    let mut session = start_within(&root, sessions::HANDSHAKE, silence).unwrap();
     assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
     // the fake waits for the next turn and sends nothing meanwhile
     assert_eq!(session.observe().unwrap(), Observation::Silent);

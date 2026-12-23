@@ -15,7 +15,6 @@ use crate::json_lines::{CAPS, JsonLines};
 const PROTOCOL_VERSION: u64 = 1;
 const HARNESS: &str = "/factory/harness";
 const POLL: Duration = Duration::from_millis(200);
-const HANDSHAKE: Duration = Duration::from_secs(60);
 const STOPPING: Duration = Duration::from_secs(10);
 const DRAINING: Duration = Duration::from_secs(2);
 const ID_BYTES: usize = 128;
@@ -27,6 +26,7 @@ const BETWEEN_TURNS: &str = "the harness takes a remark only between turns";
 pub struct Acp {
     pub configuration: AcpConfiguration,
     pub release: PathBuf,
+    pub handshake: Duration,
     pub silence: Duration,
 }
 
@@ -189,12 +189,14 @@ pub struct AcpSession {
     lines: JsonLines,
     agent: Agent,
     title: String,
+    // once the harness has taken it
     model: Option<String>,
     version: Option<String>,
     next_id: u64,
     turns_reported: u32,
     question_reported: Option<String>,
     started: Instant,
+    handshake: Duration,
     silence: Duration,
 }
 
@@ -254,18 +256,13 @@ impl AcpSession {
                 ..Agent::default()
             },
             title: configuration.title.clone(),
-            model: launch.model.map(|model| {
-                [Some(model), launch.effort]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            }),
+            model: None,
             version: None,
             next_id: 0,
             turns_reported: 0,
             question_reported: None,
             started: Instant::now(),
+            handshake: harness.handshake,
             silence: harness.silence,
         })
     }
@@ -273,6 +270,11 @@ impl AcpSession {
     // The handshake, up to the first message. The caller has the session before it, so the session can be ended while
     // it waits for an answer, and one that fails here is still ended and confirmed.
     pub fn begin(&mut self, launch: &AcpLaunch) -> io::Result<()> {
+        self.handshake(launch)
+            .or_else(|error| self.lines.failed_start(error))
+    }
+
+    fn handshake(&mut self, launch: &AcpLaunch) -> io::Result<()> {
         let initialize = self.request(
             "initialize",
             json!({
@@ -325,6 +327,13 @@ impl AcpSession {
                 )));
             }
         }
+        self.model = launch.model.map(|model| {
+            [Some(model), launch.effort]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
         self.prompt(launch.first_message)
     }
 
@@ -346,7 +355,7 @@ impl AcpSession {
     }
 
     fn answer(&mut self, id: u64, label: &str) -> io::Result<Value> {
-        let deadline = Instant::now() + HANDSHAKE;
+        let deadline = Instant::now() + self.handshake;
         loop {
             if let Some(response) = self.agent.responses.remove(&id) {
                 if response["error"]["code"] == LOGIN_REQUIRED {
@@ -361,7 +370,12 @@ impl AcpSession {
                 return Err(self.said(&format!("did not answer {label} in time")));
             }
             if let Some(end) = self.lines.isolated.try_wait()? {
-                return Err(self.said(&format!("ended before it answered {label}: {:?}", end.exit)));
+                // the answer may still stand behind other output
+                self.pump_until_closed()?;
+                if self.agent.responses.contains_key(&id) {
+                    continue;
+                }
+                return Err(self.said(&format!("ended before it answered {label}: {}", end.exit)));
             }
             self.pump(POLL)?;
         }
@@ -494,7 +508,7 @@ impl HarnessSession for AcpSession {
                 .filter(|_| started && self.agent.prompt.is_none()),
             // ACP reports no usage per model call, whatever `usage_update` carries (ticket 59)
             context_at_start: None,
-            model: self.model.clone().filter(|_| started),
+            model: self.model.clone(),
             harness_version: self.version.clone(),
             seconds: self.started.elapsed().as_secs(),
             limits: Vec::new(),

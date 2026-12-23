@@ -123,8 +123,8 @@ impl LocalExecutor {
         exchange(&self.channel, order)
     }
 
-    // The checks of the machine and the refresh of the mirrors before a session, with the heads
-    // of the base branches, or the stop of the work.
+    // The checks of the harness and of the machine and the refresh of the mirrors before a session,
+    // with the heads of the base branches, or the stop of the work.
     // shortcut: a transient failure of a refresh is ordered again within the turn and holds the thread of
     // its step, as the operations do, so `end` waits for it; a transient failure that ends the turn ends that
     fn prepare(
@@ -133,6 +133,8 @@ impl LocalExecutor {
     ) -> Result<Result<Vec<RepositoryCommit>, StopReason>, String> {
         let order = Order::PrepareWork(PrepareOrder {
             work: request.work.clone(),
+            harness: request.harness.clone(),
+            configuration: request.configuration.clone(),
             repositories: request
                 .repositories
                 .iter()

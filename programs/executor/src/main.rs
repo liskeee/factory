@@ -258,7 +258,7 @@ mod tests {
 
     use super::*;
 
-    // an executor on a state directory of its own, with nothing else named
+    // an executor on a state directory of its own, with the program of the stand-in harness and nothing else named
     pub fn options(name: &str) -> Options {
         let state = std::env::temp_dir().join(format!("executor-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&state);
@@ -266,7 +266,7 @@ mod tests {
             channel: PathBuf::new(),
             control: PathBuf::new(),
             state,
-            harness: None,
+            harness: Some("/usr/bin/true".into()),
             scenes: None,
             stand_in_silence: Duration::ZERO,
             owner_home: None,
@@ -361,8 +361,8 @@ mod tests {
         let orders = |work: &'static str| {
             // a preparation with no repository and a push of one that handed nothing over ask the hosting nothing
             for order in [
-                serde_json::json!({"order": "prepare-work", "work": work, "repositories": [],
-                    "toolchains": [], "host_tools": []}),
+                serde_json::json!({"order": "prepare-work", "work": work, "harness": session::STAND_IN,
+                    "configuration": null, "repositories": [], "toolchains": [], "host_tools": []}),
                 serde_json::json!({"order": "push-branch", "work": work, "repository": "api",
                     "commit": "", "slug": "", "branch": ""}),
                 serde_json::json!({"order": "end-work", "work": work}),
@@ -389,8 +389,7 @@ mod tests {
 
     #[test]
     fn a_session_the_engine_gave_up_before_its_turn_makes_nothing_after_the_cleanup() {
-        let mut options = options("given-up");
-        options.harness = Some("/usr/bin/true".into());
+        let options = options("given-up");
         let (engine, connection) = UnixStream::pair().unwrap();
         let order = Order::RunSession(Box::new(session_order(serde_json::json!([]))));
         // the engine closes the connection of the session and then orders the cleanup, which may be done first where
@@ -489,7 +488,8 @@ mod tests {
             let told = String::from_utf8_lossy(&ran.stdout);
             assert_eq!(ran.status.code(), Some(10), "{order}: {told}");
         };
-        let prepare = serde_json::json!({"order": "prepare-work", "work": "w1", "toolchains": [], "host_tools": [],
+        let prepare = serde_json::json!({"order": "prepare-work", "work": "w1", "harness": session::STAND_IN,
+            "configuration": null, "toolchains": [], "host_tools": [],
             "repositories": [{"name": "api", "address": "github:owner/api", "base": "main"}]});
         let push = serde_json::json!({"order": "push-branch", "work": "w1", "repository": "api",
             "commit": "0".repeat(40), "slug": "owner/api", "branch": "factory/main/w1"});

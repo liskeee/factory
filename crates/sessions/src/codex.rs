@@ -46,13 +46,13 @@ tool_suggest = false
 memories = false
 ";
 const POLL: Duration = Duration::from_millis(200);
-const HANDSHAKE: Duration = Duration::from_secs(60);
 const STOPPING: Duration = Duration::from_secs(10);
 const DRAINING: Duration = Duration::from_secs(2);
 const THREADS: usize = 256;
 
 pub struct Codex {
     pub release: PathBuf,
+    pub handshake: Duration,
     pub silence: Duration,
 }
 
@@ -83,6 +83,7 @@ pub struct CodexSession {
     question_reported: Option<Value>,
     version: Option<String>,
     started: Instant,
+    handshake: Duration,
     silence: Duration,
 }
 
@@ -127,12 +128,18 @@ impl CodexSession {
             question_reported: None,
             version: None,
             started: Instant::now(),
+            handshake: harness.handshake,
             silence: harness.silence,
         })
     }
 
     // The handshake, up to the first message, after the caller has the session, as in the ACP adapter.
     pub fn begin(&mut self, launch: &CodexLaunch) -> io::Result<()> {
+        self.handshake(launch)
+            .or_else(|error| self.lines.failed_start(error))
+    }
+
+    fn handshake(&mut self, launch: &CodexLaunch) -> io::Result<()> {
         let initialize = self.request(
             "initialize",
             json!({
@@ -185,7 +192,7 @@ impl CodexSession {
     }
 
     fn answer(&mut self, id: u64, label: &str) -> io::Result<Value> {
-        let deadline = Instant::now() + HANDSHAKE;
+        let deadline = Instant::now() + self.handshake;
         loop {
             if let Some(response) = self.server.responses.remove(&id) {
                 if let Some(error) = response.get("error") {
@@ -202,8 +209,13 @@ impl CodexSession {
                 )));
             }
             if let Some(end) = self.lines.isolated.try_wait()? {
+                // the answer may still stand behind other output
+                self.pump_until_closed()?;
+                if self.server.responses.contains_key(&id) {
+                    continue;
+                }
                 return Err(io::Error::other(format!(
-                    "Codex ended before it answered {label}: {:?}",
+                    "Codex ended before it answered {label}: {}",
                     end.exit
                 )));
             }

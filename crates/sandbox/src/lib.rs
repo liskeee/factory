@@ -74,6 +74,15 @@ pub enum Exit {
     Signal(i32),
 }
 
+impl fmt::Display for Exit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Exit::Code(status) => write!(formatter, "exit status {status}"),
+            Exit::Signal(signal) => write!(formatter, "signal {signal}"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Mediator,

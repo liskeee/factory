@@ -37,6 +37,8 @@ pub enum Observation {
 
 // The silence limit of part 2: fixed, set by no flow; a harness struct carries it only so a test can shorten it.
 pub const SILENCE: Duration = Duration::from_secs(30 * 60);
+// The limit of part 12 for one answer of the start of a Codex or ACP harness, carried in the same way.
+pub const HANDSHAKE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limit {

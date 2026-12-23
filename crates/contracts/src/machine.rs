@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::messages::{Asked, Failure, ProtocolRange, RepositoryCommit};
 
-pub const MACHINE_PROTOCOL_MIN: u32 = 14;
-pub const MACHINE_PROTOCOL_MAX: u32 = 14;
+pub const MACHINE_PROTOCOL_MIN: u32 = 15;
+pub const MACHINE_PROTOCOL_MAX: u32 = 15;
 pub const FILE_LIMIT: u64 = 20_000_000;
 pub const FOLDER_LIMIT: u64 = 200_000_000;
 
@@ -131,11 +131,14 @@ pub enum UnfinishedReport {
     },
 }
 
-// Before every session: the checks of the machine and the refresh of the mirrors of the work.
+// Before every session: the checks of its harness and of the machine, and the refresh of the mirrors of the work.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrepareOrder {
     pub work: String,
+    pub harness: String,
+    // as in the order of the session
+    pub configuration: Option<String>,
     pub repositories: Vec<RepositoryToPrepare>,
     pub toolchains: Vec<String>,
     pub host_tools: Vec<String>,
@@ -336,6 +339,22 @@ mod tests {
         assert!(serde_json::from_str::<Order>(order).is_ok());
         let unknown = order.replace(r#""visit":1"#, r#""visit":1,"login":"any""#);
         assert!(serde_json::from_str::<Order>(&unknown).is_err());
+    }
+
+    #[test]
+    fn a_preparation_names_the_harness_and_the_configuration_of_an_added_one() {
+        let order = r#"{"order":"prepare-work","work":"w1","harness":"kilo","configuration":"{}","repositories":[],"toolchains":[],"host_tools":[]}"#;
+        let read: Order = serde_json::from_str(order).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), order);
+        for refused in [
+            order.replace(r#""harness":"kilo","#, ""),
+            order.replace(r#""work":"w1""#, r#""work":"w1","class":"fast""#),
+        ] {
+            assert!(
+                serde_json::from_str::<Order>(&refused).is_err(),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

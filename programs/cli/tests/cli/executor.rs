@@ -484,6 +484,34 @@ fn a_harness_killed_by_a_signal_stops_the_work_at_once_and_a_retry_is_a_new_visi
 }
 
 #[test]
+fn a_session_whose_output_cannot_be_read_starts_fresh_and_keeps_its_usage() {
+    let Some(factory) = Factory::start_processes("executor-unreadable-output") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    scene(&factory, 1, "echo tokens 1500 >&3\nprintf '\\377\\n' >&3\n");
+    scene(&factory, 2, PASSED);
+
+    factory.note("The harness of the first Note session writes a line that is no text.");
+    let run = file_asking_work(&factory);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    let unfinished = history_line(&run.stdout, "Note visit 1: a session did not finish: ");
+    assert!(
+        unfinished
+            .contains(": the session: stream did not contain valid UTF-8; session fast, first, ")
+            && unfinished.ends_with(" s, 1500 tokens"),
+        "{unfinished}"
+    );
+    assert!(
+        history_line(&run.stdout, "Note visit 1: passed").contains("session fast, fresh start, "),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
 fn a_directory_a_session_left_at_the_path_of_its_result_does_not_hold_the_next_session() {
     let Some(factory) = Factory::start_processes("executor-result-directory") else {
         return;
@@ -1274,7 +1302,7 @@ fn a_clone_kept_as_a_session_left_it_takes_the_heads_of_the_mirror() {
     assert_eq!(seen(3), moved_again, "after the answer");
 }
 
-fn mediator_of(root: &Path) -> Option<u32> {
+pub fn mediator_of(root: &Path) -> Option<u32> {
     let runtime = root.join("state/factory/works/w1/session/run");
     fs::read_dir("/proc").ok()?.flatten().find_map(|entry| {
         let command = fs::read(entry.path().join("cmdline")).ok()?;

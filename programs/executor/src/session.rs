@@ -17,10 +17,9 @@ use contracts::{
 use repositories::{Handed, WorkClone};
 use sandbox::{Execution, Exit, Grant, Killer, Mediation, Role, SESSION_HOME};
 use sessions::{
-    Acp, AcpConfiguration, AcpLaunch, AcpSession, Capability, ClassEntry, ClaudeCode,
-    ClaudeCodeSession, ClaudeLaunch, Codex, CodexLaunch, CodexSession, FirstMessage,
-    HarnessSession, LiveQuestion, Observation, REMINDER, SessionRepository, SkillDelivery,
-    StandInHarness, StandInSession, Usage,
+    Acp, AcpConfiguration, AcpLaunch, AcpSession, Capability, ClaudeCode, ClaudeCodeSession,
+    ClaudeLaunch, Codex, CodexLaunch, CodexSession, FirstMessage, HarnessSession, LiveQuestion,
+    Observation, REMINDER, SessionRepository, SkillDelivery, StandInHarness, StandInSession, Usage,
 };
 
 use crate::{Options, locks};
@@ -210,6 +209,10 @@ impl From<&str> for Failed {
 }
 
 fn failed(context: &str, error: io::Error) -> Failed {
+    // the sentence of a cap is the whole reason, also where the harness passed the cap during its start
+    if let Some(over) = sessions::over_limit(&error) {
+        return Failed::Other(over.to_string());
+    }
     let description = contracts::escaped(&format!("{context}: {error}"));
     if let Some(role) = sandbox::not_ready(&error) {
         return Failed::NotReady(role, description);
@@ -220,12 +223,12 @@ fn failed(context: &str, error: io::Error) -> Failed {
     }
 }
 
-enum Harness<'a> {
+// A harness as this machine has it: its program and then its login, or the home that holds the login of an ACP one.
+pub enum Harness<'a> {
     StandIn(&'a Path),
-    ClaudeCode(PathBuf, &'static str, PathBuf),
-    Codex(PathBuf, &'static str, PathBuf),
-    // with no class entry the session runs on the default model of the harness
-    Acp(Box<AcpConfiguration>, PathBuf, Option<ClassEntry>, PathBuf),
+    ClaudeCode(PathBuf, PathBuf),
+    Codex(PathBuf, PathBuf),
+    Acp(Box<AcpConfiguration>, PathBuf, PathBuf),
 }
 
 impl Harness<'_> {
@@ -249,7 +252,7 @@ fn no_model(order: &SessionOrder) -> String {
 }
 
 // Only the default place under HOME: a login kept elsewhere is a named limit of the first version (ticket 43).
-fn installed_login(options: &Options, title: &str, place: &str) -> Result<PathBuf, Failed> {
+fn installed_login(options: &Options, title: &str, place: &str) -> Result<PathBuf, String> {
     let login = options.owner_home.as_deref().ok_or(NO_HOME)?.join(place);
     if !login.is_file() {
         return Err(no_login(title, &login));
@@ -259,7 +262,7 @@ fn installed_login(options: &Options, title: &str, place: &str) -> Result<PathBu
 
 // Codex renews its login by a rename, which a file bound alone refuses, so the directory behind
 // the link is bound with the right to write: it must hold the login and its lock alone.
-fn codex_login(home: &Path) -> Result<PathBuf, Failed> {
+fn codex_login(home: &Path) -> Result<PathBuf, String> {
     let place = home.join(sessions::CODEX_LOGIN);
     if !place.is_file() {
         return Err(no_login("Codex", &place));
@@ -272,8 +275,7 @@ fn codex_login(home: &Path) -> Result<PathBuf, Failed> {
         return Err(format!(
             "Codex keeps its login in a plain file at {}: {own_directory}",
             place.display()
-        )
-        .into());
+        ));
     }
     let unreadable = |error: io::Error| format!("{}: {error}", place.display());
     let login = place.canonicalize().map_err(unreadable)?;
@@ -289,25 +291,29 @@ fn codex_login(home: &Path) -> Result<PathBuf, Failed> {
                 "the Codex login rests in {} beside {}: {own_directory}",
                 directory.display(),
                 name.to_string_lossy()
-            ))
-            .into());
+            )));
         }
     }
     Ok(login)
 }
 
-fn no_login(title: &str, place: &Path) -> Failed {
+fn no_login(title: &str, place: &Path) -> String {
     format!(
         "{title} has no login at {} on this machine: log in with {title} itself",
         place.display()
     )
-    .into()
 }
 
-fn harness<'a>(options: &'a Options, order: &'a SessionOrder) -> Result<Harness<'a>, Failed> {
+// Asked before the start of a session is recorded, so that a work whose harness is not on this machine waits, and again
+// at the order of the session, since what it finds may have gone meanwhile.
+pub fn harness<'a>(
+    options: &'a Options,
+    harness: &str,
+    configuration: Option<&str>,
+) -> Result<Harness<'a>, String> {
     let located =
-        |program: Option<&str>| crate::programs::located(&options.state, &order.harness, program);
-    match order.harness.as_str() {
+        |program: Option<&str>| crate::programs::located(&options.state, harness, program);
+    match harness {
         STAND_IN => {
             Ok(Harness::StandIn(options.harness.as_deref().ok_or(
                 "FACTORY_STAND_IN_HARNESS names no harness program",
@@ -315,19 +321,17 @@ fn harness<'a>(options: &'a Options, order: &'a SessionOrder) -> Result<Harness<
         }
         CLAUDE_CODE => {
             let program = located(None)?;
-            let model = sessions::class_model(&order.class).ok_or_else(|| no_model(order))?;
             let login = installed_login(options, "Claude Code", sessions::CLAUDE_CODE_LOGIN)?;
-            Ok(Harness::ClaudeCode(program, model, login))
+            Ok(Harness::ClaudeCode(program, login))
         }
         CODEX => {
             let release = located(None)?;
-            let model = sessions::codex_model(&order.class).ok_or_else(|| no_model(order))?;
             let login = codex_login(options.owner_home.as_deref().ok_or(NO_HOME)?)?;
-            Ok(Harness::Codex(release, model, login))
+            Ok(Harness::Codex(release, login))
         }
-        "opencode" => acp_harness(sessions::opencode(), located(None)?, options, order),
-        "antigravity" => acp_harness(sessions::antigravity(), located(None)?, options, order),
-        other => match &order.configuration {
+        "opencode" => acp_harness(sessions::opencode(), located(None)?, options),
+        "antigravity" => acp_harness(sessions::antigravity(), located(None)?, options),
+        other => match configuration {
             Some(text) => {
                 let configuration = AcpConfiguration::read(text).map_err(|faults| {
                     let faults: Vec<String> =
@@ -338,9 +342,11 @@ fn harness<'a>(options: &'a Options, order: &'a SessionOrder) -> Result<Harness<
                     ))
                 })?;
                 let release = located(Some(&configuration.program))?;
-                acp_harness(configuration, release, options, order)
+                acp_harness(configuration, release, options)
             }
-            None => Err(format!("the executor has no adapter for the harness {other}").into()),
+            None => Err(format!(
+                "the executor has no adapter for the harness {other}"
+            )),
         },
     }
 }
@@ -349,28 +355,13 @@ fn acp_harness<'a>(
     configuration: AcpConfiguration,
     release: PathBuf,
     options: &Options,
-    order: &SessionOrder,
-) -> Result<Harness<'a>, Failed> {
-    let model = match &configuration.models {
-        None => None,
-        Some(_) => Some(
-            configuration
-                .model(&order.class)
-                .cloned()
-                .ok_or_else(|| no_model(order))?,
-        ),
-    };
+) -> Result<Harness<'a>, String> {
     let home = options.owner_home.as_deref().ok_or(NO_HOME)?;
     let missing = |place: &&String| !home.join(place).exists();
     if let Some(place) = configuration.login.iter().find(missing) {
         return Err(no_login(&configuration.title, &home.join(place)));
     }
-    Ok(Harness::Acp(
-        Box::new(configuration),
-        release,
-        model,
-        home.into(),
-    ))
+    Ok(Harness::Acp(Box::new(configuration), release, home.into()))
 }
 
 // The global Git identity of the machine, read before every session and recorded nowhere.
@@ -443,7 +434,7 @@ fn run_session(
     if !crate::operation::branch(&order.branch) {
         return Err(format!("refused the branch {}", contracts::escaped(&order.branch)).into());
     }
-    let harness = harness(options, order)?;
+    let harness = harness(options, &order.harness, order.configuration.as_deref())?;
     let identity = identity().ok_or("this machine has no commit identity")?;
     let toolchains = toolchains(&options.state, &order.toolchains)
         .map_err(|(toolchain, cause)| format!("the install of {toolchain} failed: {cause}"))?;
@@ -629,7 +620,7 @@ fn run_session(
                     .map_err(|error| failed("cannot start the stand-in harness", error))?,
             )
         }
-        Harness::ClaudeCode(program, model, login) => {
+        Harness::ClaudeCode(program, login) => {
             let mut added: Vec<PathBuf> = repositories
                 .iter()
                 .map(|repository| repository.path.clone())
@@ -637,7 +628,7 @@ fn run_session(
             added.extend([PathBuf::from(INPUTS), PathBuf::from(RESULT_DIRECTORY)]);
             let launch = ClaudeLaunch {
                 first_message: &message,
-                model,
+                model: sessions::class_model(&order.class).ok_or_else(|| no_model(order))?,
                 login: &login,
                 directory: Path::new(FOLDER),
                 added: &added,
@@ -654,10 +645,10 @@ fn run_session(
                     .map_err(|error| failed("cannot start Claude Code", error))?,
             )
         }
-        Harness::Codex(release, model, login) => {
+        Harness::Codex(release, login) => {
             let launch = CodexLaunch {
                 first_message: &message,
-                model,
+                model: sessions::codex_model(&order.class).ok_or_else(|| no_model(order))?,
                 login: &login,
                 directory: Path::new(FOLDER),
                 home: &layout.home,
@@ -666,6 +657,7 @@ fn run_session(
             };
             let codex = Codex {
                 release,
+                handshake: sessions::HANDSHAKE,
                 silence: sessions::SILENCE,
             };
             let cannot_start = |error| failed("cannot start Codex", error);
@@ -673,30 +665,40 @@ fn run_session(
                 CodexSession::start(&codex, &launch, execution).map_err(cannot_start)?;
             // before the handshake, which may wait for an answer for a minute
             engine.session_started(session.killer());
-            stopped(session.begin(&launch).map_err(cannot_start), &mut session)?;
+            if let Err(error) = session.begin(&launch) {
+                return stopped(cannot_start(error), &mut session);
+            }
             Box::new(session)
         }
-        Harness::Acp(configuration, release, model, home) => {
+        Harness::Acp(configuration, release, home) => {
+            let acp = Acp {
+                configuration: *configuration,
+                release,
+                handshake: sessions::HANDSHAKE,
+                silence: sessions::SILENCE,
+            };
+            // with no table of classes the session runs on the default model of the harness
+            let entry = acp.configuration.model(&order.class);
+            if entry.is_none() && acp.configuration.models.is_some() {
+                return Err(no_model(order).into());
+            }
             let launch = AcpLaunch {
                 first_message: &message,
-                model: model.as_ref().map(|entry| entry.model.as_str()),
-                effort: model.as_ref().and_then(|entry| entry.effort.as_deref()),
+                model: entry.map(|entry| entry.model.as_str()),
+                effort: entry.and_then(|entry| entry.effort.as_deref()),
                 owner_home: &home,
                 directory: Path::new(FOLDER),
                 home: &layout.home,
                 private: &layout.login,
                 skills,
             };
-            let acp = Acp {
-                configuration: *configuration,
-                release,
-                silence: sessions::SILENCE,
-            };
             let cannot_start =
                 |error| failed(&format!("cannot start {}", acp.configuration.title), error);
             let mut session = AcpSession::start(&acp, &launch, execution).map_err(cannot_start)?;
             engine.session_started(session.killer());
-            stopped(session.begin(&launch).map_err(cannot_start), &mut session)?;
+            if let Err(error) = session.begin(&launch) {
+                return stopped(cannot_start(error), &mut session);
+            }
             Box::new(session)
         }
     };
@@ -709,19 +711,54 @@ fn run_session(
         identity: &identity,
         engine,
     };
-    stopped(supervised.run(), supervised.session)
+    supervised
+        .run()
+        .or_else(|error| stopped(error, supervised.session))
 }
 
-// An error of the session stops it. A stop that cannot confirm its end is then the error to report,
-// since the executor takes no more work after it.
-fn stopped<T>(report: Result<T, Failed>, session: &mut dyn HarnessSession) -> Result<T, Failed> {
-    if report.is_err()
-        && let Err(error) = session.stop()
+// The report of a session that an error ended, as where its harness refuses the start: it is stopped, and the step
+// starts fresh. A stop that cannot confirm its end is then the error to report, since the executor takes no more work
+// after it.
+fn stopped(error: Failed, session: &mut dyn HarnessSession) -> Result<SessionReport, Failed> {
+    if let Err(error) = session.stop()
         && sandbox::unresolved(&error).is_some()
     {
         return Err(failed("the session", error));
     }
-    report
+    match error {
+        Failed::Other(reason) => Ok(SessionReport::Unfinished {
+            reason,
+            known: true,
+            usage: usage(session),
+        }),
+        error => Err(error),
+    }
+}
+
+fn usage(session: &mut dyn HarnessSession) -> SessionUsage {
+    let Usage {
+        tokens,
+        context_at_start,
+        model,
+        harness_version,
+        seconds,
+        limits,
+    } = session.usage();
+    SessionUsage {
+        tokens,
+        context_at_start,
+        model,
+        harness_version,
+        seconds,
+        limits: limits
+            .into_iter()
+            .map(|limit| LimitWindow {
+                window: limit.window,
+                used_percent: limit.used_percent,
+                resets_at: limit.resets_at,
+            })
+            .collect(),
+    }
 }
 
 struct Supervised<'a> {
@@ -738,18 +775,10 @@ impl Supervised<'_> {
         let mut reminded = false;
         let mut remarked = Vec::new();
         loop {
-            let observation = match self.session.observe() {
-                Ok(observation) => observation,
-                Err(error) => {
-                    if let Some(over) = sessions::over_limit(&error) {
-                        let reason = over.to_string();
-                        self.stop()?;
-                        self.log(&format!("ended the session: {reason}"));
-                        return Ok(self.unfinished(reason, true));
-                    }
-                    return Err(failed("the session", error));
-                }
-            };
+            let observation = self
+                .session
+                .observe()
+                .map_err(|error| failed("the session", error))?;
             if let Observation::RoleLost(role) = observation {
                 return Ok(self.lost(role));
             }
@@ -765,7 +794,7 @@ impl Supervised<'_> {
                 // a repeat does not mend it, so the work stops for the owner with no fresh start
                 return Ok(SessionReport::UnreadableQuestion {
                     problem,
-                    usage: self.usage(),
+                    usage: usage(self.session),
                 });
             }
             if self.layout.result_file.symlink_metadata().is_ok() {
@@ -851,7 +880,7 @@ impl Supervised<'_> {
                 files,
                 removed,
                 commits,
-                usage: self.usage(),
+                usage: usage(self.session),
             },
             Commits::Refused((_, problem)) => {
                 self.unfinished(format!("the handover was refused: {problem}"), true)
@@ -884,32 +913,6 @@ impl Supervised<'_> {
         );
     }
 
-    fn usage(&mut self) -> SessionUsage {
-        let Usage {
-            tokens,
-            context_at_start,
-            model,
-            harness_version,
-            seconds,
-            limits,
-        } = self.session.usage();
-        SessionUsage {
-            tokens,
-            context_at_start,
-            model,
-            harness_version,
-            seconds,
-            limits: limits
-                .into_iter()
-                .map(|limit| LimitWindow {
-                    window: limit.window,
-                    used_percent: limit.used_percent,
-                    resets_at: limit.resets_at,
-                })
-                .collect(),
-        }
-    }
-
     fn lost(&mut self, role: Role) -> SessionReport {
         self.unfinished(
             format!("the {role} of the session was lost, so the session was ended"),
@@ -927,7 +930,7 @@ impl Supervised<'_> {
         SessionReport::Unfinished {
             reason,
             known,
-            usage: self.usage(),
+            usage: usage(self.session),
         }
     }
 }
@@ -1555,7 +1558,10 @@ exit 1
         }
 
         fn usage(&mut self) -> Usage {
-            unreachable!()
+            Usage {
+                tokens: Some(1500),
+                ..Usage::default()
+            }
         }
 
         fn killer(&self) -> Killer {
@@ -1564,16 +1570,27 @@ exit 1
     }
 
     #[test]
-    fn a_stop_after_an_error_of_the_session_that_cannot_confirm_its_end_is_unresolved() {
-        let error = || Err::<(), _>(Failed::Other("the session: no valid UTF-8".into()));
+    fn an_error_ends_a_session_unfinished_with_its_usage_unless_its_end_is_not_confirmed() {
+        let error = || Failed::Other("the session: no valid UTF-8".into());
+        assert!(matches!(
+            stopped(error(), &mut Stopping(None)),
+            Ok(SessionReport::Unfinished { reason, known: true, usage })
+                if reason == "the session: no valid UTF-8" && usage.tokens == Some(1500)
+        ));
         assert!(matches!(
             stopped(error(), &mut Stopping(Some(7))),
             Err(Failed::Unresolved(description))
                 if description == "the session: unresolved execution: processes of pid namespace 7 are still alive"
         ));
+        let unresolved = Failed::Unresolved("the session: unresolved execution".into());
         assert!(matches!(
-            stopped(error(), &mut Stopping(None)),
-            Err(Failed::Other(description)) if description == "the session: no valid UTF-8"
+            stopped(unresolved, &mut Stopping(None)),
+            Err(Failed::Unresolved(_))
+        ));
+        let not_ready = Failed::NotReady(Role::Mediator, "the network mediator".into());
+        assert!(matches!(
+            stopped(not_ready, &mut Stopping(None)),
+            Err(Failed::NotReady(Role::Mediator, _))
         ));
     }
 
@@ -1688,17 +1705,14 @@ exit 1
         fs::create_dir_all(root.join(".codex")).unwrap();
         fs::create_dir_all(root.join("login")).unwrap();
         let place = root.join(".codex/auth.json");
-        let refused = |home: &Path| match codex_login(home) {
-            Err(Failed::Other(description)) => description,
-            _ => panic!("the login was taken"),
-        };
+        let refused = |home: &Path| codex_login(home).unwrap_err();
         assert!(refused(&root).contains("has no login at"));
         fs::write(&place, "{}").unwrap();
         assert!(refused(&root).starts_with("Codex keeps its login in a plain file at"));
         fs::rename(&place, root.join("login/auth.json")).unwrap();
         std::os::unix::fs::symlink(root.join("login/auth.json"), &place).unwrap();
         fs::write(root.join("login/auth.json.lock"), "").unwrap();
-        let login = codex_login(&root).ok().unwrap();
+        let login = codex_login(&root).unwrap();
         assert_eq!(
             login,
             root.join("login").canonicalize().unwrap().join("auth.json")
@@ -1776,6 +1790,21 @@ exit 1
             contracts::result_fault(&asked(&[question("a?", None)]), &[]),
             None
         );
+    }
+
+    #[test]
+    fn the_reason_of_a_session_past_a_cap_is_its_sentence_alone_also_during_its_start() {
+        for context in ["cannot start Fake", "the session"] {
+            let over = io::Error::other(sessions::OverLimit {
+                file: "a line of the harness output".into(),
+                limit: 4_000_000,
+            });
+            assert!(matches!(
+                failed(context, over),
+                Failed::Other(reason)
+                    if reason == "the session wrote a line of the harness output over the limit of 4000000 bytes"
+            ));
+        }
     }
 
     #[test]

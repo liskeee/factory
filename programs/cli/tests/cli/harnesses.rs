@@ -1,4 +1,5 @@
 use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -6,7 +7,7 @@ use domain::{LimitWindow, StopReason, Usage};
 use serde_json::Value;
 use workflow::StepEnd;
 
-use crate::executor::{hold_session, origin, program};
+use crate::executor::{hold_session, mediator_of, origin, program, show_until};
 use crate::support::{Factory, file, passed, read};
 
 const KILO: &str = r#"{"name": "kilo", "title": "Kilo", "program": "kilo", "arguments": ["acp"],
@@ -39,8 +40,9 @@ fn set_up(factory: &Factory) {
     factory.ok(&["flow", "add", "note.flow"]);
 }
 
-fn file_on(factory: &Factory, harness: &str) -> String {
-    factory.ok(&[
+// the command that files a work on the harness and waits
+fn filing(harness: &str) -> [&str; 11] {
+    [
         "work",
         "file",
         "bookshop",
@@ -52,7 +54,11 @@ fn file_on(factory: &Factory, harness: &str) -> String {
         "api",
         "--wait",
         "Write it down.",
-    ])
+    ]
+}
+
+fn file_on(factory: &Factory, harness: &str) -> String {
+    factory.ok(&filing(harness))
 }
 
 fn usage(version: &str, limits: &[(&str, u32)]) -> Option<Usage> {
@@ -426,6 +432,39 @@ fn the_owner_names_the_program_of_a_harness_on_this_machine_and_an_added_harness
 }
 
 #[test]
+fn a_work_on_a_harness_with_no_program_named_waits_with_no_session_and_walks_on_once_it_is_named() {
+    let Some(factory) = start_with_fake_agent("harness-unnamed") else {
+        return;
+    };
+    factory.write("fake.json", FAKE);
+    factory.ok(&["harness", "add", "fake.json"]);
+
+    factory.note(
+        "The owner files a work on the fake agent and has not named its program on this machine.",
+    );
+    let waiting = factory.exits(12, &filing("fake"));
+    assert!(
+        waiting.contains(
+            "status: waiting for an executor at Write: no location of the program of fake is named on this machine: name it with `factory harness program fake <path>`\nrounds used: "
+        ),
+        "{waiting}"
+    );
+    let harness = factory.ok(&["harness", "show", "fake"]);
+    assert!(harness.contains("sessions: 0 of 3\n"), "{harness}");
+    let events = || read(&factory.path("data/factory/workspace/events.jsonl"));
+    assert!(!events().contains("session-started"), "{}", events());
+
+    factory.note("The owner names the program, and the work walks on with no other command.");
+    factory.ok(&["harness", "program", "fake", FAKE_AGENT]);
+    let show = show_until(
+        &factory,
+        "status: waiting for the owner's answer at Write\n",
+    );
+    assert!(show.contains("; session fast, first, "), "{show}");
+    assert_eq!(events().matches("session-started").count(), 1, "{show}");
+}
+
+#[test]
 fn an_added_harness_with_no_place_for_skills_finds_its_skill_where_the_first_message_names_it() {
     let Some(factory) = start_with_fake_agent("harness-skills") else {
         return;
@@ -470,16 +509,11 @@ fn an_added_harness_with_no_place_for_skills_finds_its_skill_where_the_first_mes
     );
 }
 
-// a work whose session waits for the answer of its harness to the start; the harness refuses it once `go` is there
-fn start_with_a_held_start(name: &str, harness: &str) -> Option<Factory> {
+// the harness, `fake` or `codex`, is the script
+fn start_with_script(name: &str, harness: &str, script: &str) -> Option<Factory> {
     let factory = start_with_fake_agent(&format!("{harness}-{name}"))?;
     for file in ["agent", "codex"] {
-        program(
-            &factory,
-            file,
-            r#"for i in $(seq 600); do [ -e go ] && break; sleep 0.05; done
-echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"no"}}'"#,
-        );
+        program(&factory, file, script);
     }
     factory.write("fake.json", FAKE);
     factory.ok(&["harness", "add", "fake.json"]);
@@ -488,6 +522,17 @@ echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"no"}}'"#,
     let link = factory.path("home/.codex/auth.json");
     std::os::unix::fs::symlink("../login/auth.json", link).unwrap();
     factory.ok(&["harness", "program", harness, "bin"]);
+    Some(factory)
+}
+
+// a work whose session waits for the answer of its harness to the start; the harness refuses it once `go` is there
+fn start_with_a_held_start(name: &str, harness: &str) -> Option<Factory> {
+    let factory = start_with_script(
+        name,
+        harness,
+        r#"for i in $(seq 600); do [ -e go ] && break; sleep 0.05; done
+echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"no"}}'"#,
+    )?;
     factory.ok(&[
         "work",
         "file",
@@ -558,6 +603,132 @@ fn a_refused_start_that_cannot_be_confirmed_as_ended(harness: &str) {
         "{log}"
     );
     assert_eq!(factory.kill("factory-executor"), Some(10));
+}
+
+#[test]
+fn a_mediator_lost_before_the_harness_answers_its_start_starts_the_step_fresh() {
+    let Some(factory) = start_with_a_held_start("lost-mediator", "fake") else {
+        return;
+    };
+    factory.note("The network mediator of the session is killed before the harness answered.");
+    let mediator = mediator_of(&factory.root).unwrap().to_string();
+    let killed = Command::new("kill").args(["-KILL", &mediator]).status();
+    assert!(killed.unwrap().success());
+    show_until(
+        &factory,
+        "a session did not finish: the network mediator of the session was lost, so the session was ended; session fast, first, ",
+    );
+    show_until(&factory, "session: Write visit 1, fast, fresh start, ");
+    // an executor killed while it launches the fresh session would leave a process behind
+    factory.exits(0, &["work", "end", "--wait", "w1"]);
+}
+
+#[test]
+fn a_harness_that_exits_during_its_start_starts_fresh_and_one_killed_then_stops_the_work() {
+    for (harness, title, second) in [
+        ("fake", "Fake", "the session"),
+        ("codex", "Codex", "to read its account"),
+    ] {
+        // every session tells its version and reads the second request; then the first exits, the second refuses the
+        // request behind much other output and exits at once, and the third is killed
+        let script = r#"read -r request
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"version":"9.9.9"},"userAgent":"fake/9.9.9"}}'
+grep -q '"id":2'
+[ -e steps/exited ] || { touch steps/exited; exit 3; }
+if [ ! -e steps/refused ]; then
+  touch steps/refused
+  yes '{}' | head -n 2000
+  echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"no"}}'
+  exit 1
+fi
+printf 'out of memory' >&2
+kill -KILL $$"#;
+        let Some(factory) = start_with_script("dead-start", harness, script) else {
+            return;
+        };
+        let stopped = factory.exits(11, &filing(harness));
+        assert!(
+            stopped.contains(
+                "status: stopped at Write: the session ended with no known reason: SIGKILL: out of memory\ntakes: retry, back, end\n"
+            ),
+            "{stopped}"
+        );
+        let ended = [
+            format!(
+                "cannot start {title}: {title} ended before it answered {second}: exit status 3; session fast, first, "
+            ),
+            format!("cannot start {title}: {title} refused {second}"),
+            "SIGKILL: out of memory; session fast, fresh start, ".into(),
+        ];
+        assert_eq!(stopped.matches("did not finish").count(), 3, "{stopped}");
+        for end in ended {
+            let end = format!("  Write visit 1: a session did not finish: {end}");
+            assert!(stopped.contains(&end), "{end} in {stopped}");
+        }
+        let show = factory.ok(&["work", "show", "w1", "--json"]);
+        let show: Value = serde_json::from_str(&show).unwrap();
+        let first = &show["ok"]["history"][0]["session"];
+        assert_eq!(
+            first["harness_version"], "9.9.9",
+            "the usage comes with the report of a start that failed: {show}"
+        );
+    }
+}
+
+#[test]
+fn a_model_the_harness_does_not_take_stops_the_work_after_two_fresh_starts() {
+    let Some(factory) = start_with_fake_agent("harness-refused-model") else {
+        return;
+    };
+    // the harness runs a session of the class fast on the model
+    let add = |model: &str| {
+        let models = format!(
+            r#""models": {{"strong": {{"model": "x/sol"}}, "standard": {{"model": "x/terra"}}, "fast": {{"model": "{model}"}}}}, "login""#
+        );
+        factory.write("fake.json", &FAKE.replace("\"login\"", &models));
+        factory.ok(&["harness", "add", "fake.json"]);
+    };
+    add("x/refused");
+    factory.ok(&["harness", "program", "fake", FAKE_AGENT]);
+
+    factory.note("The class of the step names a model that the fake agent does not take.");
+    let stopped = factory.exits(11, &filing("fake"));
+    let refused = "cannot start Fake: Fake did not take the model x/refused";
+    assert!(
+        stopped.contains(&format!(
+            "status: stopped at Write: the step did not finish after 2 fresh starts: {refused}\ntakes: retry, back, end\n"
+        )),
+        "{stopped}"
+    );
+    let sessions: Vec<&str> = stopped
+        .lines()
+        .filter_map(|line| line.strip_prefix("  Write visit 1: a session did not finish: "))
+        .collect();
+    let reasons = ["first", "fresh start", "fresh start"];
+    assert_eq!(sessions.len(), reasons.len(), "{stopped}");
+    for (session, reason) in sessions.iter().zip(reasons) {
+        // no session ran on the model, so none names it
+        let refused = format!("{refused}; session fast, {reason}, ");
+        assert!(session.starts_with(&refused), "{stopped}");
+    }
+    let harness = factory.ok(&["harness", "show", "fake"]);
+    assert!(
+        harness.contains("versions: run against 0.4.2, installed 0.4.2\n"),
+        "what the sessions told of the harness came with their reports: {harness}"
+    );
+    let pending = factory.ok(&["pending"]);
+    for command in ["retry", "back", "end"] {
+        let command = format!("factory work {command} w1");
+        assert!(pending.contains(&command), "{command} in {pending}");
+    }
+
+    factory.note("The owner puts another model in the configuration and answers `retry`.");
+    add("x/luna");
+    let asked = factory.exits(10, &["work", "retry", "--wait", "w1"]);
+    assert!(
+        asked.contains("; session fast x/luna, owner command, "),
+        "{asked}"
+    );
 }
 
 #[test]

@@ -82,13 +82,14 @@ fn root(name: &str) -> Option<Root> {
 }
 
 fn start(root: &Root, model: Option<&str>, effort: Option<&str>) -> std::io::Result<AcpSession> {
-    start_silent_after(root, model, effort, sessions::SILENCE)
+    start_within(root, model, effort, sessions::HANDSHAKE, sessions::SILENCE)
 }
 
-fn start_silent_after(
+fn start_within(
     root: &Root,
     model: Option<&str>,
     effort: Option<&str>,
+    handshake: Duration,
     silence: Duration,
 ) -> std::io::Result<AcpSession> {
     let home = root.path("home");
@@ -119,6 +120,7 @@ fn start_silent_after(
         &Acp {
             configuration: fake_agent(),
             release: root.path("release"),
+            handshake,
             silence,
         },
         &launch,
@@ -283,12 +285,27 @@ fn a_model_the_agent_does_not_take_ends_the_start_before_any_prompt() {
 }
 
 #[test]
+fn an_acp_agent_that_does_not_answer_its_start_in_time_ends_the_start() {
+    let Some(root) = root("no-answer") else {
+        return;
+    };
+    fs::write(root.path("release/agent"), "#!/bin/sh\nexec sleep 20\n").unwrap();
+    let handshake = Duration::from_secs(1);
+    let late = start_within(&root, None, None, handshake, sessions::SILENCE).err();
+    assert_eq!(
+        late.unwrap().to_string(),
+        "Fake did not answer the start in time"
+    );
+}
+
+#[test]
 fn an_acp_agent_that_sends_nothing_for_the_silence_limit_is_silent() {
     let Some(root) = root("silent") else {
         return;
     };
-    let mut session =
-        start_silent_after(&root, Some("x/luna"), None, Duration::from_secs(1)).unwrap();
+    let silence = Duration::from_secs(1);
+    let model = Some("x/luna");
+    let mut session = start_within(&root, model, None, sessions::HANDSHAKE, silence).unwrap();
     assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
     // the fake waits for the next prompt and sends nothing meanwhile
     assert_eq!(session.observe().unwrap(), Observation::Silent);
