@@ -165,15 +165,11 @@ pub fn run_role(arguments: &[String]) -> Option<ExitCode> {
     })
 }
 
-pub fn run_unisolated(
-    program: &str,
-    arguments: &[&str],
-    directory: &Path,
-    environment: &[(&str, &str)],
-) -> io::Result<Output> {
-    let mut command = Command::new(program);
-    // the program is Git, which works in the repository at `directory` and never in one that the environment of
-    // the executor names: Git sets these for a hook and for `rebase --exec`, and the store's Git leaves the same out
+// Runs a program of the machine to its end, outside the isolation. It starts under the launch guard, so it inherits
+// no pipe of an execution that is being launched, one of which carries the token of the hosting.
+pub fn run_unisolated(command: &mut Command) -> io::Result<Output> {
+    // Git, which mise may start too, works in the repository of its directory and never in one that the environment
+    // of the executor names: Git sets these for a hook and for `rebase --exec`, and the store's Git leaves the same out
     for variable in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -185,9 +181,6 @@ pub fn run_unisolated(
         command.env_remove(variable);
     }
     command
-        .args(arguments)
-        .current_dir(directory)
-        .envs(environment.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -200,7 +193,46 @@ pub fn run_unisolated(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
     use super::*;
+
+    #[test]
+    fn a_program_of_the_machine_starts_under_the_launch_guard_and_runs_without_it() {
+        let root = std::env::temp_dir().join(format!("launch-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        // it ends once the test lets it go, and by itself where the test failed before that
+        let script =
+            "touch runs; for i in $(seq 500); do [ -e go ] && exit; sleep 0.02; done; exit 1";
+        let mut program = Command::new("/bin/sh");
+        program.args(["-c", script]).current_dir(&root);
+
+        let launching = bubblewrap::spawning();
+        let program = thread::spawn(move || run_unisolated(&mut program).unwrap());
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !root.join("runs").exists(),
+            "started beside a launch, whose pipes it may inherit"
+        );
+        drop(launching);
+        while !root.join("runs").exists() && !program.is_finished() {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let (says, heard) = mpsc::channel();
+        thread::spawn(move || {
+            let _launching = bubblewrap::spawning();
+            says.send(())
+        });
+        let launched = heard.recv_timeout(Duration::from_secs(5)).is_ok();
+        fs::write(root.join("go"), "").unwrap();
+        assert!(program.join().unwrap().status.success());
+        assert!(launched, "a program that ran held every launch up");
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn only_the_typed_error_counts_as_an_unresolved_execution() {

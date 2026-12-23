@@ -11,14 +11,13 @@ const BUNDLE_DIRECTORY: &str = "/factory/bundle";
 const BUNDLE: &str = "/factory/bundle/handed.bundle";
 const GIT: &str = "/usr/bin/git";
 const CREDENTIAL: &str = "/factory/credential";
-const CREDENTIAL_HELPER: &str = "credential.helper=!f() { test \"$1\" = get && echo username=x-access-token && echo \"password=$(cat /factory/credential)\"; }; f";
 const GIT_ENVIRONMENT: [(&str, &str); 4] = [
     ("GIT_CONFIG_NOSYSTEM", "1"),
     ("GIT_CONFIG_GLOBAL", "/dev/null"),
     ("GIT_TERMINAL_PROMPT", "0"),
     ("GIT_NO_REPLACE_OBJECTS", "1"),
 ];
-const GIT_SETTINGS: [&str; 8] = [
+const GIT_SETTINGS: [&str; 10] = [
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
@@ -27,6 +26,28 @@ const GIT_SETTINGS: [&str; 8] = [
     "core.useReplaceRefs=false",
     "-c",
     "core.commitGraph=false",
+    // the maintenance that a fetch starts ends before the fetch does: one left in the background is killed with the
+    // execution, and the lock of a reference that it held refuses every later refresh that changes that reference
+    "-c",
+    "gc.autoDetach=false",
+];
+// Git takes the token from CREDENTIAL and from nowhere else, and gives up a transfer that moves less than a byte a
+// second for 60 seconds, so that a hosting that stalls holds no mirror for good.
+// shortcut: a hosting that prepares a pack for longer than that sends 5 bytes every 5 seconds, which count as less at
+// times, so the mirror of such a repository may take several tries; ask the hosting for its progress once one does
+// shortcut: a push whose answer ends whole, but inside its report, leaves Git waiting for good, and nothing is
+// transferred then that these settings could see; give the push a time limit once one is met
+const HOSTING_SETTINGS: [&str; 10] = [
+    "-c",
+    "credential.helper=",
+    "-c",
+    "credential.helper=!f() { test \"$1\" = get && echo username=x-access-token && echo \"password=$(cat /factory/credential)\"; }; f",
+    "-c",
+    "credential.interactive=false",
+    "-c",
+    "http.lowSpeedLimit=1",
+    "-c",
+    "http.lowSpeedTime=60",
 ];
 
 pub struct WorkClone {
@@ -47,6 +68,7 @@ enum Access {
     Read,
     Write,
     WriteFromOrigin,
+    Origin,
     Bundle,
     Verify,
 }
@@ -84,7 +106,6 @@ impl WorkClone {
 
     pub fn put_back(&self, branch: &str, commit: &str) -> io::Result<()> {
         let commit = object_id(commit)?;
-        self.fetch()?;
         self.git(
             Access::Write,
             &["checkout", "--quiet", "--force", "-B", branch, &commit],
@@ -94,7 +115,6 @@ impl WorkClone {
 
     pub fn put_back_read_only(&self, commit: &str) -> io::Result<()> {
         let commit = object_id(commit)?;
-        self.fetch()?;
         self.git(
             Access::Write,
             &["checkout", "--quiet", "--force", "--detach", &commit],
@@ -167,7 +187,8 @@ impl WorkClone {
 
     // A commit of the session under another author or committer than `identity`, read where no
     // session writes. Only the commits the start does not reach and the origin does not hold
-    // count, so the commits of a base branch brought in by a merge are not checked.
+    // count, so the commits of a base branch brought in by a merge are not checked. Git works in
+    // the origin, whose heads may have moved past the ones that the clone took.
     pub fn foreign_commit(
         &self,
         commit: &str,
@@ -175,20 +196,19 @@ impl WorkClone {
         (name, email): &(String, String),
     ) -> io::Result<Option<String>> {
         let (commit, start) = (object_id(commit)?, object_id(start)?);
-        let heads = host_git(
-            &self.origin,
-            &["for-each-ref", "--format=%(objectname)", "refs/heads"],
+        let made = self.git(
+            Access::Origin,
+            &[
+                "log",
+                "--format=%H%x00%an%x00%ae%x00%cn%x00%ce",
+                &commit,
+                "--not",
+                &start,
+                // behind the two ids, which must be there; the refresh for another work may take a head away meanwhile
+                "--ignore-missing",
+                "--branches",
+            ],
         )?;
-        let mut arguments = vec![
-            "log",
-            "--ignore-missing",
-            "--format=%H%x00%an%x00%ae%x00%cn%x00%ce",
-            &commit,
-            "--not",
-            &start,
-        ];
-        arguments.extend(heads.lines());
-        let made = self.git(Access::Verify, &arguments)?;
         Ok(made.lines().find_map(|line| {
             let fields: Vec<&str> = line.split('\0').collect();
             let [id, author, author_email, committer, committer_email] = fields[..] else {
@@ -210,7 +230,7 @@ impl WorkClone {
         )?)
     }
 
-    // Always, so that `origin/<base>` in the clone is the base as the origin has it today.
+    // Before every session, so that `origin/<base>` in the clone is the base as the origin has it today.
     pub fn fetch(&self) -> io::Result<()> {
         self.git(
             Access::WriteFromOrigin,
@@ -256,6 +276,13 @@ impl WorkClone {
                 ],
                 "/factory",
             ),
+            Access::Origin => (
+                vec![
+                    Grant::read_only(&self.origin, ORIGIN),
+                    Grant::read_only(&self.verification, VERIFICATION),
+                ],
+                ORIGIN,
+            ),
             Access::Bundle => (
                 vec![
                     Grant::read_only(&self.path, CLONE),
@@ -271,19 +298,15 @@ impl WorkClone {
                 VERIFICATION,
             ),
         };
-        let mut all = GIT_SETTINGS.to_vec();
-        all.extend_from_slice(arguments);
-        sandbox::run(&Execution {
-            program: GIT.into(),
-            arguments: all.iter().map(|argument| argument.to_string()).collect(),
-            directory: directory.into(),
-            grants,
-            environment: GIT_ENVIRONMENT
-                .iter()
-                .map(|(key, value)| (key.to_string(), value.to_string()))
-                .collect(),
-            ..Execution::default()
-        })
+        let mut git = isolated_git(directory, arguments, grants, None);
+        if access == Access::Origin {
+            // the commits of the session, which the origin does not hold
+            git.environment.push((
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES".into(),
+                format!("{VERIFICATION}/objects"),
+            ));
+        }
+        sandbox::run(&git)
     }
 }
 
@@ -308,37 +331,25 @@ impl Push<'_> {
     pub fn run(&self) -> io::Result<Pushed> {
         let commit = object_id(self.commit)?;
         let target = format!("{commit}:refs/heads/{}", self.branch);
-        let arguments = [
-            "-c",
-            "credential.helper=",
-            "-c",
-            CREDENTIAL_HELPER,
-            "-c",
-            "credential.interactive=false",
-            "push",
-            "--porcelain",
-            self.remote,
-            &target,
-        ];
-        let verification = Grant::read_only(self.verification, VERIFICATION);
+        let verification = vec![Grant::read_only(self.verification, VERIFICATION)];
         let object = format!("{commit}^{{commit}}");
-        let known = isolated_git(
+        let known = sandbox::run(&isolated_git(
+            VERIFICATION,
             &["cat-file", "-e", &object],
-            vec![verification.clone()],
+            verification.clone(),
             None,
-        )?;
+        ))?;
         if known.ended.exit != Exit::Code(0) {
             return Ok(Pushed::Rejected(format!(
                 "the verified commit {commit} is not on this machine"
             )));
         }
-        let ran = isolated_git_in(
+        let ran = sandbox::run(&isolated_git(
             VERIFICATION,
-            &arguments,
-            vec![verification],
-            vec![(self.token.to_string(), CREDENTIAL.into())],
-            Some(self.mediation.clone()),
-        )?;
+            &["push", "--porcelain", self.remote, &target],
+            verification,
+            Some((self.token.to_string(), self.mediation.clone())),
+        ))?;
         let stdout = String::from_utf8_lossy(&ran.stdout);
         let stderr = String::from_utf8_lossy(&ran.stderr);
         let told = format!("{} {}", stdout.trim(), stderr.trim());
@@ -360,7 +371,8 @@ pub enum Fetched {
 
 // Makes the mirror of a repository from the hosting when it is missing and brings it up to date
 // otherwise, under the isolation and through the mediator. A mirror with no remote stays as it is,
-// and asks no token.
+// and asks no token. The caller sees to it that nothing else makes, refreshes, clones or fetches
+// from the mirror meanwhile.
 pub fn mirror(
     mirror: &Path,
     remote: &str,
@@ -368,34 +380,52 @@ pub fn mirror(
     mediation: Mediation,
 ) -> io::Result<Fetched> {
     fs::create_dir_all(mirror)?;
-    // a clone that failed leaves the directory empty
+    // the place of a mirror stays empty until one was made whole
     let made = fs::read_dir(mirror)?.next().is_some();
-    if made && host_git(mirror, &["config", "--get", "remote.origin.url"]).is_err() {
-        return Ok(Fetched::Done);
+    if made {
+        // with a default, no remote is an answer of Git, and a Git that fails is no mirror that is up to date
+        let named = ["config", "--default", "", "--get", "remote.origin.url"];
+        let ran = sandbox::run(&isolated_git(
+            ORIGIN,
+            &named,
+            vec![Grant::read_only(mirror, ORIGIN)],
+            None,
+        ))?;
+        if ran.ended.exit != Exit::Code(0) {
+            return Err(failure(&named, &ran.stderr));
+        }
+        if ran.stdout.trim_ascii().is_empty() {
+            return Ok(Fetched::Done);
+        }
     }
     let token = match token() {
         Ok(token) => token,
         Err(refusal) => return Ok(Fetched::Rejected(refusal)),
     };
-    let mut arguments = vec![
-        "-c",
-        "credential.helper=",
-        "-c",
-        CREDENTIAL_HELPER,
-        "-c",
-        "credential.interactive=false",
-    ];
-    match made {
-        true => arguments.extend(["fetch", "--quiet", "--prune", "origin"]),
-        false => arguments.extend(["clone", "--quiet", "--mirror", remote, ORIGIN]),
-    }
-    let ran = isolated_git_in(
+    // made beside its place and moved there, since what a clone ended by force leaves would pass for a mirror
+    let draft = mirror.with_extension("new");
+    let (place, arguments): (&Path, &[&str]) = if made {
+        // shortcut: a refresh ended by force, with the executor or the machine, may leave a lock in the mirror: that of
+        // a reference refuses every later refresh that changes it, that of the maintenance keeps the mirror from being
+        // packed; remove the locks before a refresh once one is met
+        (mirror, &["fetch", "--quiet", "--prune", "origin"])
+    } else {
+        match fs::remove_dir_all(&draft) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        fs::create_dir(&draft)?;
+        (&draft, &["clone", "--quiet", "--mirror", remote, ORIGIN])
+    };
+    let ran = sandbox::run(&isolated_git(
         ORIGIN,
-        &arguments,
-        vec![Grant::writable(mirror, ORIGIN)],
-        vec![(token, CREDENTIAL.into())],
-        Some(mediation),
-    )?;
+        arguments,
+        vec![Grant::writable(place, ORIGIN)],
+        Some((token, mediation)),
+    ))?;
+    if !made && ran.ended.exit == Exit::Code(0) {
+        fs::rename(&draft, mirror)?;
+    }
     let told = String::from_utf8_lossy(&ran.stderr).trim().to_string();
     Ok(match ran.ended.exit {
         Exit::Code(0) => Fetched::Done,
@@ -407,49 +437,51 @@ pub fn mirror(
 // The head of a base branch in a mirror, which is the start commit of a work.
 pub fn base_head(mirror: &Path, base: &str) -> io::Result<Option<String>> {
     let reference = format!("refs/heads/{base}^{{commit}}");
-    let ran = isolated_git_in(
+    let ran = sandbox::run(&isolated_git(
         ORIGIN,
         &["rev-parse", "--verify", "--quiet", &reference],
         vec![Grant::read_only(mirror, ORIGIN)],
-        Vec::new(),
         None,
-    )?;
+    ))?;
     match ran.ended.exit {
         Exit::Code(0) => object_id(&String::from_utf8_lossy(&ran.stdout)).map(Some),
         _ => Ok(None),
     }
 }
 
+// An isolated Git. With the token and the mediator it reaches the hosting and carries the settings of that; with
+// neither its source is a local path, and it has no network.
 fn isolated_git(
-    arguments: &[&str],
-    grants: Vec<Grant>,
-    mediation: Option<Mediation>,
-) -> io::Result<sandbox::Ran> {
-    isolated_git_in(VERIFICATION, arguments, grants, Vec::new(), mediation)
-}
-
-fn isolated_git_in(
     directory: &str,
     arguments: &[&str],
     grants: Vec<Grant>,
-    files: Vec<(String, PathBuf)>,
-    mediation: Option<Mediation>,
-) -> io::Result<sandbox::Ran> {
-    let mut all = GIT_SETTINGS.to_vec();
-    all.extend_from_slice(arguments);
-    sandbox::run(&Execution {
+    hosting: Option<(String, Mediation)>,
+) -> Execution {
+    let settings: &[&str] = match hosting {
+        Some(_) => &HOSTING_SETTINGS,
+        None => &[],
+    };
+    let (token, mediation) = hosting.unzip();
+    Execution {
         program: GIT.into(),
-        arguments: all.iter().map(|argument| argument.to_string()).collect(),
+        arguments: [&GIT_SETTINGS, settings, arguments]
+            .concat()
+            .iter()
+            .map(|argument| argument.to_string())
+            .collect(),
         directory: directory.into(),
         grants,
-        files,
+        files: token
+            .map(|token| (token, CREDENTIAL.into()))
+            .into_iter()
+            .collect(),
         environment: GIT_ENVIRONMENT
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect(),
         mediation,
         ..Execution::default()
-    })
+    }
 }
 
 pub fn verification(work: &Path, name: &str) -> PathBuf {
@@ -483,16 +515,6 @@ fn refusal(action: &str, branch: &str, ran: &sandbox::Ran) -> String {
     )
 }
 
-fn host_git(directory: &Path, arguments: &[&str]) -> io::Result<String> {
-    let mut all = GIT_SETTINGS.to_vec();
-    all.extend_from_slice(arguments);
-    let output = sandbox::run_unisolated("git", &all, directory, &GIT_ENVIRONMENT)?;
-    if !output.status.success() {
-        return Err(failure(arguments, &output.stderr));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
 fn failure(arguments: &[&str], stderr: &[u8]) -> io::Error {
     io::Error::other(format!(
         "git {}: {}",
@@ -507,22 +529,30 @@ mod tests {
 
     use super::*;
 
+    fn host_git(directory: &Path, arguments: &[&str]) -> io::Result<String> {
+        let mut git = Command::new("git");
+        git.args(GIT_SETTINGS)
+            .args(arguments)
+            .current_dir(directory)
+            .envs(GIT_ENVIRONMENT)
+            // the identity as variables: `-c user.name` gives way to the author that Git exports to a hook that runs
+            // these tests
+            .envs([
+                ("GIT_AUTHOR_NAME", "test"),
+                ("GIT_AUTHOR_EMAIL", "test@localhost"),
+                ("GIT_COMMITTER_NAME", "test"),
+                ("GIT_COMMITTER_EMAIL", "test@localhost"),
+            ]);
+        let output = sandbox::run_unisolated(&mut git)?;
+        if !output.status.success() {
+            return Err(failure(arguments, &output.stderr));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
     fn commit_all(directory: &Path, message: &str) {
         host_git(directory, &["add", "--all"]).unwrap();
-        // the identity as variables: `-c user.name` gives way to the author that Git exports to a hook that runs
-        // these tests
-        let mut environment = GIT_ENVIRONMENT.to_vec();
-        environment.extend([
-            ("GIT_AUTHOR_NAME", "test"),
-            ("GIT_AUTHOR_EMAIL", "test@localhost"),
-            ("GIT_COMMITTER_NAME", "test"),
-            ("GIT_COMMITTER_EMAIL", "test@localhost"),
-        ]);
-        let mut commit = GIT_SETTINGS.to_vec();
-        commit.extend(["commit", "--quiet", "--message", message]);
-        let ran = sandbox::run_unisolated("git", &commit, directory, &environment).unwrap();
-        let told = String::from_utf8_lossy(&ran.stderr);
-        assert!(ran.status.success(), "{told}");
+        host_git(directory, &["commit", "--quiet", "--message", message]).unwrap();
     }
 
     fn origin(root: &Path) -> PathBuf {
@@ -570,10 +600,41 @@ mod tests {
         );
         assert_eq!(base_head(&origin, "gone").unwrap(), None);
         assert_eq!(
-            mirror(&root.join("missing.git"), remote, none, mediation).unwrap(),
+            mirror(&root.join("missing.git"), remote, none, mediation.clone()).unwrap(),
             Fetched::Rejected("no login".into())
         );
+        // where Git cannot say whether there is a remote, the mirror is not taken as one that is up to date
+        fs::write(origin.join(".git/config"), "[core\n").unwrap();
+        assert!(mirror(&origin, remote, asked, mediation).is_err());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_a_git_that_reaches_the_hosting_carries_its_login_and_ends_a_transfer_that_stalls() {
+        let stall = ["-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=60"];
+        let git = |hosting| {
+            let execution = isolated_git(ORIGIN, &["fetch", "origin"], Vec::new(), hosting);
+            let (settings, own) = execution.arguments.split_at(execution.arguments.len() - 2);
+            assert_eq!(own, ["fetch", "origin"]);
+            let ends_a_stall = settings.windows(stall.len()).any(|some| some == stall);
+            (ends_a_stall, execution.files, execution.mediation.is_some())
+        };
+        let mediation = Mediation {
+            roles: PathBuf::new(),
+            runtime: PathBuf::new(),
+            refused: Vec::new(),
+        };
+        // programs/executor/tests/isolation.rs shows that a making, a refresh and a push of the factory are such a Git
+        let handed = vec![("token".to_string(), PathBuf::from(CREDENTIAL))];
+        assert_eq!(git(Some(("token".into(), mediation))), (true, handed, true));
+        assert_eq!(git(None), (false, Vec::new(), false));
+        // what Git 2.47.3 was seen to say of a stall before and during a transfer: a transient failure, no refusal
+        for told in [
+            "fatal: unable to access 'https://github.com/owner/api.git/': Operation too slow. Less than 1 bytes/sec transferred the last 60 seconds",
+            "error: RPC failed; curl 28 Operation too slow. Less than 1 bytes/sec transferred the last 60 seconds\nfatal: the remote end hung up unexpectedly",
+        ] {
+            assert!(!REFUSALS.iter().any(|refusal| told.contains(refusal)));
+        }
     }
 
     #[test]
@@ -591,6 +652,7 @@ mod tests {
         host_git(&named, &["remote", "add", "origin", remote]).unwrap();
         fs::write(named.join("staged.md"), "staged\n").unwrap();
         host_git(&named, &["add", "--all"]).unwrap();
+        let trace = root.join("trace");
         // what Git exports to a hook and to `rebase --exec`, and what a shell for dotfiles holds
         let child = Command::new(std::env::current_exe().unwrap())
             .env("FACTORY_TEST_NAMED", "1")
@@ -608,6 +670,8 @@ mod tests {
             .env("GIT_AUTHOR_EMAIL", "hook@localhost")
             .env("GIT_COMMITTER_NAME", "hook")
             .env("GIT_COMMITTER_EMAIL", "hook@localhost")
+            // every Git on the host writes its command here, and none in isolation, whose environment is its own
+            .env("GIT_TRACE", &trace)
             .output()
             .unwrap();
         // the child read and wrote its own mirrors and clones: a mirror with no remote asked no token
@@ -618,6 +682,12 @@ mod tests {
         assert_eq!(log, "base\n");
         let status = host_git(&named, &["status", "--porcelain"]).unwrap();
         assert_eq!(status, "A  staged.md\n");
+        // no Git on the host read a mirror: the ones traced are those of the tests
+        let trace = fs::read_to_string(trace).unwrap();
+        assert!(trace.contains("git commit"), "{trace}");
+        for read in ["remote.origin.url", "--branches"] {
+            assert!(!trace.contains(read), "{read} in {trace}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -665,13 +735,15 @@ mod tests {
                 .unwrap()
                 .contains("the author test <test@localhost>")
         );
+        // the commit of an earlier session, which the origin does not hold, keeps the identity it was made under
         assert_eq!(
             clone
-                .foreign_commit(&base, &base, &identity("owner"))
+                .foreign_commit(&built, &built, &identity("owner"))
                 .unwrap(),
             None
         );
-        // putting the clone back brings the moved head of the origin along
+        // a fetch brings the moved head of the origin along
+        clone.fetch().unwrap();
         clone.put_back("factory/w1", &built).unwrap();
         assert_eq!(
             host_git(clone.path(), &["rev-parse", "origin/main"]).unwrap(),
@@ -688,6 +760,68 @@ mod tests {
         );
         assert!(!clone.path().join("untracked.md").exists());
         assert!(clone.path().join("cache/kept").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_commits_of_a_base_that_a_session_merged_are_not_its_own_also_once_the_origin_moved_on() {
+        let Some(root) = root("merged-base") else {
+            return;
+        };
+        let origin = origin(&root);
+        let start = base_head(&origin, "main").unwrap().unwrap();
+        let commit_as = |directory: &Path, name: &str| {
+            let author = format!("--author={name} <{name}@localhost>");
+            let commit = ["commit", "--quiet", "--allow-empty", &author, "-m", name];
+            host_git(directory, &commit).unwrap();
+        };
+        commit_as(&origin, "colleague");
+        let clone = WorkClone::ensure(&origin, &root.join("work/repositories/api")).unwrap();
+        clone.put_back("factory/w1", &start).unwrap();
+        commit_as(clone.path(), "test");
+        let merge = ["merge", "--quiet", "--no-edit", "origin/main"];
+        host_git(clone.path(), &merge).unwrap();
+        // the refresh for another work, or for a fresh start of this one, brings a head this clone did not take
+        commit_as(&origin, "colleague");
+
+        let identity = ("test".to_string(), "test@localhost".to_string());
+        let foreign = || {
+            let handed = clone.handed_back("factory/w1", &start).unwrap();
+            let Handed::Descends(commit) = handed else {
+                panic!("{handed:?}");
+            };
+            clone.foreign_commit(&commit, &start, &identity).unwrap()
+        };
+        assert_eq!(foreign(), None);
+        // a head that Git lists and then cannot read, as one that the refresh for another work takes away meanwhile,
+        // ends no check, and a commit that it cannot read always does
+        fs::write(origin.join(".git/refs/heads/gone"), "").unwrap();
+        assert_eq!(foreign(), None);
+        let unread = clone.foreign_commit(&"1".repeat(40), &start, &identity);
+        assert!(unread.is_err(), "{unread:?}");
+        commit_as(clone.path(), "other");
+        assert!(foreign().unwrap().contains("the author other <other@"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_maintenance_that_a_fetch_starts_ends_before_the_fetch_does() {
+        let Some(root) = root("maintenance") else {
+            return;
+        };
+        let origin = origin(&root);
+        let clone = WorkClone::ensure(&origin, &root.join("work/repositories/api")).unwrap();
+        // each fetch leaves a pack, and the second one makes the clone due for a maintenance, which packs all into one
+        for limit in ["fetch.unpackLimit", "gc.autoPackLimit"] {
+            host_git(clone.path(), &["config", limit, "1"]).unwrap();
+        }
+        for moved in ["one", "two"] {
+            fs::write(origin.join("readme.md"), moved).unwrap();
+            commit_all(&origin, moved);
+            clone.fetch().unwrap();
+        }
+        let left = host_git(clone.path(), &["count-objects", "-v"]).unwrap();
+        assert!(left.contains("\npacks: 1\n"), "{left}");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -757,10 +891,14 @@ mod tests {
         Some((root, clone, built, orphan))
     }
 
-    fn plain_git_says_it_descends(clone: &WorkClone, start: &str, commit: &str) -> bool {
-        let arguments = ["merge-base", "--is-ancestor", start, commit];
-        let ran = sandbox::run_unisolated("git", &arguments, clone.path(), &[]).unwrap();
+    fn plain_git(clone: &WorkClone, arguments: &[&str]) -> bool {
+        let mut git = Command::new("git");
+        let ran = sandbox::run_unisolated(git.args(arguments).current_dir(clone.path())).unwrap();
         ran.status.success()
+    }
+
+    fn plain_git_says_it_descends(clone: &WorkClone, start: &str, commit: &str) -> bool {
+        plain_git(clone, &["merge-base", "--is-ancestor", start, commit])
     }
 
     #[test]
@@ -768,8 +906,7 @@ mod tests {
         let Some((root, clone, built, orphan)) = rewritten_history("replace") else {
             return;
         };
-        let graft = ["replace", "--graft", &orphan, &built];
-        sandbox::run_unisolated("git", &graft, clone.path(), &[]).unwrap();
+        assert!(plain_git(&clone, &["replace", "--graft", &orphan, &built]));
         assert!(plain_git_says_it_descends(&clone, &built, &orphan));
 
         let handed = clone.handed_back("factory/w1", &built).unwrap();

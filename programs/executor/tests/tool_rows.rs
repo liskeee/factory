@@ -2,6 +2,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use sandbox::{Ended, Execution, Exit, Grant, MEDIATOR_LOG, Mediation};
@@ -73,9 +74,10 @@ impl Root {
     fn clone_of(&self, checkout: &Path) {
         let work = self.path("work");
         fs::remove_dir(&work).unwrap();
-        let (checkout, work) = (checkout.to_str().unwrap(), work.to_str().unwrap());
-        let arguments = ["clone", "--quiet", "--no-hardlinks", checkout, work];
-        let ran = sandbox::run_unisolated("git", &arguments, Path::new("."), &[]).unwrap();
+        let mut git = Command::new("git");
+        git.args(["clone", "--quiet", "--no-hardlinks"])
+            .args([checkout, &work]);
+        let ran = sandbox::run_unisolated(&mut git).unwrap();
         let told = String::from_utf8_lossy(&ran.stderr);
         assert!(ran.status.success(), "{told}");
     }

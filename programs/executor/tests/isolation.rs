@@ -7,6 +7,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use repositories::{Fetched, Push, Pushed};
 use sandbox::{Ended, Execution, Exit, Grant, MEDIATOR_LOG, Mediation, Role, SESSION_HOME};
 
 const ROLES: &str = env!("CARGO_BIN_EXE_factory-executor");
@@ -489,4 +490,120 @@ fn a_host_the_session_refuses_is_refused_by_the_mediator_before_any_lookup() {
         ),
         "{log}"
     );
+}
+
+#[test]
+fn a_mirror_and_a_push_reach_the_hosting_through_the_mediator_alone() {
+    let Some(root) = root("hosting-git") else {
+        return;
+    };
+    let git = |arguments: &[&str]| {
+        let mut git = Command::new("git");
+        git.args(arguments).current_dir(root.path("work")).envs([
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_AUTHOR_NAME", "test"),
+            ("GIT_AUTHOR_EMAIL", "test@localhost"),
+            ("GIT_COMMITTER_NAME", "test"),
+            ("GIT_COMMITTER_EMAIL", "test@localhost"),
+        ]);
+        let ran = sandbox::run_unisolated(&mut git).unwrap();
+        let told = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "{told}");
+        String::from_utf8(ran.stdout).unwrap().trim().to_string()
+    };
+    // the mediator refuses the host before any lookup, so nothing leaves the machine
+    let remote = "https://git.invalid/owner/api.git";
+    let mediation = || Mediation {
+        roles: ROLES.into(),
+        runtime: root.path("run"),
+        refused: vec!["git.invalid".into()],
+    };
+    let refresh = |mirror: &str| {
+        let token = || Ok("token".to_string());
+        repositories::mirror(&root.path(mirror), remote, token, mediation()).unwrap()
+    };
+    let refused = || {
+        let log = root.mediator_log();
+        log.matches("refused CONNECT git.invalid:443").count()
+    };
+
+    let making = refresh("new.git");
+    assert!(matches!(making, Fetched::Failed(_)), "{making:?}");
+    assert_eq!(refused(), 1);
+    let left = fs::read_dir(root.path("new.git")).unwrap().count();
+    assert_eq!(left, 0, "a making that failed left a mirror behind");
+
+    // a repository that is a mirror with a remote, and holds the commit to push
+    git(&["init", "--quiet", "--bare"]);
+    let tree = git(&["hash-object", "-w", "-t", "tree", "/dev/null"]);
+    let commit = git(&["commit-tree", &tree, "-m", "base"]);
+    git(&["remote", "add", "--mirror=fetch", "origin", remote]);
+    let refreshed = refresh("work");
+    assert!(matches!(refreshed, Fetched::Failed(_)), "{refreshed:?}");
+    assert_eq!(refused(), 2);
+
+    let push = Push {
+        verification: &root.path("work"),
+        commit: &commit,
+        remote,
+        branch: "factory/main/w1",
+        token: "token",
+        mediation: mediation(),
+    };
+    let pushed = push.run().unwrap();
+    assert!(matches!(pushed, Pushed::Failed(_)), "{pushed:?}");
+    assert_eq!(refused(), 3);
+}
+
+#[test]
+fn a_mirror_is_made_whole_or_not_at_all_and_a_refresh_brings_what_changed_since() {
+    let Some(root) = root("making") else {
+        return;
+    };
+    // the roles of the executor, with a hosting inside the execution; its ssh kills the Git that asks it for the
+    // branches, when the configuration names the hosting and no branch yet. Once a mirror is there, the hosting has
+    // moved its base and deleted its branch `gone`
+    let roles = format!(
+        r#"#!/bin/sh
+[ "$2" = session-entry ] || exec '{ROLES}' "$@"
+shift 2
+git init --quiet --initial-branch=main /tmp/api
+commit='git -C /tmp/api -c user.name=test -c user.email=test@localhost commit --quiet --allow-empty -m'
+$commit base
+if [ -e HEAD ]; then $commit moved; else git -C /tmp/api branch gone; fi
+GIT_SSH_COMMAND='kill -KILL $PPID;' exec "$@"
+"#
+    );
+    fs::write(root.path("script"), roles).unwrap();
+    // `install` writes the program, so no other test of this process holds it open while it is started
+    let mut install = Command::new("install");
+    install.args(["-m", "755", "script", "roles"]);
+    assert!(install.current_dir(&root.0).status().unwrap().success());
+    let mirror = root.path("api.git");
+    let make = |remote: &str| {
+        let mediation = Mediation {
+            roles: root.path("roles"),
+            runtime: root.path("run"),
+            refused: Vec::new(),
+        };
+        repositories::mirror(&mirror, remote, || Ok("token".into()), mediation).unwrap()
+    };
+
+    let killed = make("ssh://git.invalid/owner/api.git");
+    assert!(matches!(killed, Fetched::Failed(_)), "{killed:?}");
+    let left = fs::read_dir(&mirror).unwrap().count();
+    assert_eq!(left, 0, "a making ended by force passes for a mirror");
+    let heads = || ["main", "gone"].map(|of| repositories::base_head(&mirror, of).unwrap());
+    assert_eq!(make("/tmp/api"), Fetched::Done);
+    let [made, gone] = heads();
+    assert!(made.is_some() && gone == made);
+
+    assert_eq!(make("/tmp/api"), Fetched::Done);
+    let [moved, gone] = heads();
+    assert!(
+        moved.is_some() && moved != made,
+        "a refresh brought nothing"
+    );
+    assert_eq!(gone, None, "a refresh left a branch that is deleted");
 }

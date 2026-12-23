@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -40,6 +41,22 @@ fn scene(factory: &Factory, session: u32, script: &str) {
 
 fn after_remark(factory: &Factory, session: u32, script: &str) {
     factory.write(&format!("scenes/{session}.after-remark.sh"), script);
+}
+
+// where nothing answers an isolated Git, so no refresh of a scenario leaves the machine
+const NOWHERE: &str = "https://127.0.0.1/owner/api.git";
+
+// A program of the machine in `bin`, with which the PATH of the executor begins. Each run writes down its arguments
+// and the GIT_DIR it got, which only a start under the launch guard takes away.
+fn program(factory: &Factory, name: &str, script: &str) {
+    let ran = format!("echo \"${{GIT_DIR-none}} {name} $*\" >> ran");
+    factory.write("script", &format!("#!/bin/sh\n{ran}\n{script}\n"));
+    // `install` writes the program, so no other test of this process holds it open while it is started
+    let installed = Command::new("install")
+        .args(["-D", "-m", "755", "script", &format!("bin/{name}")])
+        .current_dir(&factory.root)
+        .status();
+    assert!(installed.unwrap().success());
 }
 
 fn scene_file(factory: &Factory, name: &str) -> String {
@@ -1681,13 +1698,13 @@ fn the_machine_stops_a_work_for_its_identity_a_host_tool_and_a_toolchain_until_t
                 root.join("identity").display().to_string(),
             ),
             ("PATH", root.join("bin").display().to_string()),
+            ("GIT_DIR", "/nowhere".into()),
         ],
         &[],
     ) else {
         return;
     };
-    fs::create_dir_all(factory.path("bin")).unwrap();
-    std::os::unix::fs::symlink("/usr/bin/git", factory.path("bin/git")).unwrap();
+    program(&factory, "git", "exec /usr/bin/git \"$@\"");
     set_up(&factory);
     factory.ok(&["project", "toolchains", "bookshop", "fake@1.0"]);
     // `[` is a program of /usr/bin whose name is no word, as `g++` is
@@ -1738,9 +1755,36 @@ fn the_machine_stops_a_work_for_its_identity_a_host_tool_and_a_toolchain_until_t
         "the install of fake@1.0 failed: cannot run mise: No such file or directory (os error 2)",
     );
 
-    factory.note("The toolchain is installed by hand, and the work walks to its operation.");
-    let bin = factory.path("state/factory/toolchains/installs/fake/1.0/bin");
-    fs::create_dir_all(&bin).unwrap();
+    factory.note("mise is on the machine now, and the version cannot be downloaded.");
+    program(
+        &factory,
+        "mise",
+        "echo 'mise ERROR no fake 1.0' >&2; exit 1",
+    );
+    let run = factory.run(&["work", "retry", "w1", "--wait"]);
+    stopped(
+        run,
+        "the install of fake@1.0 failed: mise ERROR no fake 1.0",
+    );
+
+    factory.note(
+        "mise installs the toolchain; the mirror of api names a hosting, where `gh` has no login.",
+    );
+    program(
+        &factory,
+        "mise",
+        r#"echo "$* into $MISE_DATA_DIR by $MISE_CACHE_DIR, corepack $MISE_NODE_COREPACK" >> mise.ran
+/usr/bin/mkdir -p "$MISE_DATA_DIR/installs/fake/1.0/bin""#,
+    );
+    program(&factory, "gh", "echo 'no login' >&2; exit 1");
+    factory.git(&mirror("api"), &["remote", "add", "origin", NOWHERE]);
+    stopped(
+        factory.run(&["work", "retry", "w1", "--wait"]),
+        "the hosting refused: the mirror of api was refused: the hosting login of `gh` on this machine does not work: `gh auth token` said: no login; log in to `gh` on this machine and answer `retry`",
+    );
+
+    factory.note("The mirror names no hosting any more, and the work walks to its operation.");
+    factory.git(&mirror("api"), &["remote", "remove", "origin"]);
     let run = factory.run(&["work", "retry", "w1", "--wait"]);
     assert!(
         run.stdout.contains("stopped at open-pull-request"),
@@ -1748,13 +1792,88 @@ fn the_machine_stops_a_work_for_its_identity_a_host_tool_and_a_toolchain_until_t
         run.stdout,
         run.stderr
     );
+    let data = factory.path("state/factory/toolchains");
+    let data = data.display();
+    assert_eq!(
+        read(&factory.path("mise.ran")),
+        format!("install --yes fake@1.0 into {data} by {data}/cache, corepack 1\n"),
+        "an installed version is not asked for again"
+    );
+    let ran = read(&factory.path("ran"));
+    let started = [
+        "none gh auth token --hostname github.com",
+        "none git config --global --get user.email",
+        "none git config --global --get user.name",
+        "none mise install --yes fake@1.0",
+    ];
+    assert_eq!(
+        BTreeSet::from_iter(ran.lines()),
+        BTreeSet::from(started),
+        "the programs of the machine start under the launch guard"
+    );
     let show = factory.ok(&["work", "show", "w1"]);
     let base = trimmed(factory.git(&mirror("api"), &["rev-parse", "HEAD"]));
-    // no session of Plan ran before the three stops, so none of the retries made a visit or a repeated session
+    // no session of Plan ran before these stops, so none of the retries made a visit or a repeated session
     assert!(
         history_line(&show, "Plan visit 1")
             .contains(&format!("recorded api {base}; session strong, first, ")),
         "{show}"
+    );
+}
+
+#[test]
+fn a_refresh_that_fails_for_a_while_is_ordered_again_and_starts_no_session_until_one_passes() {
+    let root =
+        std::env::temp_dir().join(format!("factory-executor-refresh-{}", std::process::id()));
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let Some(factory) = Factory::start_processes_with(
+        "executor-refresh",
+        &[("PATH", path)],
+        &[("FACTORY_POLL_SECONDS", "1".into())],
+    ) else {
+        return;
+    };
+    program(&factory, "gh", "echo token");
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    scene(&factory, 1, PASSED);
+
+    factory.note("The mirror of api names a hosting that does not answer.");
+    factory.git(&mirror("api"), &["remote", "add", "origin", NOWHERE]);
+    let filing = factory.begin(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "asking",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "--wait",
+        "Greet the readers.",
+    ]);
+    let failed = "w1: the refresh of a mirror failed for a while, retrying: api: ";
+    let ordered_again = (0..1500).any(|_| {
+        thread::sleep(Duration::from_millis(20));
+        let log = read(&factory.path("factory-engine.log"));
+        log.matches(failed).count() >= 2
+    });
+    assert!(ordered_again, "a failed refresh was not ordered again");
+    assert!(
+        !factory.path("scenes/sessions").exists(),
+        "a session started on a mirror whose refresh failed"
+    );
+
+    factory.note("The next refresh passes, and the session starts.");
+    factory.git(&mirror("api"), &["remote", "remove", "origin"]);
+    let run = filing.finish(&factory);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains("Note visit 1: passed"),
+        "{}",
+        run.stdout
     );
 }
 

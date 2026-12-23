@@ -22,7 +22,7 @@ use sessions::{
     StandInHarness, StandInSession, Usage,
 };
 
-use crate::Options;
+use crate::{Options, locks};
 
 pub const UNRESOLVED: &str = "unresolved-execution";
 const SILENT: &str = "the session showed no sign of life for 30 minutes";
@@ -363,10 +363,8 @@ fn acp_harness<'a>(
 // The global Git identity of the machine, read before every session and recorded nowhere.
 pub fn identity() -> Option<(String, String)> {
     let read = |key: &str| {
-        let output = Command::new("git")
-            .args(["config", "--global", "--get", key])
-            .output()
-            .ok()?;
+        let arguments = ["config", "--global", "--get", key];
+        let output = sandbox::run_unisolated(Command::new("git").args(arguments)).ok()?;
         let value = String::from_utf8(output.stdout).ok()?.trim().to_string();
         (output.status.success() && !value.is_empty() && !value.contains(char::is_control))
             .then_some(value)
@@ -375,7 +373,7 @@ pub fn identity() -> Option<(String, String)> {
 }
 
 // Installs with mise, on the host and into a directory of the factory's own, what is not there
-// yet; a failure names the toolchain and its cause.
+// yet, one install at a time; a failure names the toolchain and its cause.
 pub fn toolchains(
     state: &Path,
     list: &[String],
@@ -396,14 +394,19 @@ pub fn toolchains(
             _ => return Err(failed("it is no name@version")),
         };
         let place = data.join("installs").join(name).join(version);
+        // mise makes `bin` before it is done, so a version that another work installs now is waited for
+        let _version = locks::lock(&place);
         if !place.join("bin").is_dir() {
-            let output = Command::new("mise")
-                .args(["install", "--yes", toolchain])
+            // shortcut: an install has no time limit, and one that stalls holds every work that misses a version for
+            // good; give it a time limit once an install is seen to stall
+            let _installs = locks::lock(&data);
+            let mut mise = Command::new("mise");
+            mise.args(["install", "--yes", toolchain])
                 .env("MISE_DATA_DIR", &data)
                 .env("MISE_CACHE_DIR", data.join("cache"))
                 // without its Corepack shims a session has no pnpm and no yarn on a read-only Node
-                .env("MISE_NODE_COREPACK", "1")
-                .output()
+                .env("MISE_NODE_COREPACK", "1");
+            let output = sandbox::run_unisolated(&mut mise)
                 .map_err(|error| failed(&format!("cannot run mise: {error}")))?;
             if output.status.success() && !place.join("bin").is_dir() {
                 return Err(failed("mise installed it with no bin directory"));
@@ -517,7 +520,7 @@ fn run_session(
                 .map(|file| (Path::new(FOLDER).join(&file.path), factory_kind(&file.path))),
         )
         .collect();
-    let clones = prepare_clones(options, order, &layout, first)?;
+    let clones = prepare_clones(options, order, &layout.repositories, first)?;
     if first {
         fs::write(&prepared, &visit).map_err(|error| format!("{}: {error}", prepared.display()))?;
     }
@@ -1029,7 +1032,7 @@ fn commits(
 fn prepare_clones(
     options: &Options,
     order: &SessionOrder,
-    layout: &Layout,
+    places: &Path,
     first: bool,
 ) -> Result<Vec<HeldClone>, Failed> {
     let mut clones = Vec::new();
@@ -1038,16 +1041,27 @@ fn prepare_clones(
         let directory = name(&repository.name)?;
         let in_repository =
             |error: io::Error| failed(&format!("repository {}", repository.name), error);
-        let place = layout.repositories.join(directory);
+        let place = places.join(directory);
         // after a question the clone stays as the session left it; one that is gone starts from the recorded commit
         let left = !order.answered.is_empty() && place.exists();
-        let clone = WorkClone::ensure(&mirror, &place).map_err(in_repository)?;
+        // the mirror is held for a clone or a fetch and no longer: a checkout runs what a session left in its clone
+        // shortcut: a fetch reads the configuration of the clone too, and one that a session made to hang holds the
+        // mirror for good; give it a time limit once a session is seen to do that
+        let clone = {
+            let _mirror = locks::lock(&mirror);
+            WorkClone::ensure(&mirror, &place).map_err(in_repository)?
+        };
+        let fetch = || {
+            let _mirror = locks::lock(&mirror);
+            clone.fetch()
+        };
         let start = match (&repository.commit, repository.writable) {
             (Some(commit), true) => commit.clone(),
             _ => repository.start.clone(),
         };
         if first && !left {
             let put_back = || {
+                fetch()?;
                 if repository.writable {
                     clone.put_back(&order.branch, &start)
                 } else {
@@ -1065,7 +1079,7 @@ fn prepare_clones(
                 put => put,
             }
             .map_err(in_repository)?;
-        } else if let Err(error) = clone.fetch() {
+        } else if let Err(error) = fetch() {
             // a kept clone stays as the session left it, also where Git no longer runs in it
             if sandbox::unresolved(&error).is_some() {
                 return Err(in_repository(error));
@@ -1338,7 +1352,138 @@ fn name(word: &str) -> Result<&str, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::*;
+
+    #[test]
+    fn an_install_holds_its_version_and_every_other_install_and_no_installed_version() {
+        let Some(state) = std::env::var_os("FACTORY_TEST_INSTALLS").map(PathBuf::from) else {
+            // this test once more, in a process whose `mise` is a script: it makes `bin` first, as mise does, and ends
+            // once it is let go
+            let state = crate::tests::options("installs").state;
+            fs::create_dir_all(state.join("toolchains/installs/node/1.0/bin")).unwrap();
+            let script = r#"#!/bin/sh
+mkdir -p "$MISE_DATA_DIR/installs/${3%@*}/${3#*@}/bin"
+echo "$3" >> ran
+for i in $(seq 500); do [ -e go ] && exit; sleep 0.02; done
+exit 1
+"#;
+            fs::write(state.join("script"), script).unwrap();
+            // `install` writes the program, so no other test of this process holds it open while it is started
+            let mut install = Command::new("install");
+            install.args(["-m", "755", "script", "mise"]);
+            assert!(install.current_dir(&state).status().unwrap().success());
+            let name = "session::tests::an_install_holds_its_version_and_every_other_install_and_no_installed_version";
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .current_dir(&state)
+                .env("FACTORY_TEST_INSTALLS", &state)
+                .env("PATH", format!("{}:/usr/bin:/bin", state.display()))
+                .output()
+                .unwrap();
+            let told = String::from_utf8_lossy(&child.stdout);
+            assert!(told.contains("test result: ok. 1 passed"), "{told}");
+            fs::remove_dir_all(&state).unwrap();
+            return;
+        };
+        let (says, heard) = mpsc::channel();
+        let ask = |list: &[&str]| {
+            let list: Vec<_> = list.iter().map(|toolchain| toolchain.to_string()).collect();
+            let (state, says) = (state.clone(), says.clone());
+            thread::spawn(move || says.send(toolchains(&state, &list)));
+        };
+        let installed = |name: &str| {
+            let place = state.join("toolchains/installs").join(name).join("1.0");
+            (name.to_string(), place)
+        };
+        let soon = || heard.recv_timeout(Duration::from_secs(10)).unwrap();
+        let ran = || fs::read_to_string(state.join("ran")).unwrap_or_default();
+
+        ask(&["rust@1.0"]);
+        let installs = (0..500).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            !ran().is_empty()
+        });
+        assert!(installs, "mise was not asked");
+        ask(&["node@1.0"]);
+        assert_eq!(soon(), Ok(vec![installed("node")]));
+        // the version whose `bin` is there already, and another one behind an installed one
+        ask(&["rust@1.0"]);
+        ask(&["node@1.0", "ripgrep@1.0"]);
+        let early = heard.recv_timeout(Duration::from_millis(500));
+        assert!(early.is_err(), "taken before it was installed: {early:?}");
+        assert_eq!(ran(), "rust@1.0\n", "two installs ran at once");
+        fs::write(state.join("go"), "").unwrap();
+        // each work gets every toolchain of its list, in the order of the list
+        let mut taken = [soon(), soon(), soon()].map(Result::unwrap);
+        taken.sort();
+        assert_eq!(
+            taken.concat(),
+            ["node", "ripgrep", "rust", "rust"].map(installed)
+        );
+        assert_eq!(ran(), "rust@1.0\nripgrep@1.0\n");
+    }
+
+    #[test]
+    fn a_clone_reads_its_mirror_alone_and_its_checkout_holds_no_mirror() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let options = crate::tests::options("clone-lock");
+        let mirror = crate::tests::mirror(&options);
+        let start = repositories::base_head(&mirror, "main").unwrap().unwrap();
+        let order: SessionOrder = serde_json::from_value(serde_json::json!({
+            "work": "w1", "step": "Build", "visit": 1, "harness": STAND_IN, "configuration": null,
+            "class": "fast", "skill": null, "skills": [], "request": "", "start": {"start": "first"},
+            "branch": "factory/main/w1", "toolchains": [], "reason": null, "answered": [],
+            "repositories": [{"name": "api", "writable": true, "address": "github:owner/api",
+                "start": start, "commit": null}],
+            "folder": [], "standing_answers": "", "instructions": [], "earlier": [],
+        }))
+        .unwrap();
+        let places = options.state.join("works/w1/repositories");
+        let clone = places.join("api");
+        let prepare = || prepare_clones(&options, &order, &places, true).is_ok();
+        thread::scope(|scope| {
+            let let_go = crate::tests::hold_next_git(&mirror);
+            let first = scope.spawn(prepare);
+            let (beside_the_clone, _) = let_go();
+            assert!(first.join().unwrap());
+            assert!(!beside_the_clone, "a mirror was entered during a clone");
+
+            // a session leaves a clone that holds up its next checkout until the test lets it go, and ends by itself
+            // where the test failed before that
+            let git = clone.join(".git");
+            let held = "touch .git/held; for i in $(seq 400); do [ -e .git/go ] && break; sleep 0.05; done; cat";
+            let config = fs::read_to_string(git.join("config")).unwrap();
+            let config = format!("{config}[filter \"held\"]\n\tsmudge = \"{held}\"\n");
+            fs::write(git.join("config"), config).unwrap();
+            fs::write(git.join("info/attributes"), "*.md filter=held\n").unwrap();
+            fs::remove_file(clone.join("notes.md")).unwrap();
+
+            let let_go = crate::tests::hold_next_git(&mirror);
+            let second = scope.spawn(prepare);
+            let (beside_the_fetch, entered) = let_go();
+            let checked_out = (0..500).any(|_| {
+                thread::sleep(Duration::from_millis(20));
+                git.join("held").exists()
+            });
+            let beside_the_checkout = entered.recv_timeout(Duration::from_secs(5)).is_ok();
+            fs::write(git.join("go"), "").unwrap();
+            assert!(second.join().unwrap() && checked_out);
+            assert!(
+                !beside_the_fetch,
+                "another order entered a mirror while a clone fetched from it"
+            );
+            assert!(
+                beside_the_checkout,
+                "the checkout of one work held the mirror"
+            );
+        });
+        fs::remove_dir_all(&options.state).unwrap();
+    }
 
     // a session at its stop, whose end is confirmed or, with a namespace, is not
     struct Stopping(Option<u64>);

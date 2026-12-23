@@ -1,3 +1,4 @@
+mod locks;
 mod operation;
 mod programs;
 mod session;
@@ -242,7 +243,91 @@ fn served(written: io::Result<()>, refused: Option<Failure>) -> io::Result<Serve
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Path;
+    use std::process::Command;
+    use std::thread;
+
+    use rustix::fs::{CWD, FileType, Mode, OFlags};
+
     use super::*;
+
+    // an executor on a state directory of its own, with nothing else named
+    pub fn options(name: &str) -> Options {
+        let state = std::env::temp_dir().join(format!("executor-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&state);
+        Options {
+            channel: PathBuf::new(),
+            control: PathBuf::new(),
+            state,
+            harness: None,
+            scenes: None,
+            stand_in_silence: Duration::ZERO,
+            owner_home: None,
+            roles: PathBuf::new(),
+        }
+    }
+
+    // the mirror of github:owner/api with one commit and no remote, which the executor takes as it is
+    pub fn mirror(options: &Options) -> PathBuf {
+        let mirror = options.state.join("mirrors/github/owner/api.git");
+        fs::create_dir_all(&mirror).unwrap();
+        fs::write(mirror.join("notes.md"), "base\n").unwrap();
+        for arguments in [
+            &["init", "--quiet", "--initial-branch=main"][..],
+            &["add", "--all"],
+            &["commit", "--quiet", "--message", "base"],
+        ] {
+            let mut git = Command::new("git");
+            git.args(arguments).current_dir(&mirror).envs([
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_AUTHOR_NAME", "test"),
+                ("GIT_AUTHOR_EMAIL", "test@localhost"),
+                ("GIT_COMMITTER_NAME", "test"),
+                ("GIT_COMMITTER_EMAIL", "test@localhost"),
+            ]);
+            let ran = sandbox::run_unisolated(&mut git).unwrap();
+            let told = String::from_utf8_lossy(&ran.stderr);
+            assert!(ran.status.success(), "{told}");
+        }
+        mirror
+    }
+
+    // Makes the next Git in the mirror stand at the configuration it reads, which is a pipe until then. The call this
+    // gives waits for that Git, has another order ask for the mirror and lets Git go on. It tells whether that order
+    // entered beside Git, and gives the channel on which the order says that it entered.
+    pub fn hold_next_git(mirror: &Path) -> impl FnOnce() -> (bool, mpsc::Receiver<()>) {
+        let (mirror, config) = (mirror.to_path_buf(), mirror.join(".git/config"));
+        let content = fs::read(&config).unwrap();
+        fs::remove_file(&config).unwrap();
+        let mode = Mode::RUSR | Mode::WUSR;
+        rustix::fs::mknodat(CWD, &config, FileType::Fifo, mode, 0).unwrap();
+        move || {
+            let mut writes = File::options();
+            // with NONBLOCK the pipe opens only where a Git reads it
+            writes
+                .write(true)
+                .custom_flags(OFlags::NONBLOCK.bits() as i32);
+            let pipe = (0..500).find_map(|_| {
+                thread::sleep(Duration::from_millis(20));
+                writes.open(&config).ok()
+            });
+            // every later read finds the file again
+            fs::remove_file(&config).unwrap();
+            fs::write(&config, &content).unwrap();
+            let mut pipe = pipe.expect("no Git came into the mirror");
+            let (says, entered) = mpsc::channel();
+            thread::spawn(move || {
+                let _held = locks::lock(&mirror);
+                says.send(())
+            });
+            let beside_git = entered.recv_timeout(Duration::from_millis(200)).is_ok();
+            pipe.write_all(&content).unwrap();
+            (beside_git, entered)
+        }
+    }
 
     #[test]
     fn an_end_that_could_not_be_confirmed_counts_also_when_the_engine_cannot_be_told() {

@@ -43,7 +43,8 @@ pub fn executor_control_channel_path() -> Result<PathBuf, String> {
     Ok(runtime_directory()?.join("executor-control.sock"))
 }
 
-// The token of the hosting login that `gh` keeps on this machine, asked at every use and kept nowhere.
+// The token of the hosting login that `gh` keeps on this machine, asked at every use and kept nowhere. The executor
+// starts `gh` itself, under its launch guard, and gives the answer to `login_token`.
 pub fn hosting_token(host: &str) -> Result<String, String> {
     login_token(
         Command::new("gh")
@@ -53,7 +54,8 @@ pub fn hosting_token(host: &str) -> Result<String, String> {
     )
 }
 
-fn login_token(output: io::Result<Output>) -> Result<String, String> {
+// The token in the answer of `gh auth token`.
+pub fn login_token(output: io::Result<Output>) -> Result<String, String> {
     let cause = match output {
         Err(error) => format!("`gh` cannot be started: {error}"),
         Ok(output) if !output.status.success() => format!(

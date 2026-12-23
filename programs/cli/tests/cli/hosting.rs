@@ -559,6 +559,57 @@ fn a_refusal_by_the_hosting_stops_the_work_and_a_retry_runs_the_step_again() {
 }
 
 #[test]
+fn two_works_filed_together_where_no_mirror_is_yet_both_reach_their_first_session() {
+    let Some(run) = start("two-works", "900", None) else {
+        return;
+    };
+    let factory = &run.factory;
+    factory.write(
+        "noting.flow",
+        "flow noting\nrounds 1\nsession Note class=fast\nconsent Approve back=Note\n",
+    );
+    factory.ok(&["flow", "add", "noting.flow"]);
+    scene(factory, 1, PASSED);
+    scene(factory, 2, PASSED);
+    let mirrors = factory.path(&format!("state/{}/mirrors", factory.directory()));
+    assert!(!mirrors.exists());
+
+    factory.note("The owner files two works of one repository at once; the first order makes its mirror and the other waits for it.");
+    let filing = |request: &str| {
+        factory.begin(&[
+            "work",
+            "file",
+            "sandbox",
+            "--flow",
+            "noting",
+            "--harness",
+            "stand-in",
+            "--repository",
+            "tiny",
+            "--wait",
+            request,
+        ])
+    };
+    let filings = [filing("Greet the readers."), filing("Greet the writers.")];
+    let filed = filings.map(|filing| filing.finish(factory));
+    logs(factory);
+    for filed in filed {
+        // 11 would be a mirror the hosting refused, and 12 a wait for an executor
+        assert_eq!(filed.status, 10, "{}{}", filed.stdout, filed.stderr);
+        assert!(
+            filed.stdout.contains("Note visit 1: passed"),
+            "{}",
+            filed.stdout
+        );
+    }
+    assert!(
+        mirrors
+            .join(format!("github/{}.git/HEAD", run.sandbox.slug))
+            .exists()
+    );
+}
+
+#[test]
 fn a_pull_request_merged_by_hand_ends_wait_for_merge_and_the_cleanup_deletes_its_branch() {
     let Some(run) = start("merged", "900", None) else {
         return;

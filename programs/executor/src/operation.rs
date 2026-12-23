@@ -1,6 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::process::Command;
 
 use contracts::{
     EndOrder, EndReport, FOLDER_LIMIT, Failure, FolderFile, MachineStop, PrepareOrder,
@@ -9,7 +10,7 @@ use contracts::{
 use repositories::{Fetched, Push, Pushed};
 use sandbox::Mediation;
 
-use crate::{Options, session};
+use crate::{Options, locks, session};
 
 pub const HOST: &str = "github.com";
 
@@ -28,6 +29,12 @@ pub fn mirror_of(state: &Path, address: &str) -> Result<(std::path::PathBuf, Str
             .join(format!("{repository}.git")),
         format!("https://{HOST}/{owner}/{repository}.git"),
     ))
+}
+
+// The token of the login of `gh` on this machine, asked at every use and kept nowhere.
+fn hosting_token() -> Result<String, String> {
+    let arguments = ["auth", "token", "--hostname", HOST];
+    contracts::login_token(sandbox::run_unisolated(Command::new("gh").args(arguments)))
 }
 
 // The checks of the machine before a session of the work, then the refresh of its mirrors.
@@ -78,10 +85,12 @@ fn heads(options: &Options, order: &PrepareOrder) -> Result<Heads, (&'static str
                 contracts::escaped(&repository.base)
             )));
         }
+        // no other order is in the mirror until its head is read, and this one is in one mirror at a time
+        let _mirror = locks::lock(&mirror);
         let fetched = repositories::mirror(
             &mirror,
             &remote,
-            || contracts::hosting_token(HOST),
+            hosting_token,
             Mediation {
                 roles: options.roles.clone(),
                 runtime: work.join("session").join("run"),
@@ -171,7 +180,7 @@ fn pushed(options: &Options, order: &PushOrder) -> Result<Pushed, (&'static str,
             contracts::escaped(&order.branch)
         )));
     }
-    let token = match contracts::hosting_token(HOST) {
+    let token = match hosting_token() {
         Ok(token) => token,
         Err(refusal) => return Ok(Pushed::Rejected(refusal)),
     };
@@ -356,10 +365,49 @@ pub fn branch(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::thread;
     use std::time::Duration;
 
+    use contracts::RepositoryToPrepare;
+
     use super::*;
+
+    #[test]
+    fn a_work_holds_a_mirror_while_its_git_is_in_it_and_no_mirror_while_it_waits_for_another() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let options = crate::tests::options("mirror-lock");
+        let api = crate::tests::mirror(&options);
+        let head = repositories::base_head(&api, "main").unwrap().unwrap();
+        let web = api.with_file_name("web.git");
+        std::os::unix::fs::symlink(&api, &web).unwrap();
+        let repository = |name: &str| RepositoryToPrepare {
+            name: name.into(),
+            address: format!("github:owner/{name}"),
+            base: "main".into(),
+        };
+        let order = PrepareOrder {
+            work: "w1".into(),
+            repositories: vec![repository("api"), repository("web")],
+            toolchains: Vec::new(),
+            host_tools: Vec::new(),
+        };
+        let let_go = crate::tests::hold_next_git(&api);
+        let in_web = locks::lock(&web);
+        thread::scope(|scope| {
+            let prepared = scope.spawn(|| heads(&options, &order).unwrap().unwrap());
+            let (beside_git, entered) = let_go();
+            let left = entered.recv_timeout(Duration::from_secs(5)).is_ok();
+            drop(in_web);
+            let heads = prepared.join().unwrap();
+            assert!(heads.len() == 2 && heads.iter().all(|of| of.commit == head));
+            assert!(!beside_git, "another order entered a mirror beside its Git");
+            assert!(left, "a work that waits for a mirror held another");
+        });
+        fs::remove_dir_all(&options.state).unwrap();
+    }
 
     #[test]
     fn only_plain_addresses_and_branch_names_reach_git() {
@@ -396,17 +444,8 @@ mod tests {
 
     #[test]
     fn a_push_takes_a_repository_named_by_one_plain_path_component() {
-        let options = Options {
-            channel: PathBuf::new(),
-            control: PathBuf::new(),
-            // nothing was handed over here, so a push ends before it asks the hosting anything
-            state: std::env::temp_dir().join(format!("push-names-{}", std::process::id())),
-            harness: None,
-            scenes: None,
-            stand_in_silence: Duration::ZERO,
-            owner_home: None,
-            roles: PathBuf::new(),
-        };
+        // nothing was handed over here, so a push ends before it asks the hosting anything
+        let options = crate::tests::options("push-names");
         let pushed = |repository: &str| {
             push(
                 &options,
