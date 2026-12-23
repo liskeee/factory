@@ -205,7 +205,8 @@ impl AcpConfiguration {
     }
 }
 
-// What the engine knows of a harness: what its views show and what a session's version is checked against.
+// What the engine knows of a harness: what its views show, and what a session's version and the capabilities a step
+// requires are checked against.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Description {
     pub name: String,
@@ -217,6 +218,7 @@ pub struct Description {
     pub models: Option<BTreeMap<String, ClassEntry>>,
     pub session_limit: u32,
     pub versions: Vec<String>,
+    pub capabilities: Vec<Capability>,
 }
 
 impl AcpConfiguration {
@@ -229,46 +231,58 @@ impl AcpConfiguration {
             models: self.models.clone(),
             session_limit: self.session_limit,
             versions: self.versions.clone(),
+            capabilities: self.capabilities(),
         }
     }
 }
 
 // The harnesses built into the factory, in the order of `BUILT_IN`.
 pub fn built_in() -> Vec<Description> {
-    let adapter =
-        |name: &str, title: &str, model: fn(&str) -> Option<&'static str>, versions: &[&str]| {
-            Description {
-                name: name.into(),
-                title: title.into(),
-                built_in: true,
-                configured: false,
-                models: Some(
-                    CLASSES
-                        .iter()
-                        .filter_map(|class| {
-                            let model = model(class)?.to_string();
-                            Some((
-                                class.to_string(),
-                                ClassEntry {
-                                    model,
-                                    effort: None,
-                                },
-                            ))
-                        })
-                        .collect(),
-                ),
-                session_limit: SESSION_LIMIT,
-                versions: versions.iter().map(|version| version.to_string()).collect(),
-            }
-        };
+    let adapter = |name: &str,
+                   title: &str,
+                   model: fn(&str) -> Option<&'static str>,
+                   versions: &[&str],
+                   capabilities: &[Capability]| {
+        Description {
+            name: name.into(),
+            title: title.into(),
+            built_in: true,
+            configured: false,
+            models: Some(
+                CLASSES
+                    .iter()
+                    .filter_map(|class| {
+                        let model = model(class)?.to_string();
+                        Some((
+                            class.to_string(),
+                            ClassEntry {
+                                model,
+                                effort: None,
+                            },
+                        ))
+                    })
+                    .collect(),
+            ),
+            session_limit: SESSION_LIMIT,
+            versions: versions.iter().map(|version| version.to_string()).collect(),
+            capabilities: capabilities.to_vec(),
+        }
+    };
     vec![
         adapter(
             "claude-code",
             "Claude Code",
             crate::class_model,
             crate::CLAUDE_CODE_VERSIONS,
+            crate::CLAUDE_CODE_CAPABILITIES,
         ),
-        adapter("codex", "Codex", crate::codex_model, crate::CODEX_VERSIONS),
+        adapter(
+            "codex",
+            "Codex",
+            crate::codex_model,
+            crate::CODEX_VERSIONS,
+            crate::CODEX_CAPABILITIES,
+        ),
         crate::opencode().describe(true),
         crate::antigravity().describe(true),
         Description {
@@ -279,6 +293,7 @@ pub fn built_in() -> Vec<Description> {
             models: None,
             session_limit: SESSION_LIMIT,
             versions: Vec::new(),
+            capabilities: crate::STAND_IN_CAPABILITIES.to_vec(),
         },
     ]
 }
@@ -415,23 +430,20 @@ mod tests {
 
     #[test]
     fn the_capabilities_follow_from_the_fields() {
-        let text = with(
-            r#""models": {"strong": {"model": "a"}, "standard": {"model": "b", "effort": "low"}, "fast": {"model": "c"}},
-            "question_tool": "ask", "token_usage": true, "skills": ".kilo/skills""#,
-        );
-        let configuration = AcpConfiguration::read(&text).unwrap();
+        use Capability::*;
+        let models = r#""models": {"strong": {"model": "a"}, "standard": {"model": "b", "effort": "low"}, "fast": {"model": "c"}}"#;
+        let read = |field| AcpConfiguration::read(&with(field)).unwrap();
+        for (field, capabilities) in [
+            (models, [ModelChoice, Remark]),
+            (r#""question_tool": "ask""#, [LiveQuestion, Remark]),
+            (r#""token_usage": true"#, [Remark, TokenUsage]),
+            (r#""skills": ".kilo/skills""#, [Remark, SkillDiscovery]),
+        ] {
+            // the description of an added harness is what the engine checks a flow against
+            assert_eq!(read(field).describe(false).capabilities, capabilities);
+        }
         assert_eq!(
-            configuration.capabilities(),
-            [
-                Capability::ModelChoice,
-                Capability::LiveQuestion,
-                Capability::Remark,
-                Capability::TokenUsage,
-                Capability::SkillDiscovery,
-            ]
-        );
-        assert_eq!(
-            configuration.model("standard").unwrap().effort.as_deref(),
+            read(models).model("standard").unwrap().effort.as_deref(),
             Some("low")
         );
     }

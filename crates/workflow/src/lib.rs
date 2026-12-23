@@ -13,7 +13,7 @@ use sessions::AcpConfiguration;
 use domain::{
     Cause, Command, Conflict, Entry, Event, FACTORY_PART, Flow, Operation, Project, ProjectData,
     ProjectRepository, REQUEST_FILE, RecordedCommit, RecordedPullRequest, STEPS_PART, StartReason,
-    State, Status, StepKind, StopReason, Usage, Verdict, Work, WorkRepository,
+    State, Status, Step, StepKind, StopReason, Usage, Verdict, Work, WorkRepository,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -374,7 +374,10 @@ impl<S: Store> Factory<S> {
             .map_err(|error| Refusal::one("flow-invalid", "flow", error.to_string()))?;
         if let Some(project) = project {
             let state = self.state()?;
-            forbids(known_project(&state, project)?, &flow, "flow")?;
+            let problems = forbidden_operations(known_project(&state, project)?, &flow);
+            if !problems.is_empty() {
+                return Err(Refusal::Problems(problems));
+            }
         }
         let event = Event::FlowAdded {
             project: project.map(str::to_string),
@@ -669,10 +672,13 @@ impl<S: Store> Factory<S> {
         }
         problems.extend(attachment_problems(&filing.attachments));
         if let (Some(project), Some(flow)) = (project, flow) {
-            if let Err(Refusal::Problems(forbidden)) = forbids(project, &flow.flow, "flow") {
-                problems.extend(forbidden);
-            }
-            problems.extend(unknown_skills(&state, project.name(), &flow.flow));
+            problems.extend(flow_problems(
+                &state,
+                project,
+                &flow.flow,
+                harness.as_deref(),
+                project.data.checking_harness.as_deref(),
+            ));
         }
         let (Some(flow), Some(harness), true) = (flow, harness, problems.is_empty()) else {
             return Err(Refusal::Problems(problems));
@@ -896,29 +902,27 @@ impl<S: Store> Factory<S> {
             ));
         };
         let steps = &defined.flow.steps;
-        let at = match at {
-            Some(name) => steps
-                .iter()
-                .position(|step| step.name == name)
-                .ok_or_else(|| {
-                    Refusal::one(
-                        "unknown-step",
-                        "at",
-                        format!("flow `{flow}` has no step `{name}`"),
-                    )
-                })?,
-            // the step of the same name as the one the work stood at, or else the first
-            None => steps
-                .iter()
-                .position(|step| step.name == work.flow.steps[stood].name)
-                .unwrap_or(0),
-        };
-        // shortcut: of the checks of a filing only the forbidden operations run, since flows name no child works and steps no capabilities yet; the other two come with those slices.
-        forbids(known_project(&state, &work.project)?, &defined.flow, "flow")?;
-        let unknown = unknown_skills(&state, &work.project, &defined.flow);
-        if !unknown.is_empty() {
-            return Err(Refusal::Problems(unknown));
+        let place = |name: &str| steps.iter().position(|step| step.name == name);
+        let mut problems = Vec::new();
+        if let Some(name) = at.filter(|name| place(name).is_none()) {
+            problems.push(Problem {
+                code: "unknown-step",
+                field: Some("at"),
+                description: format!("flow `{flow}` has no step `{name}`"),
+            });
         }
+        problems.extend(flow_problems(
+            &state,
+            known_project(&state, &work.project)?,
+            &defined.flow,
+            Some(&work.harness),
+            work.checking_harness.as_deref(),
+        ));
+        if !problems.is_empty() {
+            return Err(Refusal::Problems(problems));
+        }
+        // without `--at` the step of the same name as the one the work stood at, or else the first
+        let at = place(at.unwrap_or(&work.flow.steps[stood].name)).unwrap_or(0);
         let event = Event::FlowChanged {
             work: work_id.to_string(),
             flow: defined.text.clone(),
@@ -1582,6 +1586,58 @@ fn running_step(work: &Work, request: &StepRequest) -> Result<usize, Refusal> {
     }
 }
 
+// Every fault that refuses a flow at the filing of a work and at a change of its flow.
+// shortcut: the flows its steps name for child works are not checked, since no step names one yet; check them once steps do, in stage 4
+fn flow_problems(
+    state: &State,
+    project: &Project,
+    flow: &Flow,
+    harness: Option<&str>,
+    checking: Option<&str>,
+) -> Vec<Problem> {
+    let mut problems = forbidden_operations(project, flow);
+    problems.extend(unknown_skills(state, project.name(), flow));
+    if let Some(harness) = harness {
+        problems.extend(missing_capabilities(state, &flow.steps, harness, checking));
+    }
+    problems
+}
+
+// Each capability a step requires that the harness it runs on lacks. A checking step runs on the checking harness, where
+// there is one.
+fn missing_capabilities(
+    state: &State,
+    steps: &[Step],
+    harness: &str,
+    checking: Option<&str>,
+) -> Vec<Problem> {
+    let harnesses = harness_descriptions(state);
+    let mut problems = Vec::new();
+    for step in steps {
+        let StepKind::Session { requires, .. } = &step.kind else {
+            continue;
+        };
+        let runs_on = checking.filter(|_| step.is_checking()).unwrap_or(harness);
+        // a harness that does not exist is a problem of its own
+        let Some(known) = harnesses.iter().find(|known| known.name == runs_on) else {
+            continue;
+        };
+        for word in requires {
+            if known.capabilities.iter().all(|has| has.id() != word) {
+                problems.push(Problem {
+                    code: "capability-missing",
+                    field: Some("flow"),
+                    description: format!(
+                        "step `{}` requires `{word}`, which the harness `{runs_on}` lacks",
+                        step.name
+                    ),
+                });
+            }
+        }
+    }
+    problems
+}
+
 // Each skill a step of the flow delivers that neither the project nor the owner's library holds.
 fn unknown_skills(state: &State, project: &str, flow: &Flow) -> Vec<Problem> {
     let mut problems = Vec::new();
@@ -1602,20 +1658,18 @@ fn unknown_skills(state: &State, project: &str, flow: &Flow) -> Vec<Problem> {
     problems
 }
 
-fn forbids(project: &Project, flow: &Flow, field: &'static str) -> Result<(), Refusal> {
-    match project.forbidden_in(flow).first() {
-        None => Ok(()),
-        Some(operation) => Err(Refusal::one(
-            "operation-forbidden",
-            field,
-            format!(
-                "project `{}` forbids `{}`, which flow `{}` holds",
-                project.name(),
-                operation.id(),
-                flow.name
-            ),
-        )),
-    }
+fn forbidden_operations(project: &Project, flow: &Flow) -> Vec<Problem> {
+    let problem = |operation: &Operation| Problem {
+        code: "operation-forbidden",
+        field: Some("flow"),
+        description: format!(
+            "project `{}` forbids `{}`, which flow `{}` holds",
+            project.name(),
+            operation.id(),
+            flow.name
+        ),
+    };
+    project.forbidden_in(flow).iter().map(problem).collect()
 }
 
 fn count(work: &Work, wanted: impl Fn(&Entry) -> bool) -> usize {
@@ -1901,6 +1955,51 @@ mod tests {
             state.works.iter().map(waits).collect(),
             next.map(|(work, _)| work.id.as_str()),
         )
+    }
+
+    #[test]
+    fn a_step_that_requires_all_seven_words_is_told_each_capability_its_harness_lacks() {
+        use sessions::Capability::*;
+        let seven = [
+            ModelChoice,
+            LiveQuestion,
+            Remark,
+            TokenUsage,
+            LimitState,
+            EndReason,
+            SkillDiscovery,
+        ];
+        let words = seven.map(|capability| capability.id());
+        assert_eq!(words, domain::CAPABILITIES);
+
+        let state = state(&[]);
+        // the check goes on past a step that is no session step
+        let flow = format!(
+            "flow f\nrounds 1\noperation merge\nsession Build class=fast requires={}\n",
+            words.join(",")
+        );
+        let steps = Flow::parse(&flow).unwrap().steps;
+        let lacked: Vec<_> = harness_descriptions(&state)
+            .iter()
+            .map(|harness| {
+                let problems = missing_capabilities(&state, &steps, &harness.name, None);
+                let word =
+                    |problem: &Problem| problem.description.split('`').nth(3).map(str::to_string);
+                let words: Vec<_> = problems.iter().filter_map(word).collect();
+                format!("{}: {}", harness.name, words.join(" "))
+            })
+            .collect();
+        assert_eq!(
+            lacked,
+            [
+                "claude-code: end-reason",
+                "codex: end-reason",
+                "opencode: end-reason limit-state token-usage",
+                "antigravity: end-reason limit-state token-usage",
+                "stand-in: end-reason limit-state live-question model-choice skill-discovery token-usage",
+                "solo: end-reason limit-state live-question model-choice skill-discovery token-usage",
+            ]
+        );
     }
 
     #[test]

@@ -868,6 +868,7 @@ mod tests {
                 class: "standard".into(),
                 skill: None,
                 skills: Vec::new(),
+                requires: Default::default(),
                 note: None,
             },
             visit: 1,

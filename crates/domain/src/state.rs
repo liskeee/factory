@@ -36,14 +36,13 @@ impl Project {
     }
 
     pub fn forbidden_in(&self, flow: &Flow) -> Vec<Operation> {
-        self.forbidden
+        flow.steps
             .iter()
-            .copied()
-            .filter(|operation| {
-                flow.steps
-                    .iter()
-                    .any(|step| step.kind == StepKind::Operation(*operation))
+            .filter_map(|step| match step.kind {
+                StepKind::Operation(operation) => Some(operation),
+                _ => None,
             })
+            .filter(|operation| self.forbidden.contains(operation))
             .collect()
     }
 }
@@ -2533,19 +2532,23 @@ mod tests {
     }
 
     #[test]
-    fn a_project_names_the_forbidden_operations_a_flow_holds() {
+    fn a_project_names_each_forbidden_operation_a_flow_holds_once_in_the_order_of_the_flow() {
         let events = [Event::ProjectSet(ProjectData {
             project: "client".into(),
-            forbidden: vec!["merge".into()],
+            forbidden: vec!["merge".into(), "open-pull-request".into(), "merge".into()],
             ..ProjectData::default()
         })];
         let state = State::fold(events.iter().map(|e| (0, 0, e)));
         let project = &state.projects["client"];
-        let merging =
-            Flow::parse("flow f\nrounds 1\noperation open-pull-request\noperation merge\n")
-                .unwrap();
+        let merging = Flow::parse(
+            "flow f\nrounds 1\noperation open-pull-request\noperation wait-for-checks\noperation merge\n",
+        )
+        .unwrap();
         let waiting = Flow::parse("flow f\nrounds 1\noperation wait-for-merge\n").unwrap();
-        assert_eq!(project.forbidden_in(&merging), [Operation::Merge]);
+        assert_eq!(
+            project.forbidden_in(&merging),
+            [Operation::OpenPullRequest, Operation::Merge]
+        );
         assert!(project.forbidden_in(&waiting).is_empty());
     }
 

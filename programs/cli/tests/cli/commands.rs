@@ -3,7 +3,7 @@ use std::fs::OpenOptions;
 use std::os::unix::ffi::OsStrExt;
 use std::process::{Command, Stdio};
 
-use crate::support::{Factory, file, passed};
+use crate::support::{Factory, file, passed, question};
 
 // the CLI where no engine listens: a command it takes fails with status 1 and changes nothing
 fn without_engine() -> Command {
@@ -376,6 +376,186 @@ fn a_refused_filing_names_every_problem_at_once() {
         .status()
         .unwrap();
     assert_eq!(unwritten.code(), Some(1));
+}
+
+// a project, the flow `plain`, which requires nothing, and the flow `required` with this text
+fn set_up_capabilities(factory: &Factory, flow: &str) {
+    factory.write(
+        "plain.flow",
+        "flow plain\nrounds 1\nsession Build class=fast\n",
+    );
+    factory.write("required.flow", flow);
+    factory.ok(&["flow", "add", "plain.flow"]);
+    factory.ok(&["flow", "add", "required.flow"]);
+    factory.ok(&[
+        "project",
+        "add",
+        "bookshop",
+        "--repository",
+        "api=github:owner/api",
+        "--base",
+        "main",
+    ]);
+}
+
+#[test]
+fn a_flow_that_requires_what_its_harness_lacks_is_refused_at_a_filing_and_at_a_change_of_the_flow()
+{
+    let factory = Factory::start("capabilities");
+    set_up_capabilities(
+        &factory,
+        "flow required\nrounds 1\nsession Build class=fast requires=token-usage,live-question\nsession Publish class=fast skill=draft requires=remark,token-usage\noperation open-pull-request\noperation merge\n",
+    );
+    factory.ok(&[
+        "project",
+        "forbid",
+        "bookshop",
+        "merge",
+        "open-pull-request",
+    ]);
+    // the lines of the refusal, one for each problem
+    let problems = |line: &[&str]| {
+        let run = factory.run(line);
+        assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+        run.stderr.split_once('\n').unwrap().1.to_string()
+    };
+    let filing = |flow, harness| {
+        [
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            flow,
+            "--harness",
+            harness,
+            "A request.",
+        ]
+    };
+    let forbidden = "  flow: project `bookshop` forbids `open-pull-request`, which flow `required` holds (operation-forbidden)
+  flow: project `bookshop` forbids `merge`, which flow `required` holds (operation-forbidden)
+";
+    let others = format!(
+        "{forbidden}  flow: step `Publish` names the skill `draft`, which project `bookshop` does not know (unknown-skill)\n"
+    );
+    let lacks = "  flow: step `Build` requires `live-question`, which the harness `stand-in` lacks (capability-missing)
+  flow: step `Build` requires `token-usage`, which the harness `stand-in` lacks (capability-missing)
+  flow: step `Publish` requires `token-usage`, which the harness `stand-in` lacks (capability-missing)
+";
+
+    factory.note("The stand-in harness takes a remark and nothing else the flow requires. The refusal names each step and capability beside every other problem, and nothing runs.");
+    let on_stand_in = filing("required", "stand-in");
+    assert_eq!(
+        problems(&[&on_stand_in[..], &["--earlier", "w9"]].concat()),
+        format!("  earlier: no work `w9` (unknown-work)\n{others}{lacks}")
+    );
+    assert_eq!(factory.ok(&["work", "list", "--all"]), "");
+    assert!(factory.stand_in.seen().is_empty());
+
+    factory.note("A change of the flow of a waiting work is refused the same way, for the steps before the one it would go on at too, and a step the flow does not hold is told beside the rest. The work stays as it was.");
+    factory
+        .stand_in
+        .then("Build", question("Which?", "this one"));
+    let plain = filing("plain", "stand-in");
+    factory.exits(10, &[&plain[..], &["--wait"]].concat());
+    let change = ["work", "flow", "w1", "required", "--at", "Publish"];
+    assert_eq!(problems(&change), format!("{others}{lacks}"));
+    let nowhere = ["work", "flow", "w1", "required", "--at", "Nowhere"];
+    assert_eq!(
+        problems(&nowhere),
+        format!("  at: flow `required` has no step `Nowhere` (unknown-step)\n{others}{lacks}")
+    );
+    assert_eq!(
+        factory.ok(&["work", "list"]),
+        "w1  bookshop  plain  stand-in  waiting for the owner's answer at Build\n"
+    );
+
+    factory.note(
+        "A flow added to the project is checked for forbidden operations alone, and each is told.",
+    );
+    let add = ["flow", "add", "required.flow", "--project", "bookshop"];
+    assert_eq!(problems(&add), forbidden);
+
+    factory.note("The capabilities alone refuse the filing and the change, and a harness that has them takes the work.");
+    factory.ok(&["project", "forbid", "bookshop"]);
+    factory.add_skills(&["draft"]);
+    assert_eq!(problems(&change), lacks);
+    assert_eq!(problems(&on_stand_in), lacks);
+    for step in ["Build", "Publish", "open-pull-request", "merge"] {
+        factory.stand_in.then(step, passed(Vec::new()));
+    }
+    let on_claude_code = filing("required", "claude-code");
+    factory.ok(&[&on_claude_code[..], &["--wait"]].concat());
+    assert!(factory.stand_in.script_is_spent());
+}
+
+#[test]
+fn a_capability_a_checking_step_requires_is_one_of_the_harness_it_runs_on() {
+    let factory = Factory::start("checking-capabilities");
+    set_up_capabilities(
+        &factory,
+        "flow required\nrounds 1\nsession Build class=fast requires=live-question\nsession Review class=strong requires=token-usage back=Build\n",
+    );
+    let filing = |flow| ["work", "file", "bookshop", "A request.", "--flow", flow];
+    let waiting = |flow| [&filing(flow)[..], &["--wait"]].concat();
+    let asks = || {
+        factory
+            .stand_in
+            .then("Build", question("Which?", "this one"))
+    };
+    let walks = || {
+        for step in ["Build", "Review"] {
+            factory.stand_in.then(step, passed(Vec::new()));
+        }
+    };
+    // Review is the one step whose harness lacks what it requires
+    let refused = |line: &[&str], harness: &str| {
+        let run = factory.run(line);
+        assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+        let problem =
+            format!("step `Review` requires `token-usage`, which the harness `{harness}` lacks");
+        assert_eq!(
+            run.stderr,
+            format!(
+                "factory: refused (capability-missing): {problem}\n  flow: {problem} (capability-missing)\n"
+            )
+        );
+    };
+
+    factory.note("The harness of the works lacks the token usage Review requires. With no checking harness the flow is refused, and with one that has it a work walks.");
+    let on_opencode = ["project", "harness", "bookshop", "opencode"];
+    factory.ok(&on_opencode);
+    refused(&filing("required"), "opencode");
+    factory.ok(&[&on_opencode[..], &["--checking", "claude-code"]].concat());
+    asks();
+    factory.exits(10, &waiting("plain"));
+    walks();
+    factory.ok(&waiting("required"));
+
+    factory.note("The checking harness has neither what Build nor what Review requires, and the harness of the works has both: a filing and a change of the flow of a work filed now are refused for Review alone.");
+    let on_claude_code = ["project", "harness", "bookshop", "claude-code"];
+    factory.ok(&[&on_claude_code[..], &["--checking", "stand-in"]].concat());
+    refused(&filing("required"), "stand-in");
+    asks();
+    factory.exits(10, &waiting("plain"));
+    refused(&["work", "flow", "w3", "required"], "stand-in");
+
+    factory.note("The first work was filed while the project named the other checking harness, and keeps it.");
+    walks();
+    factory.ok(&["work", "flow", "w1", "required", "--wait"]);
+    assert!(factory.stand_in.script_is_spent());
+
+    factory.note("Of a harness that does not exist only that is told, and the checking step still has its own.");
+    let run = factory.run(&[&filing("required")[..], &["--harness", "nowhere"]].concat());
+    assert!(
+        run.stderr.ends_with(
+            "
+  harness: no harness `nowhere` (unknown-harness)
+  flow: step `Review` requires `token-usage`, which the harness `stand-in` lacks (capability-missing)
+"
+        ),
+        "{}",
+        run.stderr
+    );
 }
 
 #[test]

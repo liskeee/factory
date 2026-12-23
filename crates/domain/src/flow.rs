@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +33,17 @@ impl Operation {
     }
 }
 
+// The words by which a step names the capabilities it requires of a harness.
+pub const CAPABILITIES: [&str; 7] = [
+    "model-choice",
+    "live-question",
+    "remark",
+    "token-usage",
+    "limit-state",
+    "end-reason",
+    "skill-discovery",
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StepKind {
     Session {
@@ -39,6 +51,8 @@ pub enum StepKind {
         skill: Option<String>,
         // the further skills delivered beside the skill of the step
         skills: Vec<String>,
+        // the capabilities the harness of the step must have, each by its word of `CAPABILITIES`
+        requires: BTreeSet<String>,
         // what the flow tells the session of this step, on one line
         note: Option<String>,
     },
@@ -171,6 +185,7 @@ fn parse_step(keyword: &str, words: &[&str], earlier: &[Step]) -> Result<Step, S
     let mut class = None;
     let mut skill = None;
     let mut skills = Vec::new();
+    let mut requires = BTreeSet::new();
     let mut back = None;
     for setting in settings {
         let Some((key, value)) = setting.split_once('=') else {
@@ -179,11 +194,19 @@ fn parse_step(keyword: &str, words: &[&str], earlier: &[Step]) -> Result<Step, S
         match key {
             "class" if keyword == "session" => class = Some(value.to_string()),
             "skill" if keyword == "session" => skill = Some(value.to_string()),
+            "skills" | "requires"
+                if keyword == "session" && value.split(',').any(str::is_empty) =>
+            {
+                return Err(format!("`{setting}` holds an empty name"));
+            }
             "skills" if keyword == "session" => {
-                if value.split(',').any(str::is_empty) {
-                    return Err(format!("`{setting}` holds an empty name"));
-                }
                 skills = value.split(',').map(str::to_string).collect();
+            }
+            "requires" if keyword == "session" => {
+                if let Some(word) = value.split(',').find(|word| !CAPABILITIES.contains(word)) {
+                    return Err(format!("`{setting}` names no harness capability: {word}"));
+                }
+                requires = value.split(',').map(str::to_string).collect();
             }
             "back" => {
                 let target = earlier
@@ -206,6 +229,7 @@ fn parse_step(keyword: &str, words: &[&str], earlier: &[Step]) -> Result<Step, S
                 class: class.ok_or_else(|| format!("session step `{name}` needs a class"))?,
                 skill,
                 skills,
+                requires,
                 note: None,
             }
         }
@@ -282,6 +306,55 @@ mod tests {
             alone.message,
             "session step `A` lists skills and names no skill"
         );
+    }
+
+    #[test]
+    fn a_session_step_requires_capabilities_by_their_seven_words() {
+        let flow = Flow::parse(
+            "flow f\nrounds 1\nsession A class=fast requires=model-choice,live-question,remark,token-usage,limit-state,end-reason,skill-discovery\nsession B class=fast requires=end-reason requires=remark,live-question,remark\nsession C class=fast\n",
+        )
+        .unwrap();
+        let requires = |step: usize| match &flow.steps[step].kind {
+            StepKind::Session { requires, .. } => requires.iter().map(String::as_str).collect(),
+            _ => Vec::new(),
+        };
+        assert_eq!(requires(0).len(), 7);
+        // the last setting of a key holds, and a word named twice is one requirement
+        assert_eq!(requires(1), ["live-question", "remark"]);
+        assert!(requires(2).is_empty());
+    }
+
+    #[test]
+    fn refuses_a_word_that_names_no_capability_an_empty_name_and_a_requirement_of_another_step() {
+        for (step, refusal) in [
+            (
+                "session B class=fast requires=telepathy",
+                "line 4: `requires=telepathy` names no harness capability: telepathy",
+            ),
+            (
+                "session B class=fast requires=remark,transcript",
+                "line 4: `requires=remark,transcript` names no harness capability: transcript",
+            ),
+            (
+                "session B class=fast requires=remark,",
+                "line 4: `requires=remark,` holds an empty name",
+            ),
+            (
+                "session B class=fast requires=",
+                "line 4: `requires=` holds an empty name",
+            ),
+            (
+                "operation merge requires=remark",
+                "line 4: a operation step takes no `requires`",
+            ),
+            (
+                "consent B back=A requires=remark",
+                "line 4: a consent step takes no `requires`",
+            ),
+        ] {
+            let text = format!("flow f\nrounds 1\nsession A class=fast\n{step}\n");
+            assert_eq!(Flow::parse(&text).unwrap_err().to_string(), refusal);
+        }
     }
 
     #[test]

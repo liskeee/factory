@@ -16,6 +16,21 @@ pub enum Capability {
     SkillDiscovery,
 }
 
+impl Capability {
+    // the word by which a step of a flow requires it
+    pub fn id(self) -> &'static str {
+        match self {
+            Capability::ModelChoice => "model-choice",
+            Capability::LiveQuestion => "live-question",
+            Capability::Remark => "remark",
+            Capability::TokenUsage => "token-usage",
+            Capability::LimitState => "limit-state",
+            Capability::EndReason => "end-reason",
+            Capability::SkillDiscovery => "skill-discovery",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveQuestion {
     pub question: String,
