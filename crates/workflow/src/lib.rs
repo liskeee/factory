@@ -253,7 +253,11 @@ pub enum ProjectChange {
     Forbidden(Vec<String>),
     Toolchains(Vec<String>),
     HostTools(Vec<String>),
-    Harness(String),
+    // both at once: with no checking harness here the project names none
+    Harness {
+        harness: String,
+        checking: Option<String>,
+    },
     DefaultFlow(Option<String>),
 }
 
@@ -331,11 +335,23 @@ impl<S: Store> Factory<S> {
             ProjectChange::Forbidden(forbidden) => data.forbidden = forbidden,
             ProjectChange::Toolchains(toolchains) => data.toolchains = toolchains,
             ProjectChange::HostTools(tools) => data.host_tools = tools,
-            ProjectChange::Harness(harness) => {
-                if !known_harness(&state, &harness) {
-                    return Err(unknown_harness(&harness));
+            ProjectChange::Harness { harness, checking } => {
+                let checked_on = checking.iter().map(|name| ("checking_harness", name));
+                let problems: Vec<Problem> = [("harness", &harness)]
+                    .into_iter()
+                    .chain(checked_on)
+                    .filter(|(_, name)| !known_harness(&state, name))
+                    .map(|(field, name)| Problem {
+                        code: "unknown-harness",
+                        field: Some(field),
+                        description: format!("no harness `{name}`"),
+                    })
+                    .collect();
+                if !problems.is_empty() {
+                    return Err(Refusal::Problems(problems));
                 }
-                data.harness = Some(harness)
+                data.harness = Some(harness);
+                data.checking_harness = checking;
             }
             ProjectChange::DefaultFlow(flow) => data.default_flow = flow,
         }
@@ -664,6 +680,7 @@ impl<S: Store> Factory<S> {
             project: filing.project,
             flow: flow.text.clone(),
             harness,
+            checking_harness: project.and_then(|project| project.data.checking_harness.clone()),
             earlier: filing.earlier,
             repositories,
             toolchains: project
@@ -1749,14 +1766,6 @@ pub fn waits_for_place<'a>(
     (taken + before >= limit as usize).then_some(harness)
 }
 
-fn unknown_harness(harness: &str) -> Refusal {
-    Refusal::one(
-        "unknown-harness",
-        "harness",
-        format!("no harness `{harness}`"),
-    )
-}
-
 pub fn known_project<'a>(state: &'a State, project: &str) -> Result<&'a Project, Refusal> {
     state.projects.get(project).ok_or_else(|| {
         Refusal::one(
@@ -1789,6 +1798,7 @@ mod tests {
             project: "bookshop".into(),
             flow: FLOW.into(),
             harness: harness.into(),
+            checking_harness: None,
             earlier: None,
             repositories: Vec::new(),
             toolchains: Vec::new(),

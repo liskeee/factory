@@ -269,6 +269,8 @@ pub struct Work {
     pub project: String,
     pub flow: Flow,
     pub harness: String,
+    // the checking harness of the project when the work was filed
+    pub checking_harness: Option<String>,
     pub earlier: Option<String>,
     pub repositories: Vec<WorkRepository>,
     // the toolchains of the project when the work was filed, in the order of PATH
@@ -313,10 +315,13 @@ impl Work {
             .unwrap_or(0)
     }
 
-    // the harness the sessions of the step run on; an operation and a consent run on none
+    // the harness the sessions of the step run on: those of a checking step on the checking harness, where the work has
+    // one; an operation and a consent run on none
     pub fn harness_at(&self, step: usize) -> Option<&str> {
-        match self.flow.steps.get(step)?.kind {
-            StepKind::Session { .. } => Some(&self.harness),
+        let step = self.flow.steps.get(step)?;
+        match (&step.kind, &self.checking_harness) {
+            (_, Some(checking)) if step.is_checking() => Some(checking),
+            (StepKind::Session { .. }, _) => Some(&self.harness),
             _ => None,
         }
     }
@@ -483,7 +488,7 @@ impl Work {
             return None;
         };
         Some(Session {
-            harness: self.harness.clone(),
+            harness: self.harness_at(step)?.to_string(),
             class: class.clone(),
             reason: running.reason,
             seconds: at.saturating_sub(running.at),
@@ -754,6 +759,7 @@ impl State {
                 project,
                 flow,
                 harness,
+                checking_harness,
                 earlier,
                 repositories,
                 toolchains,
@@ -765,6 +771,7 @@ impl State {
                     id: work,
                     project,
                     harness,
+                    checking_harness,
                     earlier,
                     repositories,
                     toolchains,
@@ -1020,6 +1027,7 @@ mod tests {
             project: "shop".into(),
             flow: FLOW.into(),
             harness: "harness".into(),
+            checking_harness: None,
             earlier: None,
             repositories: Vec::new(),
             toolchains: Vec::new(),
@@ -1662,6 +1670,77 @@ mod tests {
         assert_eq!(
             StopReason::UnreadableQuestion.takes(),
             [Command::Retry, Command::Back, Command::End]
+        );
+    }
+
+    // a work of the flow that recorded this checking harness at its filing
+    fn filed_with(text: &str, checking: Option<&str>) -> Vec<Event> {
+        let mut events = filed();
+        if let Event::WorkFiled {
+            flow,
+            checking_harness,
+            ..
+        } = &mut events[0]
+        {
+            *flow = text.into();
+            *checking_harness = checking.map(str::to_string);
+        }
+        events
+    }
+
+    #[test]
+    fn a_checking_step_runs_on_the_checking_harness_of_the_work_and_every_other_session_on_its_own()
+    {
+        let flow = "flow build\nrounds 2\nsession Build class=standard\nsession Review class=strong back=Build\noperation open-pull-request back=Build\nconsent Approve back=Build\nsession Publish class=fast\n";
+        for (checking, reviews) in [(Some("checking"), "checking"), (None, "harness")] {
+            let work = fold(&filed_with(flow, checking));
+            let steps = 0..work.flow.steps.len();
+            let harnesses: Vec<_> = steps.map(|step| work.harness_at(step)).collect();
+            assert_eq!(
+                harnesses,
+                [Some("harness"), Some(reviews), None, None, Some("harness")]
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_is_recorded_under_the_harness_its_step_runs_on_whatever_it_starts_for() {
+        use StartReason::{AfterAnswer, FirstRun, FreshStart, Round};
+        let asked = Verdict::Question {
+            questions: Vec::new(),
+        };
+        let mut events = filed_with(FLOW, Some("checking"));
+        events.extend([
+            started(0, FirstRun),
+            ended(0, PASSED),
+            started(1, FirstRun),
+            unfinished(1, true),
+            started(1, FreshStart),
+            ended(1, asked),
+            Event::QuestionAnswered {
+                work: "w1".into(),
+                file: "factory/answers/1.md".into(),
+            },
+            started(1, AfterAnswer),
+            ended(1, not_passed()),
+            started(0, Round),
+            ended(0, PASSED),
+            started(1, Round),
+            ended(1, PASSED),
+        ]);
+        let work = fold(&events);
+        let sessions = work.sessions();
+        let recorded: Vec<_> = sessions.map(|s| (s.harness.as_str(), s.reason)).collect();
+        assert_eq!(
+            recorded,
+            [
+                ("harness", FirstRun),
+                ("checking", FirstRun),
+                ("checking", FreshStart),
+                ("checking", AfterAnswer),
+                ("harness", Round),
+                ("checking", Round),
+            ]
         );
     }
 

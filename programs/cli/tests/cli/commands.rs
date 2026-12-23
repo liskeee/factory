@@ -64,6 +64,11 @@ fn a_usage_error_with_json_is_one_failure_on_standard_output() {
         stderr.starts_with("factory: --unfinished does not go with --step\n"),
         "{stderr}"
     );
+    let [_, stderr] = factory(&["project", "flow", "bookshop", "fix", "--checking", "codex"]);
+    assert!(
+        stderr.starts_with("factory: --checking goes with project harness\n"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -103,6 +108,23 @@ fn an_option_a_command_does_not_take_and_a_flag_given_twice_are_usage_errors() {
         (
             &["answers", "remove", "1", "--project", "bookshop"],
             "--project",
+        ),
+        (
+            &["project", "harness", "bookshop", "codex", "--checking"],
+            "--checking",
+        ),
+        (
+            &[
+                "project",
+                "harness",
+                "bookshop",
+                "codex",
+                "--checking",
+                "kilo",
+                "--checking",
+                "kilo",
+            ],
+            "--checking",
         ),
         (&["work", "end", "w1", "--wait", "--wait"], "--wait"),
         (&["work", "list", "--all", "--all"], "--all"),

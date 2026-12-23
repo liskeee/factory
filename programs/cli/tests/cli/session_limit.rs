@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use workflow::StepEnd;
 
-use crate::executor::show_until;
+use crate::executor::{show_until, show_work_until};
 use crate::support::{Factory, passed, question};
 
 // a harness of the owner that runs one session at a time
@@ -198,6 +198,72 @@ fn an_operation_runs_while_the_places_of_the_harness_are_taken() {
     let harness = factory.ok(&["harness", "show", "solo"]);
     assert!(harness.contains("sessions: 1 of 1\n"), "{harness}");
     running.release();
+    assert!(stand_in.faults().is_empty());
+}
+
+#[test]
+fn a_checking_step_takes_a_place_of_the_checking_harness_and_none_of_the_harness_of_its_work() {
+    let factory = Factory::start("session-limit-checking");
+    set_up(&factory);
+    let reviewed =
+        QUICK_FLOW.replace("quick", "reviewed") + "session Review class=strong back=Build\n";
+    factory.write("reviewed.flow", &reviewed);
+    factory.ok(&["flow", "add", "reviewed.flow"]);
+    factory.write("kilo.json", &SOLO.replace("solo", "kilo"));
+    factory.ok(&["harness", "add", "kilo.json"]);
+    let naming = ["project", "harness", "bookshop", "solo"];
+    factory.ok(&[&naming[..], &["--checking", "kilo"]].concat());
+    let stand_in = &factory.stand_in;
+    let [first, second, building, last] = ["w1", "w2", "w3", "w4"].map(|work| stand_in.of(work));
+    for work in [&first, &second] {
+        work.then("Build", passed(Vec::new()))
+            .then("Review", passed(Vec::new()));
+        factory.exits(10, &filing("reviewed", "solo", true));
+    }
+    for work in [&building, &last] {
+        work.then("Build", passed(Vec::new()));
+    }
+    let places = |solo: &str, kilo: &str| {
+        for (harness, sessions) in [("solo", solo), ("kilo", kilo)] {
+            let show = factory.ok(&["harness", "show", harness]);
+            assert!(
+                show.contains(&format!("\nsessions: {sessions}\n")),
+                "{show}"
+            );
+        }
+    };
+
+    factory.note("The session of w3 holds the one place of solo. The Review of w1, a work on solo, runs beside it on kilo.");
+    building.hold();
+    first.hold();
+    factory.ok(&filing("quick", "solo", false));
+    building.wait_running("Build");
+    factory.ok(&["consent", "w1", "pass"]);
+    first.wait_running("Review");
+    places("1 of 1", "1 of 1");
+
+    factory.note("The session of w3 ends. The Review of w2 waits for the one place of kilo, while solo is free.");
+    building.release();
+    show_work_until(
+        &factory,
+        "w3",
+        "status: waiting for the owner's consent at Approve\n",
+    );
+    factory.ok(&["consent", "w2", "pass"]);
+    let show = factory.ok(&["work", "show", "w2"]);
+    assert!(
+        show.contains("status: waiting for a free place on kilo at Review\nrounds used: "),
+        "{show}"
+    );
+    places("0 of 1", "1 of 1");
+
+    factory.note("w4 is filed on solo while w2, a work on solo too, waits for kilo: no work waits before it for the place of solo, and its session runs.");
+    factory.ok(&filing("quick", "solo", false));
+    last.wait_running("Build");
+
+    first.release();
+    assert!(stand_in.cleaned("w2"), "the Review of w2 never ran");
+    assert!(stand_in.script_is_spent());
     assert!(stand_in.faults().is_empty());
 }
 

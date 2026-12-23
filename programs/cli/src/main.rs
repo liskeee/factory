@@ -23,7 +23,7 @@ Entry points:
   factory project add <project> --repository <name>=github:<owner>/<repository> --base <branch>... [--forbid <operation>]...
   factory project repository <project> <name>=github:<owner>/<repository> --base <branch>
   factory project forbid|toolchains|host-tools <project> [<word>]...
-  factory project harness <project> <harness>
+  factory project harness <project> <harness> [--checking <harness>]
   factory project flow <project> [<flow>]
   factory project show <project>
   factory harness add <file>
@@ -392,6 +392,10 @@ fn project_plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
     if base.is_some() && action != "repository" {
         return Err("--base goes with project add and project repository".into());
     }
+    let checking_harness = arguments.option("--checking");
+    if checking_harness.is_some() && action != "harness" {
+        return Err("--checking goes with project harness".into());
+    }
     let project = arguments.word("a project")?;
     let (request, done) = match action.as_str() {
         "repository" => {
@@ -432,6 +436,7 @@ fn project_plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
             Request::SetHarness {
                 project: project.clone(),
                 harness: arguments.word("a harness")?,
+                checking_harness,
             },
             format!("set the harness of {project}"),
         ),

@@ -5,12 +5,12 @@ use std::time::{Duration, Instant};
 
 use domain::{LimitWindow, StopReason, Usage};
 use serde_json::Value;
-use workflow::StepEnd;
+use workflow::{StepEnd, StepOutcome};
 
 use crate::executor::{hold_session, mediator_of, origin, program, show_until};
 use crate::support::{Factory, file, passed, read};
 
-const KILO: &str = r#"{"name": "kilo", "title": "Kilo", "program": "kilo", "arguments": ["acp"],
+pub const KILO: &str = r#"{"name": "kilo", "title": "Kilo", "program": "kilo", "arguments": ["acp"],
   "login": [".local/share/kilo/auth.json"], "versions": ["1.0.0"]}
 "#;
 
@@ -268,6 +268,55 @@ fn a_harness_of_another_version_runs_with_a_warning_and_shows_its_last_limit_sta
     assert_eq!(harness["version_installed"], "2.1.999");
     assert_eq!(harness["limits"]["windows"][1]["window"], "seven_day");
     assert_eq!(harness["classes"][0]["overridden"], false);
+}
+
+#[test]
+fn what_a_session_of_a_checking_step_tells_of_its_harness_stands_under_the_checking_harness() {
+    let factory = Factory::start("harness-checking");
+    set_up(&factory);
+    factory.write("kilo.json", KILO);
+    factory.ok(&["harness", "add", "kilo.json"]);
+    let checked = NOTE_FLOW.replace("note", "checked") + "session Check class=strong back=Write\n";
+    factory.write("checked.flow", &checked);
+    factory.ok(&["flow", "add", "checked.flow"]);
+    let naming = ["project", "harness", "bookshop", "claude-code"];
+    factory.ok(&[&naming[..], &["--checking", "kilo"]].concat());
+
+    factory.note("Write runs on claude-code and Check on kilo, and both are of another version than was run against.");
+    let told = |version, limits| StepOutcome {
+        usage: usage(version, limits),
+        ..passed(Vec::new())
+    };
+    factory
+        .stand_in
+        .then("Write", told("2.1.999", &[("five_hour", 41)]))
+        .then("Check", told("1.1.0", &[("monthly", 12)]));
+    let filing = ["work", "file", "bookshop", "--flow", "checked", "--wait"];
+    let work = factory.ok(&[&filing[..], &["Write it down."]].concat());
+    let of_claude_code = format!(
+        "warning: claude-code 2.1.999 is installed and the adapter was run against {}\n",
+        sessions::CLAUDE_CODE_VERSIONS.join(", ")
+    );
+    let of_kilo = "warning: kilo 1.1.0 is installed and the configuration was run against 1.0.0\n";
+    let warnings = format!("\n{of_claude_code}{of_kilo}history:\n");
+    assert!(work.contains(&warnings), "{warnings} in {work}");
+    for (harness, installed, window, warning) in [
+        (
+            "claude-code",
+            "2.1.999",
+            "five_hour  41 %",
+            &of_claude_code[..],
+        ),
+        ("kilo", "1.1.0", "monthly  12 %", of_kilo),
+    ] {
+        let show = factory.ok(&["harness", "show", harness]);
+        assert!(
+            show.contains(&format!(", installed {installed}\nlimits, read "))
+                && show.contains(&format!("Z:\n  {window} used, resets "))
+                && show.ends_with(&format!("2026-12-01T10:00:00Z\n{warning}")),
+            "{show}"
+        );
+    }
 }
 
 #[test]

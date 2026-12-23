@@ -2829,7 +2829,7 @@ pub fn show_until(factory: &Factory, wanted: &str) -> String {
     show_work_until(factory, "w1", wanted)
 }
 
-fn show_work_until(factory: &Factory, work: &str, wanted: &str) -> String {
+pub fn show_work_until(factory: &Factory, work: &str, wanted: &str) -> String {
     let mut last = String::new();
     for _ in 0..500 {
         // the filing that `begin` started may not have reached the engine yet

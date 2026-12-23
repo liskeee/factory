@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 15;
-pub const PROTOCOL_MAX: u32 = 15;
+pub const PROTOCOL_MIN: u32 = 16;
+pub const PROTOCOL_MAX: u32 = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,6 +95,7 @@ pub enum Request {
     SetHarness {
         project: String,
         harness: String,
+        checking_harness: Option<String>,
     },
     SetDefaultFlow {
         project: String,

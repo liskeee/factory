@@ -144,6 +144,8 @@ pub enum Event {
         project: String,
         flow: String,
         harness: String,
+        // the checking harness of the project when the work was filed
+        checking_harness: Option<String>,
         earlier: Option<String>,
         repositories: Vec<WorkRepository>,
         // the toolchains of the project when the work was filed

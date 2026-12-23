@@ -1,3 +1,4 @@
+use crate::harnesses::KILO;
 use crate::support::Factory;
 
 fn refused(factory: &Factory, arguments: &[&str], code: &str) {
@@ -75,7 +76,47 @@ fn the_owner_states_the_data_of_a_project_and_sees_them_whole() {
         "make",
         "g++",
     ]);
-    factory.ok(&["project", "harness", "bookshop", "stand-in"]);
+    // the active and the checking harness of a project are stated together
+    factory.write("kilo.json", KILO);
+    factory.ok(&["harness", "add", "kilo.json"]);
+    let naming = ["project", "harness", "bookshop", "stand-in"];
+    assert_eq!(
+        factory.ok(&[&naming[..], &["--checking", "kilo"]].concat()),
+        "set the harness of bookshop\n"
+    );
+    for (harness, refusal) in [
+        (
+            "stand-in",
+            "factory: refused (unknown-harness): no harness `nobody`
+  checking_harness: no harness `nobody` (unknown-harness)
+",
+        ),
+        (
+            "nowhere",
+            "factory: refused (refused): no harness `nowhere`; no harness `nobody`
+  harness: no harness `nowhere` (unknown-harness)
+  checking_harness: no harness `nobody` (unknown-harness)
+",
+        ),
+    ] {
+        let unknown = [
+            "project",
+            "harness",
+            "--checking",
+            "nobody",
+            "bookshop",
+            harness,
+        ];
+        let run = factory.run(&unknown);
+        assert_eq!((run.status, run.stderr.as_str()), (1, refusal));
+    }
+    let shown = factory.ok(&["project", "show", "bookshop"]);
+    assert!(
+        shown.contains("\nharness: stand-in\nchecking harness: kilo\n"),
+        "{shown}"
+    );
+    // stated again with the active one alone, the project names no checking harness
+    factory.ok(&naming);
     factory.write(
         "quick.flow",
         "flow quick\nrounds 1\nsession Build class=fast\n",

@@ -190,15 +190,14 @@ pub fn work_view(
             .collect(),
         warnings: harnesses
             .iter()
-            .find(|harness| harness.name == work.harness)
-            .and_then(|harness| {
+            .filter_map(|harness| {
                 let installed = work
                     .sessions()
-                    .filter_map(|s| s.usage.harness_version.as_deref())
+                    .filter(|session| session.harness == harness.name)
+                    .filter_map(|session| session.usage.harness_version.as_deref())
                     .last()?;
                 another_version(harness, installed)
             })
-            .into_iter()
             .collect(),
     }
 }
@@ -212,8 +211,8 @@ pub fn harness_view(
     let mut sessions: Vec<&Session> = state
         .works
         .iter()
-        .filter(|work| work.harness == harness.name)
         .flat_map(|work| work.sessions())
+        .filter(|session| session.harness == harness.name)
         .collect();
     sessions.sort_by_key(|session| session.ended);
     let installed = sessions
@@ -286,14 +285,15 @@ fn another_version(harness: &sessions::Description, installed: &str) -> Option<S
 
 fn running_session(work: &Work, tokens: Option<u64>, now: u64) -> Option<RunningSessionView> {
     let running = work.session?;
-    let step = work.flow.steps.get(work.status.step()?)?;
+    let at = work.status.step()?;
+    let step = work.flow.steps.get(at)?;
     let StepKind::Session { class, .. } = &step.kind else {
         return None;
     };
     Some(RunningSessionView {
         step: step.name.clone(),
         visit: work.visits.get(&step.name).copied().unwrap_or(0),
-        harness: work.harness.clone(),
+        harness: work.harness_at(at)?.to_string(),
         class: class.clone(),
         reason: reason_id(running.reason),
         seconds: now.saturating_sub(running.at),

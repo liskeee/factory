@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crate::event::Verdict;
 use crate::state::{Command, Entry, Session, StartReason, State, Status, Work};
 
@@ -133,16 +135,31 @@ impl Work {
 }
 
 impl State {
-    // The works behind the usual cost of a flow for one project and one harness, and the cost from three of them.
+    // The works behind the usual cost of a flow for one project and one harness, and the cost from three of them. Each
+    // harness counts tokens its own way, so a work counts only where its sessions ran on the harnesses that those of a
+    // work filed now would run on.
     pub fn usual_cost(&self, project: &str, harness: &str, flow: &str) -> (usize, Option<Cost>) {
+        let checks = self
+            .flow(project, flow)
+            .is_some_and(|defined| defined.flow.steps.iter().any(|step| step.is_checking()));
+        let checking = self
+            .projects
+            .get(project)
+            .and_then(|project| project.data.checking_harness.as_deref())
+            .filter(|_| checks)
+            .unwrap_or(harness);
+        let runs_on = BTreeSet::from([harness, checking]);
         let mut walked: Vec<&Work> = self
             .works
             .iter()
             .filter(|work| {
+                let ran_on = work.sessions().map(|session| session.harness.as_str());
                 work.status == Status::Ended { by_owner: false }
                     && work.project == project
                     && work.harness == harness
                     && work.flow.name == flow
+                    // its own harness may have run no session, as in a flow of operations alone
+                    && ran_on.chain([harness]).collect::<BTreeSet<_>>() == runs_on
             })
             .collect();
         walked.sort_by_key(|work| work.last_at);
@@ -155,9 +172,11 @@ impl State {
         let of = |figure: &dyn Fn(&Outcome) -> u64| {
             spread(outcomes.iter().map(figure).collect()).unwrap_or(ZERO)
         };
+        // a figure of single sessions, unlike the total of a work, so those on the checking harness stay out
         let contexts: Vec<Option<u64>> = works
             .iter()
             .flat_map(|work| work.sessions())
+            .filter(|session| session.harness == harness)
             .map(|session| session.usage.context_at_start)
             .collect();
         let cost = Cost {
@@ -210,7 +229,7 @@ fn spread(mut values: Vec<u64>) -> Option<Spread> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{Event, Usage};
+    use crate::event::{Event, ProjectData, Usage};
 
     const FLOW: &str = "flow build\nrounds 2\nsession Build class=standard\nsession Review class=strong back=Build\n";
 
@@ -251,6 +270,7 @@ mod tests {
                     project: "shop".into(),
                     flow: FLOW.into(),
                     harness: "claude-code".into(),
+                    checking_harness: None,
                     earlier: None,
                     repositories: Vec::new(),
                     toolchains: Vec::new(),
@@ -365,6 +385,7 @@ mod tests {
                         project: "shop".into(),
                         flow: HOSTED.into(),
                         harness: "claude-code".into(),
+                        checking_harness: None,
                         earlier: None,
                         repositories: Vec::new(),
                         toolchains: Vec::new(),
@@ -434,6 +455,170 @@ mod tests {
         let (works, cost) = fold(&records).usual_cost("shop", "claude-code", "build");
         assert_eq!(works, 20);
         assert_eq!(cost.unwrap().tokens.unwrap().min, 15);
+    }
+
+    // three works from `w<first>` on, each filed with this flow and this checking harness
+    fn three(
+        first: u64,
+        text: &str,
+        checking: Option<&str>,
+        tokens: [Option<u64>; 3],
+    ) -> Vec<(u64, Event)> {
+        let mut records = Vec::new();
+        for n in first..first + 3 {
+            let mut filed = work(&format!("w{n}"), n * 100, tokens);
+            if let Event::WorkFiled {
+                flow,
+                checking_harness,
+                ..
+            } = &mut filed[0].1
+            {
+                *flow = text.into();
+                *checking_harness = checking.map(str::to_string);
+            }
+            records.extend(filed);
+        }
+        records
+    }
+
+    // the usual cost of `build` on claude-code once the owner's flow stands as this text and the project names codex as
+    // its active harness and this checking one
+    fn cost_of(
+        mut records: Vec<(u64, Event)>,
+        stands: &str,
+        checking: Option<&str>,
+    ) -> (usize, Option<Cost>) {
+        let flow = Event::FlowAdded {
+            project: None,
+            text: stands.into(),
+        };
+        let project = Event::ProjectSet(ProjectData {
+            project: "shop".into(),
+            harness: Some("codex".into()),
+            checking_harness: checking.map(str::to_string),
+            ..ProjectData::default()
+        });
+        records.extend([(1000, flow), (1000, project)]);
+        fold(&records).usual_cost("shop", "claude-code", "build")
+    }
+
+    #[test]
+    fn the_usual_cost_never_mixes_works_that_different_harnesses_checked() {
+        // three works filed on the first flow with no checking harness, and then three on the second one with codex
+        let costs = |filed: [&str; 2], stands: &str, checking: Option<&str>| {
+            let first = three(0, filed[0], None, [Some(10); 3]);
+            let second = three(3, filed[1], Some("codex"), [Some(100); 3]);
+            let (works, cost) = cost_of([first, second].concat(), stands, checking);
+            let tokens = cost.and_then(|cost| cost.tokens);
+            (works, tokens.map(|tokens| (tokens.min, tokens.max)))
+        };
+        let (checked, plain) = (FLOW, &FLOW.replace(" back=Build", "")[..]);
+        assert_eq!(costs([checked; 2], checked, None), (3, Some((30, 30))));
+        assert_eq!(
+            costs([checked; 2], checked, Some("codex")),
+            (3, Some((300, 300))),
+            "each work counts with its sessions on both harnesses"
+        );
+        assert_eq!(costs([checked; 2], checked, Some("opencode")), (0, None));
+        assert_eq!(
+            costs([checked; 2], checked, Some("claude-code")),
+            (3, Some((30, 30))),
+            "a work checked on its own harness ran on one harness, whether the project named it or none"
+        );
+        for named in [None, Some("codex"), Some("opencode")] {
+            assert_eq!(
+                costs([plain; 2], plain, named),
+                (6, Some((30, 300))),
+                "a flow with no checking step runs on one harness, whatever the project names"
+            );
+        }
+
+        assert_eq!(
+            costs([plain, checked], checked, Some("codex")),
+            (3, Some((300, 300))),
+            "the flow got its checking step after the first three works"
+        );
+        assert_eq!(
+            costs([plain, checked], plain, Some("codex")),
+            (3, Some((30, 30))),
+            "the flow lost its checking step after the last three works"
+        );
+        assert_eq!(
+            costs([plain; 2], checked, None),
+            (6, Some((30, 300))),
+            "a change to the flow alone clears no history"
+        );
+        let operations = "flow build\nrounds 2\noperation merge\noperation wait-for-merge\n";
+        assert_eq!(
+            costs([operations; 2], operations, Some("codex")),
+            (6, Some((0, 0))),
+            "a work with no session ran on no other harness"
+        );
+
+        let mut on_codex = three(0, checked, Some("codex"), [Some(10); 3]);
+        for (_, event) in &mut on_codex {
+            if let Event::WorkFiled { harness, .. } = event {
+                *harness = "codex".into();
+            }
+        }
+        assert_eq!(
+            cost_of(on_codex, checked, Some("codex")),
+            (0, None),
+            "a work filed on the checking harness itself never ran on the one asked for"
+        );
+    }
+
+    #[test]
+    fn the_usual_cost_goes_by_the_projects_own_flow_and_not_by_the_owners_it_replaces() {
+        let plain = &FLOW.replace(" back=Build", "")[..];
+        for (owners, own) in [(plain, FLOW), (FLOW, plain)] {
+            let mut records = three(0, own, Some("codex"), [Some(10); 3]);
+            let added = Event::FlowAdded {
+                project: Some("shop".into()),
+                text: own.into(),
+            };
+            records.push((1000, added));
+            assert_eq!(cost_of(records, owners, Some("codex")).0, 3, "{own}");
+        }
+    }
+
+    #[test]
+    fn a_work_the_owner_moved_counts_by_the_harnesses_its_sessions_ran_on() {
+        let plain = FLOW.replace(" back=Build", "");
+        // the Review of w3 asks on codex, and the owner moves the work to the flow whose Review checks nothing
+        let mut moved = three(3, FLOW, Some("codex"), [Some(100); 3]);
+        moved.truncate(7);
+        let review = moved[5..].to_vec();
+        if let Event::StepEnded { verdict, .. } = &mut moved[6].1 {
+            *verdict = Verdict::Question {
+                questions: Vec::new(),
+            };
+        }
+        let change = Event::FlowChanged {
+            work: "w3".into(),
+            flow: plain.clone(),
+            at: 1,
+        };
+        moved.push((350, change));
+        moved.extend(review);
+        for (stands, works, why) in [
+            (&plain[..], 3, "the others ran on claude-code alone"),
+            (FLOW, 4, "the others ran on codex too"),
+        ] {
+            let others = three(0, stands, Some("codex"), [Some(10); 3]);
+            let records = [others, moved.clone()].concat();
+            assert_eq!(cost_of(records, stands, Some("codex")).0, works, "{why}");
+        }
+    }
+
+    #[test]
+    fn the_usual_cost_shows_the_context_at_start_of_the_sessions_on_its_own_harness_alone() {
+        for checked in [Some(10), None] {
+            let works = three(0, FLOW, Some("codex"), [Some(300), Some(500), checked]);
+            let cost = cost_of(works, FLOW, Some("codex")).1.unwrap();
+            let context = cost.context_at_start.map(|c| (c.median, c.min, c.max));
+            assert_eq!((context, cost.unknown_sessions), (Some((40, 30, 50)), 0));
+        }
     }
 
     #[test]

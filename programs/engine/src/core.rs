@@ -339,9 +339,18 @@ impl Core {
                 project,
                 host_tools,
             } => change(factory, &project, ProjectChange::HostTools(host_tools))?,
-            Request::SetHarness { project, harness } => {
-                change(factory, &project, ProjectChange::Harness(harness))?
-            }
+            Request::SetHarness {
+                project,
+                harness,
+                checking_harness,
+            } => change(
+                factory,
+                &project,
+                ProjectChange::Harness {
+                    harness,
+                    checking: checking_harness,
+                },
+            )?,
             Request::SetDefaultFlow { project, flow } => {
                 change(factory, &project, ProjectChange::DefaultFlow(flow))?
             }

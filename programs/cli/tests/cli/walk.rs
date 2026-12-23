@@ -1,10 +1,11 @@
 use std::time::Duration;
 
-use domain::{Conflict, RecordedCommit, RecordedPullRequest, StopReason, Verdict};
+use domain::{Conflict, RecordedCommit, RecordedPullRequest, StartReason, StopReason, Verdict};
 use serde_json::{Value, json};
 use workflow::{StepEnd, StepOutcome};
 
-use crate::executor::origin;
+use crate::executor::{origin, show_work_until};
+use crate::harnesses::KILO;
 use crate::support::{
     Factory, file, holds, not_passed, passed, proposal, question, questions, read, used,
 };
@@ -372,6 +373,118 @@ fn the_build_flow_walks_with_a_review_that_sends_the_work_back() {
         );
     }
     assert!(stand_in.script_is_spent());
+}
+
+#[test]
+fn the_checking_step_runs_on_the_checking_harness_the_project_named_when_the_work_was_filed() {
+    use StartReason::{AfterAnswer, FirstRun, FreshStart, Round};
+    let factory = Factory::start("checking-harness");
+    set_up(&factory);
+    factory.write("kilo.json", KILO);
+    factory.ok(&["harness", "add", "kilo.json"]);
+    let filing = [
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "build",
+        "--harness",
+        "stand-in",
+        "Fix the lint.",
+    ];
+    let stand_in = &factory.stand_in;
+    let (before, after) = (stand_in.of("w1"), stand_in.of("w2"));
+    for step in ["Plan", "Build", "Review"] {
+        before.then(step, passed(Vec::new()));
+    }
+    after
+        .then("Plan", passed(Vec::new()))
+        .then("Build", passed(Vec::new()))
+        .then_failure("Review", "the session was lost")
+        .then("Review", question("Which lint?", "the strict one"))
+        .then(
+            "Review",
+            not_passed("review.md", vec![file("review.md", "It is red.\n")]),
+        )
+        .then("Build", passed(Vec::new()))
+        .then("Review", passed(Vec::new()));
+    for work in [&before, &after] {
+        work.then("open-pull-request", passed(Vec::new()))
+            .then("wait-for-checks", passed(Vec::new()));
+    }
+
+    factory.note("The project names codex as its active harness and no checking one, and w1 is filed on the stand-in harness and plans. Then the project names kilo as its checking harness, and w2 is filed as w1 was.");
+    let naming = ["project", "harness", "bookshop", "codex"];
+    factory.ok(&naming);
+    before.hold();
+    factory.ok(&filing);
+    before.wait_running("Plan");
+    factory.ok(&[&naming[..], &["--checking", "kilo"]].concat());
+    factory.exits(10, &[&filing[..], &["--wait"]].concat());
+
+    factory.note("The owner answers the question of the Review of w2, and its next session runs.");
+    after.hold();
+    factory.ok(&["answer", "w2", "The strict one."]);
+    show_work_until(
+        &factory,
+        "w2",
+        "\nsession: Review visit 1, strong, after answer, ",
+    );
+    let shown = || -> Value {
+        serde_json::from_str(&factory.ok(&["--json", "work", "show", "w2"])).unwrap()
+    };
+    let running = shown();
+    assert_eq!(running["ok"]["harness"], "stand-in");
+    assert_eq!(running["ok"]["session"]["harness"], "kilo");
+
+    factory.note("Both works walk to their end.");
+    before.release();
+    after.release();
+    assert!(stand_in.cleaned("w1") && stand_in.cleaned("w2"));
+    let (own, kilo) = (("stand-in", None), ("kilo", Some(KILO)));
+    let orders = after.seen();
+    let orders: Vec<_> = orders
+        .iter()
+        .map(|order| {
+            let harness = (order.harness.as_str(), order.configuration.as_deref());
+            (order.step.as_str(), order.start_reason, harness)
+        })
+        .collect();
+    assert_eq!(
+        orders,
+        [
+            ("Plan", FirstRun, own),
+            ("Build", FirstRun, own),
+            ("Review", FirstRun, kilo),
+            ("Review", FreshStart, kilo),
+            ("Review", AfterAnswer, kilo),
+            ("Build", Round, own),
+            ("Review", Round, kilo),
+            ("open-pull-request", FirstRun, own),
+            ("wait-for-checks", FirstRun, own),
+        ]
+    );
+    let ended = shown();
+    let history = ended["ok"]["history"].as_array().unwrap();
+    let recorded: Vec<_> = history
+        .iter()
+        .filter_map(|entry| {
+            let harness = entry["session"]["harness"].as_str()?;
+            Some((entry["step"].as_str()?, harness))
+        })
+        .collect();
+    let sessions: Vec<_> = orders[..7]
+        .iter()
+        .map(|(step, _, (harness, _))| (*step, *harness))
+        .collect();
+    assert_eq!(recorded, sessions);
+    assert_eq!(
+        before.last_seen("Review").harness,
+        "stand-in",
+        "a work filed while the project named no checking harness is checked on its own, not on the active one"
+    );
+    assert!(stand_in.script_is_spent());
+    assert!(stand_in.faults().is_empty());
 }
 
 fn red_round(stand_in: &crate::support::StandIn) {
