@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use contracts::{
     ExportedFile, Failure, FieldProblem, Reply, Request, Response, SentFile, SkillView,
@@ -14,7 +14,12 @@ use workflow::{
 use crate::store::GitStore;
 use crate::views;
 
-// What the walker does next: a step of a work, or the built-in cleanup of a work that ended.
+// shortcut: a step that cannot be prepared and a task that gets no thread are tried again every second and hold the
+// tasks after them meanwhile; a wait for each work, doubled up to 30 seconds, comes with the retry of the works that
+// wait for an executor
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+
+// What a thread of the engine carries out: a step of a work, or the built-in cleanup of a work that ended.
 pub enum Task {
     Step(Box<StepRequest>),
     CleanUp {
@@ -29,8 +34,12 @@ pub struct Core {
     waiting: BTreeMap<String, String>,
     // works whose operation with no time limit comes back to its step at this time; kept in memory
     later: BTreeMap<String, Instant>,
+    // when to look for a task again after a look that failed
+    look_again: Option<Instant>,
     // cleanups that ran and could not be recorded; tried again when the engine starts again
     unrecorded: BTreeSet<String>,
+    // works whose step or cleanup a thread carries out: a work has one task at a time
+    in_flight: BTreeSet<String>,
     stop_session: Stopper,
     running_total: RunningTotal,
     budget: Budget,
@@ -54,7 +63,9 @@ impl Core {
             factory,
             waiting: BTreeMap::new(),
             later: BTreeMap::new(),
+            look_again: None,
             unrecorded: BTreeSet::new(),
+            in_flight: BTreeSet::new(),
             stop_session,
             running_total,
             budget,
@@ -65,7 +76,7 @@ impl Core {
         &self,
         request: &StepRequest,
         starts: &[domain::RecordedCommit],
-    ) -> Result<(), String> {
+    ) -> Result<StepRequest, String> {
         self.factory
             .record_start(request, starts)
             .map_err(|refusal| failure(refusal).description)
@@ -78,12 +89,18 @@ impl Core {
         }
     }
 
+    // The next task that can start now, with its work marked as in flight until `finish`, `cleaned` or `hand_back`.
     pub fn next_task(&mut self) -> Option<Task> {
-        if let Ok(state) = self.factory.state()
-            && let Some(work) = state
-                .owed_cleanups()
-                .find(|work| !self.unrecorded.contains(&work.id))
+        let state = self.factory.state();
+        // on every look, one that returns a cleanup too: a time that has passed would keep the engine from waiting
+        let now = Instant::now();
+        self.later.retain(|_, at| *at > now);
+        if let Ok(state) = &state
+            && let Some(work) = state.owed_cleanups().find(|work| {
+                !self.unrecorded.contains(&work.id) && !self.in_flight.contains(&work.id)
+            })
         {
+            self.in_flight.insert(work.id.clone());
             return Some(Task::CleanUp {
                 work: work.id.clone(),
                 cancelled: work.status == Status::Ended { by_owner: true },
@@ -106,32 +123,43 @@ impl Core {
                     .collect(),
             });
         }
-        let now = Instant::now();
-        self.later.retain(|_, at| *at > now);
+        self.look_again = None;
         let skip: Vec<String> = self
             .waiting
             .keys()
             .chain(self.later.keys())
+            .chain(&self.in_flight)
             .cloned()
             .collect();
-        match self.factory.next_request(&skip) {
-            Ok(request) => request.map(|request| Task::Step(Box::new(request))),
+        match state.and_then(|state| self.factory.next_request(&state, &skip)) {
+            Ok(request) => request.map(|request| {
+                self.in_flight.insert(request.work.clone());
+                Task::Step(Box::new(request))
+            }),
             Err(refusal) => {
                 eprintln!(
                     "factory-engine: cannot prepare a step: {}",
                     failure(refusal).description
                 );
+                self.look_again = Some(now + LOOK_AGAIN);
                 None
             }
         }
     }
 
-    // when the walker has a step again with no command of the owner
+    // takes back the task of a work that got no thread
+    pub fn hand_back(&mut self, work: &str) {
+        self.in_flight.remove(work);
+        self.look_again = Some(Instant::now() + LOOK_AGAIN);
+    }
+
+    // when to look for a task again with no command of the owner and no end of a task
     pub fn next_wake(&self) -> Option<Instant> {
-        self.later.values().min().copied()
+        self.later.values().copied().chain(self.look_again).min()
     }
 
     pub fn finish(&mut self, request: &StepRequest, end: Result<StepEnd, String>) {
+        self.in_flight.remove(&request.work);
         // the session of a work the owner ended was stopped, and its end is dropped
         if self.has_ended(&request.work) {
             return;
@@ -162,6 +190,7 @@ impl Core {
     }
 
     pub fn cleaned(&mut self, work: &str, left: Vec<String>) {
+        self.in_flight.remove(work);
         if let Err(refusal) = self.factory.record_cleanup(work, left) {
             eprintln!(
                 "factory-engine: cannot record the cleanup of {work}: {}",
@@ -604,4 +633,73 @@ fn change(
 ) -> Result<Reply, Refusal> {
     factory.change_project(project, change)?;
     Ok(Reply::Done)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn a_task_that_got_no_thread_is_handed_out_again() {
+        let root = std::env::temp_dir().join(format!("factory-engine-core-{}", std::process::id()));
+        let store = workspace::Store::open(&root).unwrap();
+        let none = || Arc::new(|_: &str| None);
+        let mut core = Core::new(store, Arc::new(|_| {}), none(), none());
+        for request in [
+            Request::AddProject {
+                project: "bookshop".into(),
+                repositories: vec![contracts::RepositorySetting {
+                    name: "api".into(),
+                    address: "github:owner/api".into(),
+                    base: "main".into(),
+                }],
+                forbidden: Vec::new(),
+            },
+            Request::AddFlow {
+                project: None,
+                text: "flow quick\nrounds 1\nsession Build class=standard\n".into(),
+            },
+            Request::FileWork {
+                project: "bookshop".into(),
+                flow: Some("quick".into()),
+                harness: Some("stand-in".into()),
+                earlier: None,
+                repositories: Vec::new(),
+                request: "Add price alerts.".into(),
+                attachments: Vec::new(),
+            },
+        ] {
+            let response = core.handle(request);
+            assert!(matches!(response, Response::Ok(_)), "{response:?}");
+        }
+        let handed_out = |core: &mut Core| matches!(core.next_task(), Some(Task::Step(_)));
+        assert!(handed_out(&mut core));
+        assert!(!handed_out(&mut core), "the step of w1 is in flight");
+        assert_eq!(core.next_wake(), None);
+
+        core.hand_back("w1");
+        assert!(
+            core.next_wake().is_some(),
+            "the engine looks again by itself"
+        );
+        let Some(Task::Step(request)) = core.next_task() else {
+            panic!("the step of w1 is in flight still");
+        };
+        assert_eq!(core.next_wake(), None);
+
+        // the owner ends the work with its next poll due, and the cleanup gets no thread
+        let after = Duration::ZERO;
+        core.finish(&request, Ok(StepEnd::NotYet { after }));
+        core.handle(Request::End { work: "w1".into() });
+        assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
+        let refused = Instant::now();
+        core.hand_back("w1");
+        assert!(
+            core.next_wake() >= Some(refused + LOOK_AGAIN),
+            "the engine looks again after a while, not at once"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

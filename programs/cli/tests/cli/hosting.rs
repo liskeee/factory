@@ -321,12 +321,13 @@ git commit --quiet --message 'remove FAIL'
     let checks = read(&factory.path("scenes/4.checks"));
     factory.attach("the report Build read in round 2", &checks);
     assert!(checks.contains("are red"), "{checks}");
-    assert!(
-        !factory
-            .path(&format!("state/{}/works/w1", factory.directory()))
-            .exists(),
-        "cleanup left the clones of the ended work"
-    );
+    // the cleanup of a walked work runs after the waiting command returned
+    let clones = factory.path(&format!("state/{}/works/w1", factory.directory()));
+    let removed = (0..60).any(|_| {
+        thread::sleep(Duration::from_secs(1));
+        !clones.exists()
+    });
+    assert!(removed, "cleanup left the clones of the ended work");
     let pulls = factory.ok(&["work", "read", "w1", "factory/pull-requests.md"]);
     assert!(pulls.contains(&run.sandbox.branch()), "{pulls}");
     assert_eq!(run.sandbox.pull_requests().len(), 1);

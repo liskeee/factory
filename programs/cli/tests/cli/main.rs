@@ -9,6 +9,7 @@ mod library;
 mod opencode;
 mod projects;
 mod remarks;
+mod side_by_side;
 mod support;
 mod throwaway;
 mod usage;

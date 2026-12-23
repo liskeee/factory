@@ -498,7 +498,7 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
         }
     }
 
-    // One poll: it holds the walker no longer than its requests, since the wait has no time limit.
+    // One poll: it holds the thread of its step no longer than its requests, since the wait has no time limit.
     fn wait_for_merge(
         &mut self,
         request: &StepRequest,

@@ -1,5 +1,7 @@
+use std::any::Any;
 use std::io::{self, BufReader};
 use std::os::unix::net::UnixStream;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -12,6 +14,7 @@ use contracts::{
 use workflow::{Machine, Problem, Refusal, UnfinishedFiles};
 
 use crate::core::{Core, Task, failure};
+use crate::executor::lock;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -67,8 +70,8 @@ pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<En
         unfinished_files: machine.unfinished_files(),
     });
     let listener = contracts::bind_private(&options.channel)?;
-    let walker = Arc::clone(&shared);
-    thread::spawn(move || walk(&walker, machine));
+    let dispatcher = Arc::clone(&shared);
+    thread::spawn(move || dispatch(&dispatcher, &Arc::new(machine)));
     let accepting = thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let shared = Arc::clone(&shared);
@@ -82,59 +85,77 @@ pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<En
     Ok(Engine { accepting })
 }
 
-fn walk(shared: &Shared, mut machine: impl Machine) {
+// Starts every task that can start now on a thread of its own. It looks again at each request of a client but the
+// polled view, at the end of each task, when a work comes back to its step and a while after a look that failed.
+fn dispatch(shared: &Arc<Shared>, machine: &Arc<impl Machine + 'static>) {
+    let mut core = lock(&shared.core);
     loop {
-        let task = {
-            let mut core = shared
-                .core
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            loop {
-                if let Some(task) = core.next_task() {
-                    break task;
-                }
-                core = match core.next_wake() {
-                    Some(at) => {
-                        let timeout = at.saturating_duration_since(Instant::now());
-                        shared
-                            .work_arrived
-                            .wait_timeout(core, timeout)
-                            .map_or_else(|poisoned| poisoned.into_inner().0, |(core, _)| core)
-                    }
-                    None => shared
-                        .work_arrived
-                        .wait(core)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
-                };
+        while let Some(task) = core.next_task() {
+            let work = match &task {
+                Task::Step(request) => &request.work,
+                Task::CleanUp { work, .. } => work,
             }
-        };
-        match task {
-            Task::Step(request) => {
-                let core = || {
-                    shared
-                        .core
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                };
-                let end = machine.run_step((*request).clone(), &mut |starts| {
-                    core().record_start(&request, starts)
-                });
-                core().finish(&request, end);
-            }
-            Task::CleanUp {
-                work,
-                repositories,
-                cancelled,
-            } => {
-                let left = machine.end_work(&work, &repositories, cancelled);
-                shared
-                    .core
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .cleaned(&work, left);
+            .clone();
+            let (shared, machine) = (Arc::clone(shared), Arc::clone(machine));
+            let started =
+                thread::Builder::new().spawn(move || carry_out(&shared, machine.as_ref(), task));
+            // `thread::spawn` panics where the system refuses a thread, and would end this one for every work
+            if let Err(error) = started {
+                eprintln!("factory-engine: no thread for a task of {work}: {error}");
+                core.hand_back(&work);
+                break;
             }
         }
+        core = match core.next_wake() {
+            Some(at) => {
+                let timeout = at.saturating_duration_since(Instant::now());
+                shared
+                    .work_arrived
+                    .wait_timeout(core, timeout)
+                    .map_or_else(|poisoned| poisoned.into_inner().0, |(core, _)| core)
+            }
+            None => shared
+                .work_arrived
+                .wait(core)
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        };
     }
+}
+
+// A task whose thread dies is handed on as one that failed, so its work is in flight no longer.
+fn carry_out(shared: &Shared, machine: &impl Machine, task: Task) {
+    match task {
+        Task::Step(request) => {
+            let end = catch_unwind(AssertUnwindSafe(|| {
+                machine.run_step((*request).clone(), &mut |starts| {
+                    lock(&shared.core).record_start(&request, starts)
+                })
+            }))
+            .unwrap_or_else(|death| Err(format!("the thread of the step died: {}", said(death))));
+            lock(&shared.core).finish(&request, end);
+        }
+        Task::CleanUp {
+            work,
+            repositories,
+            cancelled,
+        } => {
+            let left = catch_unwind(AssertUnwindSafe(|| {
+                machine.end_work(&work, &repositories, cancelled)
+            }))
+            .unwrap_or_else(|death| vec![format!("the cleanup did not finish: {}", said(death))]);
+            lock(&shared.core).cleaned(&work, left);
+        }
+    }
+    shared.work_arrived.notify_all();
+}
+
+// what a thread said as it died, which reaches the owner's terminal
+fn said(death: Box<dyn Any + Send>) -> String {
+    let said = death
+        .downcast_ref::<&str>()
+        .map(|said| said.to_string())
+        .or_else(|| death.downcast_ref::<String>().cloned());
+    contracts::escaped(&said.unwrap_or_else(|| "it gave no reason".into()))
 }
 
 fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
@@ -175,12 +196,12 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
             }
         }
         Ok(request) => {
-            let mut core = shared
-                .core
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let response = core.handle(request);
-            shared.work_arrived.notify_all();
+            // a waiting command asks for this view every 20 ms, and a view makes no work ready
+            let polled = matches!(request, Request::ShowWork { .. });
+            let response = lock(&shared.core).handle(request);
+            if !polled {
+                shared.work_arrived.notify_all();
+            }
             response
         }
         Err(error) => Response::Refused(Failure {
@@ -212,12 +233,7 @@ fn unfinished_files(shared: &Shared, work: &str, path: Option<&str>) -> Result<R
         let description = format!("work `{work}` has no files of an unfinished step");
         refused("no-unfinished-step", "work", description)
     };
-    let left = shared
-        .core
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .unfinished_step(work)
-        .map_err(failure)?;
+    let left = lock(&shared.core).unfinished_step(work).map_err(failure)?;
     let (step, visit) = left.ok_or_else(none)?;
     let (files, content) = (shared.unfinished_files)(work, path)
         .map_err(|description| failed("executor-unreachable", true, description))?
@@ -242,4 +258,21 @@ fn unfinished_files(shared: &Shared, work: &str, path: Option<&str>) -> Result<R
         refused("unknown-file", "path", description)
     })?;
     Ok(Reply::Content { content })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_dead_thread_said_reaches_the_owner_escaped() {
+        let (forged, shown) = (
+            "no page\u{1b}[2J\nstatus: ended",
+            "no page\\u{1b}[2J\\u{a}status: ended",
+        );
+        // a panic carries a text with no arguments as `&str` and any other as `String`
+        assert_eq!(said(Box::new(forged)), shown);
+        assert_eq!(said(Box::new(forged.to_string())), shown);
+        assert_eq!(said(Box::new(7)), "it gave no reason");
+    }
 }

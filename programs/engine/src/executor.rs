@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::BufReader;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -32,18 +33,24 @@ pub struct LocalExecutor {
     channel: PathBuf,
     // the name of the instance in the branch of every work, `main` for the default one
     instance: String,
-    github: GitHub,
     waiting: Waiting,
-    running: Arc<Mutex<Option<RunningSession>>>,
+    // the running session of each work
+    running: Arc<Mutex<BTreeMap<String, RunningSession>>>,
     // the work that waits out a spent request budget, and the reset
+    // shortcut: one slot, so of two works that wait out the budget only the last shows it, and the first that wakes clears it; one reset for the whole engine comes with the one request budget of the factory
     budget: Arc<Mutex<Option<(String, u64)>>>,
 }
 
-// The running session: its work, the connection whose closing stops it, and its last running total.
+// A running session: the connection whose closing stops it, and its last running total.
 struct RunningSession {
-    work: String,
     connection: UnixStream,
     tokens: Option<u64>,
+}
+
+// A client of the hosting for one turn of an operation or one cleanup: it holds no connection, so the turns of
+// several works share nothing, and its count of requests is that of the turn.
+fn hosting() -> GitHub {
+    GitHub::new(Box::new(|| contracts::hosting_token(HOSTING_HOST)))
 }
 
 impl LocalExecutor {
@@ -63,7 +70,6 @@ impl LocalExecutor {
                 .ok()
                 .filter(|instance| !instance.is_empty())
                 .unwrap_or_else(|| "main".into()),
-            github: GitHub::new(Box::new(|| contracts::hosting_token(HOSTING_HOST))),
             waiting: Waiting {
                 interval: seconds("FACTORY_POLL_SECONDS", 30),
                 limit: seconds("FACTORY_CHECKS_SECONDS", 3600),
@@ -77,16 +83,16 @@ impl LocalExecutor {
         workflow::work_branch(&self.instance, work)
     }
 
-    fn operate(&mut self, operation: Operation, request: &StepRequest) -> Result<StepEnd, String> {
+    fn operate(&self, operation: Operation, request: &StepRequest) -> Result<StepEnd, String> {
         let branch = self.branch(&request.work);
-        let requests = self.github.requests();
+        let github = hosting();
         let mut clock = SystemClock {
             start: Instant::now(),
             work: &request.work,
             budget: &self.budget,
         };
         let end = Operations {
-            hosting: &self.github,
+            hosting: &github,
             publisher: &mut ExecutorPublisher {
                 channel: &self.channel,
             },
@@ -96,7 +102,7 @@ impl LocalExecutor {
         }
         .run(operation, request)
         .map(escaped_stop);
-        let rate = self.github.rate_limit().map_or_else(
+        let rate = github.rate_limit().map_or_else(
             || "unknown".to_string(),
             |rate| {
                 format!(
@@ -110,7 +116,7 @@ impl LocalExecutor {
             request.work,
             request.step,
             request.visit,
-            self.github.requests() - requests,
+            github.requests(),
             clock.elapsed().as_secs(),
             self.waiting.interval.as_secs()
         );
@@ -123,8 +129,8 @@ impl LocalExecutor {
 
     // The checks of the machine and the refresh of the mirrors before a session, with the heads
     // of the base branches, or the stop of the work.
-    // shortcut: a transient failure of a refresh is ordered again within the visit and holds the
-    // engine's only walker, as the operations do; works side by side end that
+    // shortcut: a transient failure of a refresh is ordered again within the turn and holds the thread of
+    // its step, as the operations do, so `end` waits for it; a transient failure that ends the turn ends that
     fn prepare(
         &self,
         request: &StepRequest,
@@ -289,10 +295,7 @@ impl Machine for LocalExecutor {
     fn stopper(&self) -> Stopper {
         let running = Arc::clone(&self.running);
         Arc::new(move |work| {
-            if let Some(session) = lock(&running)
-                .as_ref()
-                .filter(|session| session.work == work)
-            {
+            if let Some(session) = lock(&running).get(work) {
                 let _ = session.connection.shutdown(Shutdown::Both);
             }
         })
@@ -326,16 +329,11 @@ impl Machine for LocalExecutor {
 
     fn running_total(&self) -> RunningTotal {
         let running = Arc::clone(&self.running);
-        Arc::new(move |work| {
-            lock(&running)
-                .as_ref()
-                .filter(|session| session.work == work)
-                .and_then(|session| session.tokens)
-        })
+        Arc::new(move |work| lock(&running).get(work).and_then(|session| session.tokens))
     }
 
     fn end_work(
-        &mut self,
+        &self,
         work: &str,
         repositories: &[StepRepository],
         cancelled: bool,
@@ -354,7 +352,7 @@ impl Machine for LocalExecutor {
         let branch = self.branch(work);
         left.extend(
             Operations {
-                hosting: &self.github,
+                hosting: &hosting(),
                 publisher: &mut ExecutorPublisher {
                     channel: &self.channel,
                 },
@@ -375,9 +373,9 @@ impl Machine for LocalExecutor {
     }
 
     fn run_step(
-        &mut self,
+        &self,
         request: StepRequest,
-        started: &mut dyn FnMut(&[RecordedCommit]) -> Result<(), String>,
+        started: &mut dyn FnMut(&[RecordedCommit]) -> Result<StepRequest, String>,
     ) -> Result<StepEnd, String> {
         let (class, skill) = match &request.kind {
             StepKind::Session { class, skill, .. } => (class, skill),
@@ -415,56 +413,57 @@ impl Machine for LocalExecutor {
                 commit: repository.commit.clone(),
             });
         }
-        let order = Order::RunSession(Box::new(SessionOrder {
-            work: request.work.clone(),
-            step: request.step.clone(),
-            visit: request.visit,
-            harness: request.harness.clone(),
-            configuration: request.configuration.clone(),
-            class: class.clone(),
-            skill: skill.clone(),
-            skills: folder_files(&request.skills),
-            request: request
-                .folder
-                .iter()
-                .find(|file| file.path == REQUEST_FILE)
-                .map(|file| String::from_utf8_lossy(&file.content).into_owned())
-                .unwrap_or_default(),
-            start: match &request.start {
-                Start::First => SessionStart::First,
-                Start::Fresh { interrupted } => SessionStart::Fresh {
-                    interrupted: interrupted.clone(),
-                },
-            },
-            branch: self.branch(&request.work),
-            toolchains: request.toolchains.clone(),
-            reason: request.reason.clone(),
-            answered: request.answered.clone(),
-            repositories,
-            folder: folder_files(&request.folder),
-            standing_answers: request.standing_answers.clone(),
-            instructions: folder_files(&request.instructions),
-            earlier: folder_files(&request.earlier),
-        }));
         let connection = connect(&self.channel)?;
         let stream = connection
             .writer
             .try_clone()
             .map_err(|error| error.to_string())?;
-        *lock(&self.running) = Some(RunningSession {
-            work: request.work.clone(),
+        let session = RunningSession {
             connection: stream,
             tokens: None,
-        });
-        let running = Arc::clone(&self.running);
-        let sent = started(&starts).map(|()| {
+        };
+        lock(&self.running).insert(request.work.clone(), session);
+        // the order holds the request of the start, with what the owner added meanwhile; the step and the commits
+        // of its repositories cannot have moved while it is in flight
+        let sent = started(&starts).map(|request| {
+            let order = Order::RunSession(Box::new(SessionOrder {
+                work: request.work.clone(),
+                step: request.step.clone(),
+                visit: request.visit,
+                harness: request.harness.clone(),
+                configuration: request.configuration.clone(),
+                class: class.clone(),
+                skill: skill.clone(),
+                skills: folder_files(&request.skills),
+                request: request
+                    .folder
+                    .iter()
+                    .find(|file| file.path == REQUEST_FILE)
+                    .map(|file| String::from_utf8_lossy(&file.content).into_owned())
+                    .unwrap_or_default(),
+                start: match &request.start {
+                    Start::First => SessionStart::First,
+                    Start::Fresh { interrupted } => SessionStart::Fresh {
+                        interrupted: interrupted.clone(),
+                    },
+                },
+                branch: self.branch(&request.work),
+                toolchains: request.toolchains.clone(),
+                reason: request.reason.clone(),
+                answered: request.answered.clone(),
+                repositories,
+                folder: folder_files(&request.folder),
+                standing_answers: request.standing_answers.clone(),
+                instructions: folder_files(&request.instructions),
+                earlier: folder_files(&request.earlier),
+            }));
             connection.run_session(&order, |tokens| {
-                if let Some(session) = lock(&running).as_mut() {
+                if let Some(session) = lock(&self.running).get_mut(&request.work) {
                     session.tokens = Some(tokens);
                 }
             })
         });
-        lock(&self.running).take();
+        lock(&self.running).remove(&request.work);
         let report = match sent? {
             Ok(report) => report,
             // the executor ends a session it cannot report, so the step starts fresh
@@ -519,7 +518,7 @@ impl Machine for LocalExecutor {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -741,6 +740,102 @@ mod tests {
             after: Duration::from_secs(30),
         };
         assert_eq!(escaped_stop(waits.clone()), waits);
+    }
+
+    #[test]
+    fn a_stop_and_a_running_total_reach_the_session_of_their_work_alone() {
+        use std::io::Read;
+
+        let root =
+            std::env::temp_dir().join(format!("factory-engine-sessions-{}", std::process::id()));
+        let channel = root.join("executor.sock");
+        let listener = contracts::bind_private(&channel).unwrap();
+        let executor = LocalExecutor::from_env(channel);
+        // the executor's end of the next connection of the engine, once its order has come
+        let ordered = || {
+            let (mut writer, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(writer.try_clone().unwrap());
+            read_message::<Hello>(&mut reader).unwrap();
+            let welcome = MachineGreeting::Welcome {
+                executor_version: VERSION.into(),
+                protocol: contracts::MACHINE_PROTOCOL_MAX,
+            };
+            write_message(&mut writer, &welcome).unwrap();
+            read_message::<Order>(&mut reader).unwrap();
+            writer
+        };
+        let request = |work: &str| StepRequest {
+            work: work.into(),
+            project: "bookshop".into(),
+            harness: "stand-in".into(),
+            configuration: None,
+            step: "Build".into(),
+            kind: StepKind::Session {
+                class: "standard".into(),
+                skill: None,
+                skills: Vec::new(),
+            },
+            visit: 1,
+            start: Start::First,
+            start_reason: domain::StartReason::FirstRun,
+            reopen: false,
+            waited: Duration::ZERO,
+            reason: None,
+            answered: Vec::new(),
+            repositories: Vec::new(),
+            toolchains: Vec::new(),
+            host_tools: Vec::new(),
+            folder: Vec::new(),
+            standing_answers: String::new(),
+            instructions: Vec::new(),
+            earlier: Vec::new(),
+            skills: Vec::new(),
+        };
+        let total = Machine::running_total(&executor);
+        let shows = |first, second| {
+            let mut shown = (total("w1"), total("w2"));
+            for _ in 0..500 {
+                if shown == (first, second) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                shown = (total("w1"), total("w2"));
+            }
+            panic!("w1 and w2 show {shown:?} and not {:?}", (first, second));
+        };
+        // the engine closes the connection of a session it stops
+        let closed = |session: &mut UnixStream| {
+            let timeout = Some(Duration::from_secs(5));
+            session.set_read_timeout(timeout).unwrap();
+            session.read(&mut [0]).is_ok_and(|read| read == 0)
+        };
+        std::thread::scope(|scope| {
+            // a session that runs: the thread of its step and the executor's end of its connection
+            let session = |work| {
+                let (executor, request) = (&executor, request(work));
+                let step = scope.spawn(move || {
+                    executor.run_step(request.clone(), &mut |_| Ok(request.clone()))
+                });
+                let heads = Vec::new();
+                write_message(&mut ordered(), &PrepareReport::Prepared { heads }).unwrap();
+                (step, ordered())
+            };
+            let ((first, mut of_first), (second, mut of_second)) = (session("w1"), session("w2"));
+            write_message(&mut of_first, &Progress { tokens: 1500 }).unwrap();
+            write_message(&mut of_second, &Progress { tokens: 900 }).unwrap();
+            shows(Some(1500), Some(900));
+
+            Machine::stopper(&executor)("w1");
+            assert!(closed(&mut of_first), "the session of w1 is not stopped");
+            first.join().unwrap().unwrap();
+            // the session of w1 is over, and that of w2 runs on until its own stop
+            write_message(&mut of_second, &Progress { tokens: 1000 }).unwrap();
+            shows(None, Some(1000));
+            Machine::stopper(&executor)("w2");
+            assert!(closed(&mut of_second), "the session of w2 is not stopped");
+            second.join().unwrap().unwrap();
+        });
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

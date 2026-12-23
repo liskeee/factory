@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,40 +14,69 @@ use workflow::{
     Stopper,
 };
 
+// The steps the engine is to run, in turn, each with its end; with none the thread of the step dies.
+type Script = VecDeque<(String, Option<StepEnd>)>;
+
 #[derive(Clone, Default)]
 pub struct StandIn {
-    script: Arc<Mutex<VecDeque<(String, StepEnd)>>>,
+    // the work whose script, hold and running total this one sets and whose steps it shows; with none it sets the
+    // script and the running total of every work that has none of its own, and holds every work
+    work: Option<String>,
+    script: Arc<Mutex<BTreeMap<Option<String>, Script>>>,
     seen: Arc<Mutex<Vec<StepRequest>>>,
     // each work the engine had cleaned up, with the `cancelled` of the order
     cleaned: Arc<Mutex<Vec<(String, bool)>>>,
     left: Arc<Mutex<Vec<String>>>,
     stopped: Arc<Mutex<Vec<String>>>,
-    held: Arc<AtomicBool>,
-    running_total: Arc<Mutex<Option<u64>>>,
+    held: Arc<Mutex<BTreeSet<Option<String>>>>,
+    running_total: Arc<Mutex<BTreeMap<Option<String>, u64>>>,
     budget: Arc<Mutex<Option<u64>>>,
+    // the works whose step runs
+    running: Arc<Mutex<BTreeSet<String>>>,
+    cleanups_held: Arc<AtomicBool>,
+    dies_at_cleanup: Arc<AtomicBool>,
+    // what the engine did that it never may
+    faults: Arc<Mutex<Vec<String>>>,
 }
 
 impl StandIn {
+    // the stand-in as one work meets it
+    pub fn of(&self, work: &str) -> StandIn {
+        StandIn {
+            work: Some(work.to_string()),
+            ..self.clone()
+        }
+    }
+
     pub fn then(&self, step: &str, outcome: StepOutcome) -> &StandIn {
         self.then_end(step, StepEnd::Handed(outcome))
     }
 
     pub fn then_end(&self, step: &str, end: StepEnd) -> &StandIn {
-        self.script
-            .lock()
-            .unwrap()
-            .push_back((step.to_string(), end));
+        self.script(step, Some(end))
+    }
+
+    // the thread of the step dies
+    pub fn then_death(&self, step: &str) -> &StandIn {
+        self.script(step, None)
+    }
+
+    fn script(&self, step: &str, end: Option<StepEnd>) -> &StandIn {
+        let mut script = self.script.lock().unwrap();
+        let queue = script.entry(self.work.clone()).or_default();
+        queue.push_back((step.to_string(), end));
         self
     }
 
     // a step that starts while the stand-in is held runs until it is released
     pub fn hold(&self) {
-        self.held.store(true, Ordering::SeqCst);
+        self.held.lock().unwrap().insert(self.work.clone());
     }
 
     // the running total the held session reports
     pub fn progress(&self, tokens: u64) {
-        *self.running_total.lock().unwrap() = Some(tokens);
+        let mut totals = self.running_total.lock().unwrap();
+        totals.insert(self.work.clone(), tokens);
     }
 
     // the reset of a spent request budget the held step waits out
@@ -56,12 +85,22 @@ impl StandIn {
     }
 
     pub fn release(&self) {
-        self.held.store(false, Ordering::SeqCst);
+        self.held.lock().unwrap().remove(&self.work);
     }
 
     // what the cleanup of every work leaves
     pub fn leave(&self, sentence: &str) {
         self.left.lock().unwrap().push(sentence.to_string());
+    }
+
+    // a cleanup that starts while the cleanups are held runs until they are held no more
+    pub fn hold_cleanups(&self, held: bool) {
+        self.cleanups_held.store(held, Ordering::SeqCst);
+    }
+
+    // the thread of every cleanup dies
+    pub fn die_at_cleanup(&self) {
+        self.dies_at_cleanup.store(true, Ordering::SeqCst);
     }
 
     pub fn stopped(&self, work: &str) -> bool {
@@ -79,7 +118,10 @@ impl StandIn {
     }
 
     pub fn seen(&self) -> Vec<StepRequest> {
-        self.seen.lock().unwrap().clone()
+        let seen = self.seen.lock().unwrap();
+        let of_work =
+            |request: &&StepRequest| self.work.as_ref().is_none_or(|w| *w == request.work);
+        seen.iter().filter(of_work).cloned().collect()
     }
 
     pub fn last_seen(&self, step: &str) -> StepRequest {
@@ -91,7 +133,8 @@ impl StandIn {
     }
 
     pub fn script_is_spent(&self) -> bool {
-        self.script.lock().unwrap().is_empty()
+        let script = self.script.lock().unwrap();
+        script.values().all(VecDeque::is_empty)
     }
 
     pub fn cleaned(&self, work: &str) -> bool {
@@ -111,30 +154,49 @@ impl StandIn {
         }
         None
     }
-}
 
-impl Machine for StandIn {
-    fn run_step(
-        &mut self,
-        request: StepRequest,
-        started: &mut dyn FnMut(&[domain::RecordedCommit]) -> Result<(), String>,
-    ) -> Result<StepEnd, String> {
-        if matches!(request.kind, StepKind::Session { .. }) {
-            started(&[])?;
-        }
-        self.seen.lock().unwrap().push(request.clone());
-        while self.held.load(Ordering::SeqCst) && !self.stopped(&request.work) {
+    // a second step of a work whose step still runs, a cleanup beside a step of its work, a second cleanup
+    pub fn faults(&self) -> Vec<String> {
+        self.faults.lock().unwrap().clone()
+    }
+
+    fn fault(&self, fault: String) -> String {
+        self.faults.lock().unwrap().push(fault.clone());
+        fault
+    }
+
+    fn scripted(
+        &self,
+        request: &StepRequest,
+        started: &mut dyn FnMut(&[domain::RecordedCommit]) -> Result<StepRequest, String>,
+    ) -> Result<Option<StepEnd>, String> {
+        let seen = match request.kind {
+            StepKind::Session { .. } => started(&[])?,
+            _ => request.clone(),
+        };
+        self.seen.lock().unwrap().push(seen);
+        let own = Some(request.work.clone());
+        let held = || {
+            let held = self.held.lock().unwrap();
+            held.contains(&None) || held.contains(&own)
+        };
+        while held() && !self.stopped(&request.work) {
             thread::sleep(Duration::from_millis(10));
         }
         if self.stopped(&request.work) {
-            return Ok(StepEnd::Unfinished {
+            // a stopped session takes a while to end, and no cleanup of its work begins before it has
+            thread::sleep(Duration::from_millis(50));
+            return Ok(Some(StepEnd::Unfinished {
                 reason: "the session was stopped".into(),
                 known: true,
                 usage: None,
                 stop: None,
-            });
+            }));
         }
-        match self.script.lock().unwrap().pop_front() {
+        let mut script = self.script.lock().unwrap();
+        // a work with no script of its own takes the next entry of the one queue
+        let queue = if script.contains_key(&own) { own } else { None };
+        match script.entry(queue).or_default().pop_front() {
             Some((step, end)) if step == request.step => Ok(end),
             Some((step, _)) => Err(format!(
                 "the stand-in expected {step}, the engine ran {}",
@@ -143,16 +205,56 @@ impl Machine for StandIn {
             None => Err(format!("the stand-in has no result for {}", request.step)),
         }
     }
+}
 
-    fn end_work(&mut self, work: &str, _: &[StepRepository], cancelled: bool) -> Vec<String> {
-        let ordered = (work.to_string(), cancelled);
-        self.cleaned.lock().unwrap().push(ordered);
+impl Machine for StandIn {
+    fn run_step(
+        &self,
+        request: StepRequest,
+        started: &mut dyn FnMut(&[domain::RecordedCommit]) -> Result<StepRequest, String>,
+    ) -> Result<StepEnd, String> {
+        let (work, step) = (request.work.clone(), request.step.clone());
+        if !self.running.lock().unwrap().insert(work.clone()) {
+            return Err(self.fault(format!(
+                "the engine ran {step} of {work} while a step of {work} ran"
+            )));
+        }
+        let end = self.scripted(&request, started);
+        self.running.lock().unwrap().remove(&work);
+        match end? {
+            Some(end) => Ok(end),
+            None => panic!("the stand-in died at {step} of {work}"),
+        }
+    }
+
+    fn end_work(&self, work: &str, _: &[StepRepository], cancelled: bool) -> Vec<String> {
+        if self.running.lock().unwrap().contains(work) {
+            self.fault(format!(
+                "the engine cleaned {work} up while a step of it ran"
+            ));
+        }
+        let mut cleaned = self.cleaned.lock().unwrap();
+        if cleaned.iter().any(|(id, _)| id == work) {
+            self.fault(format!("the engine cleaned {work} up twice"));
+        }
+        cleaned.push((work.to_string(), cancelled));
+        drop(cleaned);
+        while self.cleanups_held.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if self.dies_at_cleanup.load(Ordering::SeqCst) {
+            panic!("the stand-in died at the cleanup of {work}");
+        }
         self.left.lock().unwrap().clone()
     }
 
     fn running_total(&self) -> RunningTotal {
-        let total = Arc::clone(&self.running_total);
-        Arc::new(move |_| *total.lock().unwrap())
+        let totals = Arc::clone(&self.running_total);
+        Arc::new(move |work| {
+            let totals = totals.lock().unwrap();
+            let own = totals.get(&Some(work.to_string()));
+            own.or(totals.get(&None)).copied()
+        })
     }
 
     fn budget(&self) -> Budget {
@@ -324,10 +426,24 @@ impl Drop for Factory {
             let _ = process.child.wait();
         }
         // a failed scenario keeps its root with the logs of its programs
-        // shortcut: the engine of `start` runs on in the test process, and what it writes while its root is
-        // removed stays; stop it first once an engine can be stopped
-        if !thread::panicking() {
+        if thread::panicking() {
+            return;
+        }
+        // The engine of `start` runs on in the test process and may record as the scenario ends, as it does the
+        // cleanup of a work that walked its flow. What it writes while its root is removed stays, and once the
+        // root is gone it writes nothing: the root is removed until it stays away.
+        // shortcut: a record that is longer on its way than one pause leaves its files; stop the engine first
+        // once an engine can be stopped
+        for _ in 0..100 {
             let _ = fs::remove_dir_all(&self.root);
+            // the programs of the other scenarios are processes, which ended above
+            if !self.processes.is_empty() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+            if !self.root.exists() {
+                return;
+            }
         }
     }
 }
@@ -585,7 +701,16 @@ impl Factory {
     }
 
     pub fn command(&self, arguments: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_factory"));
+        let program = env!("CARGO_BIN_EXE_factory");
+        // on the stand-in machine a command that still waits after a minute never returns: it fails its scenario
+        // and does not hold the run for good; a gated scenario waits for minutes on the hosting
+        let mut command = if self.processes.is_empty() {
+            let mut limited = Command::new("timeout");
+            limited.args(["60", program]);
+            limited
+        } else {
+            Command::new(program)
+        };
         command
             .args(arguments)
             .current_dir(&self.root)
@@ -674,6 +799,10 @@ pub fn host_git(directory: &Path) -> Command {
 }
 
 fn fresh_root(name: &str) -> PathBuf {
+    // all scenarios run in one process, so a second of the same name would remove the root of the first as it runs
+    static NAMES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let first = NAMES.lock().unwrap().insert(name.into());
+    assert!(first, "two scenarios are named {name}");
     let root = std::env::temp_dir().join(format!("factory-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();

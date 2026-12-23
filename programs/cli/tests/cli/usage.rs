@@ -187,6 +187,33 @@ fn the_state_of_a_work_shows_its_running_session_with_the_last_running_total() {
 }
 
 #[test]
+fn each_of_two_running_sessions_shows_the_running_total_of_its_own_work() {
+    let factory = Factory::start("usage-running-two");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    stand_in.hold();
+    file_work(&factory, "note", false);
+    file_work(&factory, "note", false);
+    let (first, second) = (stand_in.of("w1"), stand_in.of("w2"));
+    first.wait_running("Write");
+    second.wait_running("Write");
+
+    factory.note("Two sessions run at once, and each reports a running total.");
+    first.progress(1500);
+    second.progress(900);
+    for (work, total) in [("w1", "1500"), ("w2", "900")] {
+        let show = factory.ok(&["work", "show", work]);
+        assert!(
+            line(&show, "session: ").ends_with(&format!(" s, {total} tokens so far")),
+            "{show}"
+        );
+    }
+    // both sessions are stopped, so no thread of the scenario runs on
+    factory.ok(&["work", "end", "--wait", "w1"]);
+    factory.ok(&["work", "end", "--wait", "w2"]);
+}
+
+#[test]
 fn a_work_that_waits_out_a_spent_request_budget_says_so_and_until_when() {
     let factory = Factory::start("usage-budget");
     set_up(&factory);

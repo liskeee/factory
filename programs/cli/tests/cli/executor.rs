@@ -1186,6 +1186,77 @@ fn a_remark_sent_during_a_session_that_does_not_finish_reaches_the_fresh_one() {
 }
 
 #[test]
+fn what_the_owner_adds_while_the_machine_prepares_a_session_reaches_it() {
+    // the install of a toolchain holds the preparation until the test lets it go
+    let root =
+        std::env::temp_dir().join(format!("factory-executor-preparing-{}", std::process::id()));
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let Some(factory) = Factory::start_processes_with("executor-preparing", &[("PATH", path)], &[])
+    else {
+        return;
+    };
+    set_up(&factory);
+    fs::create_dir_all(factory.path("bin")).unwrap();
+    factory.write(
+        "bin/mise",
+        r#"#!/bin/sh
+touch scenes/installing
+for i in $(seq 600); do [ -e scenes/go ] && break; sleep 0.05; done
+mkdir -p "$MISE_DATA_DIR/installs/fake/1.0/bin"
+"#,
+    );
+    fs::set_permissions(factory.path("bin/mise"), fs::Permissions::from_mode(0o755)).unwrap();
+    factory.ok(&["project", "toolchains", "bookshop", "fake@1.0"]);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    scene(
+        &factory,
+        1,
+        &format!(
+            "cat \"$folder/factory/remarks/1.md\" /factory/inputs/standing-answers.md /factory/inputs/instructions/api.md > \"$scenes/1.read\" || true\n{PASSED}"
+        ),
+    );
+
+    factory.note("While the machine prepares the Note session the owner files a second work, sends the first a remark, adds a standing answer and sets other instructions.");
+    let file = [
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "asking",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+    ];
+    let filing = factory.begin(&[&file[..], &["--wait", "Greet the readers."]].concat());
+    wait_for_file(&factory, "installing");
+    factory.ok(&[&file[..], &["Greet the writers."]].concat());
+    factory.ok(&["work", "remark", "w1", "Keep it green."]);
+    factory.ok(&["answers", "add", "Always answer in Polish."]);
+    factory.write("api.md", "Run the linter.\n");
+    factory.ok(&["instructions", "set", "bookshop", "api", "api.md"]);
+
+    factory.note("The owner ends the second work, whose step waits for the same install: it gets no session.");
+    let mut ending = factory.begin(&["work", "end", "--wait", "w2"]);
+    assert_eq!(ending.accepted(), "ended w2\n");
+    factory.write("scenes/go", "");
+    let run = filing.finish(&factory);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    assert_eq!(ending.finish(&factory).status, 0);
+    assert_eq!(scene_file(&factory, "sessions").trim(), "1");
+    assert_eq!(
+        scene_file(&factory, "1.read"),
+        "Keep it green.\n- Always answer in Polish.\nRun the linter.\n"
+    );
+    let message = scene_file(&factory, "1.message");
+    assert!(
+        message.contains("factory/remarks/1.md (remark)"),
+        "{message}"
+    );
+}
+
+#[test]
 fn a_session_silent_for_the_silence_limit_is_ended_and_the_step_starts_fresh() {
     let Some(factory) = Factory::start_processes_with(
         "executor-silence",
@@ -2023,6 +2094,58 @@ fn show_until(factory: &Factory, wanted: &str) -> String {
         thread::sleep(Duration::from_millis(20));
     }
     panic!("work show never held {wanted}");
+}
+
+#[test]
+fn a_step_that_cannot_be_prepared_is_tried_again_every_second_and_not_at_every_view_of_its_work() {
+    let Some(factory) = Factory::start_processes("executor-not-prepared") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    scene(&factory, 1, PASSED);
+    // the store cannot read the instructions of api while a link to itself stands in their place
+    let instructions = factory.path("data/factory/workspace/projects/bookshop/instructions/api.md");
+    fs::rename(&instructions, factory.path("kept.md")).unwrap();
+    std::os::unix::fs::symlink("api.md", &instructions).unwrap();
+
+    factory.note("The engine cannot prepare the Note step of w1, which a waiting command would view every 20 ms.");
+    let started = std::time::Instant::now();
+    factory.ok(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "asking",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "Greet the readers.",
+    ]);
+    for _ in 0..50 {
+        let show = factory.command(&["work", "show", "w1"]).output().unwrap();
+        assert!(show.status.success());
+    }
+    let log = read(&factory.path("factory-engine.log"));
+    let (tries, seconds) = (
+        log.matches("cannot prepare a step").count() as u64,
+        started.elapsed().as_secs(),
+    );
+    assert!(
+        (1..=seconds + 2).contains(&tries),
+        "{tries} tries in {seconds} s"
+    );
+
+    factory.note(
+        "The instructions can be read again, and the step runs with no command of the owner.",
+    );
+    fs::rename(factory.path("kept.md"), &instructions).unwrap();
+    show_until(
+        &factory,
+        "status: waiting for the owner's consent at Approve",
+    );
 }
 
 #[test]

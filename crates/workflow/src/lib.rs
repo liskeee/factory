@@ -94,24 +94,26 @@ pub enum StepEnd {
     },
     // an operation met a cause outside the change
     Stopped(StopReason),
-    // the aim of an operation with no time limit does not hold yet: the walker comes back to the step after this long
+    // the aim of an operation with no time limit does not hold yet: the engine comes back to the step after this long
     NotYet {
         after: Duration,
     },
 }
 
-pub trait Machine: Send {
+// The steps and the cleanups of several works run on the one machine at once, each on a thread of its own.
+pub trait Machine: Send + Sync {
     // a session step calls `started` with the start commits it read, if the request had none,
-    // before it sends the order, and sends nothing if it fails
+    // before it sends the order, and sends nothing if it fails; the session gets the request that
+    // `started` gives back, which holds what the owner added while the step was prepared
     fn run_step(
-        &mut self,
+        &self,
         request: StepRequest,
-        started: &mut dyn FnMut(&[RecordedCommit]) -> Result<(), String>,
+        started: &mut dyn FnMut(&[RecordedCommit]) -> Result<StepRequest, String>,
     ) -> Result<StepEnd, String>;
 
     // the built-in cleanup of a work that ended, either way; gives what stayed and why
     fn end_work(
-        &mut self,
+        &self,
         _work: &str,
         _repositories: &[StepRepository],
         _cancelled: bool,
@@ -973,15 +975,22 @@ impl<S: Store> Factory<S> {
         })
     }
 
-    pub fn next_request(&self, skip: &[String]) -> Result<Option<StepRequest>, Refusal> {
-        let state = self.state()?;
+    pub fn next_request(
+        &self,
+        state: &State,
+        skip: &[String],
+    ) -> Result<Option<StepRequest>, Refusal> {
         let ready = state.works.iter().find_map(|work| match work.status {
             Status::Ready { step } if !skip.contains(&work.id) => Some((work, step)),
             _ => None,
         });
-        let Some((work, step)) = ready else {
-            return Ok(None);
-        };
+        ready
+            .map(|(work, step)| self.request(state, work, step))
+            .transpose()
+    }
+
+    // The request of the step a work is ready at, with its inputs as the store holds them now.
+    fn request(&self, state: &State, work: &Work, step: usize) -> Result<StepRequest, Refusal> {
         let standing_answers = state
             .standing_answers_for(&work.project)
             .iter()
@@ -1071,7 +1080,7 @@ impl<S: Store> Factory<S> {
             },
             _ => Start::First,
         };
-        Ok(Some(StepRequest {
+        Ok(StepRequest {
             work: work.id.clone(),
             project: work.project.clone(),
             harness: work.harness.clone(),
@@ -1120,7 +1129,7 @@ impl<S: Store> Factory<S> {
             instructions,
             earlier,
             skills,
-        }))
+        })
     }
 
     pub fn hand_over(&self, request: &StepRequest, outcome: StepOutcome) -> Result<(), Refusal> {
@@ -1237,14 +1246,16 @@ impl<S: Store> Factory<S> {
         self.record(&[], &[event], &message)
     }
 
+    // gives the request of the session that starts, with its inputs in the state of this moment
     pub fn record_start(
         &self,
         request: &StepRequest,
         starts: &[RecordedCommit],
-    ) -> Result<(), Refusal> {
+    ) -> Result<StepRequest, Refusal> {
         let state = self.state()?;
         let work = known_work(&state, &request.work)?;
         let step = running_step(work, request)?;
+        let request = self.request(&state, work, step)?;
         let event = Event::SessionStarted {
             work: request.work.clone(),
             step,
@@ -1260,7 +1271,8 @@ impl<S: Store> Factory<S> {
             "{} {} visit {} session started",
             request.work, request.step, request.visit
         );
-        self.record(&[], &[event], &message)
+        self.record(&[], &[event], &message)?;
+        Ok(request)
     }
 
     pub fn record_unfinished(
