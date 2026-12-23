@@ -82,13 +82,6 @@ impl WorkClone {
         &self.path
     }
 
-    pub fn origin_head(&self) -> io::Result<String> {
-        object_id(&host_git(
-            &self.origin,
-            &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-        )?)
-    }
-
     pub fn put_back(&self, branch: &str, commit: &str) -> io::Result<()> {
         let commit = object_id(commit)?;
         self.fetch()?;
@@ -218,7 +211,7 @@ impl WorkClone {
     }
 
     // Always, so that `origin/<base>` in the clone is the base as the origin has it today.
-    fn fetch(&self) -> io::Result<()> {
+    pub fn fetch(&self) -> io::Result<()> {
         self.git(
             Access::WriteFromOrigin,
             &[
@@ -306,7 +299,8 @@ pub struct Push<'a> {
     pub commit: &'a str,
     pub remote: &'a str,
     pub branch: &'a str,
-    pub credential: &'a Path,
+    // the token of the hosting, handed into the execution from memory
+    pub token: &'a str,
     pub mediation: Mediation,
 }
 
@@ -338,9 +332,11 @@ impl Push<'_> {
                 "the verified commit {commit} is not on this machine"
             )));
         }
-        let ran = isolated_git(
+        let ran = isolated_git_in(
+            VERIFICATION,
             &arguments,
-            vec![verification, Grant::read_only(self.credential, CREDENTIAL)],
+            vec![verification],
+            vec![(self.token.to_string(), CREDENTIAL.into())],
             Some(self.mediation.clone()),
         )?;
         let stdout = String::from_utf8_lossy(&ran.stdout);
@@ -355,37 +351,73 @@ impl Push<'_> {
     }
 }
 
-// Brings a mirror of a repository up to date with the hosting it was cloned from, under the
-// isolation and through the mediator. An origin with no remote of its own stays as it is.
-pub fn refresh(origin: &Path, credential: &Path, mediation: Mediation) -> io::Result<()> {
-    if host_git(origin, &["config", "--get", "remote.origin.url"]).is_err() {
-        return Ok(());
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fetched {
+    Done,
+    Rejected(String),
+    Failed(String),
+}
+
+// Makes the mirror of a repository from the hosting when it is missing and brings it up to date
+// otherwise, under the isolation and through the mediator. A mirror with no remote stays as it is,
+// and asks no token.
+pub fn mirror(
+    mirror: &Path,
+    remote: &str,
+    token: impl FnOnce() -> Result<String, String>,
+    mediation: Mediation,
+) -> io::Result<Fetched> {
+    fs::create_dir_all(mirror)?;
+    // a clone that failed leaves the directory empty
+    let made = fs::read_dir(mirror)?.next().is_some();
+    if made && host_git(mirror, &["config", "--get", "remote.origin.url"]).is_err() {
+        return Ok(Fetched::Done);
     }
-    let arguments = [
+    let token = match token() {
+        Ok(token) => token,
+        Err(refusal) => return Ok(Fetched::Rejected(refusal)),
+    };
+    let mut arguments = vec![
         "-c",
         "credential.helper=",
         "-c",
         CREDENTIAL_HELPER,
         "-c",
         "credential.interactive=false",
-        "fetch",
-        "--quiet",
-        "--prune",
-        "origin",
     ];
+    match made {
+        true => arguments.extend(["fetch", "--quiet", "--prune", "origin"]),
+        false => arguments.extend(["clone", "--quiet", "--mirror", remote, ORIGIN]),
+    }
     let ran = isolated_git_in(
         ORIGIN,
         &arguments,
-        vec![
-            Grant::writable(origin, ORIGIN),
-            Grant::read_only(credential, CREDENTIAL),
-        ],
+        vec![Grant::writable(mirror, ORIGIN)],
+        vec![(token, CREDENTIAL.into())],
         Some(mediation),
     )?;
-    if ran.ended.exit != Exit::Code(0) {
-        return Err(failure(&["fetch", "--prune", "origin"], &ran.stderr));
+    let told = String::from_utf8_lossy(&ran.stderr).trim().to_string();
+    Ok(match ran.ended.exit {
+        Exit::Code(0) => Fetched::Done,
+        _ if REFUSALS.iter().any(|refusal| told.contains(refusal)) => Fetched::Rejected(told),
+        _ => Fetched::Failed(told),
+    })
+}
+
+// The head of a base branch in a mirror, which is the start commit of a work.
+pub fn base_head(mirror: &Path, base: &str) -> io::Result<Option<String>> {
+    let reference = format!("refs/heads/{base}^{{commit}}");
+    let ran = isolated_git_in(
+        ORIGIN,
+        &["rev-parse", "--verify", "--quiet", &reference],
+        vec![Grant::read_only(mirror, ORIGIN)],
+        Vec::new(),
+        None,
+    )?;
+    match ran.ended.exit {
+        Exit::Code(0) => object_id(&String::from_utf8_lossy(&ran.stdout)).map(Some),
+        _ => Ok(None),
     }
-    Ok(())
 }
 
 fn isolated_git(
@@ -393,13 +425,14 @@ fn isolated_git(
     grants: Vec<Grant>,
     mediation: Option<Mediation>,
 ) -> io::Result<sandbox::Ran> {
-    isolated_git_in(VERIFICATION, arguments, grants, mediation)
+    isolated_git_in(VERIFICATION, arguments, grants, Vec::new(), mediation)
 }
 
 fn isolated_git_in(
     directory: &str,
     arguments: &[&str],
     grants: Vec<Grant>,
+    files: Vec<(String, PathBuf)>,
     mediation: Option<Mediation>,
 ) -> io::Result<sandbox::Ran> {
     let mut all = GIT_SETTINGS.to_vec();
@@ -409,6 +442,7 @@ fn isolated_git_in(
         arguments: all.iter().map(|argument| argument.to_string()).collect(),
         directory: directory.into(),
         grants,
+        files,
         environment: GIT_ENVIRONMENT
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -475,20 +509,20 @@ mod tests {
 
     fn commit_all(directory: &Path, message: &str) {
         host_git(directory, &["add", "--all"]).unwrap();
-        host_git(
-            directory,
-            &[
-                "-c",
-                "user.name=test",
-                "-c",
-                "user.email=test@localhost",
-                "commit",
-                "--quiet",
-                "--message",
-                message,
-            ],
-        )
-        .unwrap();
+        // the identity as variables: `-c user.name` gives way to the author that Git exports to a hook that runs
+        // these tests
+        let mut environment = GIT_ENVIRONMENT.to_vec();
+        environment.extend([
+            ("GIT_AUTHOR_NAME", "test"),
+            ("GIT_AUTHOR_EMAIL", "test@localhost"),
+            ("GIT_COMMITTER_NAME", "test"),
+            ("GIT_COMMITTER_EMAIL", "test@localhost"),
+        ]);
+        let mut commit = GIT_SETTINGS.to_vec();
+        commit.extend(["commit", "--quiet", "--message", message]);
+        let ran = sandbox::run_unisolated("git", &commit, directory, &environment).unwrap();
+        let told = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "{told}");
     }
 
     fn origin(root: &Path) -> PathBuf {
@@ -511,13 +545,90 @@ mod tests {
     }
 
     #[test]
+    fn a_mirror_with_no_remote_stays_and_asks_no_token_and_a_missing_one_needs_the_login() {
+        let Some(root) = root("mirror") else {
+            return;
+        };
+        let origin = origin(&root);
+        let mediation = Mediation {
+            roles: PathBuf::new(),
+            runtime: root.join("run"),
+            refused: Vec::new(),
+        };
+        let remote = "https://github.com/owner/api.git";
+        let none = || Err::<String, _>("no login".to_string());
+        let asked =
+            || -> Result<String, String> { panic!("a mirror with no remote asked a token") };
+        assert_eq!(
+            mirror(&origin, remote, asked, mediation.clone()).unwrap(),
+            Fetched::Done
+        );
+        let head = host_git(&origin, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(
+            base_head(&origin, "main").unwrap(),
+            Some(head.trim().into())
+        );
+        assert_eq!(base_head(&origin, "gone").unwrap(), None);
+        assert_eq!(
+            mirror(&root.join("missing.git"), remote, none, mediation).unwrap(),
+            Fetched::Rejected("no login".into())
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_host_git_works_in_no_repository_that_the_environment_names() {
+        // the child this test starts below runs the other tests of this file
+        if std::env::var_os("FACTORY_TEST_NAMED").is_some() {
+            return;
+        }
+        let Some(root) = root("named") else {
+            return;
+        };
+        // a repository with a remote and a staged change, as one whose hook starts an executor or runs these tests
+        let named = origin(&root);
+        let remote = "https://github.com/owner/named.git";
+        host_git(&named, &["remote", "add", "origin", remote]).unwrap();
+        fs::write(named.join("staged.md"), "staged\n").unwrap();
+        host_git(&named, &["add", "--all"]).unwrap();
+        // what Git exports to a hook and to `rebase --exec`, and what a shell for dotfiles holds
+        let child = Command::new(std::env::current_exe().unwrap())
+            .env("FACTORY_TEST_NAMED", "1")
+            .env("GIT_DIR", named.join(".git"))
+            .env("GIT_WORK_TREE", &named)
+            .env("GIT_INDEX_FILE", named.join(".git/index"))
+            .env("GIT_OBJECT_DIRECTORY", named.join(".git/objects"))
+            .env(
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                named.join(".git/objects"),
+            )
+            .env("GIT_COMMON_DIR", named.join(".git"))
+            // and an identity: Git exports the author to a hook of `commit`, and a shell may hold all four
+            .env("GIT_AUTHOR_NAME", "hook")
+            .env("GIT_AUTHOR_EMAIL", "hook@localhost")
+            .env("GIT_COMMITTER_NAME", "hook")
+            .env("GIT_COMMITTER_EMAIL", "hook@localhost")
+            .output()
+            .unwrap();
+        // the child read and wrote its own mirrors and clones: a mirror with no remote asked no token
+        let told = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{told}");
+        // and the named repository is as it was: its branch and its index
+        let log = host_git(&named, &["log", "--format=%s"]).unwrap();
+        assert_eq!(log, "base\n");
+        let status = host_git(&named, &["status", "--porcelain"]).unwrap();
+        assert_eq!(status, "A  staged.md\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn put_back_returns_to_the_recorded_commit_and_keeps_ignored_files() {
         let Some(root) = root("put-back") else {
             return;
         };
         let origin = origin(&root);
         let clone = WorkClone::ensure(&origin, &root.join("work/repositories/clone")).unwrap();
-        let base = clone.origin_head().unwrap();
+        let base = base_head(&origin, "main").unwrap().unwrap();
         clone.put_back("factory/w1", &base).unwrap();
         fs::write(clone.path().join("readme.md"), "built\n").unwrap();
         commit_all(clone.path(), "build");
@@ -587,7 +698,7 @@ mod tests {
         };
         let origin = origin(&root);
         let clone = WorkClone::ensure(&origin, &root.join("work/repositories/clone")).unwrap();
-        let base = clone.origin_head().unwrap();
+        let base = base_head(&origin, "main").unwrap().unwrap();
         clone.put_back("factory/w1", &base).unwrap();
         let marker = root.join("written-by-a-filter");
         fs::write(clone.path().join(".gitattributes"), "*.md filter=planted\n").unwrap();
@@ -618,7 +729,7 @@ mod tests {
         let root = root(name)?;
         let origin = origin(&root);
         let clone = WorkClone::ensure(&origin, &root.join("work/repositories/api")).unwrap();
-        let base = clone.origin_head().unwrap();
+        let base = base_head(&origin, "main").unwrap().unwrap();
         clone.put_back("factory/w1", &base).unwrap();
         fs::write(clone.path().join("readme.md"), "built\n").unwrap();
         commit_all(clone.path(), "build");
@@ -647,12 +758,9 @@ mod tests {
     }
 
     fn plain_git_says_it_descends(clone: &WorkClone, start: &str, commit: &str) -> bool {
-        Command::new("git")
-            .args(["merge-base", "--is-ancestor", start, commit])
-            .current_dir(clone.path())
-            .status()
-            .unwrap()
-            .success()
+        let arguments = ["merge-base", "--is-ancestor", start, commit];
+        let ran = sandbox::run_unisolated("git", &arguments, clone.path(), &[]).unwrap();
+        ran.status.success()
     }
 
     #[test]
@@ -660,11 +768,8 @@ mod tests {
         let Some((root, clone, built, orphan)) = rewritten_history("replace") else {
             return;
         };
-        Command::new("git")
-            .args(["replace", "--graft", &orphan, &built])
-            .current_dir(clone.path())
-            .status()
-            .unwrap();
+        let graft = ["replace", "--graft", &orphan, &built];
+        sandbox::run_unisolated("git", &graft, clone.path(), &[]).unwrap();
         assert!(plain_git_says_it_descends(&clone, &built, &orphan));
 
         let handed = clone.handed_back("factory/w1", &built).unwrap();

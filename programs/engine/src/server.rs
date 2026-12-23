@@ -3,13 +3,15 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use contracts::{
-    Failure, Greeting, Hello, ProtocolRange, Request, Response, read_message, write_message,
+    Failure, FileView, Greeting, Hello, ProtocolRange, Reply, Request, Response, read_message,
+    write_message,
 };
-use workflow::Machine;
+use workflow::{Machine, Problem, Refusal, UnfinishedFiles};
 
-use crate::core::Core;
+use crate::core::{Core, Task, failure};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -39,6 +41,7 @@ impl Options {
 struct Shared {
     core: Mutex<Core>,
     work_arrived: Condvar,
+    unfinished_files: UnfinishedFiles,
 }
 
 pub struct Engine {
@@ -54,8 +57,14 @@ impl Engine {
 pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<Engine> {
     let store = workspace::Store::open(&options.workspace)?;
     let shared = Arc::new(Shared {
-        core: Mutex::new(Core::new(store)),
+        core: Mutex::new(Core::new(
+            store,
+            machine.stopper(),
+            machine.running_total(),
+            machine.budget(),
+        )),
         work_arrived: Condvar::new(),
+        unfinished_files: machine.unfinished_files(),
     });
     let listener = contracts::bind_private(&options.channel)?;
     let walker = Arc::clone(&shared);
@@ -75,32 +84,55 @@ pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<En
 
 fn walk(shared: &Shared, mut machine: impl Machine) {
     loop {
-        let request = {
+        let task = {
             let mut core = shared
                 .core
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             loop {
-                if let Some(request) = core.next_request() {
-                    break request;
+                if let Some(task) = core.next_task() {
+                    break task;
                 }
-                core = shared
-                    .work_arrived
-                    .wait(core)
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                core = match core.next_wake() {
+                    Some(at) => {
+                        let timeout = at.saturating_duration_since(Instant::now());
+                        shared
+                            .work_arrived
+                            .wait_timeout(core, timeout)
+                            .map_or_else(|poisoned| poisoned.into_inner().0, |(core, _)| core)
+                    }
+                    None => shared
+                        .work_arrived
+                        .wait(core)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()),
+                };
             }
         };
-        let visit = workflow::run_visit(&mut machine, &request);
-        let ended = shared
-            .core
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .finish(&request, visit);
-        if ended && let Err(problem) = machine.end_work(&request) {
-            eprintln!(
-                "factory-engine: the cleanup of {} is incomplete: {problem}",
-                request.work
-            );
+        match task {
+            Task::Step(request) => {
+                let core = || {
+                    shared
+                        .core
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                };
+                let end = machine.run_step((*request).clone(), &mut |starts| {
+                    core().record_start(&request, starts)
+                });
+                core().finish(&request, end);
+            }
+            Task::CleanUp {
+                work,
+                repositories,
+                cancelled,
+            } => {
+                let left = machine.end_work(&work, &repositories, cancelled);
+                shared
+                    .core
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .cleaned(&work, left);
+            }
         }
     }
 }
@@ -136,8 +168,14 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
         },
     )?;
     let response = match read_message::<Request>(&mut reader) {
+        Ok(Request::UnfinishedFiles { work, path }) => {
+            match unfinished_files(shared, &work, path.as_deref()) {
+                Ok(reply) => Response::Ok(reply),
+                Err(failure) => Response::Refused(failure),
+            }
+        }
         Ok(request) => {
-            let core = shared
+            let mut core = shared
                 .core
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -153,4 +191,55 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
         }),
     };
     write_message(&mut writer, &response)
+}
+
+// The executor is asked with the core free, so one that does not answer holds no other command.
+fn unfinished_files(shared: &Shared, work: &str, path: Option<&str>) -> Result<Reply, Failure> {
+    let refused = |code: &'static str, field, description| {
+        failure(Refusal::Problems(vec![Problem {
+            code,
+            field: Some(field),
+            description,
+        }]))
+    };
+    let failed = |code: &str, retry_safe, description| Failure {
+        code: code.into(),
+        description,
+        retry_safe,
+        problems: Vec::new(),
+    };
+    let none = || {
+        let description = format!("work `{work}` has no files of an unfinished step");
+        refused("no-unfinished-step", "work", description)
+    };
+    let left = shared
+        .core
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unfinished_step(work)
+        .map_err(failure)?;
+    let (step, visit) = left.ok_or_else(none)?;
+    let (files, content) = (shared.unfinished_files)(work, path)
+        .map_err(|description| failed("executor-unreachable", true, description))?
+        .map_err(|description| failed("executor-failed", false, description))?;
+    if files.is_empty() {
+        return Err(none());
+    }
+    let Some(path) = path else {
+        let changed_by = format!("unfinished {step} visit {visit}");
+        return Ok(Reply::Files {
+            files: files
+                .into_iter()
+                .map(|path| FileView {
+                    path,
+                    changed_by: changed_by.clone(),
+                })
+                .collect(),
+        });
+    };
+    let content = content.ok_or_else(|| {
+        let description = format!("the unfinished {step} of `{work}` left no file `{path}`");
+        refused("unknown-file", "path", description)
+    })?;
+    Ok(Reply::Content { content })
 }

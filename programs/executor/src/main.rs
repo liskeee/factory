@@ -1,4 +1,5 @@
 mod operation;
+mod programs;
 mod session;
 
 use std::fs::{self, File};
@@ -6,28 +7,28 @@ use std::io::{self, BufReader};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use contracts::{
-    Failure, Hello, MachineGreeting, Order, SessionReport, read_message, write_message,
+    Failure, Hello, MachineGreeting, Order, PrepareReport, PushReport, SessionReport, read_message,
+    write_message,
 };
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+// the status of an end the executor could not confirm, which its service never restarts
+const UNCONFIRMED: u8 = 10;
 
 pub struct Options {
     pub channel: PathBuf,
+    pub control: PathBuf,
     pub state: PathBuf,
-    pub origins: Option<PathBuf>,
     pub harness: Option<PathBuf>,
     pub scenes: Option<PathBuf>,
-    pub claude_code: Option<PathBuf>,
-    pub codex: Option<PathBuf>,
-    pub opencode: Option<PathBuf>,
-    pub antigravity: Option<PathBuf>,
+    // the stand-in harness of the tests may shorten the silence limit; no real harness can
+    pub stand_in_silence: Duration,
     pub owner_home: Option<PathBuf>,
-    // each a name and an exact version, in the order of PATH
-    pub toolchains: Vec<(String, String)>,
     pub roles: PathBuf,
-    pub hosting_credential: PathBuf,
 }
 
 impl Options {
@@ -42,42 +43,20 @@ impl Options {
             _ => "factory".to_string(),
         };
         let path = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
-        // shortcut: one list for every work, as `node@22.23.5 rust@1.100.0`; the data of a project names its toolchains and a work records them, built with the specification.
-        let toolchains = std::env::var("FACTORY_TOOLCHAINS")
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(|toolchain| {
-                let plain = |word: &str| {
-                    !word.is_empty()
-                        && !word.starts_with('.')
-                        && word
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-                };
-                match toolchain.split_once('@') {
-                    Some((name, version)) if plain(name) && plain(version) => {
-                        Ok((name.to_string(), version.to_string()))
-                    }
-                    _ => Err(format!(
-                        "FACTORY_TOOLCHAINS names `{toolchain}`, which is no name@version"
-                    )),
-                }
-            })
-            .collect::<Result<_, _>>()?;
         Ok(Options {
             channel: contracts::executor_channel_path()?,
+            control: contracts::executor_control_channel_path()?,
             state: state.join(directory),
-            origins: path("FACTORY_ORIGINS").map(PathBuf::from),
             harness: path("FACTORY_STAND_IN_HARNESS").map(PathBuf::from),
             scenes: path("STAND_IN_SCENES").map(PathBuf::from),
-            claude_code: path("FACTORY_CLAUDE_CODE").map(PathBuf::from),
-            codex: path("FACTORY_CODEX").map(PathBuf::from),
-            opencode: path("FACTORY_OPENCODE").map(PathBuf::from),
-            antigravity: path("FACTORY_ANTIGRAVITY").map(PathBuf::from),
+            stand_in_silence: match std::env::var("FACTORY_STAND_IN_SILENCE_SECONDS") {
+                Ok(seconds) => Duration::from_secs(seconds.parse().map_err(|_| {
+                    format!("FACTORY_STAND_IN_SILENCE_SECONDS is `{seconds}`, which is no number of seconds")
+                })?),
+                Err(_) => sessions::SILENCE,
+            },
             owner_home: path("HOME").map(PathBuf::from),
-            toolchains,
             roles: std::env::current_exe().map_err(|error| error.to_string())?,
-            hosting_credential: contracts::hosting_credential_path(operation::HOST)?,
         })
     }
 }
@@ -88,7 +67,7 @@ fn main() -> ExitCode {
         return code;
     }
     match run() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("factory-executor: {error}");
             ExitCode::FAILURE
@@ -96,7 +75,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<ExitCode, String> {
     let options = Options::from_env()?;
     fs::create_dir_all(&options.state).map_err(|error| error.to_string())?;
     let lock =
@@ -107,22 +86,52 @@ fn run() -> Result<(), String> {
             options.state.display()
         )
     })?;
-    let listener = contracts::bind_private(&options.channel).map_err(|error| error.to_string())?;
-    for stream in listener.incoming() {
-        match stream.and_then(|stream| serve(&options, stream)) {
-            Ok(Served::Resolved) => {}
-            Ok(Served::Unresolved) => {
-                return Err(
-                    "an execution could not be confirmed as ended; the executor takes no more work"
-                        .into(),
-                );
-            }
-            Err(error) => {
-                eprintln!("factory-executor: a connection of the engine failed: {error}")
+    let control = contracts::bind_private(&options.control).map_err(|error| error.to_string())?;
+    let state = options.state.clone();
+    // the control channel answers at once, also while a session holds the engine's channel
+    std::thread::spawn(move || {
+        for stream in control.incoming() {
+            if let Err(error) = stream.and_then(|stream| programs::serve(&state, stream)) {
+                eprintln!("factory-executor: a connection of the control channel failed: {error}");
             }
         }
+    });
+    let listener = contracts::bind_private(&options.channel).map_err(|error| error.to_string())?;
+    let options = Arc::new(options);
+    let (orders, taken) = mpsc::channel();
+    let receiving = Arc::clone(&options);
+    // each connection is received on a thread of its own, and the orders are carried out here one at a time
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let (options, orders) = (Arc::clone(&receiving), orders.clone());
+            std::thread::spawn(
+                move || match stream.and_then(|stream| receive(&options, stream)) {
+                    Ok(Some(order)) => {
+                        let _ = orders.send(order);
+                    }
+                    Ok(None) => {}
+                    Err(error) => failed_connection(&error),
+                },
+            );
+        }
+    });
+    for (order, writer) in taken {
+        match carry_out(&options, order, writer) {
+            Ok(Served::Resolved) => {}
+            Ok(Served::Unresolved) => {
+                eprintln!(
+                    "factory-executor: an execution could not be confirmed as ended; the executor takes no more work"
+                );
+                return Ok(ExitCode::from(UNCONFIRMED));
+            }
+            Err(error) => failed_connection(&error),
+        }
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
+}
+
+fn failed_connection(error: &io::Error) {
+    eprintln!("factory-executor: a connection of the engine failed: {error}");
 }
 
 enum Served {
@@ -130,7 +139,8 @@ enum Served {
     Unresolved,
 }
 
-fn serve(options: &Options, stream: UnixStream) -> io::Result<Served> {
+// The order of a welcomed engine, or none where the connection is already answered.
+fn receive(options: &Options, stream: UnixStream) -> io::Result<Option<(Order, UnixStream)>> {
     contracts::verify_peer(&stream)?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
@@ -152,7 +162,7 @@ fn serve(options: &Options, stream: UnixStream) -> io::Result<Served> {
             problems: Vec::new(),
         };
         write_message(&mut writer, &MachineGreeting::Refused(refusal))?;
-        return Ok(Served::Resolved);
+        return Ok(None);
     };
     write_message(
         &mut writer,
@@ -161,38 +171,104 @@ fn serve(options: &Options, stream: UnixStream) -> io::Result<Served> {
             protocol,
         },
     )?;
-    let report = match read_message::<Order>(&mut reader) {
-        Ok(Order::RunSession(order)) => session::run(options, &order),
-        Ok(Order::PushBranch(order)) => {
-            let report = operation::push(options, &order);
-            write_message(&mut writer, &report)?;
-            return Ok(match report {
-                contracts::PushReport::Refused { failure }
-                    if failure.code == session::UNRESOLVED =>
-                {
-                    Served::Unresolved
-                }
-                _ => Served::Resolved,
-            });
+    match read_message::<Order>(&mut reader) {
+        Ok(Order::ReadUnfinished(order)) => {
+            write_message(&mut writer, &operation::unfinished(options, &order))?;
+            Ok(None)
         }
-        Ok(Order::EndWork(order)) => {
-            write_message(&mut writer, &operation::end(options, &order))?;
-            return Ok(Served::Resolved);
-        }
-        Err(error) => SessionReport::Refused {
-            failure: Failure {
+        Ok(order) => Ok(Some((order, writer))),
+        Err(error) => {
+            let failure = Failure {
                 code: "invalid-order".into(),
                 description: error.to_string(),
                 retry_safe: true,
                 problems: Vec::new(),
-            },
-        },
-    };
-    write_message(&mut writer, &report)?;
-    Ok(match report {
-        SessionReport::Refused { failure } if failure.code == session::UNRESOLVED => {
-            Served::Unresolved
+            };
+            write_message(&mut writer, &SessionReport::Refused { failure })?;
+            Ok(None)
         }
-        _ => Served::Resolved,
-    })
+    }
+}
+
+fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Result<Served> {
+    let (written, refused) = match order {
+        Order::RunSession(order) => {
+            let report = session::run(options, &order, &session::EngineWatch::start(&writer)?);
+            let written = write_message(&mut writer, &report);
+            match report {
+                SessionReport::Refused { failure } => (written, Some(failure)),
+                _ => (written, None),
+            }
+        }
+        Order::PrepareWork(order) => {
+            let report = operation::prepare(options, &order);
+            let written = write_message(&mut writer, &report);
+            match report {
+                PrepareReport::Refused { failure } => (written, Some(failure)),
+                _ => (written, None),
+            }
+        }
+        Order::PushBranch(order) => {
+            let report = operation::push(options, &order);
+            let written = write_message(&mut writer, &report);
+            match report {
+                PushReport::Refused { failure } => (written, Some(failure)),
+                _ => (written, None),
+            }
+        }
+        Order::EndWork(order) => {
+            let report = operation::end(options, &order);
+            (write_message(&mut writer, &report), None)
+        }
+        // answered as it was received
+        Order::ReadUnfinished(_) => (Ok(()), None),
+    };
+    served(written, refused)
+}
+
+// An end that could not be confirmed counts also when its report reaches no engine: the engine
+// stops a session by closing the connection, and a gone engine leaves it closed.
+fn served(written: io::Result<()>, refused: Option<Failure>) -> io::Result<Served> {
+    match refused {
+        Some(failure) if failure.code == session::UNRESOLVED => {
+            if let Err(error) = written {
+                failed_connection(&error);
+            }
+            Ok(Served::Unresolved)
+        }
+        _ => written.map(|()| Served::Resolved),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_end_that_could_not_be_confirmed_counts_also_when_the_engine_cannot_be_told() {
+        let refused = |code: &str| {
+            Some(Failure {
+                code: code.into(),
+                description: String::new(),
+                retry_safe: false,
+                problems: Vec::new(),
+            })
+        };
+        // the engine stops a session by closing the connection of its order
+        let closed = || Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        assert!(matches!(
+            served(closed(), refused(session::UNRESOLVED)),
+            Ok(Served::Unresolved)
+        ));
+        assert!(matches!(
+            served(Ok(()), refused(session::UNRESOLVED)),
+            Ok(Served::Unresolved)
+        ));
+        assert!(matches!(
+            served(Ok(()), refused("executor-failed")),
+            Ok(Served::Resolved)
+        ));
+        assert!(served(closed(), refused("executor-failed")).is_err());
+        assert!(served(closed(), None).is_err());
+    }
 }

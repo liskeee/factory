@@ -1,4 +1,11 @@
-use crate::support::{Factory, file, holds, not_passed, passed, question, read};
+use std::time::Duration;
+
+use domain::{Conflict, RecordedCommit, StopReason};
+use workflow::{StepEnd, StepOutcome};
+
+use crate::support::{
+    Factory, file, holds, not_passed, passed, proposal, question, questions, read,
+};
 
 const SPECIFICATION_FLOW: &str = "flow specification
 rounds 3
@@ -31,10 +38,15 @@ fn set_up(factory: &Factory) {
         "add",
         "bookshop",
         "--repository",
-        "api",
+        "api=github:owner/api",
+        "--base",
+        "main",
         "--repository",
-        "web",
+        "web=github:owner/web",
+        "--base",
+        "main",
     ]);
+    factory.add_skills(&["grilling", "impeccable", "writing-plans", "executing-plans"]);
     factory.ok(&["flow", "add", "specification.flow"]);
     factory.ok(&["flow", "add", "build.flow"]);
     factory.ok(&["instructions", "set", "bookshop", "api", "api.md"]);
@@ -64,21 +76,24 @@ fn walk_specification(factory: &Factory) {
         ),
     );
     factory.note("The owner files a specification work that reads both repositories.");
-    let filed = factory.ok(&[
-        "work",
-        "file",
-        "bookshop",
-        "--flow",
-        "specification",
-        "--harness",
-        "stand-in",
-        "--read-only",
-        "api",
-        "--read-only",
-        "web",
-        "--wait",
-        REQUEST,
-    ]);
+    let filed = factory.exits(
+        10,
+        &[
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "specification",
+            "--harness",
+            "stand-in",
+            "--read-only",
+            "api",
+            "--read-only",
+            "web",
+            "--wait",
+            REQUEST,
+        ],
+    );
     assert!(filed.contains("filed w1"), "{filed}");
     assert!(
         filed.contains("question: Should the email go out once a day or at once?"),
@@ -124,7 +139,10 @@ fn walk_specification(factory: &Factory) {
             passed(vec![file("mock.html", "<button>Follow price</button>\n")]),
         );
     factory.note("The owner answers the question and keeps the answer for the project.");
-    let answered = factory.ok(&["answer", "--keep", "project", "--wait", "w1", "Once a day."]);
+    let answered = factory.exits(
+        10,
+        &["answer", "--keep", "project", "--wait", "w1", "Once a day."],
+    );
     assert!(
         answered.contains("waiting for the owner's consent at Approve"),
         "{answered}"
@@ -170,14 +188,17 @@ fn walk_specification(factory: &Factory) {
             )]),
         );
     factory.note("The owner does not pass the consent, with a remark, and the work goes back to Specification.");
-    let refused = factory.ok(&[
-        "consent",
-        "--remark",
-        "Make the button green.",
-        "--wait",
-        "w1",
-        "fail",
-    ]);
+    let refused = factory.exits(
+        10,
+        &[
+            "consent",
+            "--remark",
+            "Make the button green.",
+            "--wait",
+            "w1",
+            "fail",
+        ],
+    );
     assert!(refused.contains("rounds used: 0 of 3"), "{refused}");
     let remarked = stand_in.last_seen("Specification");
     assert_eq!(
@@ -198,11 +219,15 @@ fn walk_specification(factory: &Factory) {
     factory.note("The owner passes the consent and the work ends.");
     let ended = factory.ok(&["consent", "--wait", "w1", "pass"]);
     assert!(ended.contains("status: ended"), "{ended}");
+    assert!(
+        stand_in.cleaned("w1"),
+        "a work that ends at a consent is cleaned up"
+    );
 
     factory.note("The owner lists, reads and exports the work folder.");
     let files = factory.ok(&["work", "files", "w1"]);
     assert!(files.contains("steps/mock.html"), "{files}");
-    assert!(files.contains("Mock round 1"), "{files}");
+    assert!(files.contains("Mock visit 2"), "{files}");
     let mock = factory.ok(&["work", "read", "w1", "steps/mock.html"]);
     assert_eq!(mock, "<button class=green>Follow price</button>\n");
     factory.ok(&["work", "export", "w1", "exported-w1"]);
@@ -254,7 +279,7 @@ fn the_build_flow_walks_with_a_review_that_sends_the_work_back() {
         )
         .then(
             "Build",
-            passed(vec![file("pull-request.md", "Add price alerts\n")]),
+            passed(vec![file("pull-request/api.md", "Add price alerts\n")]),
         )
         .then(
             "Review",
@@ -288,7 +313,7 @@ fn the_build_flow_walks_with_a_review_that_sends_the_work_back() {
     ]);
     assert!(ended.contains("filed w2"), "{ended}");
     assert!(
-        ended.contains("Review round 1: not passed, report steps/review.md"),
+        ended.contains("Review visit 1: not passed, report steps/review.md"),
         "{ended}"
     );
     assert!(ended.contains("status: ended"), "{ended}");
@@ -303,44 +328,62 @@ fn the_build_flow_walks_with_a_review_that_sends_the_work_back() {
         .collect();
     assert_eq!(instructions, ["api.md"]);
     let second_build = stand_in.last_seen("Build");
-    assert_eq!(second_build.round, 2);
+    assert_eq!(second_build.visit, 2);
     assert_eq!(
         holds(&second_build.folder, "steps/review.md").as_deref(),
         Some("The alert email has no unsubscribe link.\n")
     );
 
     let files = factory.ok(&["work", "files", "w2"]);
-    assert!(files.contains("Review round 2"), "{files}");
+    assert!(files.contains("Review visit 2"), "{files}");
     assert!(files.contains("factory/checks.log"), "{files}");
     let first_review = factory.ok(&[
         "work",
         "read",
         "--step",
         "Review",
-        "--round",
+        "--visit",
         "1",
         "w2",
         "steps/review.md",
     ]);
     assert_eq!(first_review, "The alert email has no unsubscribe link.\n");
+    factory.note("A directory, a path through a file and a path out of the work name no file.");
+    for path in [
+        "steps/pull-request",
+        "steps/pull-request/api.md/x",
+        "../w1/steps/mock.html",
+    ] {
+        let run = factory.run(&["work", "read", "w2", path]);
+        assert_eq!((run.status, run.stdout.as_str()), (1, ""), "{path}");
+        assert!(
+            run.stderr.starts_with("factory: refused (unknown-file): "),
+            "{path}: {}",
+            run.stderr
+        );
+    }
     assert!(stand_in.script_is_spent());
 }
 
+fn red_round(stand_in: &crate::support::StandIn) {
+    stand_in
+        .then("Build", passed(Vec::new()))
+        .then("Review", passed(Vec::new()))
+        .then("open-pull-request", passed(Vec::new()))
+        .then(
+            "wait-for-checks",
+            not_passed("checks.log", vec![file("checks.log", "lint failed\n")]),
+        );
+}
+
 #[test]
-fn red_checks_stop_the_work_at_the_round_limit() {
+fn a_limit_of_three_rounds_stops_at_the_fourth_red_and_the_owner_answers_the_stop() {
     let factory = Factory::start("rounds");
     set_up(&factory);
     let stand_in = &factory.stand_in;
     stand_in.then("Plan", passed(Vec::new()));
-    for _ in 0..3 {
-        stand_in
-            .then("Build", passed(Vec::new()))
-            .then("Review", passed(Vec::new()))
-            .then("open-pull-request", passed(Vec::new()))
-            .then(
-                "wait-for-checks",
-                not_passed("checks.log", vec![file("checks.log", "lint failed\n")]),
-            );
+    for _ in 0..4 {
+        red_round(stand_in);
     }
     let run = factory.run(&[
         "work",
@@ -353,38 +396,800 @@ fn red_checks_stop_the_work_at_the_round_limit() {
         "--wait",
         "Fix the lint.",
     ]);
-    assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
     assert!(
         run.stdout
-            .contains("stopped at wait-for-checks: the round limit is reached"),
+            .contains("status: stopped at wait-for-checks: the round limit is reached\ntakes: retry, back, pass, end\n"),
         "{}",
         run.stdout
     );
     assert!(run.stdout.contains("rounds used: 3 of 3"), "{}", run.stdout);
-    let pending = factory.ok(&["pending", "--project", "bookshop"]);
     assert!(
-        pending.contains("w1: stopped at wait-for-checks"),
-        "{pending}"
+        run.stdout.contains("wait-for-checks visit 4: not passed"),
+        "{}",
+        run.stdout
     );
-    assert!(pending.contains("factory work retry w1"), "{pending}");
+    let pending = factory.ok(&["pending", "--project", "bookshop"]);
+    assert_eq!(
+        pending,
+        "bookshop w1: stopped at wait-for-checks: the round limit is reached
+    factory work retry w1 [--rounds <N>]
+    factory work back w1 --to <step> --remark <remark>
+    factory work pass w1
+    factory work end w1
+"
+    );
     assert!(stand_in.script_is_spent());
 
-    factory.note("The owner gives the work one more round, and its checks pass.");
-    stand_in
-        .then("Build", passed(Vec::new()))
-        .then("Review", passed(Vec::new()))
-        .then("open-pull-request", passed(Vec::new()))
-        .then("wait-for-checks", passed(Vec::new()));
+    factory.note(
+        "The owner gives the work one more round; its checks are red again and it stops again.",
+    );
+    red_round(stand_in);
     let run = factory.run(&["work", "retry", "w1", "--wait"]);
-    assert_eq!(run.status, 0, "{}{}", run.stdout, run.stderr);
-    assert!(run.stdout.contains("status: ended"), "{}", run.stdout);
-    assert!(run.stdout.contains("rounds used: 3 of 4"), "{}", run.stdout);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.starts_with("retried w1\n"), "{}", run.stdout);
+    assert!(run.stdout.contains("rounds used: 4 of 4"), "{}", run.stdout);
     assert!(
-        run.stdout.contains("Build round 4: passed"),
+        run.stdout.contains("  owner: retry at wait-for-checks\n"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        stand_in.last_seen("Build").reason.as_deref(),
+        Some(
+            "The step wait-for-checks did not pass and sent the work back; its report is factory/checks.log in the work folder."
+        )
+    );
+
+    factory.note("The owner sends the work back to Plan with a remark, which uses no round.");
+    stand_in.then("Plan", passed(Vec::new()));
+    red_round(stand_in);
+    let run = factory.run(&[
+        "work",
+        "back",
+        "w1",
+        "--to",
+        "Plan",
+        "--remark",
+        "Plan the lint fix first.",
+        "--wait",
+    ]);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.starts_with("sent w1 back to Plan\n"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("rounds used: 4 of 4"), "{}", run.stdout);
+    assert!(
+        run.stdout.contains("  owner: back at wait-for-checks\n  owner's remark factory/remarks/1.md\n  Plan visit 2: passed; session strong, owner command, "),
+        "{}",
+        run.stdout
+    );
+    let plan = stand_in.last_seen("Plan");
+    assert_eq!(
+        plan.reason.as_deref(),
+        Some("The owner sent the work back to this step and remarked:\nPlan the lint fix first.")
+    );
+    assert_eq!(
+        holds(&plan.folder, "factory/remarks/1.md").as_deref(),
+        Some("Plan the lint fix first.\n")
+    );
+
+    factory
+        .note("The owner passes the step against its red checks, and the work walks to its end.");
+    let run = factory.run(&["work", "pass", "w1", "--wait"]);
+    assert_eq!(run.status, 0, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.starts_with("passed the stopped step of w1\n"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("status: ended\n"), "{}", run.stdout);
+    assert!(
+        run.stdout.contains("  owner: passed wait-for-checks\n"),
         "{}",
         run.stdout
     );
     assert!(stand_in.script_is_spent());
-    let run = factory.run(&["work", "retry", "w1"]);
-    assert!(run.stderr.contains("no-retry"), "{}", run.stderr);
+    assert_eq!(
+        stand_in.cancelled("w1"),
+        Some(false),
+        "the cleanup of a work that walked its flow leaves its pull requests to the owner"
+    );
+    for (command, code) in [
+        ("retry", "no-retry"),
+        ("pass", "no-pass"),
+        ("end", "already-ended"),
+    ] {
+        let run = factory.run(&["work", command, "w1"]);
+        assert_eq!(run.status, 1);
+        assert!(run.stderr.contains(code), "{}", run.stderr);
+    }
+}
+
+#[test]
+fn a_stop_refuses_the_commands_it_does_not_take_and_the_owner_ends_a_work_in_any_state() {
+    let factory = Factory::start("stops");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    stand_in.then(
+        "Plan",
+        not_passed(
+            "plan.md",
+            vec![file("plan.md", "The request names no page.\n")],
+        ),
+    );
+    let run = factory.run(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "build",
+        "--harness",
+        "stand-in",
+        "--wait",
+        "Make it better.",
+    ]);
+    assert!(
+        run.stdout.contains(
+            "status: stopped at Plan: a step did not pass and the flow names no step to go back to\ntakes: retry, back, end\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("rounds used: 0 of 3"), "{}", run.stdout);
+
+    let refused = |arguments: &[&str], code: &str| {
+        let run = factory.run(arguments);
+        assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+        assert!(run.stderr.contains(code), "{}", run.stderr);
+        run.stderr
+    };
+    let no_pass = refused(&["work", "pass", "w1"], "no-pass");
+    assert!(no_pass.contains("takes retry, back, end"), "{no_pass}");
+    refused(
+        &["work", "retry", "w1", "--rounds", "2"],
+        "rounds-without-limit",
+    );
+    refused(
+        &["work", "back", "w1", "--to", "Deploy", "--remark", "Go."],
+        "unknown-step",
+    );
+    let usage = factory.run(&["work", "back", "w1", "--to", "Plan"]);
+    assert_eq!(usage.status, 2, "{}", usage.stderr);
+    let usage = factory.run(&["work", "retry", "w1", "--rounds", "0"]);
+    assert_eq!(usage.status, 2, "{}", usage.stderr);
+
+    factory.note("The owner runs the stopped step again; it asks, and the owner ends the work instead of answering.");
+    stand_in.then("Plan", question("Which page?", "the price page"));
+    let run = factory.exits(10, &["work", "retry", "w1", "--wait"]);
+    assert!(
+        run.contains("waiting for the owner's answer at Plan"),
+        "{run}"
+    );
+    assert_eq!(stand_in.last_seen("Plan").visit, 2);
+    assert_eq!(
+        stand_in.last_seen("Plan").reason.as_deref(),
+        Some(
+            "This step did not pass and the owner runs it again; its report is steps/plan.md in the work folder."
+        )
+    );
+    assert_eq!(factory.ok(&["work", "end", "w1"]), "ended w1\n");
+    let show = factory.ok(&["work", "show", "w1"]);
+    assert!(show.contains("status: ended by the owner\n"), "{show}");
+    assert!(show.contains("  owner: end at Plan\n"), "{show}");
+    assert_eq!(factory.ok(&["pending"]), "nothing waits for the owner\n");
+    refused(&["answer", "w1", "The price page."], "no-question");
+    assert_eq!(
+        stand_in.cancelled("w1"),
+        Some(true),
+        "the cleanup of a work the owner ended closes its pull requests"
+    );
+    assert!(stand_in.script_is_spent());
+}
+
+#[test]
+fn a_step_asks_several_questions_and_one_answer_answers_them_all() {
+    let factory = Factory::start("questions");
+    set_up(&factory);
+    factory.write("fix.flow", FIX_FLOW);
+    factory.ok(&["flow", "add", "fix.flow"]);
+    let stand_in = &factory.stand_in;
+    stand_in
+        .then(
+            "Build",
+            questions(&[
+                ("hello.txt or hi.txt?", Some("hello.txt")),
+                ("Polish or English?", None),
+            ]),
+        )
+        .then("Build", passed(Vec::new()))
+        .then("Check", passed(Vec::new()));
+    factory.note("A step ends with two questions in one result, the first with a recommendation.");
+    let asked = factory.exits(
+        10,
+        &[
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "fix",
+            "--harness",
+            "stand-in",
+            "--repository",
+            "api",
+            "--wait",
+            "Greet the readers.",
+        ],
+    );
+    assert!(
+        asked.contains(
+            "waiting for the owner's answer at Build\n\
+             question 1: hello.txt or hi.txt?\n\
+             recommendation 1: hello.txt\n\
+             question 2: Polish or English?\n"
+        ),
+        "{asked}"
+    );
+    let shown = factory.ok(&["--json", "work", "show", "w1"]);
+    assert!(
+        shown.contains(
+            r#""questions":[{"question":"hello.txt or hi.txt?","recommendation":"hello.txt"},{"question":"Polish or English?","recommendation":null}]"#
+        ),
+        "{shown}"
+    );
+    let pending = factory.ok(&["pending"]);
+    assert!(
+        pending.contains(
+            "Build asks: 1. hello.txt or hi.txt? (recommended: hello.txt) 2. Polish or English?"
+        ),
+        "{pending}"
+    );
+
+    factory.note("One answer answers both, and the answer file numbers the questions.");
+    factory.exits(0, &["answer", "--wait", "w1", "hello.txt, in English."]);
+    assert_eq!(
+        holds(&stand_in.last_seen("Build").folder, "factory/answers/1.md").as_deref(),
+        Some(
+            "Question: 1. hello.txt or hi.txt?\n2. Polish or English?\n\nAnswer: hello.txt, in English.\n"
+        )
+    );
+    assert!(stand_in.script_is_spent());
+}
+
+const FIX_FLOW: &str = "flow fix
+rounds 1
+session Build class=standard
+session Check class=strong back=Build
+";
+
+#[test]
+fn a_step_proposes_a_change_of_the_flow_the_owner_declines_it_and_then_changes_the_flow() {
+    let factory = Factory::start("proposal");
+    set_up(&factory);
+    factory.write("fix.flow", FIX_FLOW);
+    factory.ok(&["flow", "add", "fix.flow"]);
+    let stand_in = &factory.stand_in;
+    let proposed = || {
+        proposal(
+            "proposal.md",
+            vec![file(
+                "proposal.md",
+                "A one-line fix: the fix flow suits it.\n",
+            )],
+        )
+    };
+    stand_in.then("Plan", proposed());
+    factory.note("Plan proposes the fix flow in place of the build flow.");
+    let run = factory.run(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "build",
+        "--harness",
+        "stand-in",
+        "--wait",
+        "Fix the typo on the price page.",
+    ]);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains(
+            "status: waiting for the owner's word on a flow proposal at Plan\nproposal: steps/proposal.md\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout
+            .contains("  Plan visit 1: flow proposal, report steps/proposal.md"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        factory.ok(&["pending"]),
+        "bookshop w1: Plan proposes a change of the flow: steps/proposal.md
+    factory work flow w1 <flow> [--at <step>]
+    factory answer w1 <answer>
+    factory work end w1
+"
+    );
+    let refused = |arguments: &[&str], code: &str| {
+        let run = factory.run(arguments);
+        assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+        assert!(run.stderr.contains(code), "{}", run.stderr);
+    };
+    refused(&["work", "flow", "w1", "release"], "unknown-flow");
+    refused(
+        &["work", "flow", "w1", "fix", "--at", "Deploy"],
+        "unknown-step",
+    );
+
+    factory.note("The owner declines the proposal with an answer, and Plan runs again in a fresh session of the same visit.");
+    stand_in.then("Plan", proposed());
+    let run = factory.exits(10, &["answer", "--wait", "w1", "Stay with the build flow."]);
+    assert!(run.contains("flow proposal at Plan"), "{run}");
+    let seen = stand_in.last_seen("Plan");
+    assert_eq!(seen.visit, 1);
+    assert_eq!(
+        seen.answered,
+        ["Proposal: steps/proposal.md\n\nAnswer: Stay with the build flow.\n"]
+    );
+
+    factory.note("The owner accepts the second proposal; the fix flow has no Plan, so the work goes on at its first step.");
+    stand_in.then("Build", passed(Vec::new()));
+    stand_in.then("Check", passed(Vec::new()));
+    let run = factory.ok(&["work", "flow", "--wait", "w1", "fix"]);
+    assert!(run.contains("status: ended\n"), "{run}");
+    assert!(
+        run.contains(
+            "  owner: changed the flow at Plan to fix at Build\n  Build visit 1: passed; session "
+        ),
+        "{run}"
+    );
+    assert!(run.contains("rounds used: 0 of 1"), "{run}");
+    refused(&["work", "flow", "w1", "build"], "not-waiting");
+    assert!(stand_in.script_is_spent());
+}
+
+#[test]
+fn a_change_of_flow_goes_on_at_the_step_of_the_same_name_and_at_the_step_the_owner_names() {
+    let factory = Factory::start("flow-at");
+    set_up(&factory);
+    factory.write("fix.flow", FIX_FLOW);
+    factory.ok(&["flow", "add", "fix.flow"]);
+    factory.write(
+        "checked.flow",
+        "flow checked\nrounds 1\nsession Prepare class=fast\nsession Build class=standard\nsession Check class=strong back=Build\n",
+    );
+    factory.ok(&["flow", "add", "checked.flow"]);
+    let stand_in = &factory.stand_in;
+    let proposed = || {
+        proposal(
+            "proposal.md",
+            vec![file("proposal.md", "Another flow suits it.\n")],
+        )
+    };
+    stand_in
+        .then("Build", passed(Vec::new()))
+        .then("Check", proposed());
+    let run = factory.run(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "fix",
+        "--harness",
+        "stand-in",
+        "--wait",
+        "Fix the typo on the price page.",
+    ]);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+
+    factory.note("The owner changes to a flow that holds Check as its third step, and the work goes on at Check.");
+    stand_in.then("Check", proposed());
+    let run = factory.run(&["work", "flow", "--wait", "w1", "checked"]);
+    assert!(
+        run.stdout
+            .contains("  owner: changed the flow at Check to checked at Check\n"),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+
+    factory.note("The build flow holds no Check; the owner names its third step with --at.");
+    stand_in
+        .then("Review", passed(Vec::new()))
+        .then("open-pull-request", passed(Vec::new()))
+        .then("wait-for-checks", passed(Vec::new()));
+    let run = factory.run(&["work", "flow", "--wait", "w1", "build", "--at", "Review"]);
+    assert!(
+        run.stdout
+            .contains("  owner: changed the flow at Check to build at Review\n"),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(run.status, 0, "{}{}", run.stdout, run.stderr);
+    assert!(stand_in.script_is_spent());
+}
+
+const HOSTED_FLOW: &str = "flow hosted
+rounds 3
+session Build class=standard
+operation open-pull-request back=Build
+operation wait-for-checks back=Build
+";
+
+fn file_hosted(factory: &Factory) -> crate::support::Run {
+    factory.write("hosted.flow", HOSTED_FLOW);
+    factory.ok(&["flow", "add", "hosted.flow"]);
+    factory.run(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "hosted",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "--wait",
+        "Add price alerts.",
+    ])
+}
+
+#[test]
+fn outcomes_of_the_hosting_outside_the_change_stop_the_work_for_the_owner() {
+    let factory = Factory::start("hosting-stops");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    stand_in.then("Build", passed(Vec::new())).then_end(
+        "open-pull-request",
+        StepEnd::Stopped(StopReason::HostingRefused {
+            cause: "the branch is protected (repository api)".into(),
+        }),
+    );
+    let run = file_hosted(&factory);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains(
+            "status: stopped at open-pull-request: the hosting refused: the branch is protected (repository api)\ntakes: retry, end\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("rounds used: 0 of 3"), "{}", run.stdout);
+    assert_eq!(
+        factory.ok(&["pending"]),
+        "bookshop w1: stopped at open-pull-request: the hosting refused: the branch is protected (repository api)
+    factory work retry w1
+    factory work end w1
+"
+    );
+    let back = factory.run(&["work", "back", "w1", "--to", "Build", "--remark", "Go."]);
+    assert!(back.stderr.contains("no-back"), "{}", back.stderr);
+
+    factory
+        .note("The owner removes the cause and retries; the pull request is then closed by hand.");
+    stand_in
+        .then("open-pull-request", passed(Vec::new()))
+        .then_end(
+            "wait-for-checks",
+            StepEnd::Stopped(StopReason::PullRequestClosed {
+                repository: "api".into(),
+            }),
+        );
+    let run = factory.run(&["work", "retry", "w1", "--wait"]);
+    assert!(
+        run.stdout.contains(
+            "status: stopped at wait-for-checks: the pull request of api was closed without a merge\ntakes: retry, back, end\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    assert!(!stand_in.last_seen("open-pull-request").reopen);
+
+    factory.note("The owner retries: the factory opens the pull request again, and its checks give no result.");
+    stand_in.then_end(
+        "wait-for-checks",
+        StepEnd::Stopped(StopReason::ChecksWithoutResult {
+            cause: "the checks of api did not end within the limit of 3600 s".into(),
+        }),
+    );
+    let run = factory.run(&["work", "retry", "w1", "--wait"]);
+    assert!(
+        run.stdout.contains(
+            "status: stopped at wait-for-checks: the checks gave no result: the checks of api did not end within the limit of 3600 s\ntakes: retry, back, pass, end\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    let retried = stand_in.last_seen("wait-for-checks");
+    assert!(
+        retried.reopen,
+        "the retry of a closed pull request opens it again"
+    );
+    assert_eq!(retried.visit, 2);
+    assert!(
+        run.stdout.contains(
+            "  stopped at wait-for-checks: the pull request of api was closed without a merge\n  owner: retry at wait-for-checks\n"
+        ),
+        "{}",
+        run.stdout
+    );
+
+    factory.note("The owner goes on with no result of the checks.");
+    let run = factory.run(&["work", "pass", "w1", "--wait"]);
+    assert_eq!(run.status, 0, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("status: ended\n"), "{}", run.stdout);
+    assert!(run.stdout.contains("rounds used: 0 of 3"), "{}", run.stdout);
+    assert!(stand_in.script_is_spent());
+}
+
+const MERGING_FLOW: &str = "flow merging
+rounds 1
+session Build class=standard
+operation open-pull-request back=Build
+operation wait-for-merge
+";
+
+#[test]
+fn wait_for_merge_lets_the_walker_go_between_its_polls_until_the_pull_request_is_merged() {
+    let factory = Factory::start("wait-for-merge");
+    set_up(&factory);
+    factory.write("merging.flow", MERGING_FLOW);
+    factory.ok(&["flow", "add", "merging.flow"]);
+    let stand_in = &factory.stand_in;
+    let built = || StepOutcome {
+        commits: vec![RecordedCommit {
+            repository: "api".into(),
+            commit: "1111111111111111111111111111111111111111".into(),
+        }],
+        ..passed(Vec::new())
+    };
+    let not_yet = |after| StepEnd::NotYet { after };
+    let file_merging = |wait: bool| {
+        let mut arguments = vec![
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "merging",
+            "--harness",
+            "stand-in",
+            "--repository",
+            "api",
+        ];
+        arguments.extend(wait.then_some("--wait"));
+        arguments.push("Add price alerts.");
+        factory.run(&arguments)
+    };
+
+    factory.note("The owner merges the pull request by hand after two polls of Wait for merge.");
+    stand_in
+        .then("Build", built())
+        .then("open-pull-request", passed(Vec::new()))
+        .then_end("wait-for-merge", not_yet(Duration::from_millis(50)))
+        .then_end("wait-for-merge", not_yet(Duration::from_millis(50)))
+        .then("wait-for-merge", passed(Vec::new()));
+    let run = file_merging(true);
+    assert_eq!(run.status, 0, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("status: ended\n"), "{}", run.stdout);
+    assert!(
+        run.stdout
+            .contains("0 red checks, 1 pull requests merged without a fix\n"),
+        "{}",
+        run.stdout
+    );
+    let polls: Vec<u32> = stand_in
+        .seen()
+        .iter()
+        .filter(|request| request.step == "wait-for-merge")
+        .map(|request| request.visit)
+        .collect();
+    assert_eq!(polls, [1, 1, 1], "every poll is the same visit");
+
+    factory.note("A second work waits for a merge an hour away; the owner ends it meanwhile.");
+    stand_in
+        .then("Build", built())
+        .then("open-pull-request", passed(Vec::new()))
+        .then_end("wait-for-merge", not_yet(Duration::from_secs(3600)));
+    file_merging(false);
+    for _ in 0..500 {
+        if stand_in.script_is_spent() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(stand_in.script_is_spent());
+    let show = factory.ok(&["work", "show", "w2"]);
+    assert!(show.contains("status: running wait-for-merge\n"), "{show}");
+    let ended = factory.run(&["work", "end", "w2", "--wait"]);
+    assert_eq!(ended.status, 0, "{}{}", ended.stdout, ended.stderr);
+    assert!(
+        stand_in.cleaned("w2"),
+        "the walker was let go for the cleanup"
+    );
+
+    factory.note("A third work is filed with no waiting command, and the walker comes back to its poll by itself.");
+    stand_in
+        .then("Build", built())
+        .then("open-pull-request", passed(Vec::new()))
+        .then_end("wait-for-merge", not_yet(Duration::from_millis(50)))
+        .then("wait-for-merge", passed(Vec::new()));
+    file_merging(false);
+    // no command reaches the engine between the filing and the cleanup of the walked work
+    assert!(
+        stand_in.cleaned("w3"),
+        "the walker never came back to wait-for-merge by itself"
+    );
+    let show = factory.ok(&["work", "show", "w3"]);
+    assert!(show.contains("status: ended\n"), "{show}");
+}
+
+#[test]
+fn merge_sends_a_conflict_back_with_no_round_and_a_retry_finishes_an_incomplete_merge() {
+    let factory = Factory::start("merge");
+    set_up(&factory);
+    let flow = HOSTED_FLOW.replace("flow hosted", "flow on-green") + "operation merge back=Build\n";
+    factory.write("on-green.flow", &flow);
+    factory.ok(&["flow", "add", "on-green.flow"]);
+    let stand_in = &factory.stand_in;
+    let green = || {
+        stand_in
+            .then("Build", passed(Vec::new()))
+            .then("open-pull-request", passed(Vec::new()))
+            .then("wait-for-checks", passed(Vec::new()));
+    };
+    green();
+    stand_in.then("merge", conflict_with("base-1"));
+    green();
+    stand_in.then_end(
+        "merge",
+        StepEnd::Stopped(StopReason::MergeIncomplete {
+            repository: "api".into(),
+            cause: "the branch is protected (repository web)".into(),
+        }),
+    );
+    let run = factory.run(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "on-green",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "--wait",
+        "Add price alerts.",
+    ]);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains(
+            "status: stopped at merge: the merge stopped after api: the branch is protected (repository web)\ntakes: retry, end\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("rounds used: 0 of 3"), "{}", run.stdout);
+    assert!(run.stdout.contains("0 red checks"), "{}", run.stdout);
+    assert!(
+        holds(
+            &stand_in.last_seen("Build").folder,
+            "factory/conflicts/api.md"
+        )
+        .is_some()
+    );
+
+    factory.note("The owner removes the cause and retries: the merge finishes and the work ends.");
+    stand_in.then("merge", passed(Vec::new()));
+    let run = factory.run(&["work", "retry", "w1", "--wait"]);
+    assert_eq!(run.status, 0, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains("status: ended\n"), "{}", run.stdout);
+    let files = factory.ok(&["work", "files", "w1"]);
+    assert!(
+        !files.contains("factory/conflicts/"),
+        "a merge that passes leaves no conflict report: {files}"
+    );
+    assert!(stand_in.script_is_spent());
+}
+
+fn conflict_with(commit: &str) -> StepOutcome {
+    StepOutcome {
+        conflicts: vec![Conflict {
+            repository: "api".into(),
+            base: "main".into(),
+            commit: commit.into(),
+        }],
+        ..not_passed(
+            "conflicts/api.md",
+            vec![file(
+                "conflicts/api.md",
+                "# api: the pull request conflicts\n",
+            )],
+        )
+    }
+}
+
+#[test]
+fn a_conflict_uses_no_round_and_stops_the_work_when_it_returns_against_the_same_base() {
+    let factory = Factory::start("conflict");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    stand_in
+        .then("Build", passed(Vec::new()))
+        .then(
+            "open-pull-request",
+            not_passed(
+                "open-pull-request.md",
+                vec![file("open-pull-request.md", "No description file.\n")],
+            ),
+        )
+        .then("Build", passed(Vec::new()))
+        .then("open-pull-request", passed(Vec::new()))
+        .then(
+            "wait-for-checks",
+            not_passed(
+                "checks/api.md",
+                vec![file("checks/api.md", "lint failed\n")],
+            ),
+        )
+        .then("Build", passed(Vec::new()))
+        .then("open-pull-request", passed(Vec::new()))
+        .then("wait-for-checks", conflict_with("base-1"))
+        .then("Build", passed(Vec::new()))
+        .then("open-pull-request", passed(Vec::new()))
+        .then("wait-for-checks", conflict_with("base-1"));
+    let run = file_hosted(&factory);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains(
+            "status: stopped at wait-for-checks: the conflict with main in api returned\ntakes: retry, back, end\n"
+        ),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains("rounds used: 2 of 3"),
+        "an Open pull request that does not pass and red checks use a round each, a conflict none: {}",
+        run.stdout
+    );
+
+    let build = stand_in.last_seen("Build");
+    assert_eq!(
+        build.reason.as_deref(),
+        Some(
+            "The step wait-for-checks did not pass and sent the work back; its report is factory/conflicts/api.md in the work folder."
+        )
+    );
+    assert!(holds(&build.folder, "factory/conflicts/api.md").is_some());
+    assert_eq!(
+        holds(&build.folder, "factory/checks/api.md"),
+        None,
+        "the log of red checks of an earlier visit left the folder"
+    );
+    assert_eq!(holds(&build.folder, "factory/open-pull-request.md"), None);
+    let files = factory.ok(&["work", "files", "w1"]);
+    assert!(files.contains("factory/conflicts/api.md"), "{files}");
+    assert!(!files.contains("factory/checks/api.md"), "{files}");
+    assert!(!files.contains("factory/open-pull-request.md"), "{files}");
+    let earlier = factory.ok(&[
+        "work",
+        "read",
+        "--step",
+        "wait-for-checks",
+        "--visit",
+        "1",
+        "w1",
+        "factory/checks/api.md",
+    ]);
+    assert_eq!(
+        earlier, "lint failed\n",
+        "the store keeps the earlier version"
+    );
+    assert!(stand_in.script_is_spent());
 }

@@ -1,0 +1,9 @@
+flow build
+rounds 3
+session Plan class=strong skill=plan skills=writing-plans
+session Build class=standard skill=build skills=executing-plans,test-driven-development
+session Review class=strong skill=review skills=requesting-code-review back=Build
+operation open-pull-request back=Build
+operation wait-for-checks back=Build
+consent Approve back=Build
+operation wait-for-merge

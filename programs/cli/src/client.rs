@@ -1,9 +1,10 @@
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 
 use contracts::{
-    Failure, Greeting, Hello, ProtocolRange, Reply, Request, Response, channel_path, read_message,
-    write_message,
+    Failure, Greeting, Hello, MachineGreeting, ProtocolRange, Reply, Request, Response,
+    channel_path, read_message, write_message,
 };
 
 pub fn local(description: String) -> Failure {
@@ -19,19 +20,63 @@ pub fn unexpected(reply: &Reply) -> Failure {
     local(format!("the engine sent an unexpected reply: {reply:?}"))
 }
 
-fn unreachable(description: String) -> Failure {
-    Failure {
-        code: "engine-unreachable".into(),
+fn unreachable(code: &str) -> impl Fn(String) -> Failure + '_ {
+    move |description| Failure {
+        code: code.into(),
         description,
         retry_safe: true,
         problems: Vec::new(),
     }
 }
 
+// The location of a harness program goes to the executor of this machine and never to the engine.
 pub fn send(request: Request) -> Result<Reply, Failure> {
-    let channel = channel_path().map_err(unreachable)?;
-    let stream = UnixStream::connect(&channel)
-        .map_err(|error| unreachable(format!("no engine at {}: {error}", channel.display())))?;
+    match request {
+        Request::NameHarnessProgram { .. } | Request::ShowHarnessProgram { .. } => {
+            let unreachable = unreachable("executor-unreachable");
+            let channel = contracts::executor_control_channel_path().map_err(&unreachable)?;
+            exchange(
+                &channel,
+                request,
+                "executor",
+                &unreachable,
+                |reader| match read_message(reader)
+                    .map_err(|error| unreachable(error.to_string()))?
+                {
+                    MachineGreeting::Welcome { .. } => Ok(()),
+                    MachineGreeting::Refused(failure) => Err(failure),
+                },
+            )
+        }
+        request => {
+            let unreachable = unreachable("engine-unreachable");
+            let channel = channel_path().map_err(&unreachable)?;
+            exchange(
+                &channel,
+                request,
+                "engine",
+                &unreachable,
+                |reader| match read_message(reader)
+                    .map_err(|error| unreachable(error.to_string()))?
+                {
+                    Greeting::Welcome { .. } => Ok(()),
+                    Greeting::Refused(failure) => Err(failure),
+                },
+            )
+        }
+    }
+}
+
+// `welcomed` reads the greeting of the peer
+fn exchange(
+    channel: &Path,
+    request: Request,
+    peer: &str,
+    unreachable: &impl Fn(String) -> Failure,
+    welcomed: impl FnOnce(&mut BufReader<UnixStream>) -> Result<(), Failure>,
+) -> Result<Reply, Failure> {
+    let stream = UnixStream::connect(channel)
+        .map_err(|error| unreachable(format!("no {peer} at {}: {error}", channel.display())))?;
     contracts::verify_peer(&stream).map_err(|error| Failure {
         code: "foreign-peer".into(),
         description: error.to_string(),
@@ -56,10 +101,7 @@ pub fn send(request: Request) -> Result<Reply, Failure> {
         problems: Vec::new(),
     };
     write_message(&mut writer, &hello).map_err(|error| unreachable(error.to_string()))?;
-    match read_message::<Greeting>(&mut reader).map_err(|error| unreachable(error.to_string()))? {
-        Greeting::Welcome { .. } => {}
-        Greeting::Refused(failure) => return Err(failure),
-    }
+    welcomed(&mut reader)?;
     write_message(&mut writer, &request).map_err(|error| lost(error.to_string()))?;
     match read_message::<Response>(&mut reader).map_err(|error| lost(error.to_string()))? {
         Response::Ok(reply) => Ok(reply),

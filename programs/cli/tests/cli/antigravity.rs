@@ -29,11 +29,9 @@ fn harness() -> Option<Harness> {
 
 fn start(name: &str) -> Option<Factory> {
     let harness = harness()?;
-    let factory = Factory::start_processes_with(
-        name,
-        &[("FACTORY_ANTIGRAVITY", harness.release.display().to_string())],
-        &[("FACTORY_SKILLS", "skills".into())],
-    )?;
+    let factory = Factory::start_processes(name)?;
+    let location = harness.release.display().to_string();
+    factory.ok(&["harness", "program", HARNESS, &location]);
     prepare(&factory, "Antigravity");
     Some(factory)
 }
@@ -73,7 +71,11 @@ fn harness_record(factory: &Factory) {
 fn signatures(factory: &Factory) -> String {
     factory.git(
         "state/factory/works/w1/repositories/tiny",
-        &["log", "--format=%an <%ae> | %cn <%ce> | %s", "factory/w1"],
+        &[
+            "log",
+            "--format=%an <%ae> | %cn <%ce> | %s",
+            "factory/main/w1",
+        ],
     )
 }
 
@@ -91,15 +93,14 @@ fn the_build_flow_runs_on_antigravity_inside_the_isolation() {
     );
     let (engine, executor) = logs(&factory);
     assert!(
-        run.stdout
-            .contains("waiting for an executor at open-pull-request"),
+        run.stdout.contains("stopped at open-pull-request"),
         "{}{}\n{engine}\n{executor}",
         run.stdout,
         run.stderr
     );
     let names = factory.git(
         "state/factory/works/w1/repositories/tiny",
-        &["show", "factory/w1:names.txt"],
+        &["show", "factory/main/w1:names.txt"],
     );
     assert_eq!(names, "Ada\nGrace\nLinus\nMargaret\n");
     factory.attach("commits of the work's branch", &branch_log(&factory));
@@ -115,7 +116,7 @@ fn the_build_flow_runs_on_antigravity_inside_the_isolation() {
     assert!(show.contains("recorded commit: tiny "), "{show}");
     assert!(sessions_ended(&engine) >= 3, "{engine}");
     assert!(
-        engine.contains("unknown tokens, model gemini-3.8-flash medium"),
+        engine.contains("unknown tokens, model gemini-4-hydrogen medium"),
         "the usage of a turn leaves out the subagents, so no total is recorded\n{engine}"
     );
 }
@@ -137,14 +138,13 @@ fn a_reminder_reaches_a_running_session_after_its_turn_ends() {
     let (engine, executor) = logs(&factory);
     harness_record(&factory);
     assert!(
-        run.stdout
-            .contains("waiting for an executor at open-pull-request"),
+        run.stdout.contains("stopped at open-pull-request"),
         "{}{}\n{engine}\n{executor}",
         run.stdout,
         run.stderr
     );
     assert!(
-        executor.contains("w1 Note round 1: reminded of the result file"),
+        executor.contains("w1 Note visit 1: reminded of the result file"),
         "{executor}"
     );
     let listed = factory.ok(&["work", "read", "w1", "steps/files.md"]);

@@ -1,10 +1,11 @@
-use std::fs::{self, DirBuilder};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::fs;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::support::{Factory, Run, read};
+use crate::support::{Factory, Run, host_git, read};
 
 const BUILD_FLOW: &str = "flow build
 rounds 3
@@ -18,11 +19,16 @@ operation wait-for-checks back=Build
 const PASSED: &str = r#"printf '{"verdict":"passed"}' > "$result""#;
 const PLAN: &str = r#"printf -- '- [ ] add a greeting\n' > "$folder/steps/plan.md"
 printf '{"verdict":"passed"}' > "$result""#;
-const DESCRIPTION: &str = r#"printf '# Add a greeting\n\nAdds greeting-t25.md for the hosting proof.\n' > "$folder/steps/pull-request.md""#;
+const DESCRIPTION: &str = r#"mkdir -p "$folder/steps/pull-request"
+printf '# Add a greeting\n\nAdds greeting-t25.md for the hosting proof.\n' > "$folder/steps/pull-request/tiny.md""#;
+
+static SCENARIOS: AtomicU32 = AtomicU32::new(0);
 
 struct Sandbox {
     slug: String,
     run: String,
+    // short, since the socket of the mediator lies under the instance's state directory
+    instance: String,
 }
 
 impl Sandbox {
@@ -43,6 +49,8 @@ impl Sandbox {
         Some(Sandbox {
             slug,
             run: format!("t25-{seconds}-{scenario}"),
+            // scenarios run side by side start in the same second
+            instance: format!("t{seconds}{}", SCENARIOS.fetch_add(1, Ordering::Relaxed)),
         })
     }
 
@@ -50,55 +58,74 @@ impl Sandbox {
         format!("{}-base", self.run)
     }
 
+    // every run is an instance of its own, so its branch meets no pull request of an earlier run
     fn branch(&self) -> String {
-        format!("factory/{}-w1", self.run)
+        format!("factory/{}/w1", self.instance)
     }
 
     fn gh(&self, arguments: &[&str]) -> String {
-        let output = Command::new("gh").args(arguments).output().unwrap();
-        assert!(
-            output.status.success(),
-            "gh {arguments:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).into_owned()
+        asked("gh", arguments).unwrap_or_else(|said| panic!("gh {arguments:?}: {said}"))
     }
 
     fn pull_requests(&self) -> Vec<String> {
-        self.gh(&[
-            "pr",
-            "list",
-            "--repo",
-            &self.slug,
-            "--state",
-            "open",
-            "--head",
-            &self.branch(),
-            "--json",
-            "number",
-            "--jq",
-            ".[].number",
-        ])
-        .lines()
-        .map(str::to_string)
-        .collect()
+        self.listed()
+            .unwrap_or_else(|said| panic!("gh pr list: {said}"))
     }
 
-    fn remote_branches(&self) -> Vec<String> {
-        let output = Command::new("git")
-            .args([
+    // the open pull requests of the run, or what gh said: the teardown must not panic
+    fn listed(&self) -> Result<Vec<String>, String> {
+        let listed = asked(
+            "gh",
+            &[
+                "pr",
+                "list",
+                "--repo",
+                &self.slug,
+                "--state",
+                "open",
+                "--head",
+                &self.branch(),
+                "--json",
+                "number",
+                "--jq",
+                ".[].number",
+            ],
+        )?;
+        Ok(listed.lines().map(str::to_string).collect())
+    }
+
+    // the branches of the run on the hosting, or what git said: a failed listing is no empty one
+    fn remote_branches(&self) -> Result<Vec<String>, String> {
+        let listed = asked(
+            "git",
+            &[
+                "-c",
+                "credential.helper=",
+                "-c",
+                GH_HELPER,
                 "ls-remote",
                 "--heads",
-                &format!("git@github.com:{}.git", self.slug),
-            ])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&output.stdout)
+                &format!("https://github.com/{}.git", self.slug),
+            ],
+        )?;
+        Ok(listed
             .lines()
             .filter_map(|line| line.split_once("refs/heads/"))
             .map(|(_, branch)| branch.to_string())
-            .filter(|branch| branch.contains(&self.run))
-            .collect()
+            .filter(|branch| branch.contains(&self.run) || *branch == self.branch())
+            .collect())
+    }
+}
+
+// what the program printed, or what it said when it failed
+fn asked(program: &str, arguments: &[&str]) -> Result<String, String> {
+    let output = Command::new(program)
+        .args(arguments)
+        .output()
+        .map_err(|error| error.to_string())?;
+    match output.status.success() {
+        true => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
+        false => Err(String::from_utf8_lossy(&output.stderr).into_owned()),
     }
 }
 
@@ -107,15 +134,16 @@ struct Run25 {
     sandbox: Sandbox,
 }
 
+// A panic here during the unwind of a failed scenario would abort the test process and take the
+// teardown of every other scenario with it.
 impl Drop for Run25 {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.factory.path(CREDENTIAL));
-        for number in self.sandbox.pull_requests() {
+        for number in self.sandbox.listed().unwrap_or_default() {
             let _ = Command::new("gh")
                 .args(["pr", "close", &number, "--repo", &self.sandbox.slug])
                 .output();
         }
-        for branch in self.sandbox.remote_branches() {
+        for branch in self.sandbox.remote_branches().unwrap_or_default() {
             let _ = Command::new("gh")
                 .args([
                     "api",
@@ -126,7 +154,7 @@ impl Drop for Run25 {
                 .output();
         }
         let left = self.sandbox.remote_branches();
-        let open = self.sandbox.pull_requests();
+        let open = self.sandbox.listed();
         self.factory.attach(
             "teardown",
             &format!(
@@ -136,65 +164,55 @@ impl Drop for Run25 {
     }
 }
 
-const CREDENTIAL: &str = "data/factory/credentials/hosting/github.com";
+const GH_HELPER: &str = "credential.helper=!gh auth git-credential";
+
+// the directory where `gh` keeps the login of this machine, which the programs under test use
+fn machine_login() -> String {
+    let variable = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    variable("GH_CONFIG_DIR")
+        .or_else(|| variable("XDG_CONFIG_HOME").map(|config| format!("{config}/gh")))
+        .unwrap_or_else(|| format!("{}/.config/gh", variable("HOME").unwrap()))
+}
 
 fn start(scenario: &str, limit: &str, base: Option<&str>) -> Option<Run25> {
     let sandbox = Sandbox::from_env(scenario)?;
-    let factory = Factory::start_processes_with(
+    let factory = Factory::start_instance(
         &format!("hosting-{scenario}"),
-        &[],
+        Some(&sandbox.instance),
+        &[("GH_CONFIG_DIR", machine_login())],
         &[
-            ("FACTORY_HOSTING", "hosting".into()),
             ("FACTORY_POLL_SECONDS", "10".into()),
             ("FACTORY_CHECKS_SECONDS", limit.into()),
+            ("GH_CONFIG_DIR", machine_login()),
         ],
     )?;
-    let directory = factory.path("data/factory/credentials/hosting");
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&directory)
-        .unwrap();
-    for part in ["data/factory/credentials", "data/factory"] {
-        fs::set_permissions(
-            factory.path(part),
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
-    }
-    let token = Command::new("gh").args(["auth", "token"]).output().unwrap();
-    assert!(token.status.success(), "gh auth token failed");
-    fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(factory.path(CREDENTIAL))
-        .and_then(|mut file| std::io::Write::write_all(&mut file, &token.stdout))
-        .unwrap();
     let run = Run25 { factory, sandbox };
     let factory = &run.factory;
     let slug = &run.sandbox.slug;
     let base_branch = base.map_or_else(|| run.sandbox.base(), str::to_string);
     factory.note(&format!(
-        "Run {} against {slug}: the test makes the base branch {} from master and a local origin from it.",
+        "Run {} against {slug}: the test makes the base branch {} from master and a working copy of its own to move it; the executor makes the mirror.",
         run.sandbox.run,
         run.sandbox.base()
     ));
-    let clone = Command::new("git")
+    let clone = host_git(&factory.root)
         .args([
             "clone",
             "--quiet",
+            "--config",
+            "credential.helper=",
+            "--config",
+            GH_HELPER,
             "--branch",
             "master",
-            &format!("git@github.com:{slug}.git"),
-            "origins/tiny",
+            &format!("https://github.com/{slug}.git"),
+            "hand/tiny",
         ])
-        .current_dir(&factory.root)
         .status()
         .unwrap();
     assert!(clone.success());
     factory.git(
-        "origins/tiny",
+        "hand/tiny",
         &[
             "push",
             "--quiet",
@@ -202,15 +220,16 @@ fn start(scenario: &str, limit: &str, base: Option<&str>) -> Option<Run25> {
             &format!("master:refs/heads/{}", run.sandbox.base()),
         ],
     );
-    factory.write(
-        "hosting",
-        &format!(
-            "repository tiny github={slug} base={base_branch} branches=factory/{}-\n",
-            run.sandbox.run
-        ),
-    );
     factory.write("build.flow", BUILD_FLOW);
-    factory.ok(&["project", "add", "sandbox", "--repository", "tiny"]);
+    factory.ok(&[
+        "project",
+        "add",
+        "sandbox",
+        "--repository",
+        &format!("tiny=github:{slug}"),
+        "--base",
+        &base_branch,
+    ]);
     factory.ok(&["flow", "add", "build.flow"]);
     Some(run)
 }
@@ -280,7 +299,7 @@ fn red_checks_send_the_work_back_with_the_log_and_green_checks_end_it() {
         factory,
         4,
         &format!(
-            r#"cp "$folder/factory/checks/round-1.md" "$scenes/4.checks"
+            r#"cp "$folder/factory/checks/tiny.md" "$scenes/4.checks"
 cd "$(repository tiny)"
 git rm --quiet FAIL
 git commit --quiet --message 'remove FAIL'
@@ -303,7 +322,9 @@ git commit --quiet --message 'remove FAIL'
     factory.attach("the report Build read in round 2", &checks);
     assert!(checks.contains("are red"), "{checks}");
     assert!(
-        !factory.path("state/factory/works/w1").exists(),
+        !factory
+            .path(&format!("state/{}/works/w1", factory.directory()))
+            .exists(),
         "cleanup left the clones of the ended work"
     );
     let pulls = factory.ok(&["work", "read", "w1", "factory/pull-requests.md"]);
@@ -312,35 +333,48 @@ git commit --quiet --message 'remove FAIL'
 }
 
 #[test]
-fn a_conflict_with_the_base_branch_sends_the_work_back_within_the_round_limit() {
+fn a_conflict_with_the_base_branch_uses_no_round_and_stops_the_work_when_it_returns() {
     let Some(run) = start("conflict", "900", None) else {
         return;
     };
     let factory = &run.factory;
     let base = run.sandbox.base();
     factory.git(
-        "origins/tiny",
+        "hand/tiny",
         &["checkout", "--quiet", "-b", "moved", "master"],
     );
     factory.write(
-        "origins/tiny/README.md",
+        "hand/tiny/README.md",
         "# software-factory-sandbox\nThe base branch moved under the work.\n",
     );
     factory.git(
-        "origins/tiny",
+        "hand/tiny",
         &["commit", "--quiet", "--all", "--message", "move the base"],
     );
-    factory.git(
-        "origins/tiny",
-        &[
-            "push",
-            "--quiet",
-            "origin",
-            &format!("moved:refs/heads/{base}"),
-        ],
+    factory.note(
+        "The base branch on the hosting moves while Plan runs, after the start commit was read.",
     );
-    factory.git("origins/tiny", &["checkout", "--quiet", "master"]);
-    factory.note("The base branch on the hosting moved after the local origin was taken.");
+    let hand = factory.path("hand/tiny");
+    let scenes = factory.path("scenes");
+    let moved = format!("moved:refs/heads/{base}");
+    let returned = Arc::new(AtomicBool::new(false));
+    let filing_returned = Arc::clone(&returned);
+    // whether the base was moved under a running Plan
+    let mover = thread::spawn(move || {
+        while !scenes.join("plan-running").exists() {
+            // the work stopped before Plan ran: the test fails with what the filing said
+            if filing_returned.load(Ordering::SeqCst) {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+        let pushed = host_git(&hand)
+            .args(["push", "--quiet", "origin", &moved])
+            .status()
+            .unwrap();
+        fs::write(scenes.join("base-moved"), "").unwrap();
+        pushed.success()
+    });
     let conflicting = format!(
         r#"cd "$(repository tiny)"
 printf '# software-factory-sandbox\nThe work changed this line too, in session %s.\n' "$(cat "$scenes/sessions")" > README.md
@@ -348,35 +382,54 @@ git commit --quiet --all --message 'change the readme'
 {DESCRIPTION}
 {PASSED}"#
     );
-    scene(factory, 1, PLAN);
+    scene(
+        factory,
+        1,
+        &format!(
+            r#"touch "$scenes/plan-running"
+while [ ! -e "$scenes/base-moved" ]; do sleep 1; done
+{PLAN}"#
+        ),
+    );
     scene(factory, 2, &conflicting);
     scene(factory, 3, PASSED);
+    factory.note("Build comes back for the conflict and commits again without merging the base.");
     scene(
         factory,
         4,
         &format!(
-            r#"cp "$folder/factory/checks/round-1.md" "$scenes/4.checks"
+            r#"cp "$folder/factory/conflicts/tiny.md" "$scenes/4.conflict"
 {conflicting}"#
         ),
     );
     scene(factory, 5, PASSED);
-    scene(factory, 6, &conflicting);
-    scene(factory, 7, PASSED);
     let filed = file(factory);
+    returned.store(true, Ordering::SeqCst);
+    let base_moved = mover.join().unwrap();
     let show = factory.ok(&["work", "show", "w1"]);
     logs(factory);
-    assert_eq!(filed.status, 1, "{}{}", filed.stdout, filed.stderr);
-    assert!(show.contains("the round limit is reached"), "{show}");
-    let checks = read(&factory.path("scenes/4.checks"));
-    factory.attach("the report Build read in round 2", &checks);
+    assert_eq!(filed.status, 11, "{}{}", filed.stdout, filed.stderr);
     assert!(
-        checks.contains("conflicts with its base branch"),
-        "{checks}"
+        base_moved,
+        "the base was not moved under Plan: {}{}",
+        filed.stdout, filed.stderr
+    );
+    assert!(
+        show.contains(&format!("the conflict with {base} in tiny returned")),
+        "{show}"
+    );
+    assert!(show.contains("takes: retry, back, end"), "{show}");
+    assert!(show.contains("rounds used: 0 of 3"), "{show}");
+    let report = read(&factory.path("scenes/4.conflict"));
+    factory.attach("the report Build read in its second visit", &report);
+    assert!(
+        report.contains(&format!("conflicts with its base branch {base}")),
+        "{report}"
     );
 }
 
 #[test]
-fn a_pull_request_closed_by_hand_asks_the_owner() {
+fn a_pull_request_closed_by_hand_stops_the_work_and_a_retry_opens_it_again() {
     let Some(run) = start("closed", "900", None) else {
         return;
     };
@@ -384,28 +437,20 @@ fn a_pull_request_closed_by_hand_asks_the_owner() {
     scene(factory, 1, PLAN);
     scene(factory, 2, &build(false));
     scene(factory, 3, PASSED);
-    let root = factory.root.clone();
-    let waiting = thread::spawn(move || {
-        Command::new(env!("CARGO_BIN_EXE_factory"))
-            .args([
-                "work",
-                "file",
-                "sandbox",
-                "--flow",
-                "build",
-                "--harness",
-                "stand-in",
-                "--repository",
-                "tiny",
-                "--wait",
-                "Add a greeting file.",
-            ])
-            .current_dir(&root)
-            .env("XDG_RUNTIME_DIR", root.join("run"))
-            .env_remove("FACTORY_INSTANCE")
-            .output()
-            .unwrap()
-    });
+    let mut filing = factory.command(&[
+        "work",
+        "file",
+        "sandbox",
+        "--flow",
+        "build",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "tiny",
+        "--wait",
+        "Add a greeting file.",
+    ]);
+    let waiting = thread::spawn(move || filing.output().unwrap());
     let closed = (0..120).find_map(|_| {
         thread::sleep(Duration::from_secs(1));
         let open = run.sandbox.pull_requests();
@@ -422,13 +467,30 @@ fn a_pull_request_closed_by_hand_asks_the_owner() {
     let pending = factory.ok(&["pending"]);
     logs(factory);
     assert!(closed.is_some());
-    assert_eq!(output.status.code(), Some(0));
-    assert!(show.contains("closed without a merge"), "{show}");
-    assert!(pending.contains("closed without a merge"), "{pending}");
+    assert_eq!(output.status.code(), Some(11));
+    assert!(
+        show.contains("the pull request of tiny was closed without a merge"),
+        "{show}"
+    );
+    assert!(show.contains("takes: retry, back, end"), "{show}");
+    assert!(pending.contains("factory work retry w1"), "{pending}");
+
+    factory.note(
+        "The owner retries: the factory opens the pull request again and waits for its checks.",
+    );
+    let retried = factory.run(&["work", "retry", "w1", "--wait"]);
+    logs(factory);
+    assert_eq!(retried.status, 0, "{}{}", retried.stdout, retried.stderr);
+    assert!(
+        retried.stdout.contains("status: ended"),
+        "{}",
+        retried.stdout
+    );
+    assert_eq!(run.sandbox.pull_requests(), [closed.unwrap()]);
 }
 
 #[test]
-fn checks_past_the_time_limit_ask_the_owner() {
+fn checks_past_the_time_limit_stop_the_work() {
     let Some(run) = start("limit", "15", None) else {
         return;
     };
@@ -439,20 +501,20 @@ fn checks_past_the_time_limit_ask_the_owner() {
     let filed = file(factory);
     let show = factory.ok(&["work", "show", "w1"]);
     logs(factory);
-    assert_eq!(filed.status, 0, "{}{}", filed.stdout, filed.stderr);
+    assert_eq!(filed.status, 11, "{}{}", filed.stdout, filed.stderr);
     assert!(
-        show.contains("no result within the limit of 15 s"),
+        show.contains(
+            "the checks gave no result: the checks of tiny did not end within the limit of 15 s"
+        ),
         "{show}"
     );
-    assert!(
-        show.contains("rounds used: 0") || !show.contains("rounds used: 1"),
-        "{show}"
-    );
-    assert!(!engine_lines(factory, "wait-for-checks round 1").is_empty());
+    assert!(show.contains("takes: retry, back, pass, end"), "{show}");
+    assert!(show.contains("rounds used: 0 of 3"), "{show}");
+    assert!(!engine_lines(factory, "wait-for-checks visit 1").is_empty());
 }
 
 #[test]
-fn a_refusal_by_the_hosting_asks_the_owner_and_an_answer_runs_the_step_again() {
+fn a_refusal_by_the_hosting_stops_the_work_and_a_retry_runs_the_step_again() {
     let Some(run) = start("refusal", "900", Some("no-such-base-of-t25")) else {
         return;
     };
@@ -461,28 +523,173 @@ fn a_refusal_by_the_hosting_asks_the_owner_and_an_answer_runs_the_step_again() {
     scene(factory, 2, &build(false));
     scene(factory, 3, PASSED);
     let filed = file(factory);
-    assert_eq!(filed.status, 0, "{}{}", filed.stdout, filed.stderr);
-    factory.note("The owner answers; Open pull request runs again, pushes the same commit and is refused again.");
-    let again = factory.run(&["answer", "w1", "--wait", "Run it again."]);
+    assert_eq!(filed.status, 11, "{}{}", filed.stdout, filed.stderr);
+    factory.note("The owner retries; the mirror is refreshed again before Plan and the base is refused again.");
+    let again = factory.run(&["work", "retry", "w1", "--wait"]);
     let show = factory.ok(&["work", "show", "w1"]);
-    let mediator = factory.path("state/factory/works/w1/operation/run/mediator.log");
-    factory.attach("mediator log of the last push", &read(&mediator));
+    let mediator = factory.path(&format!(
+        "state/{}/works/w1/session/run/mediator.log",
+        factory.directory()
+    ));
+    factory.attach("mediator log of the last refresh", &read(&mediator));
     logs(factory);
     assert!(
-        filed.stdout.contains("The hosting refused"),
+        filed.stdout.contains("the hosting refused"),
         "{}",
         filed.stdout
     );
-    assert!(filed.stdout.contains("422"), "{}", filed.stdout);
-    assert_eq!(again.status, 0, "{}{}", again.stdout, again.stderr);
-    assert!(show.contains("The hosting refused"), "{show}");
+    assert!(
+        filed
+            .stdout
+            .contains("the repository tiny has no branch no-such-base-of-t25"),
+        "{}",
+        filed.stdout
+    );
+    assert!(
+        filed.stdout.contains("takes: retry, end"),
+        "{}",
+        filed.stdout
+    );
+    assert_eq!(again.status, 11, "{}{}", again.stdout, again.stderr);
+    assert!(show.contains("the hosting refused"), "{show}");
     assert!(read(&mediator).contains("allowed CONNECT github.com:443"));
-    assert_eq!(engine_lines(factory, "open-pull-request round 1").len(), 2);
+    assert!(engine_lines(factory, "open-pull-request").is_empty());
+    assert!(run.sandbox.pull_requests().is_empty());
+}
+
+#[test]
+fn a_pull_request_merged_by_hand_ends_wait_for_merge_and_the_cleanup_deletes_its_branch() {
+    let Some(run) = start("merged", "900", None) else {
+        return;
+    };
+    let factory = &run.factory;
+    factory.write(
+        "merging.flow",
+        &(BUILD_FLOW.replace("flow build", "flow merging") + "operation wait-for-merge\n"),
+    );
+    factory.ok(&["flow", "add", "merging.flow"]);
+    scene(factory, 1, PLAN);
+    scene(factory, 2, &build(false));
+    scene(factory, 3, PASSED);
+    let mut filing = factory.command(&[
+        "work",
+        "file",
+        "sandbox",
+        "--flow",
+        "merging",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "tiny",
+        "--wait",
+        "Add a greeting file.",
+    ]);
+    let waiting = thread::spawn(move || filing.output().unwrap());
+    let merged = (0..900).find_map(|_| {
+        thread::sleep(Duration::from_secs(1));
+        let show = factory.ok(&["work", "show", "w1"]);
+        if !show.contains("running wait-for-merge") {
+            return None;
+        }
+        let number = run.sandbox.pull_requests().first()?.clone();
+        run.sandbox.gh(&[
+            "pr",
+            "merge",
+            &number,
+            "--merge",
+            "--repo",
+            &run.sandbox.slug,
+        ]);
+        Some(number)
+    });
+    factory.note(&format!(
+        "The test merged pull request {merged:?} by hand while the work waited for the merge."
+    ));
+    let output = waiting.join().unwrap();
+    let show = factory.ok(&["work", "show", "w1"]);
+    logs(factory);
+    assert!(merged.is_some());
+    assert_eq!(output.status.code(), Some(0), "{show}");
+    assert!(show.contains("status: ended\n"), "{show}");
+    assert!(
+        show.contains("1 pull requests merged without a fix"),
+        "{show}"
+    );
+    // the cleanup of a walked work runs after the waiting command returned
+    let deleted = (0..60).any(|_| {
+        thread::sleep(Duration::from_secs(1));
+        let listed = run.sandbox.remote_branches();
+        listed.is_ok_and(|branches| !branches.contains(&run.sandbox.branch()))
+    });
+    assert!(
+        deleted,
+        "the cleanup deletes the branch of a merged pull request"
+    );
+    assert!(!engine_lines(factory, "wait-for-merge visit 1").is_empty());
+}
+
+#[test]
+fn merge_merges_the_verified_commit_with_a_merge_commit_and_the_cleanup_deletes_its_branch() {
+    let Some(run) = start("merge", "900", None) else {
+        return;
+    };
+    let factory = &run.factory;
+    factory.write(
+        "on-green.flow",
+        &(BUILD_FLOW.replace("flow build", "flow on-green") + "operation merge back=Build\n"),
+    );
+    factory.ok(&["flow", "add", "on-green.flow"]);
+    scene(factory, 1, PLAN);
+    scene(
+        factory,
+        2,
+        &format!(
+            "{}\ngit rev-parse HEAD > \"$scenes/verified\"",
+            build(false)
+        ),
+    );
+    scene(factory, 3, PASSED);
+    let filed = factory.run(&[
+        "work",
+        "file",
+        "sandbox",
+        "--flow",
+        "on-green",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "tiny",
+        "--wait",
+        "Add a greeting file.",
+    ]);
+    let show = factory.ok(&["work", "show", "w1"]);
+    logs(factory);
+    assert_eq!(filed.status, 0, "{}{}", filed.stdout, filed.stderr);
+    assert!(show.contains("status: ended\n"), "{show}");
+    assert!(
+        show.contains("1 pull requests merged without a fix"),
+        "{show}"
+    );
+    let parents = run.sandbox.gh(&[
+        "api",
+        &format!("repos/{}/commits/{}", run.sandbox.slug, run.sandbox.base()),
+        "--jq",
+        ".parents[].sha",
+    ]);
+    let verified = read(&factory.path("scenes/verified"));
     assert_eq!(
-        run.sandbox.remote_branches(),
-        [run.sandbox.branch(), run.sandbox.base()]
-            .into_iter()
-            .filter(|branch| run.sandbox.remote_branches().contains(branch))
-            .collect::<Vec<_>>()
+        parents.lines().nth(1),
+        Some(verified.trim()),
+        "the tip of the base is a merge commit of the verified commit: {parents}"
+    );
+    // the cleanup of a walked work runs after the waiting command returned
+    let deleted = (0..60).any(|_| {
+        thread::sleep(Duration::from_secs(1));
+        let listed = run.sandbox.remote_branches();
+        listed.is_ok_and(|branches| !branches.contains(&run.sandbox.branch()))
+    });
+    assert!(
+        deleted,
+        "the cleanup deletes the branch of a merged pull request"
     );
 }

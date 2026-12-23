@@ -1,5 +1,6 @@
 use std::fmt;
 use std::io;
+use std::time::Duration;
 
 use sandbox::{Ended, Exit, Role};
 
@@ -11,8 +12,6 @@ pub enum Capability {
     TokenUsage,
     LimitState,
     EndReason,
-    Transcript,
-    TerminalTakeover,
     SkillDiscovery,
 }
 
@@ -31,7 +30,12 @@ pub enum Observation {
     Unreadable(String),
     Exited(Option<i32>),
     RoleLost(Role),
+    // the harness sent no event at all for the silence limit
+    Silent,
 }
+
+// The silence limit of part 2: fixed, set by no flow; a harness struct carries it only so a test can shorten it.
+pub const SILENCE: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limit {
@@ -45,6 +49,8 @@ pub struct Usage {
     pub tokens: Option<u64>,
     pub context_at_start: Option<u64>,
     pub model: Option<String>,
+    // the version the harness gave of itself, where the adapter read one
+    pub harness_version: Option<String>,
     pub seconds: u64,
     pub limits: Vec<Limit>,
 }
@@ -73,6 +79,11 @@ pub fn over_limit(error: &io::Error) -> Option<&OverLimit> {
         .and_then(|inner| inner.downcast_ref::<OverLimit>())
 }
 
+// A version as a harness prints it: short, and nothing a log or a view must escape.
+pub(crate) fn plain_version(version: &str) -> bool {
+    !version.is_empty() && version.len() <= 64 && version.chars().all(|c| c.is_ascii_graphic())
+}
+
 pub(crate) fn exceeded(file: &str, limit: u64) -> io::Error {
     io::Error::other(OverLimit {
         file: file.to_string(),
@@ -85,6 +96,7 @@ pub trait HarnessSession {
     fn remark(&mut self, text: &str) -> io::Result<()>;
     fn stop(&mut self) -> io::Result<Observation>;
     fn usage(&mut self) -> Usage;
+    fn killer(&self) -> sandbox::Killer;
 }
 
 pub(crate) fn ended(ended: Ended) -> Observation {

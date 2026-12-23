@@ -10,6 +10,8 @@ scenes=$STAND_IN_SCENES
 session=$(( $(cat "$scenes/sessions" 2>/dev/null || echo 0) + 1 ))
 echo "$session" > "$scenes/sessions"
 printf '%s\n' "$message" > "$scenes/$session.message"
+# a scene writes to the harness's own output on descriptor 3, as `echo tokens 1500 >&3`
+exec 3>&1
 source "$scenes/$session.sh" >&2
 echo turn-ended
 while read -r remark; do

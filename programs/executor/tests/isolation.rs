@@ -125,13 +125,17 @@ fn a_session_reads_and_writes_only_its_grants() {
 test -e {host_home} && echo host-home-visible || echo host-home-hidden
 cat /factory/input/brief.md
 printf changed > /factory/input/brief.md 2>/dev/null && echo input-written || echo input-refused
+cat /factory/handed
+printf changed > /factory/handed 2>/dev/null && echo handed-written || echo handed-refused
 for directory in /factory/work /home/session /tmp; do printf session > $directory/probe && echo wrote-$directory; done
 printf x > /usr/probe 2>/dev/null && echo system-written || echo system-refused
 printf x > /probe 2>/dev/null && echo root-written || echo root-refused
 ls /"#,
         secret = root.path("host-secret").display()
     );
-    let (ended, output) = run("grants", &root, &session(&root, &script));
+    let mut execution = session(&root, &script);
+    execution.files = vec![("from memory\n".into(), "/factory/handed".into())];
+    let (ended, output) = run("grants", &root, &execution);
 
     assert_eq!(ended.exit, Exit::Code(0), "{output}");
     for line in [
@@ -139,6 +143,8 @@ ls /"#,
         "host-home-hidden",
         "input\n",
         "input-refused",
+        "from memory\n",
+        "handed-refused",
         "wrote-/factory/work",
         "wrote-/home/session",
         "wrote-/tmp",
@@ -428,6 +434,20 @@ fn losing_the_mediator_ends_the_session() {
     assert_eq!(ended.exit, Exit::Signal(9));
     assert!(elapsed < Duration::from_secs(10));
     assert!(!alive(namespace));
+}
+
+#[test]
+fn a_mediator_that_is_not_ready_starts_no_session_and_says_so_by_its_type() {
+    let Some(root) = root("mediator-not-ready") else {
+        return;
+    };
+    let mut execution = session(&root, "touch /factory/work/ran");
+    // a mediator that ends before it takes a connection
+    execution.mediation.as_mut().unwrap().roles = "/usr/bin/false".into();
+    let error = sandbox::start(&execution).err().unwrap();
+    assert_eq!(sandbox::not_ready(&error), Some(Role::Mediator), "{error}");
+    assert!(sandbox::not_ready(&std::io::Error::other(error.to_string())).is_none());
+    assert!(!root.path("work/ran").exists());
 }
 
 #[test]

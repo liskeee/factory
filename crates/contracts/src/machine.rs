@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-use crate::messages::{Failure, ProtocolRange, RepositoryCommit};
+use crate::messages::{Asked, Failure, ProtocolRange, RepositoryCommit};
 
-pub const MACHINE_PROTOCOL_MIN: u32 = 4;
-pub const MACHINE_PROTOCOL_MAX: u32 = 4;
+pub const MACHINE_PROTOCOL_MIN: u32 = 11;
+pub const MACHINE_PROTOCOL_MAX: u32 = 11;
 pub const FILE_LIMIT: u64 = 20_000_000;
 pub const FOLDER_LIMIT: u64 = 200_000_000;
 
@@ -18,6 +18,72 @@ pub fn escaped(text: &str) -> String {
 
 pub fn escaped_lines(text: &str) -> String {
     text.split('\n').map(escaped).collect::<Vec<_>>().join("\n")
+}
+
+pub const STEPS_PART: &str = "steps/";
+
+// The result file of a session step, in the one form the executor checks and the engine reads.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "verdict", rename_all = "kebab-case")]
+pub enum StepResult {
+    Passed,
+    NotPassed {
+        report: Option<String>,
+    },
+    Question {
+        #[serde(deserialize_with = "one_or_more")]
+        questions: Vec<Asked>,
+    },
+    FlowProposal {
+        report: String,
+    },
+}
+
+fn one_or_more<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Vec<Asked>, D::Error> {
+    let questions = Vec::<Asked>::deserialize(reader)?;
+    match questions.is_empty() {
+        true => Err(serde::de::Error::invalid_length(
+            0,
+            &"one or more questions",
+        )),
+        false => Ok(questions),
+    }
+}
+
+impl StepResult {
+    pub fn read(result: &[u8]) -> Result<StepResult, String> {
+        serde_json::from_slice(result).map_err(|error| escaped(&error.to_string()))
+    }
+
+    pub fn report(&self) -> Option<&str> {
+        match self {
+            StepResult::NotPassed { report } => report.as_deref(),
+            StepResult::FlowProposal { report } => Some(report),
+            _ => None,
+        }
+    }
+}
+
+// What makes a result file bad at the handover, given the files of steps the folder holds then.
+pub fn result_fault(result: &[u8], files_of_steps: &[String]) -> Option<String> {
+    let result = match StepResult::read(result) {
+        Ok(result) => result,
+        Err(problem) => return Some(format!("the result file is not valid: {problem}")),
+    };
+    let report = result.report()?;
+    if !report.starts_with(STEPS_PART) {
+        Some(format!(
+            "the report `{}` is not a file of steps",
+            escaped(report)
+        ))
+    } else if !files_of_steps.iter().any(|file| file == report) {
+        Some(format!(
+            "the report `{}` is not among the files of steps",
+            escaped(report)
+        ))
+    } else {
+        None
+    }
 }
 
 pub fn machine_protocol() -> ProtocolRange {
@@ -40,9 +106,73 @@ pub enum MachineGreeting {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "order", rename_all = "kebab-case")]
 pub enum Order {
+    PrepareWork(PrepareOrder),
     RunSession(Box<SessionOrder>),
     PushBranch(PushOrder),
     EndWork(EndOrder),
+    // answered at once, also while a session runs
+    ReadUnfinished(UnfinishedOrder),
+}
+
+// The files of steps an unfinished step left in the work folder on the executor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnfinishedOrder {
+    pub work: String,
+    // the one file whose content is asked for
+    pub path: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "unfinished", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum UnfinishedReport {
+    // `asked` is the file of the order, `None` where the folder does not hold it
+    Found {
+        files: Vec<String>,
+        asked: Option<FolderFile>,
+    },
+    Refused {
+        failure: Failure,
+    },
+}
+
+// Before every session: the checks of the machine and the refresh of the mirrors of the work.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrepareOrder {
+    pub work: String,
+    pub repositories: Vec<RepositoryToPrepare>,
+    pub toolchains: Vec<String>,
+    pub host_tools: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryToPrepare {
+    pub name: String,
+    pub address: String,
+    pub base: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "prepare", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum PrepareReport {
+    // the head of the base branch of each repository in its refreshed mirror
+    Prepared { heads: Vec<RepositoryCommit> },
+    Stopped { stop: MachineStop },
+    // a refresh that failed for a transient cause, ordered again after an interval
+    Failed { reason: String },
+    Refused { failure: Failure },
+}
+
+// A cause on the machine of the executor that stops the work for the owner.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "stop", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum MachineStop {
+    NoCommitIdentity,
+    ToolchainInstallFailed { toolchain: String, cause: String },
+    HostToolMissing { tool: String },
+    HostingRefused { cause: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,13 +212,19 @@ pub enum EndReport {
 pub struct SessionOrder {
     pub work: String,
     pub step: String,
-    pub round: u32,
+    pub visit: u32,
     pub harness: String,
+    // the text of a configuration the owner added; none for a harness built into the factory
+    pub configuration: Option<String>,
     pub class: String,
     pub skill: Option<String>,
     pub skills: Vec<FolderFile>,
     pub request: String,
     pub start: SessionStart,
+    // the work branch, `factory/<instance>/<work>`, which the engine forms and the executor never does
+    pub branch: String,
+    // the toolchains of the work, in the order of PATH
+    pub toolchains: Vec<String>,
     // why the visit of the step began, and each question of that visit with its answer, in order
     pub reason: Option<String>,
     pub answered: Vec<String>,
@@ -106,6 +242,7 @@ pub struct SessionUsage {
     // the input tokens of the first model call of the main conversation, cache included
     pub context_at_start: Option<u64>,
     pub model: Option<String>,
+    pub harness_version: Option<String>,
     pub seconds: u64,
     pub limits: Vec<LimitWindow>,
 }
@@ -130,6 +267,11 @@ pub enum SessionStart {
 pub struct RepositoryAtStep {
     pub name: String,
     pub writable: bool,
+    // `github:<owner>/<repository>`, which names the mirror on the machine
+    pub address: String,
+    // the start commit of the work in the repository
+    pub start: String,
+    // the commit recorded at the last handover
     pub commit: Option<String>,
 }
 
@@ -137,21 +279,44 @@ pub struct RepositoryAtStep {
 #[serde(deny_unknown_fields)]
 pub struct FolderFile {
     pub path: String,
+    #[serde(with = "crate::base64_text")]
     pub content: Vec<u8>,
+}
+
+// The running total of tokens of a session, sent between the order and the report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Progress {
+    pub tokens: u64,
+}
+
+// A line the executor writes on the connection of a session order: progress, then one report.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SessionMessage {
+    Report(SessionReport),
+    Progress(Progress),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "session", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SessionReport {
     HandedOver {
+        #[serde(with = "crate::base64_text")]
         result: Vec<u8>,
         files: Vec<FolderFile>,
+        // the files of steps the order carried that the session deleted
+        removed: Vec<String>,
         commits: Vec<RepositoryCommit>,
         usage: SessionUsage,
     },
     Unfinished {
         reason: String,
         known: bool,
+        usage: SessionUsage,
+    },
+    // a call of the question tool the adapter cannot read: the work stops for the owner
+    UnreadableQuestion {
+        problem: String,
         usage: SessionUsage,
     },
     Refused {
@@ -165,10 +330,95 @@ mod tests {
 
     #[test]
     fn an_order_with_an_unknown_field_is_rejected() {
-        let order = r#"{"order":"run-session","work":"w1","step":"Build","round":1,"harness":"stand-in","class":"fast","skill":null,"skills":[],"request":"","start":{"start":"first"},"reason":null,"answered":[],"repositories":[],"folder":[],"standing_answers":"","instructions":[],"earlier":[]}"#;
+        let order = r#"{"order":"run-session","work":"w1","step":"Build","visit":1,"harness":"stand-in","configuration":null,"class":"fast","skill":null,"skills":[],"request":"","start":{"start":"first"},"branch":"factory/main/w1","toolchains":[],"reason":null,"answered":[],"repositories":[],"folder":[],"standing_answers":"","instructions":[],"earlier":[]}"#;
         assert!(serde_json::from_str::<Order>(order).is_ok());
-        let unknown = order.replace(r#""round":1"#, r#""round":1,"login":"any""#);
+        let unknown = order.replace(r#""visit":1"#, r#""visit":1,"login":"any""#);
         assert!(serde_json::from_str::<Order>(&unknown).is_err());
+    }
+
+    #[test]
+    fn bytes_cross_as_base64_text_with_padding() {
+        let file = FolderFile {
+            path: "steps/plan.md".into(),
+            content: b"plan\n\xff".to_vec(),
+        };
+        let text = r#"{"path":"steps/plan.md","content":"cGxhbgr/"}"#;
+        assert_eq!(serde_json::to_string(&file).unwrap(), text);
+        assert_eq!(serde_json::from_str::<FolderFile>(text).unwrap(), file);
+        for bad in [r#""cGxhbg""#, r#""cGxhbgr_""#, "[112]"] {
+            let text = format!(r#"{{"path":"steps/plan.md","content":{bad}}}"#);
+            assert!(serde_json::from_str::<FolderFile>(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_stop_of_the_machine_names_its_cause() {
+        let report: PrepareReport = serde_json::from_str(
+            r#"{"prepare":"stopped","stop":{"stop":"host-tool-missing","tool":"python3"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            report,
+            PrepareReport::Stopped {
+                stop: MachineStop::HostToolMissing {
+                    tool: "python3".into()
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn a_result_is_bad_when_it_is_no_result_or_names_a_report_outside_the_files_of_steps() {
+        let files = ["steps/review.md".to_string()];
+        let fault = |result: &str| result_fault(result.as_bytes(), &files);
+        assert_eq!(fault(r#"{"verdict":"passed"}"#), None);
+        assert_eq!(
+            fault(r#"{"verdict":"not-passed","report":"steps/review.md"}"#),
+            None
+        );
+        assert!(
+            fault(r#"{"verdict":"maybe"}"#)
+                .unwrap()
+                .starts_with("the result file is not valid: unknown variant `maybe`")
+        );
+        assert_eq!(
+            fault(
+                r#"{"verdict":"question","questions":[{"question":"a?"},{"question":"b?","recommendation":"b"}]}"#
+            ),
+            None
+        );
+        assert_eq!(
+            fault(r#"{"verdict":"question","questions":[]}"#).unwrap(),
+            "the result file is not valid: invalid length 0, expected one or more questions"
+        );
+        assert!(
+            fault(r#"{"verdict":"question","question":"a?","recommendation":"a"}"#)
+                .unwrap()
+                .starts_with("the result file is not valid: missing field `questions`")
+        );
+        assert_eq!(
+            fault(r#"{"verdict":"flow-proposal","report":"factory/request.md"}"#).unwrap(),
+            "the report `factory/request.md` is not a file of steps"
+        );
+        assert_eq!(
+            fault(r#"{"verdict":"not-passed","report":"steps/gone.md"}"#).unwrap(),
+            "the report `steps/gone.md` is not among the files of steps"
+        );
+    }
+
+    #[test]
+    fn a_line_of_a_session_order_is_progress_or_the_report() {
+        let line = |text: &str| serde_json::from_str::<SessionMessage>(text).unwrap();
+        assert_eq!(
+            line(r#"{"tokens":1204551}"#),
+            SessionMessage::Progress(Progress { tokens: 1204551 })
+        );
+        assert!(matches!(
+            line(
+                r#"{"session":"unfinished","reason":"gone","known":true,"usage":{"tokens":null,"context_at_start":null,"model":null,"seconds":4,"limits":[]}}"#
+            ),
+            SessionMessage::Report(SessionReport::Unfinished { .. })
+        ));
     }
 
     #[test]

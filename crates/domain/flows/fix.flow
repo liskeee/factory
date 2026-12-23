@@ -1,0 +1,7 @@
+flow fix
+rounds 3
+session Build class=standard skill=fix
+operation open-pull-request back=Build
+operation wait-for-checks back=Build
+consent Approve back=Build
+operation wait-for-merge

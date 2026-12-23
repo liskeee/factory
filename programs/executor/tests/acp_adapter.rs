@@ -1,11 +1,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use sandbox::{Execution, Grant, Mediation};
 use serde_json::{Value, json};
 use sessions::{
-    Acp, AcpConfiguration, AcpLaunch, AcpSession, Capability, HarnessSession, LiveQuestion,
-    Observation,
+    Acp, AcpConfiguration, AcpLaunch, AcpSession, HarnessSession, LiveQuestion, Observation,
 };
 
 const ROLES: &str = env!("CARGO_BIN_EXE_factory-executor");
@@ -13,22 +13,23 @@ const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-acp/agent");
 const FOLDER: &str = "/factory/folder";
 const LOGIN: &str = r#"{"token":"installed login"}"#;
 
-const FAKE_AGENT: AcpConfiguration = AcpConfiguration {
-    name: "fake",
-    title: "Fake",
-    program: "agent",
-    arguments: &[],
-    environment: &[("FAKE_SETTING", "1")],
-    login: &["login/auth.json", "data"],
-    files: &[("config/fake.json", "{\"written\": true}\n")],
-    directories: &["config/empty"],
-    skills: "config/skills",
-    models: &[("fast", "x/luna", None)],
-    refused: &["refresh.invalid"],
-    question_tool: Some("question"),
-    capabilities: &[Capability::ModelChoice, Capability::TokenUsage],
-    versions: &[],
-};
+// token usage is declared and the class table is that of the fake agent
+fn fake_agent() -> AcpConfiguration {
+    AcpConfiguration::read(
+        r#"{"name": "fake", "title": "Fake", "program": "agent",
+            "environment": {"FAKE_SETTING": "1"},
+            "login": ["login/auth.json", "data"],
+            "files": {"config/fake.json": "{\"written\": true}\n"},
+            "directories": ["config/empty"],
+            "skills": "config/skills",
+            "models": {"strong": {"model": "x/sol"}, "standard": {"model": "x/terra"}, "fast": {"model": "x/luna"}},
+            "refused": ["refresh.invalid"],
+            "question_tool": "question",
+            "token_usage": true,
+            "versions": ["0.4.2"]}"#,
+    )
+    .unwrap()
+}
 
 struct Root(PathBuf);
 
@@ -80,7 +81,16 @@ fn root(name: &str) -> Option<Root> {
     Some(root)
 }
 
-fn start(root: &Root, model: &str, effort: Option<&str>) -> std::io::Result<AcpSession> {
+fn start(root: &Root, model: Option<&str>, effort: Option<&str>) -> std::io::Result<AcpSession> {
+    start_silent_after(root, model, effort, sessions::SILENCE)
+}
+
+fn start_silent_after(
+    root: &Root,
+    model: Option<&str>,
+    effort: Option<&str>,
+    silence: Duration,
+) -> std::io::Result<AcpSession> {
     let home = root.path("home");
     let private = root.path("private");
     let owner = root.path("owner");
@@ -107,8 +117,9 @@ fn start(root: &Root, model: &str, effort: Option<&str>) -> std::io::Result<AcpS
     };
     AcpSession::start(
         &Acp {
-            configuration: &FAKE_AGENT,
+            configuration: fake_agent(),
             release: root.path("release"),
+            silence,
         },
         &launch,
         execution,
@@ -116,16 +127,32 @@ fn start(root: &Root, model: &str, effort: Option<&str>) -> std::io::Result<AcpS
 }
 
 #[test]
+fn a_harness_with_no_class_table_runs_on_its_default_model() {
+    let Some(root) = root("default-model") else {
+        return;
+    };
+    let mut session = start(&root, None, None).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    assert_eq!(session.usage().model, None);
+    session.stop().unwrap();
+    assert_eq!(
+        root.methods()[..3],
+        ["initialize", "session/new", "session/prompt"]
+    );
+}
+
+#[test]
 fn a_session_on_an_acp_agent_takes_its_model_ends_turns_asks_and_stops() {
     let Some(root) = root("session") else {
         return;
     };
-    let mut session = start(&root, "x/luna", Some("medium")).unwrap();
+    let mut session = start(&root, Some("x/luna"), Some("medium")).unwrap();
     assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
     let usage = session.usage();
     assert_eq!(usage.tokens, Some(100));
     assert_eq!(usage.context_at_start, None);
     assert_eq!(usage.model.as_deref(), Some("x/luna medium"));
+    assert_eq!(usage.harness_version.as_deref(), Some("0.4.2"));
     assert!(usage.limits.is_empty());
 
     session.remark("The result file is missing.").unwrap();
@@ -135,6 +162,11 @@ fn a_session_on_an_acp_agent_takes_its_model_ends_turns_asks_and_stops() {
             question: "hello.txt or hi.txt?".into(),
             recommendation: Some("hello.txt".into()),
         }])
+    );
+    assert_eq!(
+        session.usage().tokens,
+        None,
+        "inside a turn the sum of the turns that ended is no total of the session"
     );
     assert!(session.remark("Another remark.").is_err());
     assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
@@ -193,7 +225,7 @@ fn a_call_of_the_question_tool_in_another_shape_is_reported_and_not_waited_out()
     let Some(root) = root("unreadable") else {
         return;
     };
-    let mut session = start(&root, "x/luna", None).unwrap();
+    let mut session = start(&root, Some("x/luna"), None).unwrap();
     assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
     session.remark("Ask in another shape.").unwrap();
     assert_eq!(
@@ -206,12 +238,57 @@ fn a_call_of_the_question_tool_in_another_shape_is_reported_and_not_waited_out()
     assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
 }
 
+// the processor time this thread has used, in ticks of 10 ms
+fn processor_ticks() -> u64 {
+    let stat = fs::read_to_string("/proc/thread-self/stat").unwrap();
+    let fields: Vec<&str> = stat
+        .rsplit(')')
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+}
+
+#[test]
+fn the_stop_of_a_session_past_a_cap_waits_for_its_end_and_does_not_spin() {
+    let Some(root) = root("past-a-cap") else {
+        return;
+    };
+    let mut session = start(&root, Some("x/luna"), None).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    session.remark("Write a line over the limit.").unwrap();
+    let over = session.observe().unwrap_err();
+    assert!(sessions::over_limit(&over).is_some(), "{over}");
+    // the agent lives on for a second, which the stop waits out
+    let (ticks, began) = (processor_ticks(), Instant::now());
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
+    let (ticks, waited) = (processor_ticks() - ticks, began.elapsed());
+    assert!(
+        ticks * 40 < waited.as_millis() as u64,
+        "the stop used {ticks} ticks of the processor in {waited:?}"
+    );
+}
+
 #[test]
 fn a_model_the_agent_does_not_take_ends_the_start_before_any_prompt() {
     let Some(root) = root("refused") else {
         return;
     };
-    let refused = start(&root, "x/refused", None).err().unwrap();
+    let refused = start(&root, Some("x/refused"), None).err().unwrap();
     assert_eq!(refused.to_string(), "Fake did not take the model x/refused");
     assert!(!root.methods().contains(&"session/prompt".to_string()));
+}
+
+#[test]
+fn an_acp_agent_that_sends_nothing_for_the_silence_limit_is_silent() {
+    let Some(root) = root("silent") else {
+        return;
+    };
+    let mut session =
+        start_silent_after(&root, Some("x/luna"), None, Duration::from_secs(1)).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    // the fake waits for the next prompt and sends nothing meanwhile
+    assert_eq!(session.observe().unwrap(), Observation::Silent);
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
 }

@@ -1,37 +1,103 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use contracts::{
-    ConsentView, EntryView, FileView, PendingDecision, ReportView, RepositoryChoice,
-    RepositoryCommit, StatusView, WorkView,
+    ClassView, ConsentView, ContextSpread, CostView, EntryView, FileView, FlowView, HarnessView,
+    LimitWindow, LimitsView, OutcomeView, PendingDecision, ProjectRepositoryView, ProjectView,
+    ReportView, RepositoryChoice, RepositoryCommit, RunningSessionView, SessionView, Spread,
+    StatusView, TokensSpread, UsageView, WorkLine, WorkView,
 };
-use domain::{Entry, Origin, Status, StepKind, StopReason, Verdict, Work};
+use domain::{
+    Asked, Command, Cost, Entry, Origin, Project, Session, StartReason, State, Status, StepKind,
+    StopReason, Verdict, Work,
+};
 
-pub fn work_view(work: &Work, waiting: &BTreeMap<String, String>) -> WorkView {
+pub fn project_view(project: &Project) -> ProjectView {
+    let data = &project.data;
+    ProjectView {
+        project: data.project.clone(),
+        repositories: data
+            .repositories
+            .iter()
+            .map(|repository| ProjectRepositoryView {
+                name: repository.name.clone(),
+                address: repository.address.clone(),
+                base: repository.base.clone(),
+                instructions: project.instructions.contains(&repository.name),
+            })
+            .collect(),
+        forbidden: data.forbidden.clone(),
+        toolchains: data.toolchains.clone(),
+        host_tools: data.host_tools.clone(),
+        harness: data.harness.clone(),
+        checking_harness: data.checking_harness.clone(),
+        default_flow: data.default_flow.clone(),
+    }
+}
+
+// one line of the list of works
+pub fn work_line(work: &Work, waiting: &BTreeMap<String, String>, budget: Option<u64>) -> WorkLine {
+    WorkLine {
+        work: work.id.clone(),
+        project: work.project.clone(),
+        flow: work.flow.name.clone(),
+        harness: work.harness.clone(),
+        // shortcut: no child works yet; they come with stage 4
+        parent: None,
+        status: status_view(work, waiting, budget),
+    }
+}
+
+fn status_view(work: &Work, waiting: &BTreeMap<String, String>, budget: Option<u64>) -> StatusView {
     let name = |step: usize| work.flow.steps[step].name.clone();
-    let status = match &work.status {
-        Status::Ready { step } => match waiting.get(&work.id) {
-            Some(reason) => StatusView::WaitingForExecutor {
+    match &work.status {
+        Status::Ready { step } => match (waiting.get(&work.id), budget) {
+            (Some(reason), _) => StatusView::WaitingForExecutor {
                 step: name(*step),
                 reason: reason.clone(),
             },
-            None => StatusView::Running { step: name(*step) },
+            (None, Some(resets_at)) => StatusView::WaitingForBudget {
+                step: name(*step),
+                resets_at,
+            },
+            (None, None) => StatusView::Running { step: name(*step) },
         },
-        Status::WaitingAnswer {
-            step,
-            question,
-            recommendation,
-        } => StatusView::WaitingAnswer {
+        Status::WaitingAnswer { step, questions } => StatusView::WaitingAnswer {
             step: name(*step),
-            question: question.clone(),
-            recommendation: recommendation.clone(),
+            questions: questions
+                .iter()
+                .map(|asked| contracts::Asked {
+                    question: asked.question.clone(),
+                    recommendation: asked.recommendation.clone(),
+                })
+                .collect(),
         },
         Status::WaitingConsent { step } => StatusView::WaitingConsent { step: name(*step) },
+        Status::WaitingProposal { step, proposal } => StatusView::WaitingProposal {
+            step: name(*step),
+            proposal: proposal.clone(),
+        },
         Status::Stopped { step, reason } => StatusView::Stopped {
             step: name(*step),
-            reason: stop_reason(work, *reason),
+            stop: reason.id().into(),
+            reason: stop_reason(work, reason),
+            commands: reason.takes().iter().map(|c| c.id().into()).collect(),
         },
-        Status::Ended => StatusView::Ended,
-    };
+        Status::Ended { by_owner } => StatusView::Ended {
+            outcome: if *by_owner { "cancelled" } else { "walked" }.into(),
+            cleaned: work.cleanup.is_some(),
+        },
+    }
+}
+
+// `tokens` is the running total of the running session, `now` the engine's time in seconds
+pub fn work_view(
+    work: &Work,
+    waiting: &BTreeMap<String, String>,
+    budget: Option<u64>,
+    tokens: Option<u64>,
+    now: u64,
+    harnesses: &[sessions::Description],
+) -> WorkView {
     let consent = match work.status {
         Status::WaitingConsent { step } => Some(consent_view(work, step)),
         _ => None,
@@ -48,9 +114,10 @@ pub fn work_view(work: &Work, waiting: &BTreeMap<String, String>) -> WorkView {
             .map(|repository| RepositoryChoice {
                 name: repository.name.clone(),
                 writable: repository.writable,
+                base: Some(repository.base.clone()),
             })
             .collect(),
-        status,
+        status: status_view(work, waiting, budget),
         rounds_used: work.rounds_used,
         round_limit: work.flow.rounds,
         commits: work
@@ -67,24 +134,280 @@ pub fn work_view(work: &Work, waiting: &BTreeMap<String, String>) -> WorkView {
             .map(|entry| entry_view(work, entry))
             .collect(),
         consent,
+        cleanup_left: work.cleanup.clone().unwrap_or_default(),
+        session: running_session(work, tokens, now),
+        usage: {
+            let usage = work.usage(now);
+            UsageView {
+                tokens: usage.tokens,
+                unknown_sessions: usage.unknown_sessions as u64,
+                repeated_tokens: usage.repeated_tokens,
+                session_seconds: usage.session_seconds,
+                work_seconds: usage.work_seconds,
+                // shortcut: no child works yet; they come with stage 4
+                tokens_with_children: None,
+            }
+        },
+        outcome: {
+            let outcome = work.outcome();
+            OutcomeView {
+                rounds_back: outcome.rounds_back,
+                consents_not_passed: outcome.consents_not_passed,
+                red_checks: outcome.red_checks,
+                merged_without_fix: outcome.merged_without_fix,
+            }
+        },
+        warnings: harnesses
+            .iter()
+            .find(|harness| harness.name == work.harness)
+            .and_then(|harness| {
+                let installed = work
+                    .sessions()
+                    .filter_map(|s| s.usage.harness_version.as_deref())
+                    .last()?;
+                another_version(harness, installed)
+            })
+            .into_iter()
+            .collect(),
     }
 }
 
-fn stop_reason(work: &Work, reason: StopReason) -> String {
+// Every harness, built in first, then those the owner added, in the order of their names.
+pub fn harness_descriptions(state: &State) -> Vec<sessions::Description> {
+    let mut described = sessions::built_in();
+    described.extend(
+        state
+            .harnesses
+            .values()
+            .filter_map(|text| sessions::AcpConfiguration::read(text).ok())
+            .map(|configuration| configuration.describe(false)),
+    );
+    described
+}
+
+pub fn harness_view(state: &State, harness: &sessions::Description) -> HarnessView {
+    let works = || {
+        state
+            .works
+            .iter()
+            .filter(|work| work.harness == harness.name)
+    };
+    let mut sessions: Vec<&Session> = works().flat_map(|work| work.sessions()).collect();
+    sessions.sort_by_key(|session| session.ended);
+    let installed = sessions
+        .iter()
+        .rev()
+        .find_map(|session| session.usage.harness_version.clone());
+    let limits = sessions
+        .iter()
+        .rfind(|session| !session.usage.limits.is_empty())
+        .map(|session| LimitsView {
+            read_at: session.ended,
+            windows: session
+                .usage
+                .limits
+                .iter()
+                .map(|limit| LimitWindow {
+                    window: limit.window.clone(),
+                    used_percent: limit.used_percent,
+                    resets_at: limit.resets_at,
+                })
+                .collect(),
+        });
+    HarnessView {
+        harness: harness.name.clone(),
+        built_in: harness.built_in,
+        // shortcut: no harness is held until a login that does not work holds one
+        state: "ready".into(),
+        reason: None,
+        program: None,
+        session_limit: harness.session_limit,
+        session_limit_default: harness.session_limit,
+        sessions_running: works().filter(|work| work.session.is_some()).count() as u32,
+        classes: harness
+            .models
+            .iter()
+            .flatten()
+            .map(|(class, entry)| ClassView {
+                class: class.clone(),
+                model: entry.model.clone(),
+                effort: entry.effort.clone(),
+                overridden: false,
+            })
+            .collect(),
+        versions_run_against: harness.versions.clone(),
+        warnings: installed
+            .as_deref()
+            .and_then(|installed| another_version(harness, installed))
+            .into_iter()
+            .collect(),
+        version_installed: installed,
+        limits,
+    }
+}
+
+// the warning for an installed version the adapter or the configuration was not run against
+fn another_version(harness: &sessions::Description, installed: &str) -> Option<String> {
+    if harness.versions.is_empty() || harness.versions.iter().any(|version| version == installed) {
+        return None;
+    }
+    let by = match harness.configured {
+        true => "the configuration",
+        false => "the adapter",
+    };
+    Some(format!(
+        "{} {installed} is installed and {by} was run against {}",
+        harness.name,
+        harness.versions.join(", ")
+    ))
+}
+
+fn running_session(work: &Work, tokens: Option<u64>, now: u64) -> Option<RunningSessionView> {
+    let running = work.session?;
+    let step = work.flow.steps.get(work.status.step()?)?;
+    let StepKind::Session { class, .. } = &step.kind else {
+        return None;
+    };
+    Some(RunningSessionView {
+        step: step.name.clone(),
+        visit: work.visits.get(&step.name).copied().unwrap_or(0),
+        harness: work.harness.clone(),
+        class: class.clone(),
+        reason: reason_id(running.reason),
+        seconds: now.saturating_sub(running.at),
+        tokens,
+    })
+}
+
+fn reason_id(reason: StartReason) -> String {
+    serde_json::to_value(reason)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn session_view(session: &Option<Session>) -> Option<SessionView> {
+    session.as_ref().map(|session| SessionView {
+        harness: session.harness.clone(),
+        harness_version: session.usage.harness_version.clone(),
+        class: session.class.clone(),
+        model: session.usage.model.clone(),
+        reason: reason_id(session.reason),
+        seconds: session.seconds,
+        tokens: session.usage.tokens,
+        context_at_start: session.usage.context_at_start,
+    })
+}
+
+// The flows of the owner's library, or with a project those its works can name; the cost needs a project and a harness.
+pub fn flow_views(state: &State, project: Option<&str>, harness: Option<&str>) -> Vec<FlowView> {
+    let mut levels: BTreeMap<&str, &str> = state
+        .owner_flows
+        .keys()
+        .map(|flow| (flow.as_str(), "owner"))
+        .collect();
+    if let Some(project) = project {
+        for (owner, flow) in state.project_flows.keys() {
+            if owner == project {
+                levels.insert(flow, "project");
+            }
+        }
+    }
+    // the flow a filing with no `--flow` takes
+    let default = project
+        .and_then(|project| state.projects.get(project))
+        .and_then(|project| project.data.default_flow.as_deref())
+        .or(state.default_flow.as_deref());
+    levels
+        .into_iter()
+        .map(|(flow, level)| {
+            let (works, cost) = match (project, harness) {
+                (Some(project), Some(harness)) => state.usual_cost(project, harness, flow),
+                _ => (0, None),
+            };
+            FlowView {
+                flow: flow.to_string(),
+                level: level.to_string(),
+                default: default == Some(flow),
+                works: works as u64,
+                cost: cost.map(cost_view),
+            }
+        })
+        .collect()
+}
+
+fn cost_view(cost: Cost) -> CostView {
+    let spread = |spread: domain::Spread| Spread {
+        median: spread.median,
+        min: spread.min,
+        max: spread.max,
+    };
+    CostView {
+        tokens: TokensSpread {
+            median: cost.tokens.map(|tokens| tokens.median),
+            min: cost.tokens.map(|tokens| tokens.min),
+            max: cost.tokens.map(|tokens| tokens.max),
+            unknown_works: cost.unknown_works as u64,
+        },
+        session_seconds: spread(cost.session_seconds),
+        work_seconds: spread(cost.work_seconds),
+        rounds_back: spread(cost.rounds_back),
+        consents_not_passed: spread(cost.consents_not_passed),
+        red_checks: spread(cost.red_checks),
+        merged_without_fix: spread(cost.merged_without_fix),
+        context_at_start: ContextSpread {
+            median: cost.context_at_start.map(|context| context.median),
+            min: cost.context_at_start.map(|context| context.min),
+            max: cost.context_at_start.map(|context| context.max),
+            unknown_sessions: cost.unknown_sessions as u64,
+        },
+    }
+}
+
+fn stop_reason(work: &Work, reason: &StopReason) -> String {
     match reason {
+        StopReason::ConflictReturned { repository, base } => {
+            format!("the conflict with {base} in {repository} returned")
+        }
+        StopReason::ChecksWithoutResult { cause } => format!("the checks gave no result: {cause}"),
+        StopReason::PullRequestClosed { repository } => {
+            format!("the pull request of {repository} was closed without a merge")
+        }
+        StopReason::HostingRefused { cause } => format!("the hosting refused: {cause}"),
+        StopReason::MergeIncomplete { repository, cause } => {
+            format!("the merge stopped after {repository}: {cause}")
+        }
+        StopReason::NoCommitIdentity => "the machine has no commit identity: set user.name and user.email in the global Git configuration".into(),
+        StopReason::ToolchainInstallFailed { toolchain, cause } => {
+            format!("the install of {toolchain} failed: {cause}")
+        }
+        StopReason::HostToolMissing { tool } => format!("the machine has no {tool} in /usr/bin"),
         StopReason::RoundLimit => "the round limit is reached".into(),
         StopReason::NoWayBack => {
             "a step did not pass and the flow names no step to go back to".into()
         }
-        StopReason::Unfinished => match work.history.last() {
-            Some(Entry::Unfinished {
-                fresh_starts,
-                reason,
-                ..
-            }) => unfinished(*fresh_starts, reason),
-            _ => "the step did not finish".into(),
+        StopReason::Unfinished => last_unfinished(work)
+            .map(|(fresh_starts, reason)| unfinished(fresh_starts, reason))
+            .unwrap_or_else(|| "the step did not finish".into()),
+        // the entry of the session names the tool and shows the input that came
+        StopReason::UnreadableQuestion => match last_unfinished(work) {
+            Some((_, problem)) => format!("{UNREADABLE}: {problem}"),
+            None => UNREADABLE.into(),
         },
     }
+}
+
+const UNREADABLE: &str = "the harness asked a question the adapter cannot read";
+
+fn last_unfinished(work: &Work) -> Option<(u32, &str)> {
+    work.history.iter().rev().find_map(|entry| match entry {
+        Entry::Unfinished {
+            fresh_starts,
+            reason,
+            ..
+        } => Some((*fresh_starts, reason.as_str())),
+        _ => None,
+    })
 }
 
 fn unfinished(fresh_starts: u32, reason: &str) -> String {
@@ -96,12 +419,14 @@ fn verdict_name(verdict: &Verdict) -> &'static str {
         Verdict::Passed => "passed",
         Verdict::NotPassed { .. } => "not passed",
         Verdict::Question { .. } => "question",
+        Verdict::FlowProposal { .. } => "flow proposal",
     }
 }
 
 fn report_of(verdict: &Verdict) -> Option<String> {
     match verdict {
         Verdict::NotPassed { report } => report.clone(),
+        Verdict::FlowProposal { report } => Some(report.clone()),
         _ => None,
     }
 }
@@ -109,8 +434,8 @@ fn report_of(verdict: &Verdict) -> Option<String> {
 fn entry_view(work: &Work, entry: &Entry) -> EntryView {
     match entry {
         Entry::Step(run) => EntryView::Step {
-            step: work.flow.steps[run.step].name.clone(),
-            round: run.round,
+            step: run.step.clone(),
+            visit: run.visit,
             verdict: verdict_name(&run.verdict).into(),
             report: report_of(&run.verdict),
             files: run.files.clone(),
@@ -122,32 +447,57 @@ fn entry_view(work: &Work, entry: &Entry) -> EntryView {
                     commit: recorded.commit.clone(),
                 })
                 .collect(),
+            session: session_view(&run.session),
         },
         Entry::Consent {
             step,
             passed,
             remark,
         } => EntryView::Consent {
-            step: work.flow.steps[*step].name.clone(),
+            step: step.clone(),
             passed: *passed,
             remark: remark.clone(),
         },
         Entry::Answer { file } => EntryView::Answer { file: file.clone() },
         Entry::Unfinished {
             step,
-            round,
-            fresh_starts,
+            visit,
             reason,
+            session,
+            ..
         } => EntryView::Unfinished {
-            step: work.flow.steps[*step].name.clone(),
-            round: *round,
-            description: unfinished(*fresh_starts, reason),
+            step: step.clone(),
+            visit: *visit,
+            description: format!("a session did not finish: {reason}"),
+            session: session_view(session),
+        },
+        Entry::Remark { file, .. } => EntryView::Remark { file: file.clone() },
+        Entry::Stop { step, reason } => EntryView::Stop {
+            step: step.clone(),
+            stop: reason.id().into(),
+            // the reason of an unfinished step stands in the entry before this one
+            reason: match reason {
+                StopReason::Unfinished => "the step did not finish".into(),
+                StopReason::UnreadableQuestion => UNREADABLE.into(),
+                other => stop_reason(work, other),
+            },
+        },
+        Entry::Command {
+            command,
+            step,
+            description,
+        } => EntryView::Command {
+            command: command.id().into(),
+            step: step.clone(),
+            description: description.clone(),
         },
     }
 }
 
 fn consent_view(work: &Work, consent: usize) -> ConsentView {
     let steps = &work.flow.steps;
+    // a step of an earlier flow of the work that the flow does not hold reads as none
+    let position = |name: &str| steps.iter().position(|step| step.name == name);
     let walked = work.since_last_consent();
     let mut last_reports: BTreeMap<usize, ReportView> = BTreeMap::new();
     let mut changed_files = BTreeSet::new();
@@ -155,34 +505,50 @@ fn consent_view(work: &Work, consent: usize) -> ConsentView {
         match entry {
             Entry::Step(run) => {
                 changed_files.extend(run.files.iter().cloned());
-                if steps[run.step].is_checking()
-                    || matches!(steps[run.step].kind, StepKind::Operation(_))
+                if let Some(index) = position(&run.step)
+                    && (steps[index].is_checking()
+                        || matches!(steps[index].kind, StepKind::Operation(_)))
                 {
                     let report = ReportView {
-                        step: steps[run.step].name.clone(),
-                        round: run.round,
+                        step: run.step.clone(),
+                        visit: run.visit,
                         report: report_of(&run.verdict),
                     };
-                    last_reports.insert(run.step, report);
+                    last_reports.insert(index, report);
                 }
             }
-            Entry::Answer { file } => {
+            Entry::Answer { file } | Entry::Remark { file, .. } => {
                 changed_files.insert(file.clone());
+                changed_files.extend(work.attachments.get(file).into_iter().flatten().cloned());
             }
-            Entry::Consent { .. } | Entry::Unfinished { .. } => {}
+            Entry::Consent { .. }
+            | Entry::Unfinished { .. }
+            | Entry::Stop { .. }
+            | Entry::Command { .. } => {}
         }
     }
-    let rounds_used_by = work
-        .history
+    let history = work.moves();
+    let rounds_used_by = history
         .iter()
-        .filter_map(|entry| match entry {
+        .enumerate()
+        .filter_map(|(index, entry)| match entry {
+            // a way back the round limit held uses a round only once the owner retries it
             Entry::Step(run)
-                if steps[run.step].back.is_some()
-                    && matches!(run.verdict, Verdict::NotPassed { .. }) =>
+                if position(&run.step).is_some_and(|index| steps[index].back.is_some())
+                    && run.conflicts.is_empty()
+                    && matches!(run.verdict, Verdict::NotPassed { .. })
+                    && (!matches!(history.get(index + 1), Some(Entry::Stop { .. }))
+                        || matches!(
+                            history.get(index + 2),
+                            Some(Entry::Command {
+                                command: Command::Retry,
+                                ..
+                            })
+                        )) =>
             {
                 Some(ReportView {
-                    step: steps[run.step].name.clone(),
-                    round: run.round,
+                    step: run.step.clone(),
+                    visit: run.visit,
                     report: report_of(&run.verdict),
                 })
             }
@@ -208,11 +574,9 @@ pub fn file_views(work: &Work) -> Vec<FileView> {
             path,
             changed_by: match origin {
                 Origin::Filing => "filing".into(),
-                Origin::Step { step, round } => {
-                    format!("{} round {round}", work.flow.steps[step].name)
-                }
+                Origin::Step { step, visit } => format!("{step} visit {visit}"),
                 Origin::Answer => "owner's answer".into(),
-                Origin::Consent => "owner's remark".into(),
+                Origin::Remark => "owner's remark".into(),
             },
         })
         .collect()
@@ -220,31 +584,63 @@ pub fn file_views(work: &Work) -> Vec<FileView> {
 
 pub fn pending(work: &Work) -> Option<PendingDecision> {
     let name = |step: usize| &work.flow.steps[step].name;
-    let (description, command) = match &work.status {
-        Status::WaitingAnswer {
-            step,
-            question,
-            recommendation,
-        } => {
-            let recommended = recommendation
-                .as_deref()
-                .map(|text| format!(" (recommended: {text})"))
-                .unwrap_or_default();
+    let (description, commands) = match &work.status {
+        Status::WaitingAnswer { step, questions } => {
+            let recommended = |asked: &Asked| {
+                let recommendation = asked
+                    .recommendation
+                    .as_deref()
+                    .map(|text| format!(" (recommended: {text})"))
+                    .unwrap_or_default();
+                format!("{}{recommendation}", asked.question)
+            };
+            let asked = match questions.as_slice() {
+                [only] => recommended(only),
+                several => several
+                    .iter()
+                    .enumerate()
+                    .map(|(index, asked)| format!("{}. {}", index + 1, recommended(asked)))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            };
             (
-                format!("{} asks: {question}{recommended}", name(*step)),
-                format!("factory answer {} <answer>", work.id),
+                format!("{} asks: {asked}", name(*step)),
+                vec![format!("factory answer {} <answer>", work.id)],
             )
         }
         Status::WaitingConsent { step } => (
             format!("consent at {}", name(*step)),
-            format!("factory consent {} pass|fail [--remark <remark>]", work.id),
+            vec![format!(
+                "factory consent {} pass|fail [--remark <remark>]",
+                work.id
+            )],
+        ),
+        Status::WaitingProposal { step, proposal } => (
+            format!("{} proposes a change of the flow: {proposal}", name(*step)),
+            vec![
+                format!("factory work flow {} <flow> [--at <step>]", work.id),
+                format!("factory answer {} <answer>", work.id),
+                format!("factory work end {}", work.id),
+            ],
         ),
         Status::Stopped { step, reason } => (
-            format!("stopped at {}: {}", name(*step), stop_reason(work, *reason)),
-            match reason {
-                StopReason::RoundLimit => format!("factory work retry {}", work.id),
-                _ => format!("factory work show {}", work.id),
-            },
+            format!("stopped at {}: {}", name(*step), stop_reason(work, reason)),
+            reason
+                .takes()
+                .iter()
+                .map(|command| match (command, reason) {
+                    (Command::Retry, StopReason::RoundLimit) => {
+                        format!("factory work retry {} [--rounds <N>]", work.id)
+                    }
+                    (Command::Back, _) => {
+                        format!(
+                            "factory work back {} --to <step> --remark <remark>",
+                            work.id
+                        )
+                    }
+                    _ => format!("factory work {} {}", command.id(), work.id),
+                })
+                .collect(),
         ),
         _ => return None,
     };
@@ -252,6 +648,6 @@ pub fn pending(work: &Work) -> Option<PendingDecision> {
         project: work.project.clone(),
         work: work.id.clone(),
         description,
-        command,
+        commands,
     })
 }

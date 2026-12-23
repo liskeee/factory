@@ -27,11 +27,9 @@ fn harness() -> Option<Harness> {
 
 fn start(name: &str) -> Option<Factory> {
     let harness = harness()?;
-    let factory = Factory::start_processes_with(
-        name,
-        &[("FACTORY_CLAUDE_CODE", harness.program.display().to_string())],
-        &[("FACTORY_SKILLS", "skills".into())],
-    )?;
+    let factory = Factory::start_processes(name)?;
+    let location = harness.program.display().to_string();
+    factory.ok(&["harness", "program", HARNESS, &location]);
     prepare(&factory, "Claude Code");
     Some(factory)
 }
@@ -50,15 +48,14 @@ fn the_build_flow_runs_on_claude_code_inside_the_isolation() {
     );
     let (engine, executor) = logs(&factory);
     assert!(
-        run.stdout
-            .contains("waiting for an executor at open-pull-request"),
+        run.stdout.contains("stopped at open-pull-request"),
         "{}{}\n{engine}\n{executor}",
         run.stdout,
         run.stderr
     );
     let names = factory.git(
         "state/factory/works/w1/repositories/tiny",
-        &["show", "factory/w1:names.txt"],
+        &["show", "factory/main/w1:names.txt"],
     );
     assert_eq!(names, "Ada\nGrace\nLinus\nMargaret\n");
     let history = branch_log(&factory);
@@ -92,14 +89,13 @@ fn a_reminder_reaches_a_running_session_and_subagents_count_in_one_total() {
     );
     let (engine, executor) = logs(&factory);
     assert!(
-        run.stdout
-            .contains("waiting for an executor at open-pull-request"),
+        run.stdout.contains("stopped at open-pull-request"),
         "{}{}\n{engine}\n{executor}",
         run.stdout,
         run.stderr
     );
     assert!(
-        executor.contains("w1 Note round 1: reminded of the result file"),
+        executor.contains("w1 Note visit 1: reminded of the result file"),
         "{executor}"
     );
     let listed = factory.ok(&["work", "read", "w1", "steps/files.md"]);

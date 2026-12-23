@@ -1,38 +1,121 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use contracts::{
-    ExportedFile, Failure, FieldProblem, Reply, Request, Response, StandingAnswerView,
+    ExportedFile, Failure, FieldProblem, Reply, Request, Response, SentFile, SkillView,
+    StandingAnswerView,
 };
-use domain::WorkRepository;
-use workflow::{Factory, Filing, Keep, Refusal, StepEnd, StepRequest, Visit};
+use domain::{ProjectData, ProjectRepository, Status};
+use workflow::{
+    Budget, ChosenRepository, Factory, FileEntry, Filing, Keep, Problem, ProjectChange, Refusal,
+    RunningTotal, StepEnd, StepRepository, StepRequest, Stopper,
+};
 
 use crate::store::GitStore;
 use crate::views;
 
+// What the walker does next: a step of a work, or the built-in cleanup of a work that ended.
+pub enum Task {
+    Step(Box<StepRequest>),
+    CleanUp {
+        work: String,
+        repositories: Vec<StepRepository>,
+        cancelled: bool,
+    },
+}
+
 pub struct Core {
     factory: Factory<GitStore>,
     waiting: BTreeMap<String, String>,
+    // works whose operation with no time limit comes back to its step at this time; kept in memory
+    later: BTreeMap<String, Instant>,
+    // cleanups that ran and could not be recorded; tried again when the engine starts again
+    unrecorded: BTreeSet<String>,
+    stop_session: Stopper,
+    running_total: RunningTotal,
+    budget: Budget,
 }
 
 impl Core {
-    pub fn new(store: workspace::Store) -> Core {
+    pub fn new(
+        store: workspace::Store,
+        stop_session: Stopper,
+        running_total: RunningTotal,
+        budget: Budget,
+    ) -> Core {
+        let factory = Factory::new(GitStore(store));
+        if let Err(refusal) = factory.close_lost_sessions() {
+            eprintln!(
+                "factory-engine: cannot end the sessions lost with the engine: {}",
+                failure(refusal).description
+            );
+        }
         Core {
-            factory: Factory::new(GitStore(store)),
+            factory,
             waiting: BTreeMap::new(),
+            later: BTreeMap::new(),
+            unrecorded: BTreeSet::new(),
+            stop_session,
+            running_total,
+            budget,
         }
     }
 
-    pub fn handle(&self, request: Request) -> Response {
+    pub fn record_start(
+        &self,
+        request: &StepRequest,
+        starts: &[domain::RecordedCommit],
+    ) -> Result<(), String> {
+        self.factory
+            .record_start(request, starts)
+            .map_err(|refusal| failure(refusal).description)
+    }
+
+    pub fn handle(&mut self, request: Request) -> Response {
         match self.reply(request) {
             Ok(reply) => Response::Ok(reply),
             Err(refusal) => Response::Refused(failure(refusal)),
         }
     }
 
-    pub fn next_request(&self) -> Option<StepRequest> {
-        let skip: Vec<String> = self.waiting.keys().cloned().collect();
+    pub fn next_task(&mut self) -> Option<Task> {
+        if let Ok(state) = self.factory.state()
+            && let Some(work) = state
+                .owed_cleanups()
+                .find(|work| !self.unrecorded.contains(&work.id))
+        {
+            return Some(Task::CleanUp {
+                work: work.id.clone(),
+                cancelled: work.status == Status::Ended { by_owner: true },
+                repositories: work
+                    .repositories
+                    .iter()
+                    // only Open pull request pushes: a work that never stood at it has nothing on the hosting
+                    .filter(|_| {
+                        work.visits
+                            .contains_key(domain::Operation::OpenPullRequest.id())
+                    })
+                    .map(|repository| StepRepository {
+                        name: repository.name.clone(),
+                        writable: repository.writable,
+                        address: repository.address.clone(),
+                        base: repository.base.clone(),
+                        start: work.starts.get(&repository.name).cloned(),
+                        commit: work.commits.get(&repository.name).cloned(),
+                    })
+                    .collect(),
+            });
+        }
+        let now = Instant::now();
+        self.later.retain(|_, at| *at > now);
+        let skip: Vec<String> = self
+            .waiting
+            .keys()
+            .chain(self.later.keys())
+            .cloned()
+            .collect();
         match self.factory.next_request(&skip) {
-            Ok(request) => request,
+            Ok(request) => request.map(|request| Task::Step(Box::new(request))),
             Err(refusal) => {
                 eprintln!(
                     "factory-engine: cannot prepare a step: {}",
@@ -43,29 +126,67 @@ impl Core {
         }
     }
 
-    pub fn finish(&mut self, request: &StepRequest, visit: Result<Visit, String>) -> bool {
-        let handed = visit.and_then(|visit| {
-            match visit.end {
+    // when the walker has a step again with no command of the owner
+    pub fn next_wake(&self) -> Option<Instant> {
+        self.later.values().min().copied()
+    }
+
+    pub fn finish(&mut self, request: &StepRequest, end: Result<StepEnd, String>) {
+        // the session of a work the owner ended was stopped, and its end is dropped
+        if self.has_ended(&request.work) {
+            return;
+        }
+        let handed = end.and_then(|end| {
+            match end {
                 StepEnd::Handed(outcome) => self.factory.hand_over(request, outcome),
-                StepEnd::Unfinished { reason, .. } => {
-                    self.factory
-                        .record_unfinished(request, &reason, visit.fresh_starts)
+                StepEnd::Unfinished {
+                    reason,
+                    known,
+                    usage,
+                    stop,
+                } => self
+                    .factory
+                    .record_unfinished(request, &reason, known, usage, stop),
+                StepEnd::Stopped(reason) => self.factory.stop_step(request, reason),
+                StepEnd::NotYet { after } => {
+                    self.later
+                        .insert(request.work.clone(), Instant::now() + after);
+                    Ok(())
                 }
             }
             .map_err(|refusal| failure(refusal).description)
         });
         if let Err(reason) = handed {
             self.waiting.insert(request.work.clone(), reason);
-            return false;
         }
-        self.factory.state().is_ok_and(|state| {
-            state
-                .work(&request.work)
-                .is_some_and(|work| work.status == domain::Status::Ended)
-        })
     }
 
-    fn reply(&self, request: Request) -> Result<Reply, Refusal> {
+    pub fn cleaned(&mut self, work: &str, left: Vec<String>) {
+        if let Err(refusal) = self.factory.record_cleanup(work, left) {
+            eprintln!(
+                "factory-engine: cannot record the cleanup of {work}: {}",
+                failure(refusal).description
+            );
+            self.unrecorded.insert(work.to_string());
+        }
+    }
+
+    fn has_ended(&self, work: &str) -> bool {
+        self.factory
+            .state()
+            .is_ok_and(|state| state.work(work).is_some_and(|work| work.status.is_ended()))
+    }
+
+    // the step and the visit whose files rest on the executor, if any
+    pub fn unfinished_step(&self, work: &str) -> Result<Option<(String, u32)>, Refusal> {
+        let state = self.factory.state()?;
+        let known = state.work(work).ok_or_else(|| unknown_work(work))?;
+        Ok(known
+            .unfinished_step()
+            .map(|(step, visit)| (step.to_string(), visit)))
+    }
+
+    fn reply(&mut self, request: Request) -> Result<Reply, Refusal> {
         let factory = &self.factory;
         Ok(match request {
             Request::AddProject {
@@ -73,12 +194,101 @@ impl Core {
                 repositories,
                 forbidden,
             } => {
-                factory.add_project(&project, repositories, forbidden)?;
+                factory.add_project(ProjectData {
+                    project,
+                    repositories: repositories.into_iter().map(repository).collect(),
+                    forbidden,
+                    ..ProjectData::default()
+                })?;
                 Reply::Done
+            }
+            Request::SetRepository {
+                project,
+                repository: setting,
+            } => change(
+                factory,
+                &project,
+                ProjectChange::Repository(repository(setting)),
+            )?,
+            Request::SetForbidden { project, forbidden } => {
+                change(factory, &project, ProjectChange::Forbidden(forbidden))?
+            }
+            Request::SetToolchains {
+                project,
+                toolchains,
+            } => change(factory, &project, ProjectChange::Toolchains(toolchains))?,
+            Request::SetHostTools {
+                project,
+                host_tools,
+            } => change(factory, &project, ProjectChange::HostTools(host_tools))?,
+            Request::SetHarness { project, harness } => {
+                change(factory, &project, ProjectChange::Harness(harness))?
+            }
+            Request::SetDefaultFlow { project, flow } => {
+                change(factory, &project, ProjectChange::DefaultFlow(flow))?
+            }
+            Request::ShowProject { project } => {
+                let state = factory.state()?;
+                Reply::Project(Box::new(views::project_view(workflow::known_project(
+                    &state, &project,
+                )?)))
             }
             Request::AddFlow { project, text } => Reply::FlowAdded {
                 flow: factory.add_flow(project.as_deref(), &text)?,
             },
+            Request::ShowFlow { flow, project } => {
+                let state = factory.state()?;
+                let defined = match &project {
+                    Some(project) => {
+                        workflow::known_project(&state, project)?;
+                        state.flow(project, &flow)
+                    }
+                    None => state.owner_flows.get(&flow),
+                };
+                let Some(defined) = defined else {
+                    return Err(Refusal::Problems(vec![Problem {
+                        code: "unknown-flow",
+                        field: Some("flow"),
+                        description: match &project {
+                            Some(project) => format!("no flow `{flow}` for project `{project}`"),
+                            None => format!("no flow `{flow}` in the owner's library"),
+                        },
+                    }]));
+                };
+                Reply::Flow {
+                    flow,
+                    project,
+                    text: defined.text.clone(),
+                }
+            }
+            Request::SetOwnerDefaultFlow { flow } => {
+                factory.set_default_flow(&flow)?;
+                Reply::Done
+            }
+            Request::AddSkill {
+                project,
+                skill,
+                files,
+            } => {
+                factory.add_skill(project.as_deref(), &skill, entries(files))?;
+                Reply::SkillAdded { skill }
+            }
+            Request::ListSkills { project } => {
+                let state = factory.state()?;
+                if let Some(project) = &project {
+                    workflow::known_project(&state, project)?;
+                }
+                Reply::Skills {
+                    skills: state
+                        .skills
+                        .into_iter()
+                        .filter(|(level, _)| {
+                            project.is_none() || level.is_none() || *level == project
+                        })
+                        .map(|(project, skill)| SkillView { skill, project })
+                        .collect(),
+                }
+            }
             Request::SetInstructions {
                 project,
                 repository,
@@ -116,12 +326,14 @@ impl Core {
                 earlier,
                 repositories,
                 request,
+                attachments,
             } => {
                 let repositories = repositories
                     .into_iter()
-                    .map(|choice| WorkRepository {
+                    .map(|choice| ChosenRepository {
                         name: choice.name,
                         writable: choice.writable,
+                        base: choice.base,
                     })
                     .collect();
                 let work = factory.file_work(Filing {
@@ -131,13 +343,40 @@ impl Core {
                     earlier,
                     repositories,
                     request,
+                    attachments: entries(attachments),
                 })?;
                 Reply::WorkFiled { work }
             }
             Request::ShowWork { work } => {
                 let state = factory.state()?;
                 let work = state.work(&work).ok_or_else(|| unknown_work(&work))?;
-                Reply::Work(Box::new(views::work_view(work, &self.waiting)))
+                let tokens = (self.running_total)(&work.id);
+                Reply::Work(Box::new(views::work_view(
+                    work,
+                    &self.waiting,
+                    (self.budget)(&work.id),
+                    tokens,
+                    now(),
+                    &views::harness_descriptions(&state),
+                )))
+            }
+            Request::ListWorks { project, all } => {
+                let state = factory.state()?;
+                if let Some(project) = &project {
+                    workflow::known_project(&state, project)?;
+                }
+                Reply::Works {
+                    works: state
+                        .works
+                        .iter()
+                        .filter(|work| all || !work.status.is_ended())
+                        .filter(|work| project.as_ref().is_none_or(|name| *name == work.project))
+                        .map(|work| views::work_line(work, &self.waiting, (self.budget)(&work.id)))
+                        .collect(),
+                }
+            }
+            Request::UnfinishedFiles { .. } => {
+                unreachable!("the server answers it with the core free")
             }
             Request::ListFiles { work } => {
                 let state = factory.state()?;
@@ -150,9 +389,9 @@ impl Core {
                 work,
                 path,
                 step,
-                round,
+                visit,
             } => Reply::Content {
-                content: factory.read_file(&work, &path, step.as_deref(), round)?,
+                content: factory.read_file(&work, &path, step.as_deref(), visit)?,
             },
             Request::ExportWork { work } => {
                 factory
@@ -169,24 +408,60 @@ impl Core {
                     .collect();
                 Reply::Export { files }
             }
-            Request::Answer { work, text, keep } => {
+            Request::Answer {
+                work,
+                text,
+                keep,
+                attachments,
+            } => {
                 let keep = keep.map(|keep| match keep {
                     contracts::Keep::Project => Keep::Project,
                     contracts::Keep::All => Keep::All,
                 });
-                factory.answer(&work, &text, keep)?;
+                factory.answer(&work, &text, keep, entries(attachments))?;
                 Reply::Done
             }
             Request::Consent {
                 work,
                 passed,
                 remark,
+                attachments,
             } => {
-                factory.consent(&work, passed, remark.as_deref())?;
+                factory.consent(&work, passed, remark.as_deref(), entries(attachments))?;
                 Reply::Done
             }
-            Request::Retry { work } => {
-                factory.retry(&work)?;
+            Request::Remark {
+                work,
+                text,
+                attachments,
+            } => {
+                factory.remark(&work, &text, entries(attachments))?;
+                Reply::Done
+            }
+            Request::Retry { work, rounds } => {
+                factory.retry(&work, rounds)?;
+                Reply::Done
+            }
+            Request::Back {
+                work,
+                to,
+                remark,
+                attachments,
+            } => {
+                factory.back(&work, &to, &remark, entries(attachments))?;
+                Reply::Done
+            }
+            Request::Pass { work } => {
+                factory.pass(&work)?;
+                Reply::Done
+            }
+            Request::End { work } => {
+                factory.end(&work)?;
+                (self.stop_session)(&work);
+                Reply::Done
+            }
+            Request::ChangeFlow { work, flow, at } => {
+                factory.change_flow(&work, &flow, at.as_deref())?;
                 Reply::Done
             }
             Request::Pending { project } => Reply::Pending {
@@ -202,8 +477,66 @@ impl Core {
                     .filter_map(views::pending)
                     .collect(),
             },
+            Request::ListFlows { project, harness } => {
+                let state = factory.state()?;
+                if let Some(project) = &project {
+                    workflow::known_project(&state, project)?;
+                }
+                // the cost is counted for the harness named, or else the active harness of the project
+                let harness = harness.or_else(|| {
+                    project
+                        .as_ref()
+                        .and_then(|project| state.projects.get(project))
+                        .and_then(|project| project.data.harness.clone())
+                });
+                let flows = views::flow_views(&state, project.as_deref(), harness.as_deref());
+                Reply::Flows {
+                    project,
+                    harness,
+                    flows,
+                }
+            }
+            Request::AddHarness { text } => Reply::HarnessAdded {
+                harness: factory.add_harness(&text)?,
+            },
+            Request::ListHarnesses => {
+                let state = factory.state()?;
+                Reply::Harnesses {
+                    harnesses: views::harness_descriptions(&state)
+                        .iter()
+                        .map(|harness| views::harness_view(&state, harness))
+                        .collect(),
+                }
+            }
+            Request::ShowHarness { harness } => {
+                let state = factory.state()?;
+                let described = views::harness_descriptions(&state);
+                let Some(described) = described.iter().find(|known| known.name == harness) else {
+                    return Err(Refusal::Problems(vec![workflow::Problem {
+                        code: "unknown-harness",
+                        field: Some("harness"),
+                        description: format!("no harness `{harness}`"),
+                    }]));
+                };
+                Reply::Harness(Box::new(views::harness_view(&state, described)))
+            }
+            Request::NameHarnessProgram { .. } | Request::ShowHarnessProgram { .. } => {
+                return Err(Refusal::Problems(vec![workflow::Problem {
+                    code: "wrong-channel",
+                    field: None,
+                    description:
+                        "the location of a harness program belongs to the executor of its machine"
+                            .into(),
+                }]));
+            }
         })
     }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 fn unknown_work(work: &str) -> Refusal {
@@ -244,4 +577,31 @@ pub fn failure(refusal: Refusal) -> Failure {
             problems: Vec::new(),
         },
     }
+}
+
+fn entries(files: Vec<SentFile>) -> Vec<FileEntry> {
+    files
+        .into_iter()
+        .map(|file| FileEntry {
+            path: file.path,
+            content: file.content,
+        })
+        .collect()
+}
+
+fn repository(setting: contracts::RepositorySetting) -> ProjectRepository {
+    ProjectRepository {
+        name: setting.name,
+        address: setting.address,
+        base: setting.base,
+    }
+}
+
+fn change(
+    factory: &Factory<GitStore>,
+    project: &str,
+    change: ProjectChange,
+) -> Result<Reply, Refusal> {
+    factory.change_project(project, change)?;
+    Ok(Reply::Done)
 }

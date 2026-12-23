@@ -1,9 +1,34 @@
 use serde::{Deserialize, Serialize};
 
+use crate::state::{StartReason, StopReason};
+
+// A repository of a work, with the address and the base branch it recorded when it was filed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkRepository {
     pub name: String,
     pub writable: bool,
+    pub address: String,
+    pub base: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRepository {
+    pub name: String,
+    pub address: String,
+    pub base: String,
+}
+
+// The data of a project, recorded whole at every change; the order of `repositories` is the project's.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectData {
+    pub project: String,
+    pub repositories: Vec<ProjectRepository>,
+    pub forbidden: Vec<String>,
+    pub toolchains: Vec<String>,
+    pub host_tools: Vec<String>,
+    pub harness: Option<String>,
+    pub checking_harness: Option<String>,
+    pub default_flow: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -12,31 +37,84 @@ pub struct RecordedCommit {
     pub commit: String,
 }
 
+// A pull request that conflicts with `commit`, the tip of its base branch `base`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Conflict {
+    pub repository: String,
+    pub base: String,
+    pub commit: String,
+}
+
+// One window of the limit state of a harness: its share used and its reset time.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitWindow {
+    pub window: String,
+    pub used_percent: u32,
+    pub resets_at: u64,
+}
+
+// What the adapter reported of a session with its report; a figure it does not know is `None`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    pub model: Option<String>,
+    // the version the harness gave of itself, where the adapter read one
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_version: Option<String>,
+    pub tokens: Option<u64>,
+    pub context_at_start: Option<u64>,
+    pub limits: Vec<LimitWindow>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "kebab-case")]
 pub enum Verdict {
     Passed,
-    NotPassed {
-        report: Option<String>,
-    },
-    Question {
-        question: String,
-        recommendation: Option<String>,
-    },
+    NotPassed { report: Option<String> },
+    Question { questions: Vec<Asked> },
+    FlowProposal { report: String },
+}
+
+// One question of a question result, with the answer the session recommends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Asked {
+    pub question: String,
+    pub recommendation: Option<String>,
+}
+
+// The questions of one result as one text: one stands as asked, several as numbered lines.
+pub fn numbered(questions: &[Asked]) -> String {
+    match questions {
+        [only] => only.question.clone(),
+        several => several
+            .iter()
+            .enumerate()
+            .map(|(index, asked)| format!("{}. {}", index + 1, asked.question))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
 pub enum Event {
-    ProjectAdded {
-        project: String,
-        repositories: Vec<String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        forbidden: Vec<String>,
-    },
+    ProjectSet(ProjectData),
     FlowAdded {
         project: Option<String>,
         text: String,
+    },
+    // a harness configuration the owner added, kept as the text was added; one of the same name replaces it
+    HarnessAdded {
+        harness: String,
+        text: String,
+    },
+    // the owner's default flow, which a work of a project with none runs
+    DefaultFlowSet {
+        flow: String,
+    },
+    // the files of the skill rest in the store at its level, written with this record
+    SkillAdded {
+        project: Option<String>,
+        skill: String,
     },
     InstructionsSet {
         project: String,
@@ -57,29 +135,98 @@ pub enum Event {
         harness: String,
         earlier: Option<String>,
         repositories: Vec<WorkRepository>,
+        // the toolchains of the project when the work was filed
+        #[serde(default)]
+        toolchains: Vec<String>,
     },
     StepEnded {
         work: String,
         step: usize,
-        round: u32,
         verdict: Verdict,
         files: Vec<String>,
+        // the reports of an earlier visit that left the folder
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        removed: Vec<String>,
         commits: Vec<RecordedCommit>,
+        // an operation that did not pass for a conflict alone, which uses no round
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        conflicts: Vec<Conflict>,
+        // the usage the report of the session carried; none for an operation
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
     },
+    // recorded when the engine sends the order of a session
+    SessionStarted {
+        work: String,
+        step: usize,
+        reason: StartReason,
+        // the start commits, which the executor read before the first session of the work
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        starts: Vec<RecordedCommit>,
+    },
+    // a session ended with no valid result; `known` reasons start the step fresh
     StepUnfinished {
         work: String,
         step: usize,
-        round: u32,
-        fresh_starts: u32,
         reason: String,
+        known: bool,
+        // none where the session never reached its report
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
+        // the stop of a session the step cannot start again, in place of `unfinished`
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop: Option<StopReason>,
+        // written by an engine that started again: when the session ended, or whether one ran, it cannot say
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lost: bool,
+    },
+    // an operation met a cause outside the change: the work stops for the owner
+    StepStopped {
+        work: String,
+        step: usize,
+        reason: StopReason,
     },
     QuestionAnswered {
         work: String,
         file: String,
     },
-    // the owner's answer to a stop at the round limit: one more round
+    // the owner's four commands at a stop; `rounds` only at the round limit
     WorkRetried {
         work: String,
+        rounds: Option<u32>,
+    },
+    WorkSentBack {
+        work: String,
+        to: usize,
+        remark: String,
+    },
+    StepPassedByOwner {
+        work: String,
+    },
+    // a remark the owner sent to the work: a file for the next session, which moves nothing
+    RemarkSent {
+        work: String,
+        file: String,
+    },
+    // the files the owner attached to `to`, the request, an answer or a remark, in the same record
+    FilesAttached {
+        work: String,
+        to: String,
+        files: Vec<String>,
+    },
+    WorkEnded {
+        work: String,
+    },
+    // the built-in cleanup of an ended work ran; `left` says what stayed and why
+    WorkCleanedUp {
+        work: String,
+        left: Vec<String>,
+    },
+    // the owner changed the flow of a waiting work; it goes on at `at` of the new flow
+    FlowChanged {
+        work: String,
+        flow: String,
+        at: usize,
     },
     ConsentGiven {
         work: String,

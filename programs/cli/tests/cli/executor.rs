@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 use std::thread;
@@ -19,13 +20,18 @@ const REQUEST: &str = "Readers get an email when a book they follow drops in pri
 
 const PASSED: &str = r#"printf '{"verdict":"passed"}' > "$result""#;
 
-fn origin(factory: &Factory, name: &str, file: &str) {
-    let directory = format!("origins/{name}");
+// the mirror of github:owner/<name> with no remote, which the executor takes as it is
+pub fn origin(factory: &Factory, name: &str, file: &str) {
+    let directory = mirror(name);
     fs::create_dir_all(factory.path(&directory)).unwrap();
     factory.git(&directory, &["init", "--quiet", "--initial-branch=main"]);
     fs::write(factory.path(&format!("{directory}/{file}")), "base\n").unwrap();
     factory.git(&directory, &["add", "--all"]);
     factory.git(&directory, &["commit", "--quiet", "--message", "base"]);
+}
+
+fn mirror(name: &str) -> String {
+    format!("state/factory/mirrors/github/owner/{name}.git")
 }
 
 fn scene(factory: &Factory, session: u32, script: &str) {
@@ -51,10 +57,15 @@ fn set_up(factory: &Factory) {
         "add",
         "bookshop",
         "--repository",
-        "api",
+        "api=github:owner/api",
+        "--base",
+        "main",
         "--repository",
-        "web",
+        "web=github:owner/web",
+        "--base",
+        "main",
     ]);
+    factory.add_skills(&["writing-plans", "executing-plans"]);
     factory.ok(&["flow", "add", "build.flow"]);
     factory.ok(&["instructions", "set", "bookshop", "api", "api.md"]);
 }
@@ -146,7 +157,8 @@ git -C "$(repository web)" log --format=%s > "$scenes/5.web-log"
 cp "$folder/steps/review.md" "$scenes/5.review"
 printf 'fn alert() { link_to_unsubscribe() }\n' > alert.rs
 git commit --quiet --all --message 'add the unsubscribe link'
-printf 'Add price alerts\n' > "$folder/steps/pull-request.md"
+mkdir "$folder/steps/pull-request"
+printf 'Add price alerts\n' > "$folder/steps/pull-request/api.md"
 printf '{"verdict":"passed"}' > "$result"
 "#,
     );
@@ -160,10 +172,10 @@ printf '{"verdict":"passed"}' > "$result"
 
     factory.note("The owner files a build work that writes api and reads web.");
     let run = file_build_work(&factory, REQUEST);
-    assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
     assert!(
         run.stdout.contains(
-            "waiting for an executor at open-pull-request: the repository api has no hosting configured"
+            "stopped at open-pull-request: the hosting refused: the hosting login of `gh` on this machine does not work"
         ),
         "{}",
         run.stdout
@@ -171,9 +183,9 @@ printf '{"verdict":"passed"}' > "$result"
     assert_eq!(scene_file(&factory, "sessions").trim(), "6");
 
     let clone = "state/factory/works/w1/repositories/api";
-    let base = trimmed(factory.git("origins/api", &["rev-parse", "HEAD"]));
-    let build = trimmed(factory.git(clone, &["rev-parse", "factory/w1~1"]));
-    let rebuilt = trimmed(factory.git(clone, &["rev-parse", "factory/w1"]));
+    let base = trimmed(factory.git(&mirror("api"), &["rev-parse", "HEAD"]));
+    let build = trimmed(factory.git(clone, &["rev-parse", "factory/main/w1~1"]));
+    let rebuilt = trimmed(factory.git(clone, &["rev-parse", "factory/main/w1"]));
     let review = trimmed(scene_file(&factory, "review-commit"));
 
     factory.note(
@@ -182,15 +194,21 @@ printf '{"verdict":"passed"}' > "$result"
     let show = factory.ok(&["work", "show", "w1"]);
     let recorded = |step: &str, commit: &str| {
         assert!(
-            history_line(&show, step).ends_with(&format!("recorded api {commit}")),
+            history_line(&show, step).contains(&format!("recorded api {commit}; session ")),
             "{step} in {show}"
         )
     };
-    recorded("Plan round 1", &base);
-    recorded("Build round 1", &build);
-    recorded("Build round 2", &rebuilt);
-    assert!(!history_line(&show, "Review round 1").contains("recorded"));
-    assert!(!history_line(&show, "Review round 2").contains("recorded"));
+    recorded("Plan visit 1", &base);
+    assert!(
+        history_line(&show, "Build visit 1").contains(
+            "a session did not finish: the session exited with status 3 and no result file; session standard, first, "
+        ),
+        "{show}"
+    );
+    recorded("Build visit 1: passed", &build);
+    recorded("Build visit 2", &rebuilt);
+    assert!(!history_line(&show, "Review visit 1").contains("recorded"));
+    assert!(!history_line(&show, "Review visit 2").contains("recorded"));
     assert!(
         show.contains(&format!("recorded commit: api {rebuilt}")),
         "{show}"
@@ -199,7 +217,7 @@ printf '{"verdict":"passed"}' > "$result"
     assert_ne!(base, build);
     assert_ne!(review, build);
     assert_eq!(
-        factory.git(clone, &["log", "--format=%s", "factory/w1"]),
+        factory.git(clone, &["log", "--format=%s", "factory/main/w1"]),
         "add the unsubscribe link\nadd the alert\nbase\n"
     );
 
@@ -233,7 +251,7 @@ printf '{"verdict":"passed"}' > "$result"
     );
     let first_message = scene_file(&factory, "1.message");
     for line in [
-        "You run the step Plan of the work w1, round 1.",
+        "You run the step Plan of the work w1, visit 1.",
         REQUEST,
         "Skill: writing-plans",
         "inputs/instructions/api.md",
@@ -246,7 +264,7 @@ printf '{"verdict":"passed"}' > "$result"
 
     factory.note("The owner reads the files the sessions handed back with their step results.");
     let files = factory.ok(&["work", "files", "w1"]);
-    assert!(files.contains("steps/pull-request.md"), "{files}");
+    assert!(files.contains("steps/pull-request/api.md"), "{files}");
     assert_eq!(
         factory.ok(&["work", "read", "w1", "factory/request.md"]),
         REQUEST
@@ -261,13 +279,54 @@ printf '{"verdict":"passed"}' > "$result"
             "read",
             "--step",
             "Review",
-            "--round",
+            "--visit",
             "1",
             "w1",
             "steps/review.md"
         ]),
         "The alert email has no unsubscribe link.\n"
     );
+}
+
+#[test]
+fn a_scenario_and_its_programs_work_in_no_repository_that_the_environment_names() {
+    let factory = Factory::start("executor-named");
+    // a repository with a remote and a staged change, as one whose hook runs the scenarios; the change has the
+    // bytes of a file of the mirrors, whose object could stand in for their own
+    let named = factory.path("named");
+    fs::create_dir_all(&named).unwrap();
+    factory.git("named", &["init", "--quiet", "--initial-branch=main"]);
+    let first = ["commit", "--quiet", "--allow-empty", "--message", "named"];
+    factory.git("named", &first);
+    let remote = "https://github.com/owner/named.git";
+    factory.git("named", &["remote", "add", "origin", remote]);
+    factory.write("named/staged.md", "base\n");
+    factory.git("named", &["add", "--all"]);
+    // the child runs one scenario under what Git exports to a hook and to `rebase --exec`, and what a shell for
+    // dotfiles holds
+    let name = "executor::the_build_flow_walks_on_the_executor_and_drops_what_the_review_changed";
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env("GIT_DIR", named.join(".git"))
+        .env("GIT_WORK_TREE", &named)
+        .env("GIT_INDEX_FILE", named.join(".git/index"))
+        .env("GIT_OBJECT_DIRECTORY", named.join(".git/objects"))
+        .env(
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            named.join(".git/objects"),
+        )
+        .env("GIT_COMMON_DIR", named.join(".git"))
+        .env_remove("FACTORY_TRANSCRIPT")
+        .output()
+        .unwrap();
+    // the scenario made its own mirrors, and its executor and its engine worked in their own repositories
+    let told = String::from_utf8_lossy(&child.stdout);
+    assert!(told.contains("test result: ok. 1 passed"), "{told}");
+    // and the named repository is as it was: its branch and its index
+    let log = factory.git("named", &["log", "--format=%s"]);
+    assert_eq!(log, "named\n");
+    let status = factory.git("named", &["status", "--porcelain"]);
+    assert_eq!(status, "A  staged.md\n");
 }
 
 #[test]
@@ -288,7 +347,7 @@ printf '{"verdict":"passed"}' > "$result"
 
     factory.note("The owner files a work whose Plan never hands over a result.");
     let run = file_build_work(&factory, "Plan something.");
-    assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
     assert!(
         run.stdout.contains(
             "stopped at Plan: the step did not finish after 2 fresh starts: the session exited with status 4 and no result file"
@@ -316,18 +375,253 @@ printf '{"verdict":"passed"}' > "$result"
 }
 
 #[test]
+fn a_directory_a_session_left_at_the_path_of_its_result_does_not_hold_the_next_session() {
+    let Some(factory) = Factory::start_processes("executor-result-directory") else {
+        return;
+    };
+    set_up(&factory);
+    scene(&factory, 1, "mkdir -p \"$result\"\n");
+    for session in 2..=4 {
+        scene(&factory, session, PASSED);
+    }
+
+    factory.note("A session makes a directory where its result file belongs and leaves it there after the remark.");
+    let run = file_build_work(&factory, "Plan into a directory.");
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert_eq!(
+        scene_file(&factory, "1.remarks"),
+        "the result file is not a regular file\n"
+    );
+    assert!(
+        history_line(&run.stdout, "Plan visit 1: passed").contains("session strong, fresh start, "),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_directory_a_session_left_with_no_write_permission_holds_no_later_session_and_no_cleanup() {
+    let Some(factory) = Factory::start_processes("executor-read-only-directory") else {
+        return;
+    };
+    set_up(&factory);
+    // as Go leaves its module cache in the home
+    scene(
+        &factory,
+        1,
+        r#"for place in "$HOME/go/pkg/mod" "$folder/steps" "$(repository api)" "$COREPACK_HOME"; do
+    mkdir -p "$place/locked"
+    printf 'kept\n' > "$place/locked/file"
+    chmod 555 "$place/locked"
+done
+printf '{"verdict":"passed"}' > "$result"
+"#,
+    );
+    scene(&factory, 2, PASSED);
+    scene(&factory, 3, PASSED);
+
+    factory.note("A session leaves such a directory in its home, among the files of steps, in a clone and in the cache.");
+    let run = file_build_work(&factory, REQUEST);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains("stopped at open-pull-request"),
+        "{}",
+        run.stdout
+    );
+
+    factory.note("The owner ends the work, and the cleanup removes its files on the executor.");
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    assert!(!ended.contains("stayed on the executor"), "{ended}");
+    assert!(!factory.path("state/factory/works/w1").exists());
+}
+
+#[test]
+fn the_lock_of_the_index_that_a_killed_git_left_does_not_hold_the_next_first_start() {
+    let Some(factory) = Factory::start_processes("executor-index-lock") else {
+        return;
+    };
+    set_up(&factory);
+    // as a Git that held the lock when the end of the session killed it: a commit that waits in its editor
+    scene(
+        &factory,
+        1,
+        &format!(": > \"$(repository api)/.git/index.lock\"\n{PASSED}\n"),
+    );
+    scene(&factory, 2, PASSED);
+    scene(&factory, 3, PASSED);
+
+    factory.note("A session leaves the lock of the index of its clone behind.");
+    let run = file_build_work(&factory, REQUEST);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains("stopped at open-pull-request"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn the_work_folder_itself_left_with_no_write_permission_does_not_hold_the_fresh_start() {
+    let Some(factory) = Factory::start_processes("executor-read-only-folder") else {
+        return;
+    };
+    set_up(&factory);
+    scene(&factory, 1, "chmod 555 \"$folder\"\nexit 4\n");
+    for session in 2..=4 {
+        scene(&factory, session, PASSED);
+    }
+
+    factory
+        .note("A session takes the write permission from its work folder and ends with no result.");
+    let run = file_build_work(&factory, REQUEST);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(
+        history_line(&run.stdout, "Plan visit 1: passed").contains("session strong, fresh start, "),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn the_owner_reads_the_files_of_an_unfinished_step_also_while_another_session_runs() {
+    let Some(mut factory) = Factory::start_processes("executor-unfinished-files") else {
+        return;
+    };
+    set_up(&factory);
+    // the link names the secret by its path on the host, where the executor reads the folder
+    let leaves = &format!(
+        r#"printf 'half a plan\n' > "$folder/steps/plan.md"
+mkdir -p "$folder/steps/notes"
+printf 'a note\n' > "$folder/steps/notes/one.md"
+ln -sf '{}' "$folder/steps/key"
+exit 4
+"#,
+        factory.path("secret").display()
+    );
+    scene(&factory, 1, leaves);
+    scene(&factory, 2, "exit 4\n");
+    scene(
+        &factory,
+        3,
+        "head -c 21000000 /dev/zero > \"$folder/steps/big.bin\"\nexit 4\n",
+    );
+    scene(
+        &factory,
+        4,
+        "touch \"$scenes/4.runs\"\nwhile [ ! -e \"$scenes/4.go\" ]; do sleep 0.05; done\nexit 4\n",
+    );
+    factory.write("secret", "a host key\n");
+
+    factory.note("The Plan of w1 never finishes; its files stay on the executor.");
+    let run = file_build_work(&factory, "Plan something.");
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    let listed = "steps/big.bin       unfinished Plan visit 1
+steps/notes/one.md  unfinished Plan visit 1
+steps/plan.md       unfinished Plan visit 1
+";
+    assert_eq!(factory.ok(&["work", "files", "w1", "--unfinished"]), listed);
+    assert!(!factory.ok(&["work", "files", "w1"]).contains("steps/"));
+
+    factory.note("The session of w2 holds the executor and the owner still reads the files of w1.");
+    factory.ok(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "build",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "Another request.",
+    ]);
+    wait_for_file(&factory, "4.runs");
+    assert_eq!(
+        factory.ok(&["work", "read", "w1", "steps/plan.md", "--unfinished"]),
+        "half a plan\n"
+    );
+    let big = factory.ok(&["work", "read", "w1", "steps/big.bin", "--unfinished"]);
+    assert_eq!(big.len(), 21_000_000, "the file over the limit is readable");
+    let refused = |code: &str, arguments: &[&str]| {
+        let run = factory.run(arguments);
+        assert_eq!(run.status, 1);
+        assert!(
+            run.stderr
+                .starts_with(&format!("factory: refused ({code}): ")),
+            "{}",
+            run.stderr
+        );
+    };
+    for path in [
+        "steps/key",
+        "steps/gone.md",
+        "../inputs",
+        "factory/request.md",
+    ] {
+        refused(
+            "unknown-file",
+            &["work", "read", "w1", path, "--unfinished"],
+        );
+    }
+    refused(
+        "no-unfinished-step",
+        &["work", "files", "w2", "--unfinished"],
+    );
+    refused("unknown-work", &["work", "files", "w9", "--unfinished"]);
+
+    factory.note("An ended work has no files of an unfinished step.");
+    factory.ok(&["work", "end", "w2"]);
+    factory.ok(&["work", "end", "w1", "--wait"]);
+    refused(
+        "no-unfinished-step",
+        &["work", "read", "w1", "steps/plan.md", "--unfinished"],
+    );
+
+    scene(&factory, 5, leaves);
+    scene(&factory, 6, "exit 4\n");
+    scene(
+        &factory,
+        7,
+        &format!(
+            "rm -r \"$folder/steps\"\nln -s '{}' \"$folder/steps\"\nexit 4\n",
+            factory.path("scenes").display()
+        ),
+    );
+    let run = file_build_work(&factory, "Plan a third.");
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    // the directory of steps is a link to a directory of the host
+    refused(
+        "no-unfinished-step",
+        &["work", "files", "w3", "--unfinished"],
+    );
+    factory.kill("factory-executor");
+    let gone = factory.run(&["work", "files", "w3", "--unfinished", "--json"]);
+    assert_eq!(gone.status, 1);
+    assert!(
+        gone.stdout.contains(r#""code":"executor-unreachable""#)
+            && gone.stdout.contains(r#""retry_safe":true"#),
+        "{}",
+        gone.stdout
+    );
+}
+
+#[test]
 fn a_link_in_the_work_folder_never_reaches_the_store() {
     let Some(factory) = Factory::start_processes("executor-link") else {
         return;
     };
     set_up(&factory);
     factory.write("secret", "a host key\n");
+    // the link names the secret by its path on the host, where the executor reads the folder
     scene(
         &factory,
         1,
-        r#"ln -s "$scenes/../secret" "$folder/steps/key"
-printf '{"verdict":"passed"}' > "$result"
+        &format!(
+            r#"ln -s '{}' "$folder/steps/key"
+printf '{{"verdict":"passed"}}' > "$result"
 "#,
+            factory.path("secret").display()
+        ),
     );
     after_remark(
         &factory,
@@ -351,6 +645,178 @@ printf 'a plan\n' > "$folder/steps/plan.md"
     assert!(!files.contains("steps/key"), "{files}");
     let history = factory.git("data/factory/workspace", &["log", "--all", "-p"]);
     assert!(!history.contains("a host key"));
+}
+
+#[test]
+fn a_git_repository_among_the_files_of_steps_gets_a_remark_and_never_reaches_the_store() {
+    let Some(factory) = Factory::start_processes("executor-repository") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    scene(
+        &factory,
+        1,
+        r#"mkdir "$folder/steps/mock"
+cd "$folder/steps/mock"
+git init --quiet --initial-branch=main
+printf '<h1>mock</h1>\n' > index.html
+git add --all
+git commit --quiet --message 'the mock'
+printf '{"verdict":"passed"}' > "$result"
+"#,
+    );
+    after_remark(&factory, 1, "rm -rf \"$folder/steps/mock/.git\"\n");
+
+    factory.note("A session leaves a Git repository among the files of steps.");
+    let run = factory.run(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "asking",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "--wait",
+        "Mock the page.",
+    ]);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    assert_eq!(
+        factory.git(
+            "data/factory/workspace",
+            &["ls-tree", "-r", "--name-only", "HEAD", "works"]
+        ),
+        "works/w1/factory/request.md\nworks/w1/steps/mock/index.html\n",
+        "the store keeps the files and no repository"
+    );
+    assert_eq!(
+        scene_file(&factory, "1.remarks"),
+        "steps/mock/.git is named .git, which the work folder cannot keep\n"
+    );
+}
+
+#[test]
+fn a_session_mends_a_bad_result_and_a_rewritten_history_after_one_remark_each() {
+    let Some(factory) = Factory::start_processes("executor-remarks") else {
+        return;
+    };
+    set_up(&factory);
+    scene(
+        &factory,
+        1,
+        r#"printf 'a plan\n' > "$folder/steps/plan.md"
+printf 'scratch\n' > "$folder/steps/notes.md"
+printf '{"verdict":"not-passed","report":"steps/review.md"}' > "$result"
+"#,
+    );
+    after_remark(
+        &factory,
+        1,
+        r#"printf '{"verdict":"maybe"}' > "$result"
+"#,
+    );
+    scene(
+        &factory,
+        2,
+        r#"printf 'a plan\n' > "$folder/steps/plan.md"
+printf 'scratch\n' > "$folder/steps/notes.md"
+printf '{"verdict":"passed"}' > "$result"
+"#,
+    );
+    scene(
+        &factory,
+        3,
+        r#"rm "$folder/steps/notes.md"
+cd "$(repository api)"
+git commit --quiet --amend --message 'rewritten base'
+printf '{"verdict":"passed"}' > "$result"
+"#,
+    );
+    after_remark(
+        &factory,
+        3,
+        r#"git reset --quiet --hard 'HEAD@{1}'
+printf 'fn alert() {}\n' > alert.rs
+git commit --quiet --all --message 'add the alert'
+"#,
+    );
+    scene(&factory, 4, PASSED);
+
+    factory.note("Plan hands over a bad result twice over, Build rewrites the base and deletes a file of steps.");
+    let run = file_build_work(&factory, "Plan and build with faults.");
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert_eq!(scene_file(&factory, "sessions").trim(), "4");
+    let plan = scene_file(&factory, "1.remarks");
+    assert_eq!(
+        plan, "the report `steps/review.md` is not among the files of steps\n",
+        "the same kind of fault a second time gets no remark"
+    );
+    let show = factory.ok(&["work", "show", "w1"]);
+    assert!(
+        history_line(&show, "Plan visit 1").contains(
+            "a session did not finish: the handover was refused: the result file is not valid"
+        ),
+        "{show}"
+    );
+    let build = scene_file(&factory, "3.remarks");
+    assert!(
+        build.starts_with(
+            "repository api: the branch factory/main/w1 does not descend from commit "
+        ),
+        "{build}"
+    );
+    assert_eq!(
+        factory.git(
+            "state/factory/works/w1/repositories/api",
+            &["log", "--format=%s", "factory/main/w1"]
+        ),
+        "add the alert\nbase\n"
+    );
+    let files = factory.ok(&["work", "files", "w1"]);
+    assert!(files.contains("steps/plan.md"), "{files}");
+    assert!(!files.contains("steps/notes.md"), "{files}");
+}
+
+#[test]
+fn the_reason_of_a_refused_history_carries_what_git_says_cut_and_escaped() {
+    let Some(factory) = Factory::start_processes("executor-history-reason") else {
+        return;
+    };
+    set_up(&factory);
+    scene(
+        &factory,
+        1,
+        r#"cd "$(repository api)"
+long=$(head -c 600 /dev/zero | tr '\0' x)
+printf '[core]\n\tcompression = "9\\nstopped at Plan: forged by the session %s past-the-cut"\n' "$long" >> .git/config
+printf '{"verdict":"passed"}' > "$result"
+"#,
+    );
+    scene(&factory, 2, PASSED);
+    scene(&factory, 3, PASSED);
+
+    factory.note(
+        "A session leaves a setting in its clone that Git refuses with an error that quotes it.",
+    );
+    let run = file_build_work(&factory, "Plan with a planted setting.");
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout
+            .contains("9\\u{a}stopped at Plan: forged by the session"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        !run.stdout
+            .lines()
+            .any(|line| line.starts_with("stopped at Plan: forged by the session")),
+        "a line the session chose stands in the view of the work: {}",
+        run.stdout
+    );
+    assert!(!run.stdout.contains("past-the-cut"), "{}", run.stdout);
 }
 
 #[test]
@@ -391,6 +857,22 @@ session Note class=fast
 consent Approve back=Note
 ";
 
+fn file_asking_work(factory: &Factory) -> Run {
+    factory.run(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "asking",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "--wait",
+        "Greet the readers.",
+    ])
+}
+
 #[test]
 fn a_step_that_asks_twice_keeps_its_clone_and_every_session_is_told_why_it_starts() {
     let Some(factory) = Factory::start_processes("executor-questions") else {
@@ -405,7 +887,7 @@ fn a_step_that_asks_twice_keeps_its_clone_and_every_session_is_told_why_it_start
         2,
         r#"cd "$(repository api)"
 printf 'first\n' > draft.txt
-printf '{"verdict":"question","question":"hello.txt or hi.txt?","recommendation":"hello.txt"}' > "$result"
+printf '{"verdict":"question","questions":[{"question":"hello.txt or hi.txt?","recommendation":"hello.txt"}]}' > "$result"
 "#,
     );
     scene(
@@ -414,7 +896,7 @@ printf '{"verdict":"question","question":"hello.txt or hi.txt?","recommendation"
         r#"cd "$(repository api)"
 cat draft.txt > "$scenes/3.draft"
 printf 'second\n' >> draft.txt
-printf '{"verdict":"question","question":"hello or hi?","recommendation":"hi"}' > "$result"
+printf '{"verdict":"question","questions":[{"question":"hello or hi?","recommendation":"hi"},{"question":"Polish or English?"}]}' > "$result"
 "#,
     );
     scene(
@@ -434,24 +916,9 @@ printf '{"verdict":"passed"}' > "$result"
 printf '{"verdict":"passed"}' > "$result"
 "#,
     );
-    let file = |request: &str| {
-        factory.run(&[
-            "work",
-            "file",
-            "bookshop",
-            "--flow",
-            "asking",
-            "--harness",
-            "stand-in",
-            "--repository",
-            "api",
-            "--wait",
-            request,
-        ])
-    };
 
     factory.note("The owner files a work and sends it back from the consent with a remark.");
-    file("Greet the readers.");
+    file_asking_work(&factory);
     factory.run(&[
         "consent",
         "--remark",
@@ -481,7 +948,7 @@ printf '{"verdict":"passed"}' > "$result"
     assert_eq!(scene_file(&factory, "4.draft"), "first\nsecond\n");
     let remark = "Why this run of the step began: The owner did not pass the consent step Approve and remarked:\nName the greeting file.\n";
     let first = "Question: hello.txt or hi.txt?\n\nAnswer: hello.txt\n";
-    let second = "Question: hello or hi?\n\nAnswer: hello\n";
+    let second = "Question: 1. hello or hi?\n2. Polish or English?\n\nAnswer: hello\n";
     let settled = "They are settled: do not ask them again.\n";
     let asking = scene_file(&factory, "2.message");
     assert!(asking.contains(remark), "{asking}");
@@ -515,6 +982,74 @@ printf '{"verdict":"passed"}' > "$result"
     let again = scene_file(&factory, "5.message");
     assert!(!again.contains(settled), "{again}");
     assert!(again.contains("remarked:\nOnce more.\n"), "{again}");
+}
+
+#[test]
+fn a_clone_kept_as_a_session_left_it_takes_the_heads_of_the_mirror() {
+    let Some(factory) = Factory::start_processes("executor-kept-heads") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    let base = "git -C \"$(repository api)\" rev-parse origin/main > \"$scenes/$session.base\"\n";
+    scene(
+        &factory,
+        1,
+        &format!(
+            "{base}touch \"$scenes/1.ready\"\nwhile [ ! -e \"$scenes/1.go\" ]; do sleep 0.05; done\nexit 4\n"
+        ),
+    );
+    scene(
+        &factory,
+        2,
+        &format!(
+            "{base}printf '{{\"verdict\":\"question\",\"questions\":[{{\"question\":\"a or b?\"}}]}}' > \"$result\"\n"
+        ),
+    );
+    scene(&factory, 3, &format!("{base}{PASSED}\n"));
+    let move_base = |file: &str| {
+        fs::write(
+            factory.path(&format!("{}/{file}", mirror("api"))),
+            "moved\n",
+        )
+        .unwrap();
+        factory.git(&mirror("api"), &["add", "--all"]);
+        factory.git(&mirror("api"), &["commit", "--quiet", "--message", file]);
+        trimmed(factory.git(&mirror("api"), &["rev-parse", "HEAD"]))
+    };
+    let started_at = trimmed(factory.git(&mirror("api"), &["rev-parse", "HEAD"]));
+
+    factory.note(
+        "The base branch moves while the first session runs, which then ends with no result.",
+    );
+    let filing = factory.begin(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "asking",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "--wait",
+        "Greet the readers.",
+    ]);
+    wait_for_file(&factory, "1.ready");
+    let moved = move_base("moved-once.txt");
+    factory.write("scenes/1.go", "");
+    assert_eq!(filing.finish(&factory).status, 10);
+
+    factory.note(
+        "The fresh session asks the owner, and the base branch moves again before the answer.",
+    );
+    let moved_again = move_base("moved-twice.txt");
+    factory.run(&["answer", "--wait", "w1", "a"]);
+    let seen = |session: u32| trimmed(scene_file(&factory, &format!("{session}.base")));
+    assert_eq!(seen(1), started_at);
+    assert_eq!(seen(2), moved, "at the fresh start");
+    assert_eq!(seen(3), moved_again, "after the answer");
 }
 
 fn mediator_of(root: &Path) -> Option<u32> {
@@ -580,15 +1115,433 @@ printf '{"verdict":"passed"}' > "$result"
 }
 
 #[test]
-fn a_session_gets_its_toolchains_and_kept_cache_and_commits_only_as_the_machine() {
+fn a_remark_sent_during_a_session_that_does_not_finish_reaches_the_fresh_one() {
     let Some(factory) = Factory::start_processes_with(
-        "executor-toolchains",
-        &[("FACTORY_TOOLCHAINS", "fake@1.0".into())],
+        "executor-remark-fresh",
+        &[("FACTORY_STAND_IN_SILENCE_SECONDS", "3".into())],
         &[],
     ) else {
         return;
     };
     set_up(&factory);
+    factory.write("logo.svg", "<svg/>\n");
+    scene(
+        &factory,
+        1,
+        "echo draft > \"$folder/steps/draft.md\"\necho ready > \"$scenes/1.ready\"\nsleep 8\n",
+    );
+    scene(
+        &factory,
+        2,
+        &format!(
+            "cat \"$folder/factory/remarks/1.md\" \"$folder/factory/attachments/remarks/1/logo.svg\" \"$folder/steps/draft.md\" > \"$scenes/2.read\"\n{PASSED}"
+        ),
+    );
+    scene(&factory, 3, PASSED);
+    scene(&factory, 4, PASSED);
+
+    factory
+        .note("The owner sends a remark while the first Plan session runs, and it falls silent.");
+    let filing = factory.begin(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "build",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "--wait",
+        "Plan the logo.",
+    ]);
+    for _ in 0..500 {
+        if factory.path("scenes/1.ready").exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    factory.ok(&[
+        "work",
+        "remark",
+        "w1",
+        "Keep it green.",
+        "--attach",
+        "logo.svg",
+    ]);
+    filing.finish(&factory);
+    let fresh = scene_file(&factory, "2.message");
+    for part in [
+        "This step was interrupted: ",
+        "factory/remarks/1.md (remark)",
+        "factory/attachments/remarks/1/logo.svg (attachment)",
+    ] {
+        assert!(fresh.contains(part), "{part} in {fresh}");
+    }
+    assert_eq!(
+        scene_file(&factory, "2.read"),
+        "Keep it green.\n<svg/>\ndraft\n",
+        "the files of the factory are written again and the files of steps stay"
+    );
+}
+
+#[test]
+fn a_session_silent_for_the_silence_limit_is_ended_and_the_step_starts_fresh() {
+    let Some(factory) = Factory::start_processes_with(
+        "executor-silence",
+        &[("FACTORY_STAND_IN_SILENCE_SECONDS", "1".into())],
+        &[],
+    ) else {
+        return;
+    };
+    set_up(&factory);
+    scene(&factory, 1, "sleep 4\n");
+    scene(&factory, 2, PASSED);
+    scene(&factory, 3, PASSED);
+    scene(&factory, 4, PASSED);
+
+    factory.note(
+        "The first Plan session sends nothing for longer than the silence limit, which the stand-in harness of the tests holds at one second.",
+    );
+    file_build_work(&factory, "Plan in silence.");
+    let fresh = scene_file(&factory, "2.message");
+    assert!(
+        fresh.contains(
+            "This step was interrupted: the session showed no sign of life for 30 minutes."
+        ),
+        "{fresh}"
+    );
+    let history = factory.ok(&["work", "show", "w1"]);
+    assert!(
+        history.contains("the session showed no sign of life for 30 minutes"),
+        "{history}"
+    );
+}
+
+fn wait_for_file(factory: &Factory, name: &str) {
+    for _ in 0..500 {
+        if factory.path(&format!("scenes/{name}")).exists() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("no scenes/{name}");
+}
+
+#[test]
+fn a_session_lost_with_the_executor_or_the_engine_starts_fresh_counted_across_restarts() {
+    let Some(mut factory) = Factory::start_processes("executor-and-engine-lost") else {
+        return;
+    };
+    set_up(&factory);
+    scene(
+        &factory,
+        1,
+        r#"printf 'ready\n' > "$scenes/1.ready"
+sleep 30
+printf '{"verdict":"passed"}' > "$result"
+"#,
+    );
+    scene(
+        &factory,
+        2,
+        r#"printf 'ready\n' > "$scenes/2.ready"
+sleep 30
+exit 4
+"#,
+    );
+    scene(&factory, 3, "exit 4\n");
+
+    factory.note("The executor is killed while the first Plan session runs.");
+    let filing = factory.begin(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "build",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "--wait",
+        "Plan while the processes die.",
+    ]);
+    wait_for_file(&factory, "1.ready");
+    factory.kill("factory-executor");
+    let run = filing.finish(&factory);
+    assert_eq!(run.status, 12, "{}{}", run.stdout, run.stderr);
+
+    factory.note("The executor is back, and the engine starts again, which a work waiting for an executor needs.");
+    factory.start_again("factory-executor");
+    factory.kill("factory-engine");
+    factory.start_again("factory-engine");
+    wait_for_file(&factory, "2.ready");
+    assert!(
+        scene_file(&factory, "2.message")
+            .contains("This step was interrupted: the executor stopped during the session")
+    );
+
+    factory.note(
+        "The engine is killed while the fresh Plan session runs, and starts again; the executor ends that session at once, so the next start does not wait out its 30 seconds.",
+    );
+    factory.kill("factory-engine");
+    // the engine stays down for a while, which is no time of the session
+    thread::sleep(Duration::from_secs(1));
+    factory.start_again("factory-engine");
+    let mut show = String::new();
+    for _ in 0..500 {
+        show = factory.ok(&["work", "show", "w1"]);
+        if show.contains("status: stopped") {
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        show.contains(
+            "stopped at Plan: the step did not finish after 2 fresh starts: the session exited with status 4 and no result file"
+        ),
+        "{show}"
+    );
+    assert!(
+        show.contains(
+            "a session did not finish: the engine stopped during the session; session strong, fresh start, 0 s, tokens unknown\n"
+        ),
+        "{show}"
+    );
+    assert!(
+        scene_file(&factory, "3.message")
+            .contains("This step was interrupted: the engine stopped during the session")
+    );
+    assert_eq!(scene_file(&factory, "sessions").trim(), "3");
+}
+
+// the executor starts again, with the program of its harness named or not
+fn start_executor_again(factory: &mut Factory, harness: bool) {
+    factory.kill("factory-executor");
+    let none = (!harness).then_some("");
+    factory.set("factory-executor", "FACTORY_STAND_IN_HARNESS", none);
+    factory.start_again("factory-executor");
+}
+
+#[test]
+fn a_fresh_start_after_a_first_order_the_executor_refused_is_prepared_like_a_first_start() {
+    // as on a machine where the program of the harness is not named yet
+    let Some(mut factory) = Factory::start_processes_with(
+        "executor-unprepared",
+        &[("FACTORY_STAND_IN_HARNESS", String::new())],
+        &[],
+    ) else {
+        return;
+    };
+    set_up(&factory);
+    scene(
+        &factory,
+        1,
+        r#"ls "$folder" > "$scenes/1.folder"
+cd "$(repository api)"
+git branch --show-current > "$scenes/1.branch"
+printf 'fn alert() {}\n' > alert.rs
+git commit --quiet --all --message 'add the alert'
+printf '{"verdict":"passed"}' > "$result"
+"#,
+    );
+    scene(&factory, 2, PASSED);
+    scene(&factory, 3, PASSED);
+
+    factory.note("The executor refuses the first order of the work before it holds a file of it.");
+    let run = file_build_work(&factory, REQUEST);
+    assert_eq!(run.status, 12, "{}{}", run.stdout, run.stderr);
+    assert!(!factory.path("state/factory/works/w1").exists());
+
+    factory.note("The program is named and the engine starts again: the step starts fresh, with nothing left to it.");
+    start_executor_again(&mut factory, true);
+    factory.kill("factory-engine");
+    factory.start_again("factory-engine");
+    let show = show_until(&factory, "status: stopped");
+    assert!(show.contains("stopped at open-pull-request"), "{show}");
+    assert!(
+        history_line(&show, "Plan visit 1: passed").contains("session strong, fresh start, "),
+        "{show}"
+    );
+    assert_eq!(scene_file(&factory, "1.folder"), "factory\nsteps\n");
+    assert_eq!(scene_file(&factory, "1.branch"), "factory/main/w1\n");
+}
+
+const SHIPPING_FLOW: &str = "flow shipping
+rounds 2
+session Build class=standard
+session Review class=strong back=Build
+consent Approve back=Build
+session Ship class=standard
+";
+
+#[test]
+fn a_fresh_start_after_a_refused_order_does_not_get_the_clone_as_the_step_before_left_it() {
+    let Some(mut factory) = Factory::start_processes("executor-unprepared-later") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("shipping.flow", SHIPPING_FLOW);
+    factory.ok(&["flow", "add", "shipping.flow"]);
+    scene(&factory, 1, COMMITTED);
+    scene(
+        &factory,
+        2,
+        r#"cd "$(repository api)"
+printf 'fn alert() { tried_by_the_review() }\n' > alert.rs
+git commit --quiet --all --message 'tried by the review'
+printf 'scratch\n' > review-scratch.txt
+printf '{"verdict":"passed"}' > "$result"
+"#,
+    );
+    scene(
+        &factory,
+        3,
+        r#"cd "$(repository api)"
+git log --format=%s > "$scenes/3.api-log"
+ls > "$scenes/3.api-files"
+printf '{"verdict":"passed"}' > "$result"
+"#,
+    );
+
+    factory.note("The checking step Review commits and leaves a file in the clone, and passes.");
+    let run = factory.run(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "shipping",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "--wait",
+        "Fix the alert.",
+    ]);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+
+    factory.note("The executor refuses the first order of Ship before it prepares anything.");
+    start_executor_again(&mut factory, false);
+    let run = factory.run(&["consent", "--wait", "w1", "pass"]);
+    assert_eq!(run.status, 12, "{}{}", run.stdout, run.stderr);
+
+    factory.note(
+        "The program is named, and the fresh start fails while the executor puts the clone back.",
+    );
+    let head = factory.path("state/factory/works/w1/repositories/api/.git/HEAD");
+    let away = head.with_extension("away");
+    fs::rename(&head, &away).unwrap();
+    start_executor_again(&mut factory, true);
+    factory.kill("factory-engine");
+    factory.start_again("factory-engine");
+    show_until(&factory, "waiting for an executor at Ship: repository api");
+
+    factory.note("The clone is whole and the engine starts again: Ship starts fresh, from the recorded commit.");
+    fs::rename(&away, &head).unwrap();
+    factory.kill("factory-engine");
+    factory.start_again("factory-engine");
+    let show = show_until(&factory, "status: ended");
+    assert!(
+        history_line(&show, "Ship visit 1: passed").contains("session standard, fresh start, "),
+        "{show}"
+    );
+    assert_eq!(
+        scene_file(&factory, "3.api-log"),
+        "fix the alert\nbase\n",
+        "the commit of the checking step is in the clone of the next step"
+    );
+    assert_eq!(scene_file(&factory, "3.api-files"), "alert.rs\n");
+}
+
+#[test]
+fn a_start_after_an_answer_that_fails_on_the_executor_loses_no_file_of_steps() {
+    let Some(mut factory) = Factory::start_processes("executor-answer-cut") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    scene(
+        &factory,
+        1,
+        r#"printf 'kept\n' > "$folder/steps/note.md"
+printf '{"verdict":"question","questions":[{"question":"hello.txt or hi.txt?"}]}' > "$result"
+"#,
+    );
+    scene(&factory, 2, PASSED);
+
+    factory.note("Note writes a file of steps and asks the owner.");
+    let run = file_asking_work(&factory);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+
+    factory.note("The directory of the work takes no write, so the start after the answer fails on the executor.");
+    // shortcut: root writes into a directory of any mode, so as root this start passes and the scenario
+    // fails; fail the start another way once the scenarios run as root
+    let work = factory.path("state/factory/works/w1");
+    fs::set_permissions(&work, fs::Permissions::from_mode(0o555)).unwrap();
+    let run = factory.run(&["answer", "--wait", "w1", "hello.txt"]);
+    fs::set_permissions(&work, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(run.status, 12, "{}{}", run.stdout, run.stderr);
+
+    factory.note("The engine starts again: the step starts fresh, and its file of steps is still in the work folder.");
+    factory.kill("factory-engine");
+    factory.start_again("factory-engine");
+    show_until(&factory, "consent at Approve");
+    let files = factory.ok(&["work", "files", "w1"]);
+    assert!(files.contains("steps/note.md"), "{files}");
+}
+
+#[test]
+fn a_fresh_start_after_a_refused_order_does_not_get_the_clone_as_the_visit_before_left_it() {
+    let Some(mut factory) = Factory::start_processes("executor-unprepared-visit") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    scene(
+        &factory,
+        1,
+        &format!("printf 'left\\n' > \"$(repository api)/left.txt\"\n{PASSED}\n"),
+    );
+    scene(
+        &factory,
+        2,
+        &format!("ls \"$(repository api)\" > \"$scenes/2.api-files\"\n{PASSED}\n"),
+    );
+
+    factory.note("Note leaves a file in its clone and passes.");
+    let run = file_asking_work(&factory);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+
+    factory.note("The owner sends the work back, and the executor refuses the first order of the second visit before it prepares anything.");
+    start_executor_again(&mut factory, false);
+    let run = factory.run(&["consent", "--remark", "Once more.", "--wait", "w1", "fail"]);
+    assert_eq!(run.status, 12, "{}{}", run.stdout, run.stderr);
+
+    factory.note("The program is named and the engine starts again: the second visit starts fresh, from the recorded commit.");
+    start_executor_again(&mut factory, true);
+    factory.kill("factory-engine");
+    factory.start_again("factory-engine");
+    let show = show_until(&factory, "Note visit 2: passed");
+    assert!(
+        history_line(&show, "Note visit 2: passed").contains("session fast, fresh start, "),
+        "{show}"
+    );
+    assert_eq!(
+        scene_file(&factory, "2.api-files"),
+        "alert.rs\n",
+        "what the visit before left is in the clone of this visit"
+    );
+}
+
+#[test]
+fn a_session_gets_its_toolchains_and_kept_cache_and_commits_only_as_the_machine() {
+    let Some(factory) = Factory::start_processes("executor-toolchains") else {
+        return;
+    };
+    set_up(&factory);
+    factory.ok(&["project", "toolchains", "bookshop", "fake@1.0"]);
     // an installed toolchain, so that mise is not asked
     let bin = factory.path("state/factory/toolchains/installs/fake/1.0/bin");
     fs::create_dir_all(&bin).unwrap();
@@ -601,7 +1554,7 @@ fn a_session_gets_its_toolchains_and_kept_cache_and_commits_only_as_the_machine(
     scene(
         &factory,
         1,
-        r#"{ fake-tool; echo "$PATH"; git config user.name; } > "$scenes/1.session"
+        r#"{ fake-tool; echo "$PATH"; echo "$CARGO_HOME"; git config user.name; } > "$scenes/1.session"
 mkdir -p "$COREPACK_HOME" && printf 'kept\n' > "$COREPACK_HOME/probe"
 cd "$(repository api)"
 printf 'fn alert() {}\n' > alert.rs
@@ -622,25 +1575,246 @@ printf '{"verdict":"passed"}' > "$result"
     scene(&factory, 4, PASSED);
 
     factory
-        .note("The first Plan session commits under another author, the fresh one puts it right.");
+        .note("The first Plan session commits under another author and keeps it after the remark, the fresh one puts it right.");
     file_build_work(&factory, "Plan with a toolchain.");
     assert_eq!(
         scene_file(&factory, "1.session"),
-        "fake 1.0\n/factory/toolchains/fake/bin:/usr/local/bin:/usr/bin:/bin\nowner\n"
+        "fake 1.0\n/factory/toolchains/fake/bin:/usr/local/bin:/usr/bin:/bin\n/factory/cache/cargo\nowner\n"
     );
     assert_eq!(scene_file(&factory, "2.cache"), "kept\n");
+    let foreign = "has the author other <owner@localhost> and the committer owner <owner@localhost>, and a session commits only as owner <owner@localhost>";
+    let remarked = scene_file(&factory, "1.remarks");
+    assert!(remarked.contains(foreign), "{remarked}");
     let fresh = scene_file(&factory, "2.message");
-    assert!(
-        fresh.contains("has the author other <owner@localhost> and the committer owner <owner@localhost>, and a session commits only as owner <owner@localhost>"),
-        "{fresh}"
-    );
+    assert!(fresh.contains(foreign), "{fresh}");
     let authors = factory.git(
         "state/factory/works/w1/repositories/api",
-        &["log", "--format=%an <%ae>", "factory/w1"],
+        &["log", "--format=%an <%ae>", "factory/main/w1"],
     );
     assert_eq!(
         authors,
         "owner <owner@localhost>\nowner <owner@localhost>\n"
+    );
+}
+
+#[test]
+fn the_machine_stops_a_work_for_its_identity_a_host_tool_and_a_toolchain_until_the_owner_retries() {
+    // the executor reads its identity from a file the test writes later, and finds git and no mise
+    let root =
+        std::env::temp_dir().join(format!("factory-executor-machine-{}", std::process::id()));
+    let Some(factory) = Factory::start_processes_with(
+        "executor-machine",
+        &[
+            (
+                "GIT_CONFIG_GLOBAL",
+                root.join("identity").display().to_string(),
+            ),
+            ("PATH", root.join("bin").display().to_string()),
+        ],
+        &[],
+    ) else {
+        return;
+    };
+    fs::create_dir_all(factory.path("bin")).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/git", factory.path("bin/git")).unwrap();
+    set_up(&factory);
+    factory.ok(&["project", "toolchains", "bookshop", "fake@1.0"]);
+    // `[` is a program of /usr/bin whose name is no word, as `g++` is
+    factory.ok(&[
+        "project",
+        "host-tools",
+        "bookshop",
+        "sh",
+        "[",
+        "no-such-tool",
+    ]);
+    scene(&factory, 1, PASSED);
+    scene(&factory, 2, PASSED);
+    scene(&factory, 3, PASSED);
+
+    let stopped = |run: Run, reason: &str| {
+        assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+        assert!(
+            run.stdout.contains(&format!(
+                "status: stopped at Plan: {reason}\ntakes: retry, end\n"
+            )),
+            "{}",
+            run.stdout
+        );
+    };
+    factory.note("The machine has no commit identity, so no session starts.");
+    stopped(
+        file_build_work(&factory, "Plan on a machine being set up."),
+        "the machine has no commit identity: set user.name and user.email in the global Git configuration",
+    );
+    assert!(!factory.path("scenes/sessions").exists());
+
+    factory.note("The owner sets the identity; the machine lacks a tool of the host.");
+    factory.write(
+        "identity",
+        "[user]\n\tname = owner\n\temail = owner@localhost\n",
+    );
+    stopped(
+        factory.run(&["work", "retry", "w1", "--wait"]),
+        "the machine has no no-such-tool in /usr/bin",
+    );
+
+    factory.note("The project names the tool no more; mise is not on the machine.");
+    factory.ok(&["project", "host-tools", "bookshop", "sh", "["]);
+    let run = factory.run(&["work", "retry", "w1", "--wait"]);
+    stopped(
+        run,
+        "the install of fake@1.0 failed: cannot run mise: No such file or directory (os error 2)",
+    );
+
+    factory.note("The toolchain is installed by hand, and the work walks to its operation.");
+    let bin = factory.path("state/factory/toolchains/installs/fake/1.0/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let run = factory.run(&["work", "retry", "w1", "--wait"]);
+    assert!(
+        run.stdout.contains("stopped at open-pull-request"),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+    let show = factory.ok(&["work", "show", "w1"]);
+    let base = trimmed(factory.git(&mirror("api"), &["rev-parse", "HEAD"]));
+    // no session of Plan ran before the three stops, so none of the retries made a visit or a repeated session
+    assert!(
+        history_line(&show, "Plan visit 1")
+            .contains(&format!("recorded api {base}; session strong, first, ")),
+        "{show}"
+    );
+}
+
+const NO_IDENTITY: &str = "status: stopped at Note: the machine has no commit identity";
+
+#[test]
+fn a_session_after_an_answer_and_a_stop_of_the_machine_gets_the_answer_and_the_clone_as_left() {
+    let Some(factory) = Factory::start_processes("executor-machine-answer") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    scene(
+        &factory,
+        1,
+        r#"printf 'first\n' > "$(repository api)/draft.txt"
+printf '{"verdict":"question","questions":[{"question":"hello.txt or hi.txt?"}]}' > "$result"
+"#,
+    );
+    scene(
+        &factory,
+        2,
+        &format!("ls \"$(repository api)\" > \"$scenes/2.api-files\"\n{PASSED}\n"),
+    );
+
+    factory.note("Note leaves an uncommitted file in its clone and asks the owner.");
+    let run = file_asking_work(&factory);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+
+    factory.note("The machine loses its commit identity, so the answer starts no session.");
+    let identity = factory.path("gitconfig");
+    let away = identity.with_extension("away");
+    fs::rename(&identity, &away).unwrap();
+    let run = factory.run(&["answer", "--wait", "w1", "hello.txt"]);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains(NO_IDENTITY), "{}", run.stdout);
+
+    factory.note("The owner sets the identity again and retries: the session after the answer starts, in the visit that asked.");
+    fs::rename(&away, &identity).unwrap();
+    let run = factory.run(&["work", "retry", "w1", "--wait"]);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    let message = scene_file(&factory, "2.message");
+    assert!(
+        message.contains("They are settled: do not ask them again.\nQuestion: hello.txt or hi.txt?\n\nAnswer: hello.txt\nThe work folder"),
+        "{message}"
+    );
+    assert_eq!(
+        scene_file(&factory, "2.api-files"),
+        "alert.rs\ndraft.txt\n",
+        "the clone is as the session that asked left it"
+    );
+    assert!(
+        history_line(&run.stdout, "Note visit 1: passed").contains("session fast, after answer, "),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_fresh_start_after_a_stop_of_the_machine_gets_the_clone_and_the_files_of_steps_as_left() {
+    let Some(factory) = Factory::start_processes("executor-machine-fresh") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    scene(
+        &factory,
+        1,
+        r#"printf 'first\n' > "$(repository api)/draft.txt"
+printf 'kept\n' > "$folder/steps/note.md"
+touch "$scenes/1.ready"
+while [ ! -e "$scenes/1.go" ]; do sleep 0.05; done
+exit 4
+"#,
+    );
+    scene(
+        &factory,
+        2,
+        &format!(
+            "ls \"$(repository api)\" > \"$scenes/2.api-files\"\nls \"$folder/steps\" > \"$scenes/2.steps\"\n{PASSED}\n"
+        ),
+    );
+
+    factory.note("The machine loses its commit identity while the first session runs, which then ends with no result.");
+    let filing = factory.begin(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "asking",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "--wait",
+        "Greet the readers.",
+    ]);
+    wait_for_file(&factory, "1.ready");
+    let identity = factory.path("gitconfig");
+    let away = identity.with_extension("away");
+    fs::rename(&identity, &away).unwrap();
+    factory.write("scenes/1.go", "");
+    let run = filing.finish(&factory);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains(NO_IDENTITY), "{}", run.stdout);
+
+    factory.note("The owner sets the identity again and retries: the step starts fresh, in the visit that was interrupted.");
+    fs::rename(&away, &identity).unwrap();
+    let run = factory.run(&["work", "retry", "w1", "--wait"]);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    let message = scene_file(&factory, "2.message");
+    assert!(
+        message.contains(
+            "This step was interrupted: the session exited with status 4 and no result file."
+        ),
+        "{message}"
+    );
+    assert_eq!(
+        (
+            scene_file(&factory, "2.api-files").as_str(),
+            scene_file(&factory, "2.steps").as_str()
+        ),
+        ("alert.rs\ndraft.txt\n", "note.md\n"),
+        "the clone and the files of steps are as the interrupted session left them"
+    );
+    assert!(
+        history_line(&run.stdout, "Note visit 1: passed").contains("session fast, fresh start, "),
+        "{}",
+        run.stdout
     );
 }
 
@@ -650,14 +1824,11 @@ fn a_session_runs_the_node_mise_installed_and_the_pnpm_of_its_repository() {
         eprintln!("skipped: FACTORY_MISE must be set; the executor downloads Node with mise");
         return;
     }
-    let Some(factory) = Factory::start_processes_with(
-        "executor-mise",
-        &[("FACTORY_TOOLCHAINS", "node@22.23.5".into())],
-        &[],
-    ) else {
+    let Some(factory) = Factory::start_processes("executor-mise") else {
         return;
     };
     set_up(&factory);
+    factory.ok(&["project", "toolchains", "bookshop", "node@22.23.5"]);
     scene(
         &factory,
         1,
@@ -679,4 +1850,235 @@ printf '{"verdict":"passed"}' > "$result"
             .path("state/factory/toolchains/installs/node/22.23.5/bin/pnpm")
             .exists()
     );
+}
+
+#[test]
+fn ending_a_work_stops_its_running_session_and_removes_its_files_on_the_executor() {
+    let Some(factory) = Factory::start_processes("executor-end-running") else {
+        return;
+    };
+    set_up(&factory);
+    scene(
+        &factory,
+        1,
+        r#"printf 'ready\n' > "$scenes/1.ready"
+for i in $(seq 300); do [ -e "$scenes/1.go" ] && break; sleep 0.1; done
+printf 'after\n' > "$scenes/1.after"
+printf '{"verdict":"passed"}' > "$result"
+"#,
+    );
+
+    factory.note(
+        "The owner ends a work with only a read-only repository while its Plan session runs.",
+    );
+    let filing = factory.begin(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "build",
+        "--harness",
+        "stand-in",
+        "--read-only",
+        "api",
+        "--wait",
+        "Plan, then be ended.",
+    ]);
+    wait_for_file(&factory, "1.ready");
+    assert!(factory.path("state/factory/works/w1").exists());
+    let started = std::time::Instant::now();
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "end --wait came back only after the session ended by itself"
+    );
+    assert!(ended.contains("status: ended by the owner\n"), "{ended}");
+    assert!(!ended.contains("cleanup left"), "{ended}");
+    assert!(
+        !factory.path("state/factory/works/w1").exists(),
+        "the cleanup left the files of the work on the executor"
+    );
+    let run = filing.finish(&factory);
+    assert_eq!(run.status, 13, "{}{}", run.stdout, run.stderr);
+    // a session that lived on goes past its wait now
+    factory.write("scenes/1.go", "");
+    thread::sleep(Duration::from_secs(1));
+    assert!(
+        !factory.path("scenes/1.after").exists(),
+        "the session went on after the work ended"
+    );
+}
+
+const COMMITTED: &str = r#"cd "$(repository api)"
+printf 'fn alert() {}\n' > alert.rs
+git commit --quiet --all --message 'fix the alert'
+mkdir -p "$folder/steps/pull-request"
+printf 'Fix the alert\n' > "$folder/steps/pull-request/api.md"
+printf '{"verdict":"passed"}' > "$result"
+"#;
+
+fn file_fix_work(factory: &Factory, request: &str) -> Run {
+    factory.run(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "fix",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "--read-only",
+        "web",
+        "--wait",
+        request,
+    ])
+}
+
+#[test]
+fn a_build_that_commits_nothing_goes_back_from_open_pull_request_at_the_cost_of_a_round() {
+    let Some(factory) = Factory::start_processes("executor-no-commit") else {
+        return;
+    };
+    set_up(&factory);
+    factory.add_skills(&["fix"]);
+    scene(
+        &factory,
+        1,
+        r#"mkdir "$folder/steps/pull-request"
+printf 'Fix the alert\n' > "$folder/steps/pull-request/api.md"
+printf '{"verdict":"passed"}' > "$result"
+"#,
+    );
+    scene(
+        &factory,
+        2,
+        &format!("cp \"$folder/factory/open-pull-request.md\" \"$scenes/2.report\"\n{COMMITTED}"),
+    );
+
+    factory.note("The owner files a fix work whose Build describes a pull request and commits nothing; its second Build commits.");
+    let run = file_fix_work(&factory, "Fix the alert.");
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(
+        history_line(&run.stdout, "open-pull-request visit 1")
+            .contains("not passed, report factory/open-pull-request.md"),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("rounds used: 1 of 3"), "{}", run.stdout);
+    assert_eq!(
+        scene_file(&factory, "2.report"),
+        "No repository of the work has a recorded commit, so there is no branch to publish.\n"
+    );
+    // with a commit the operation goes to the hosting, where no scenario has a login
+    assert!(
+        run.stdout
+            .contains("stopped at open-pull-request: the hosting refused"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn the_cleanup_asks_the_hosting_only_about_a_work_that_stood_at_open_pull_request() {
+    let Some(factory) = Factory::start_processes("executor-cleanup-hosting") else {
+        return;
+    };
+    set_up(&factory);
+    factory.add_skills(&["fix"]);
+    scene(
+        &factory,
+        1,
+        r#"printf '{"verdict":"question","questions":[{"question":"Which alert?"}]}' > "$result"
+"#,
+    );
+    scene(&factory, 2, COMMITTED);
+
+    factory.note("The owner ends a work that writes to api before it reached Open pull request: nothing of it is on the hosting.");
+    let run = file_fix_work(&factory, "Fix an alert.");
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    assert!(ended.contains("status: ended by the owner\n"), "{ended}");
+    assert!(!ended.contains("cleanup left"), "{ended}");
+
+    factory.note("The owner ends a work that stood at Open pull request: the cleanup asks the hosting, where no scenario has a login.");
+    let run = file_fix_work(&factory, "Fix the alert.");
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    let ended = factory.exits(0, &["work", "end", "--wait", "w2"]);
+    assert!(
+        ended.contains(
+            "cleanup left: the branch factory/main/w2 of api stayed: the hosting login of `gh` on this machine does not work"
+        ),
+        "{ended}"
+    );
+}
+
+fn show_until(factory: &Factory, wanted: &str) -> String {
+    for _ in 0..500 {
+        // the filing that `begin` started may not have reached the engine yet
+        let show = factory.run(&["work", "show", "w1"]);
+        if show.status == 0 && show.stdout.contains(wanted) {
+            return show.stdout;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("work show never held {wanted}");
+}
+
+#[test]
+fn the_running_total_reaches_the_state_of_the_work_and_the_usage_its_history() {
+    let Some(factory) = Factory::start_processes("executor-usage") else {
+        return;
+    };
+    set_up(&factory);
+    scene(&factory, 1, "echo tokens 1500 >&3\n");
+    after_remark(
+        &factory,
+        1,
+        &format!(
+            "while [ ! -f \"$scenes/go\" ]; do sleep 0.1; done\necho tokens 2500 >&3\n{PASSED}\n"
+        ),
+    );
+    scene(&factory, 2, "sleep 30\n");
+
+    factory.note(
+        "The Plan session reports 1500 tokens at its first turn end, which leaves no result, and waits after the reminder.",
+    );
+    let filing = factory.begin(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "build",
+        "--harness",
+        "stand-in",
+        "--read-only",
+        "api",
+        "--wait",
+        "Plan with a running total.",
+    ]);
+    let show = show_until(&factory, "tokens so far");
+    let running = show
+        .lines()
+        .find(|line| line.starts_with("session: "))
+        .unwrap();
+    assert!(
+        running.starts_with("session: Plan visit 1, strong, first, ")
+            && running.ends_with(" s, 1500 tokens so far"),
+        "{show}"
+    );
+
+    factory.note("The session goes on, reports 2500 tokens and hands its result over.");
+    factory.write("scenes/go", "");
+    let show = show_until(&factory, "Plan visit 1: passed");
+    assert!(
+        history_line(&show, "Plan visit 1").ends_with(" s, 2500 tokens"),
+        "{show}"
+    );
+    assert!(
+        show.contains("tokens: 2500, repeated sessions 0\n"),
+        "{show}"
+    );
+    factory.exits(0, &["work", "end", "--wait", "w1"]);
+    assert_eq!(filing.finish(&factory).status, 13);
 }

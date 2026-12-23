@@ -1,43 +1,53 @@
-use std::fs;
 use std::io::BufReader;
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use contracts::{
-    EndOrder, EndReport, FILE_LIMIT, FolderFile, Hello, MachineGreeting, Order, PushOrder,
-    PushReport, RepositoryAtStep, SessionOrder, SessionReport, SessionStart, SessionUsage,
-    read_message, write_message,
+    EndOrder, EndReport, FILE_LIMIT, Failure, FolderFile, Hello, MachineGreeting, MachineStop,
+    Order, PrepareOrder, PrepareReport, Progress, PushOrder, PushReport, RepositoryAtStep,
+    RepositoryCommit, RepositoryToPrepare, SessionMessage, SessionOrder, SessionReport,
+    SessionStart, SessionUsage, StepResult, UnfinishedOrder, UnfinishedReport, read_message,
+    write_message,
 };
-use domain::{Operation, REQUEST_FILE, RecordedCommit, STEPS_PART, StepKind, Verdict};
+use domain::{
+    Asked, LimitWindow, Operation, REQUEST_FILE, RecordedCommit, STEPS_PART, StepKind, StopReason,
+    Usage, Verdict,
+};
 use integrations::GitHub;
 use serde::de::DeserializeOwned;
 use workflow::{
-    Clock, FileEntry, HostedRepository, HostingError, HostingSetting, Machine, Operations,
-    Publisher, Start, StepEnd, StepOutcome, StepRequest, Waiting,
+    Budget, Clock, FileEntry, HostedRepository, HostingError, Machine, Operations, Publisher,
+    RunningTotal, Start, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper,
+    UnfinishedFiles, Waiting,
 };
 
 use crate::server::VERSION;
-
-const SKILLS_LIMIT: u64 = 20_000_000;
 
 const HOSTING_HOST: &str = "github.com";
 
 pub struct LocalExecutor {
     channel: PathBuf,
-    skills: Option<PathBuf>,
-    hosting: Option<PathBuf>,
+    // the name of the instance in the branch of every work, `main` for the default one
+    instance: String,
     github: GitHub,
     waiting: Waiting,
+    running: Arc<Mutex<Option<RunningSession>>>,
+    // the work that waits out a spent request budget, and the reset
+    budget: Arc<Mutex<Option<(String, u64)>>>,
+}
+
+// The running session: its work, the connection whose closing stops it, and its last running total.
+struct RunningSession {
+    work: String,
+    connection: UnixStream,
+    tokens: Option<u64>,
 }
 
 impl LocalExecutor {
     pub fn from_env(channel: PathBuf) -> LocalExecutor {
-        let path = |name: &str| {
-            std::env::var_os(name)
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        };
         let seconds = |name: &str, default: u64| {
             Duration::from_secs(
                 std::env::var(name)
@@ -46,34 +56,35 @@ impl LocalExecutor {
                     .unwrap_or(default),
             )
         };
-        let credential = contracts::hosting_credential_path(HOSTING_HOST);
         LocalExecutor {
             channel,
-            skills: path("FACTORY_SKILLS"),
-            hosting: path("FACTORY_HOSTING"),
-            github: GitHub::new(Box::new(move || {
-                contracts::read_hosting_credential(&credential.clone()?)
-            })),
+            // shortcut: any value of FACTORY_INSTANCE is taken; the check of its form comes with the lifecycle of instances
+            instance: std::env::var("FACTORY_INSTANCE")
+                .ok()
+                .filter(|instance| !instance.is_empty())
+                .unwrap_or_else(|| "main".into()),
+            github: GitHub::new(Box::new(|| contracts::hosting_token(HOSTING_HOST))),
             waiting: Waiting {
                 interval: seconds("FACTORY_POLL_SECONDS", 30),
                 limit: seconds("FACTORY_CHECKS_SECONDS", 3600),
             },
+            running: Arc::default(),
+            budget: Arc::default(),
         }
     }
 
-    fn hosting_settings(&self) -> Result<Vec<HostingSetting>, String> {
-        match &self.hosting {
-            None => Ok(Vec::new()),
-            Some(path) => parse_hosting(&fs::read_to_string(path).map_err(|error| {
-                format!("cannot read the hosting at {}: {error}", path.display())
-            })?),
-        }
+    fn branch(&self, work: &str) -> String {
+        workflow::work_branch(&self.instance, work)
     }
 
     fn operate(&mut self, operation: Operation, request: &StepRequest) -> Result<StepEnd, String> {
-        let settings = self.hosting_settings()?;
+        let branch = self.branch(&request.work);
         let requests = self.github.requests();
-        let mut clock = SystemClock(Instant::now());
+        let mut clock = SystemClock {
+            start: Instant::now(),
+            work: &request.work,
+            budget: &self.budget,
+        };
         let end = Operations {
             hosting: &self.github,
             publisher: &mut ExecutorPublisher {
@@ -81,9 +92,10 @@ impl LocalExecutor {
             },
             clock: &mut clock,
             waiting: self.waiting,
-            settings: &settings,
+            branch: &branch,
         }
-        .run(operation, request);
+        .run(operation, request)
+        .map(escaped_stop);
         let rate = self.github.rate_limit().map_or_else(
             || "unknown".to_string(),
             |rate| {
@@ -94,10 +106,10 @@ impl LocalExecutor {
             },
         );
         eprintln!(
-            "factory-engine: {} {} round {}: {} hosting requests in {} s at an interval of {} s, rate limit {rate}",
+            "factory-engine: {} {} visit {}: {} hosting requests in {} s at an interval of {} s, rate limit {rate}",
             request.work,
             request.step,
-            request.round,
+            request.visit,
             self.github.requests() - requests,
             clock.elapsed().as_secs(),
             self.waiting.interval.as_secs()
@@ -105,20 +117,100 @@ impl LocalExecutor {
         end
     }
 
-    fn skills(&self) -> Result<Vec<FolderFile>, String> {
-        let mut files = Vec::new();
-        if let Some(skills) = &self.skills {
-            collect(skills, "", &mut files)?;
-        }
-        Ok(files)
-    }
-
     fn exchange<T: DeserializeOwned>(&self, order: &Order) -> Result<T, String> {
         exchange(&self.channel, order)
     }
+
+    // The checks of the machine and the refresh of the mirrors before a session, with the heads
+    // of the base branches, or the stop of the work.
+    // shortcut: a transient failure of a refresh is ordered again within the visit and holds the
+    // engine's only walker, as the operations do; works side by side end that
+    fn prepare(
+        &self,
+        request: &StepRequest,
+    ) -> Result<Result<Vec<RepositoryCommit>, StopReason>, String> {
+        let order = Order::PrepareWork(PrepareOrder {
+            work: request.work.clone(),
+            repositories: request
+                .repositories
+                .iter()
+                .map(|repository| RepositoryToPrepare {
+                    name: repository.name.clone(),
+                    address: repository.address.clone(),
+                    base: repository.base.clone(),
+                })
+                .collect(),
+            toolchains: request.toolchains.clone(),
+            host_tools: request.host_tools.clone(),
+        });
+        loop {
+            match self.exchange::<PrepareReport>(&order)? {
+                PrepareReport::Prepared { heads } => return Ok(Ok(heads)),
+                PrepareReport::Stopped { stop } => {
+                    // a stop added here is added to `before_session` of the fold too, or its retry starts a new visit
+                    return Ok(Err(match stop {
+                        MachineStop::NoCommitIdentity => StopReason::NoCommitIdentity,
+                        MachineStop::ToolchainInstallFailed { toolchain, cause } => {
+                            StopReason::ToolchainInstallFailed { toolchain, cause }
+                        }
+                        MachineStop::HostToolMissing { tool } => {
+                            StopReason::HostToolMissing { tool }
+                        }
+                        MachineStop::HostingRefused { cause } => {
+                            StopReason::HostingRefused { cause }
+                        }
+                    }));
+                }
+                PrepareReport::Failed { reason } => {
+                    eprintln!(
+                        "factory-engine: {}: the refresh of a mirror failed for a while, retrying: {reason}",
+                        request.work
+                    );
+                    std::thread::sleep(self.waiting.interval);
+                }
+                PrepareReport::Refused { failure } => return Err(failure.description),
+            }
+        }
+    }
+}
+
+struct Connection {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
 }
 
 fn exchange<T: DeserializeOwned>(channel: &Path, order: &Order) -> Result<T, String> {
+    connect(channel)?.send(order).map_err(|error| {
+        format!("the connection to the executor was lost, the order may still run: {error}")
+    })
+}
+
+impl Connection {
+    fn send<T: DeserializeOwned>(mut self, order: &Order) -> Result<T, String> {
+        write_message(&mut self.writer, order).map_err(|error| error.to_string())?;
+        read_message::<T>(&mut self.reader).map_err(|error| error.to_string())
+    }
+
+    // a session order: any progress the executor sends goes to `progress`, until the report
+    fn run_session(
+        mut self,
+        order: &Order,
+        progress: impl Fn(u64),
+    ) -> Result<SessionReport, String> {
+        write_message(&mut self.writer, order).map_err(|error| error.to_string())?;
+        loop {
+            match read_message::<SessionMessage>(&mut self.reader)
+                .map_err(|error| error.to_string())?
+            {
+                SessionMessage::Progress(Progress { tokens }) => progress(tokens),
+                SessionMessage::Report(report) => return Ok(report),
+            }
+        }
+    }
+}
+
+// nothing is ordered until the executor has welcomed the engine
+fn connect(channel: &Path) -> Result<Connection, String> {
     let stream = UnixStream::connect(channel)
         .map_err(|error| format!("no executor at {}: {error}", channel.display()))?;
     contracts::verify_peer(&stream).map_err(|error| error.to_string())?;
@@ -134,21 +226,32 @@ fn exchange<T: DeserializeOwned>(channel: &Path, order: &Order) -> Result<T, Str
         MachineGreeting::Welcome { .. } => {}
         MachineGreeting::Refused(failure) => return Err(failure.description),
     }
-    write_message(&mut writer, order).map_err(|error| error.to_string())?;
-    read_message::<T>(&mut reader).map_err(|error| {
-        format!("the connection to the executor was lost, the order may still run: {error}")
-    })
+    Ok(Connection { reader, writer })
 }
 
-struct SystemClock(Instant);
+struct SystemClock<'a> {
+    start: Instant,
+    work: &'a str,
+    budget: &'a Mutex<Option<(String, u64)>>,
+}
 
-impl Clock for SystemClock {
+impl Clock for SystemClock<'_> {
     fn elapsed(&self) -> Duration {
-        self.0.elapsed()
+        self.start.elapsed()
     }
 
     fn sleep(&mut self, duration: Duration) {
         std::thread::sleep(duration);
+    }
+
+    fn wait_for_budget(&mut self, resets_at: u64) {
+        *lock(self.budget) = Some((self.work.to_string(), resets_at));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        // one second past the reset, since the hosting names it to the second
+        std::thread::sleep(Duration::from_secs(resets_at.saturating_sub(now) + 1));
+        lock(self.budget).take();
     }
 }
 
@@ -183,44 +286,144 @@ impl Publisher for ExecutorPublisher<'_> {
 }
 
 impl Machine for LocalExecutor {
-    fn end_work(&mut self, last: &StepRequest) -> Result<(), String> {
-        let order = Order::EndWork(EndOrder {
-            work: last.work.clone(),
-        });
-        if let EndReport::Refused { failure } = self.exchange::<EndReport>(&order)? {
-            return Err(failure.description);
-        }
-        let settings = self.hosting_settings()?;
-        let problems = Operations {
-            hosting: &self.github,
-            publisher: &mut ExecutorPublisher {
-                channel: &self.channel,
-            },
-            clock: &mut SystemClock(Instant::now()),
-            waiting: self.waiting,
-            settings: &settings,
-        }
-        .clean_up(last);
-        match problems.is_empty() {
-            true => Ok(()),
-            false => Err(problems.join("; ")),
-        }
+    fn stopper(&self) -> Stopper {
+        let running = Arc::clone(&self.running);
+        Arc::new(move |work| {
+            if let Some(session) = lock(&running)
+                .as_ref()
+                .filter(|session| session.work == work)
+            {
+                let _ = session.connection.shutdown(Shutdown::Both);
+            }
+        })
     }
 
-    fn run_step(&mut self, request: StepRequest) -> Result<StepEnd, String> {
+    fn budget(&self) -> Budget {
+        let budget = Arc::clone(&self.budget);
+        Arc::new(move |work| {
+            lock(&budget)
+                .as_ref()
+                .filter(|(waiting, _)| waiting == work)
+                .map(|(_, resets_at)| *resets_at)
+        })
+    }
+
+    fn unfinished_files(&self) -> UnfinishedFiles {
+        let channel = self.channel.clone();
+        Arc::new(move |work, path| {
+            let order = Order::ReadUnfinished(UnfinishedOrder {
+                work: work.into(),
+                path: path.map(str::to_string),
+            });
+            Ok(match exchange::<UnfinishedReport>(&channel, &order)? {
+                UnfinishedReport::Found { files, asked } => {
+                    Ok((files, asked.map(|file| file.content)))
+                }
+                UnfinishedReport::Refused { failure } => Err(failure.description),
+            })
+        })
+    }
+
+    fn running_total(&self) -> RunningTotal {
+        let running = Arc::clone(&self.running);
+        Arc::new(move |work| {
+            lock(&running)
+                .as_ref()
+                .filter(|session| session.work == work)
+                .and_then(|session| session.tokens)
+        })
+    }
+
+    fn end_work(
+        &mut self,
+        work: &str,
+        repositories: &[StepRepository],
+        cancelled: bool,
+    ) -> Vec<String> {
+        let mut left = Vec::new();
+        let order = Order::EndWork(EndOrder { work: work.into() });
+        match self.exchange::<EndReport>(&order) {
+            Ok(EndReport::Removed) => {}
+            Ok(EndReport::Refused {
+                failure: Failure { description, .. },
+            })
+            | Err(description) => left.push(format!(
+                "the files of the work stayed on the executor: {description}"
+            )),
+        }
+        let branch = self.branch(work);
+        left.extend(
+            Operations {
+                hosting: &self.github,
+                publisher: &mut ExecutorPublisher {
+                    channel: &self.channel,
+                },
+                clock: &mut SystemClock {
+                    start: Instant::now(),
+                    work,
+                    budget: &self.budget,
+                },
+                waiting: self.waiting,
+                branch: &branch,
+            }
+            .clean_up(work, repositories, cancelled)
+            .iter()
+            // the hosting's answers reach the owner's terminal
+            .map(|sentence| contracts::escaped(sentence)),
+        );
+        left
+    }
+
+    fn run_step(
+        &mut self,
+        request: StepRequest,
+        started: &mut dyn FnMut(&[RecordedCommit]) -> Result<(), String>,
+    ) -> Result<StepEnd, String> {
         let (class, skill) = match &request.kind {
-            StepKind::Session { class, skill } => (class, skill),
+            StepKind::Session { class, skill, .. } => (class, skill),
             StepKind::Operation(operation) => return self.operate(*operation, &request),
             StepKind::Consent => return Err("a consent step runs on no machine".into()),
         };
+        let heads = match self.prepare(&request)? {
+            Ok(heads) => heads,
+            Err(stop) => return Ok(StepEnd::Stopped(stop)),
+        };
+        let mut starts = Vec::new();
+        let mut repositories = Vec::new();
+        for repository in &request.repositories {
+            let start = match &repository.start {
+                Some(start) => start.clone(),
+                None => {
+                    let head = heads
+                        .iter()
+                        .find(|head| head.repository == repository.name)
+                        .ok_or_else(|| {
+                            format!("the executor gave no head of {}", repository.name)
+                        })?;
+                    starts.push(RecordedCommit {
+                        repository: head.repository.clone(),
+                        commit: head.commit.clone(),
+                    });
+                    head.commit.clone()
+                }
+            };
+            repositories.push(RepositoryAtStep {
+                name: repository.name.clone(),
+                writable: repository.writable,
+                address: repository.address.clone(),
+                start,
+                commit: repository.commit.clone(),
+            });
+        }
         let order = Order::RunSession(Box::new(SessionOrder {
             work: request.work.clone(),
             step: request.step.clone(),
-            round: request.round,
+            visit: request.visit,
             harness: request.harness.clone(),
+            configuration: request.configuration.clone(),
             class: class.clone(),
             skill: skill.clone(),
-            skills: self.skills()?,
+            skills: folder_files(&request.skills),
             request: request
                 .folder
                 .iter()
@@ -233,31 +436,61 @@ impl Machine for LocalExecutor {
                     interrupted: interrupted.clone(),
                 },
             },
+            branch: self.branch(&request.work),
+            toolchains: request.toolchains.clone(),
             reason: request.reason.clone(),
             answered: request.answered.clone(),
-            repositories: request
-                .repositories
-                .iter()
-                .map(|repository| RepositoryAtStep {
-                    name: repository.name.clone(),
-                    writable: repository.writable,
-                    commit: repository.commit.clone(),
-                })
-                .collect(),
+            repositories,
             folder: folder_files(&request.folder),
             standing_answers: request.standing_answers.clone(),
             instructions: folder_files(&request.instructions),
             earlier: folder_files(&request.earlier),
         }));
-        match self.exchange::<SessionReport>(&order)? {
+        let connection = connect(&self.channel)?;
+        let stream = connection
+            .writer
+            .try_clone()
+            .map_err(|error| error.to_string())?;
+        *lock(&self.running) = Some(RunningSession {
+            work: request.work.clone(),
+            connection: stream,
+            tokens: None,
+        });
+        let running = Arc::clone(&self.running);
+        let sent = started(&starts).map(|()| {
+            connection.run_session(&order, |tokens| {
+                if let Some(session) = lock(&running).as_mut() {
+                    session.tokens = Some(tokens);
+                }
+            })
+        });
+        lock(&self.running).take();
+        let report = match sent? {
+            Ok(report) => report,
+            // the executor ends a session it cannot report, so the step starts fresh
+            Err(error) => {
+                eprintln!(
+                    "factory-engine: {} {} visit {}: the connection to the executor was lost: {error}",
+                    request.work, request.step, request.visit
+                );
+                return Ok(StepEnd::Unfinished {
+                    reason: "the executor stopped during the session".into(),
+                    known: true,
+                    usage: None,
+                    stop: None,
+                });
+            }
+        };
+        match report {
             SessionReport::HandedOver {
                 result,
                 files,
+                removed,
                 commits,
                 usage,
             } => {
                 log_usage(&request, &usage);
-                handed_over(&result, files, commits)
+                handed_over(&result, files, removed, commits).map(|end| with_usage(end, usage))
             }
             SessionReport::Unfinished {
                 reason,
@@ -265,74 +498,69 @@ impl Machine for LocalExecutor {
                 usage,
             } => {
                 log_usage(&request, &usage);
-                Ok(StepEnd::Unfinished { reason, known })
+                Ok(StepEnd::Unfinished {
+                    reason,
+                    known,
+                    usage: Some(recorded(usage)),
+                    stop: None,
+                })
+            }
+            SessionReport::UnreadableQuestion { problem, usage } => {
+                log_usage(&request, &usage);
+                Ok(StepEnd::Unfinished {
+                    reason: problem,
+                    known: false,
+                    usage: Some(recorded(usage)),
+                    stop: Some(StopReason::UnreadableQuestion),
+                })
             }
             SessionReport::Refused { failure } => Err(failure.description),
         }
     }
 }
 
-fn parse_hosting(text: &str) -> Result<Vec<HostingSetting>, String> {
-    let mut settings = Vec::new();
-    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        let mut words = line.split_whitespace();
-        let (Some("repository"), Some(name)) = (words.next(), words.next()) else {
-            return Err(format!("not a repository line: {line}"));
-        };
-        let (mut slug, mut base, mut branches) = (None, None, "factory/".to_string());
-        for word in words {
-            match word.split_once('=') {
-                Some(("github", value)) => slug = Some(value.to_string()),
-                Some(("base", value)) => base = Some(value.to_string()),
-                Some(("branches", value)) => branches = value.to_string(),
-                _ => {
-                    return Err(format!(
-                        "the repository {name} has an unknown setting {word}"
-                    ));
-                }
-            }
-        }
-        settings.push(HostingSetting {
-            repository: name.into(),
-            slug: slug.ok_or_else(|| format!("the repository {name} names no github address"))?,
-            base: base.ok_or_else(|| format!("the repository {name} names no base branch"))?,
-            branches,
-        });
-    }
-    Ok(settings)
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn collect(directory: &Path, prefix: &str, files: &mut Vec<FolderFile>) -> Result<(), String> {
-    let mut entries: Vec<_> = fs::read_dir(directory)
-        .and_then(|entries| entries.collect::<Result<_, _>>())
-        .map_err(|error| format!("cannot read the skills at {}: {error}", directory.display()))?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let name = entry.file_name();
-        let name = name
-            .to_str()
-            .ok_or_else(|| format!("a skill file name in {} is not UTF-8", directory.display()))?;
-        let path = if prefix.is_empty() {
-            name.to_string()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        let metadata = entry
-            .path()
-            .symlink_metadata()
-            .map_err(|error| error.to_string())?;
-        if metadata.is_dir() {
-            collect(&entry.path(), &path, files)?;
-        } else if metadata.is_file() && metadata.len() <= SKILLS_LIMIT {
-            let content = fs::read(entry.path()).map_err(|error| error.to_string())?;
-            files.push(FolderFile { path, content });
-        } else {
-            return Err(format!(
-                "the skill file {path} is not a regular file within the limit"
-            ));
-        }
+// The duration stays out: the engine counts it from the records of the start and of the end.
+fn recorded(usage: SessionUsage) -> Usage {
+    Usage {
+        model: usage.model,
+        harness_version: usage.harness_version,
+        tokens: usage.tokens,
+        context_at_start: usage.context_at_start,
+        limits: usage
+            .limits
+            .into_iter()
+            .map(|limit| LimitWindow {
+                window: limit.window,
+                used_percent: limit.used_percent,
+                resets_at: limit.resets_at,
+            })
+            .collect(),
     }
-    Ok(())
+}
+
+fn with_usage(end: StepEnd, usage: SessionUsage) -> StepEnd {
+    let usage = Some(recorded(usage));
+    match end {
+        StepEnd::Handed(outcome) => StepEnd::Handed(StepOutcome { usage, ..outcome }),
+        StepEnd::Unfinished {
+            reason,
+            known,
+            stop,
+            ..
+        } => StepEnd::Unfinished {
+            reason,
+            known,
+            usage,
+            stop,
+        },
+        other @ (StepEnd::Stopped(_) | StepEnd::NotYet { .. }) => other,
+    }
 }
 
 fn log_usage(request: &StepRequest, usage: &SessionUsage) {
@@ -355,10 +583,10 @@ fn log_usage(request: &StepRequest, usage: &SessionUsage) {
         })
         .collect();
     eprintln!(
-        "factory-engine: {} {} round {} on {}: session of {} s, {tokens}, model {}, limits [{}], context at start {context}",
+        "factory-engine: {} {} visit {} on {}: session of {} s, {tokens}, model {}, limits [{}], context at start {context}",
         request.work,
         request.step,
-        request.round,
+        request.visit,
         request.harness,
         usage.seconds,
         usage.model.as_deref().unwrap_or("unknown"),
@@ -379,6 +607,7 @@ fn folder_files(files: &[FileEntry]) -> Vec<FolderFile> {
 fn handed_over(
     result: &[u8],
     files: Vec<FolderFile>,
+    removed: Vec<String>,
     commits: Vec<contracts::RepositoryCommit>,
 ) -> Result<StepEnd, String> {
     let mut entries = Vec::new();
@@ -400,33 +629,48 @@ fn handed_over(
             content: file.content,
         });
     }
-    let verdict = match serde_json::from_slice::<Verdict>(result) {
-        Ok(Verdict::NotPassed {
-            report: Some(report),
-        }) => match report.strip_prefix(STEPS_PART) {
-            Some(report) => Verdict::NotPassed {
-                report: Some(contracts::escaped(report)),
-            },
-            None => {
-                return Ok(invalid(format!(
-                    "the report `{}` is not a file of steps",
-                    contracts::escaped(&report)
-                )));
-            }
+    let removed = removed
+        .into_iter()
+        .map(|path| match path.strip_prefix(STEPS_PART) {
+            Some(path) => Ok(path.to_string()),
+            None => Err(format!(
+                "the executor removed `{}`, not a file of steps",
+                contracts::escaped(&path)
+            )),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let in_steps = |report: String| match report.strip_prefix(STEPS_PART) {
+        Some(report) => Ok(contracts::escaped(report)),
+        None => Err(format!(
+            "the report `{}` is not a file of steps",
+            contracts::escaped(&report)
+        )),
+    };
+    let verdict = match StepResult::read(result) {
+        Ok(StepResult::Passed) => Verdict::Passed,
+        Ok(StepResult::NotPassed { report }) => match report.map(in_steps).transpose() {
+            Ok(report) => Verdict::NotPassed { report },
+            Err(problem) => return Ok(invalid(problem)),
         },
-        Ok(Verdict::Question {
-            question,
-            recommendation,
-        }) => Verdict::Question {
-            question: contracts::escaped_lines(&question),
-            recommendation: recommendation.as_deref().map(contracts::escaped),
+        Ok(StepResult::FlowProposal { report }) => match in_steps(report) {
+            Ok(report) => Verdict::FlowProposal { report },
+            Err(problem) => return Ok(invalid(problem)),
         },
-        Ok(verdict) => verdict,
-        Err(error) => return Ok(invalid(error.to_string())),
+        Ok(StepResult::Question { questions }) => Verdict::Question {
+            questions: questions
+                .into_iter()
+                .map(|asked| Asked {
+                    question: contracts::escaped_lines(&asked.question),
+                    recommendation: asked.recommendation.as_deref().map(contracts::escaped),
+                })
+                .collect(),
+        },
+        Err(problem) => return Ok(invalid(problem)),
     };
     Ok(StepEnd::Handed(StepOutcome {
         verdict,
         files: entries,
+        removed,
         commits: commits
             .into_iter()
             .map(|recorded| RecordedCommit {
@@ -434,7 +678,23 @@ fn handed_over(
                 commit: recorded.commit,
             })
             .collect(),
+        conflicts: Vec::new(),
+        usage: None,
     }))
+}
+
+// The hosting's answers reach the owner's terminal with the reason of a stop.
+fn escaped_stop(end: StepEnd) -> StepEnd {
+    let StepEnd::Stopped(mut reason) = end else {
+        return end;
+    };
+    if let StopReason::HostingRefused { cause }
+    | StopReason::ChecksWithoutResult { cause }
+    | StopReason::MergeIncomplete { cause, .. } = &mut reason
+    {
+        *cause = contracts::escaped(cause);
+    }
+    StepEnd::Stopped(reason)
 }
 
 fn invalid(problem: String) -> StepEnd {
@@ -444,6 +704,8 @@ fn invalid(problem: String) -> StepEnd {
             contracts::escaped(&problem)
         ),
         known: true,
+        usage: None,
+        stop: None,
     }
 }
 
@@ -452,14 +714,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_hosting_line_names_the_address_the_base_and_the_branch_prefix() {
-        let settings = parse_hosting(
-            "repository api github=owner/api base=main branches=factory/run-1-\nrepository web github=owner/web base=dev\n",
-        )
-        .unwrap();
-        assert_eq!(settings[0].for_work("w1").branch, "factory/run-1-w1");
-        assert_eq!(settings[1].for_work("w2").branch, "factory/w2");
-        assert!(parse_hosting("repository api base=main\n").is_err());
-        assert!(parse_hosting("repository api github=a/b base=main token=x\n").is_err());
+    fn the_answers_of_the_hosting_are_escaped_in_the_reason_of_a_stop() {
+        let stops = |cause: &str| {
+            [
+                StopReason::ChecksWithoutResult {
+                    cause: cause.into(),
+                },
+                StopReason::HostingRefused {
+                    cause: cause.into(),
+                },
+                StopReason::MergeIncomplete {
+                    repository: "api".into(),
+                    cause: cause.into(),
+                },
+            ]
+        };
+        let said = stops("bu\u{1b}[2Jild cancelled\ntakes: pass");
+        let shown = stops("bu\\u{1b}[2Jild cancelled\\u{a}takes: pass");
+        for (said, shown) in said.into_iter().zip(shown) {
+            assert_eq!(
+                escaped_stop(StepEnd::Stopped(said)),
+                StepEnd::Stopped(shown)
+            );
+        }
+        let waits = StepEnd::NotYet {
+            after: Duration::from_secs(30),
+        };
+        assert_eq!(escaped_stop(waits.clone()), waits);
+    }
+
+    #[test]
+    fn a_spent_request_budget_marks_its_work_alone_until_one_second_past_the_reset() {
+        let seconds = || {
+            let since = SystemTime::now().duration_since(UNIX_EPOCH);
+            since.unwrap().as_secs()
+        };
+        let executor = LocalExecutor::from_env(PathBuf::from("/nonexistent/executor.sock"));
+        let budget = Machine::budget(&executor);
+        let resets_at = seconds() + 1;
+        let shown = std::thread::scope(|scope| {
+            let mut clock = SystemClock {
+                start: Instant::now(),
+                work: "w1",
+                budget: &executor.budget,
+            };
+            let waiting = scope.spawn(move || clock.wait_for_budget(resets_at));
+            // what the views of two works read while the clock waits
+            loop {
+                let shown = (budget("w1"), budget("w2"));
+                if shown != (None, None) || waiting.is_finished() {
+                    break shown;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        assert_eq!(
+            shown,
+            (Some(resets_at), None),
+            "the work that waits shows the reset, and no other work"
+        );
+        assert!(
+            seconds() > resets_at,
+            "the wait ended before one second past the reset"
+        );
+        assert_eq!(budget("w1"), None, "the mark is gone after the wait");
     }
 }

@@ -1,13 +1,17 @@
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{ChildStdin, ChildStdout};
-use std::time::Instant;
+use std::process::ChildStdin;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use sandbox::{Execution, Grant, Isolated};
 
 use crate::harness::{Capability, HarnessSession, Observation, Usage, ended};
 
 const TURN_ENDED: &str = "turn-ended";
+// a line `tokens <n>` gives the running total of the session; with none its usage is unknown
+const TOKENS: &str = "tokens ";
 const HARNESS: &str = "/factory/harness/stand-in";
 const SCENES: &str = "/factory/scenes";
 
@@ -16,13 +20,16 @@ pub const STAND_IN_CAPABILITIES: &[Capability] = &[Capability::Remark];
 pub struct StandInHarness {
     pub program: PathBuf,
     pub scenes: Option<PathBuf>,
+    pub silence: Duration,
 }
 
 pub struct StandInSession {
     isolated: Isolated,
     stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    lines: Receiver<io::Result<String>>,
     started: Instant,
+    silence: Duration,
+    tokens: Option<u64>,
 }
 
 impl StandInSession {
@@ -47,25 +54,40 @@ impl StandInSession {
         let stdout = isolated
             .take_stdout()
             .ok_or_else(|| io::Error::other("the stand-in harness has no output"))?;
+        let (sender, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                if sender.send(line).is_err() {
+                    return;
+                }
+            }
+        });
         Ok(StandInSession {
             isolated,
             stdin,
-            stdout: BufReader::new(stdout),
+            lines,
             started: Instant::now(),
+            silence: harness.silence,
+            tokens: None,
         })
     }
 }
 
 impl HarnessSession for StandInSession {
     fn observe(&mut self) -> io::Result<Observation> {
-        let mut line = String::new();
         loop {
-            line.clear();
-            if self.stdout.read_line(&mut line)? == 0 {
-                return Ok(ended(self.isolated.wait()?));
-            }
-            if line.trim_end() == TURN_ENDED {
-                return Ok(Observation::TurnEnded);
+            match self.lines.recv_timeout(self.silence) {
+                Ok(Ok(line)) if line.trim_end() == TURN_ENDED => {
+                    return Ok(Observation::TurnEnded);
+                }
+                Ok(Ok(line)) => {
+                    if let Some(tokens) = line.trim_end().strip_prefix(TOKENS) {
+                        self.tokens = tokens.parse().ok();
+                    }
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(RecvTimeoutError::Timeout) => return Ok(Observation::Silent),
+                Err(RecvTimeoutError::Disconnected) => return Ok(ended(self.isolated.wait()?)),
             }
         }
     }
@@ -84,9 +106,14 @@ impl HarnessSession for StandInSession {
         Ok(ended(self.isolated.wait()?))
     }
 
+    fn killer(&self) -> sandbox::Killer {
+        self.isolated.killer()
+    }
+
     fn usage(&mut self) -> Usage {
         Usage {
             seconds: self.started.elapsed().as_secs(),
+            tokens: self.tokens,
             ..Usage::default()
         }
     }

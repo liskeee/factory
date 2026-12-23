@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use workflow::{Checks, HostedRepository, Hosting, HostingError, PullRequest, PullState};
@@ -8,7 +9,6 @@ use workflow::{Checks, HostedRepository, Hosting, HostingError, PullRequest, Pul
 const API: &str = "https://api.github.com";
 const LOG_LINES: usize = 80;
 const LOG_BYTES: usize = 20_000;
-const PASSING: [&str; 3] = ["success", "neutral", "skipped"];
 const CHECK_PAGES: u32 = 10;
 
 type Credential = Box<dyn Fn() -> Result<String, String> + Send>;
@@ -90,17 +90,10 @@ impl GitHub {
                 reset,
             });
         }
-        let exhausted = answer.header("x-ratelimit-remaining") == Some("0");
-        match answer.status {
-            200..=399 => Ok(answer),
-            429 | 500..=599 => Err(transient(method, path, &answer)),
-            403 if exhausted => Err(transient(method, path, &answer)),
-            _ => Err(HostingError::Refused(format!(
-                "{method} {path} answered {}: {}",
-                answer.status,
-                message(&answer)
-            ))),
-        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        judged(method, path, answer, now)
     }
 
     fn log_of(&self, slug: &str, job: u64) -> String {
@@ -182,6 +175,53 @@ impl Hosting for GitHub {
         pull_of(&answer.json()?)
     }
 
+    fn reopen_pull_request(
+        &self,
+        repository: &HostedRepository,
+        number: u64,
+    ) -> Result<PullRequest, HostingError> {
+        let answer = self.call(
+            "PATCH",
+            &format!("/repos/{}/pulls/{number}", checked(repository)?.slug),
+            Some(json!({"state": "open"})),
+        )?;
+        pull_of(&answer.json()?)
+    }
+
+    fn merge_pull_request(
+        &self,
+        repository: &HostedRepository,
+        number: u64,
+        commit: &str,
+    ) -> Result<(), HostingError> {
+        let request = json!({"sha": commit_id(commit)?, "merge_method": "merge"});
+        self.call(
+            "PUT",
+            &format!("/repos/{}/pulls/{number}/merge", checked(repository)?.slug),
+            Some(request),
+        )
+        .map(|_| ())
+    }
+
+    fn base_commit(&self, repository: &HostedRepository) -> Result<String, HostingError> {
+        let base = HostedRepository {
+            branch: repository.base.clone(),
+            ..repository.clone()
+        };
+        let Checked { slug, branch, .. } = checked(&base)?;
+        let answer = self.call(
+            "GET",
+            &format!("/repos/{slug}/git/ref/heads/{branch}"),
+            None,
+        )?;
+        match answer.json()?["object"]["sha"].as_str() {
+            Some(commit) => Ok(commit.to_string()),
+            None => Err(HostingError::Transient(
+                "the hosting answered a branch with no commit".into(),
+            )),
+        }
+    }
+
     fn checks(&self, repository: &HostedRepository, commit: &str) -> Result<Checks, HostingError> {
         let slug = checked(repository)?.slug;
         let commit = commit_id(commit)?;
@@ -202,20 +242,39 @@ impl Hosting for GitHub {
                 break;
             }
         }
-        let failed = match seen(&runs, total) {
+        if matches!(seen(&runs, total, &[]), Seen::Pending) {
+            return Ok(Checks::Pending);
+        }
+        // shortcut: one page of 100 commit statuses, one for each context; more when a commit carries more
+        let answer = self.call(
+            "GET",
+            &format!("/repos/{slug}/commits/{commit}/status?per_page=100"),
+            None,
+        )?;
+        let statuses = answer.json()?["statuses"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let red = match seen(&runs, total, &statuses) {
             Seen::Pending => return Ok(Checks::Pending),
-            Seen::Complete(failed) if failed.is_empty() => return Ok(Checks::Green),
-            Seen::Complete(failed) => failed,
+            Seen::Unlisted => return Ok(Checks::Unlisted),
+            Seen::Green => return Ok(Checks::Green),
+            Seen::NoResult(checks) => return Ok(Checks::NoResult { checks }),
+            Seen::Red(red) => red,
         };
         let mut log = String::new();
-        for run in failed {
+        for check in red {
+            if let Some(context) = check["context"].as_str() {
+                log.push_str(&status_section(context, check));
+                continue;
+            }
             log.push_str(&format!(
                 "## {} ({})\n\n{}\n{}\n\n```\n{}\n```\n\n",
-                run["name"].as_str().unwrap_or("check"),
-                run["conclusion"].as_str().unwrap_or_default(),
-                run["html_url"].as_str().unwrap_or_default(),
-                run["output"]["title"].as_str().unwrap_or_default(),
-                run["id"]
+                check["name"].as_str().unwrap_or("check"),
+                check["conclusion"].as_str().unwrap_or_default(),
+                check["html_url"].as_str().unwrap_or_default(),
+                check["output"]["title"].as_str().unwrap_or_default(),
+                check["id"]
                     .as_u64()
                     .map(|job| self.log_of(&slug, job))
                     .unwrap_or_default()
@@ -224,31 +283,101 @@ impl Hosting for GitHub {
         Ok(Checks::Red { log })
     }
 
+    fn close_pull_request(
+        &self,
+        repository: &HostedRepository,
+        number: u64,
+        comment: &str,
+    ) -> Result<(), HostingError> {
+        let slug = checked(repository)?.slug;
+        self.call(
+            "POST",
+            &format!("/repos/{slug}/issues/{number}/comments"),
+            Some(json!({"body": comment})),
+        )?;
+        self.call(
+            "PATCH",
+            &format!("/repos/{slug}/pulls/{number}"),
+            Some(json!({"state": "closed"})),
+        )
+        .map(|_| ())
+    }
+
     fn delete_branch(&self, repository: &HostedRepository) -> Result<(), HostingError> {
         let Checked { slug, branch, .. } = checked(repository)?;
         let path = format!("/repos/{slug}/git/refs/heads/{branch}");
-        match self.call("DELETE", &path, None) {
-            Err(HostingError::Refused(refusal)) if refusal.contains("answered 422") => Ok(()),
-            other => other.map(|_| ()),
-        }
+        deleted(self.call("DELETE", &path, None))
     }
 }
 
+// A branch that is gone already is deleted. The hosting answers 422 for a branch it protects too.
+fn deleted(answer: Result<Answer, HostingError>) -> Result<(), HostingError> {
+    match answer {
+        Err(HostingError::Refused(refusal))
+            if refusal.ends_with("answered 422: Reference does not exist") =>
+        {
+            Ok(())
+        }
+        other => other.map(|_| ()),
+    }
+}
+
+// The section of a red commit status in the report, which has no log.
+fn status_section(context: &str, status: &Value) -> String {
+    format!(
+        "## {context} (failure)\n\n{}\n{}\n\n",
+        status["target_url"].as_str().unwrap_or_default(),
+        status["description"].as_str().unwrap_or_default(),
+    )
+}
+
+#[derive(Debug, PartialEq)]
 enum Seen<'a> {
     Pending,
-    Complete(Vec<&'a Value>),
+    Unlisted,
+    Green,
+    // the name and outcome of each check with no result
+    NoResult(String),
+    // the red check runs and commit statuses
+    Red(Vec<&'a Value>),
 }
 
-fn seen(runs: &[Value], total: Option<u64>) -> Seen<'_> {
-    let all_listed = total == Some(runs.len() as u64);
-    if runs.is_empty() || !all_listed || runs.iter().any(|run| run["status"] != "completed") {
+fn seen<'a>(runs: &'a [Value], total: Option<u64>, statuses: &'a [Value]) -> Seen<'a> {
+    let all_listed = total.unwrap_or_default() == runs.len() as u64;
+    if !all_listed
+        || runs.iter().any(|run| run["status"] != "completed")
+        || statuses.iter().any(|status| status["state"] == "pending")
+    {
         return Seen::Pending;
     }
-    Seen::Complete(
-        runs.iter()
-            .filter(|run| !PASSING.contains(&run["conclusion"].as_str().unwrap_or_default()))
-            .collect(),
-    )
+    if runs.is_empty() && statuses.is_empty() {
+        return Seen::Unlisted;
+    }
+    let mut red = Vec::new();
+    let mut without = Vec::new();
+    let outcomes = runs
+        .iter()
+        .map(|run| (run, "name", run["conclusion"].as_str().unwrap_or("none")))
+        .chain(statuses.iter().map(|status| {
+            let state = status["state"].as_str().unwrap_or("none");
+            (status, "context", state)
+        }));
+    for (check, name, outcome) in outcomes {
+        match outcome {
+            "success" | "neutral" | "skipped" => {}
+            "failure" | "timed_out" => red.push(check),
+            _ => without.push(format!(
+                "{} {outcome}",
+                check[name].as_str().unwrap_or("check")
+            )),
+        }
+    }
+    // red wins over no result
+    match (red.is_empty(), without.is_empty()) {
+        (false, _) => Seen::Red(red),
+        (true, false) => Seen::NoResult(without.join(", ")),
+        (true, true) => Seen::Green,
+    }
 }
 
 fn pull_of(pull: &Value) -> Result<PullRequest, HostingError> {
@@ -410,6 +539,50 @@ fn commit_id(commit: &str) -> Result<&str, HostingError> {
     }
 }
 
+// The answer of the hosting at `now`, in seconds since the Unix epoch: a spent budget waits until the
+// time a secondary limit gives in `retry-after`, or else the reset of a primary limit with no request left.
+// A redirect is the answer of a repository renamed or moved, so a refusal. Only the log of a job,
+// `/repos/<owner>/<name>/actions/jobs/<job>/logs`, is answered with the address to download it from.
+fn judged(method: &str, path: &str, answer: Answer, now: u64) -> Result<Answer, HostingError> {
+    let number = |name: &str| {
+        answer
+            .header(name)
+            .and_then(|value| value.parse::<u64>().ok())
+    };
+    let spent = match (number("retry-after"), number("x-ratelimit-remaining")) {
+        (Some(after), _) => Some(now + after),
+        (None, Some(0)) => number("x-ratelimit-reset"),
+        _ => None,
+    };
+    match (answer.status, spent) {
+        (200..=299, _) => Ok(answer),
+        (300..=399, _) if path.split('/').nth(4) == Some("actions") && path.ends_with("/logs") => {
+            Ok(answer)
+        }
+        (403 | 429, Some(resets_at)) => {
+            eprintln!(
+                "factory-engine: {method} {path} answered {}: the request budget is spent until {resets_at}",
+                answer.status
+            );
+            Err(HostingError::Spent { resets_at })
+        }
+        (429 | 500..=599, _) => Err(transient(method, path, &answer)),
+        // another merge moved the base branch at the same moment
+        (405, _) if message(&answer).starts_with("Base branch was modified") => {
+            Err(transient(method, path, &answer))
+        }
+        (401, _) => Err(HostingError::Refused(format!(
+            "{method} {path} answered 401: {}; log in to `gh` on this machine and answer `retry`",
+            message(&answer)
+        ))),
+        _ => Err(HostingError::Refused(format!(
+            "{method} {path} answered {}: {}",
+            answer.status,
+            message(&answer)
+        ))),
+    }
+}
+
 fn transient(method: &str, path: &str, answer: &Answer) -> HostingError {
     let problem = format!(
         "{method} {path} answered {}: {}",
@@ -444,7 +617,12 @@ fn message(answer: &Answer) -> String {
 
 fn tail(log: &str) -> String {
     let lines: Vec<&str> = log.lines().collect();
-    let kept = lines[lines.len().saturating_sub(LOG_LINES)..].join("\n");
+    // the log ends at the last error the hosting marks in it
+    let end = lines
+        .iter()
+        .rposition(|line| line.contains("##[error]"))
+        .map_or(lines.len(), |last| last + 1);
+    let kept = lines[end.saturating_sub(LOG_LINES)..end].join("\n");
     let start = kept.len().saturating_sub(LOG_BYTES);
     let start = (start..=kept.len())
         .find(|index| kept.is_char_boundary(*index))
@@ -463,6 +641,130 @@ mod tests {
         assert_eq!(answer.status, 201);
         assert_eq!(answer.header("X-RateLimit-Remaining"), Some("4999"));
         assert_eq!(answer.json().unwrap()["number"], 3);
+    }
+
+    fn answer(status: u16, headers: &[(&str, &str)]) -> Answer {
+        Answer {
+            status,
+            headers: headers
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+            body: br#"{"message":"API rate limit exceeded"}"#.to_vec(),
+        }
+    }
+
+    fn judged_at(status: u16, headers: &[(&str, &str)]) -> Result<Answer, HostingError> {
+        judged("GET", "/repos/o/r", answer(status, headers), 1_000)
+    }
+
+    fn said(status: u16, message: &str) -> Answer {
+        Answer {
+            body: json!({"message": message}).to_string().into_bytes(),
+            ..answer(status, &[])
+        }
+    }
+
+    #[test]
+    fn a_spent_budget_waits_until_the_reset_the_hosting_names() {
+        let primary = [
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", "4600"),
+        ];
+        for status in [403, 429] {
+            assert_eq!(
+                judged_at(status, &primary).err(),
+                Some(HostingError::Spent { resets_at: 4600 })
+            );
+        }
+        let secondary = [("retry-after", "60"), ("x-ratelimit-remaining", "12")];
+        assert_eq!(
+            judged_at(403, &secondary).err(),
+            Some(HostingError::Spent { resets_at: 1060 })
+        );
+    }
+
+    #[test]
+    fn a_limit_with_no_time_is_retried_and_a_plain_403_refused() {
+        assert!(matches!(
+            judged_at(429, &[]),
+            Err(HostingError::Transient(_))
+        ));
+        assert!(matches!(
+            judged_at(403, &[("x-ratelimit-remaining", "12")]),
+            Err(HostingError::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn a_merge_into_a_base_that_just_moved_is_tried_again_and_any_other_405_refused() {
+        let merge = |message: &str| {
+            judged("PUT", "/repos/o/r/pulls/1/merge", said(405, message), 1_000).err()
+        };
+        assert!(matches!(
+            merge("Base branch was modified. Review and try the merge again."),
+            Some(HostingError::Transient(_))
+        ));
+        assert!(matches!(
+            merge("Merge commits are not allowed on this repository."),
+            Some(HostingError::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn a_redirect_is_a_refusal_by_the_hosting_unless_the_request_asks_for_one() {
+        // a renamed repository answers a read with 301 and a write with 307
+        let base = "/repos/old/api/git/ref/heads/release/logs";
+        assert_eq!(
+            judged("GET", base, said(301, "Moved Permanently"), 1_000).err(),
+            Some(HostingError::Refused(format!(
+                "GET {base} answered 301: Moved Permanently"
+            )))
+        );
+        let merge = "/repos/old/api/pulls/7/merge";
+        assert_eq!(
+            judged("PUT", merge, said(307, "Temporary Redirect"), 1_000).err(),
+            Some(HostingError::Refused(format!(
+                "PUT {merge} answered 307: Temporary Redirect"
+            )))
+        );
+        // the log of a job is answered with the address to download it from
+        let located = answer(302, &[("location", "https://logs.example/1")]);
+        let log = judged("GET", "/repos/o/r/actions/jobs/1/logs", located, 1_000);
+        assert_eq!(
+            log.ok().unwrap().header("location"),
+            Some("https://logs.example/1")
+        );
+        // another request to the same part of the hosting is refused like the rest
+        let runs = "/repos/old/api/actions/runs";
+        assert!(judged("GET", runs, said(301, "Moved Permanently"), 1_000).is_err());
+    }
+
+    #[test]
+    fn only_a_branch_that_is_gone_counts_as_deleted_among_the_refusals_of_a_deletion() {
+        let path = "/repos/o/r/git/refs/heads/factory/main/w1";
+        let answered = |message: &str| deleted(judged("DELETE", path, said(422, message), 1_000));
+        assert_eq!(answered("Reference does not exist"), Ok(()));
+        assert_eq!(
+            answered("Cannot delete a protected branch"),
+            Err(HostingError::Refused(format!(
+                "DELETE {path} answered 422: Cannot delete a protected branch"
+            )))
+        );
+    }
+
+    #[test]
+    fn the_section_of_a_red_commit_status_holds_its_address_and_its_description() {
+        let status = json!({
+            "context": "ci/deploy",
+            "state": "failure",
+            "target_url": "https://ci.example/builds/1",
+            "description": "The deployment failed",
+        });
+        assert_eq!(
+            status_section("ci/deploy", &status),
+            "## ci/deploy (failure)\n\nhttps://ci.example/builds/1\nThe deployment failed\n\n"
+        );
     }
 
     #[test]
@@ -520,23 +822,83 @@ mod tests {
         assert!(commit_id("HEAD").is_err());
     }
 
+    fn run(status: &str, conclusion: Option<&str>) -> Value {
+        json!({"name": "build", "status": status, "conclusion": conclusion})
+    }
+
+    fn done(conclusion: &str) -> Value {
+        run("completed", Some(conclusion))
+    }
+
+    fn status(state: &str) -> Value {
+        json!({"context": "ci/deploy", "state": state})
+    }
+
     #[test]
-    fn checks_are_green_only_when_every_run_was_listed_and_completed() {
-        let done = |conclusion: &str| json!({"status": "completed", "conclusion": conclusion});
-        let queued = json!({"status": "queued", "conclusion": null});
-        assert!(matches!(seen(&[], Some(0)), Seen::Pending));
-        assert!(matches!(seen(&[], None), Seen::Pending));
-        assert!(matches!(seen(&[done("success")], Some(2)), Seen::Pending));
-        assert!(matches!(seen(&[done("success")], None), Seen::Pending));
+    fn checks_are_judged_only_when_every_run_was_listed_and_every_check_ended() {
+        let queued = run("queued", None);
         assert!(matches!(
-            seen(&[done("success"), queued], Some(2)),
+            seen(&[done("success")], Some(2), &[]),
             Seen::Pending
         ));
-        assert!(
-            matches!(seen(&[done("success"), done("skipped")], Some(2)), Seen::Complete(failed) if failed.is_empty())
+        assert!(matches!(seen(&[done("success")], None, &[]), Seen::Pending));
+        assert!(matches!(
+            seen(&[done("success"), queued], Some(2), &[]),
+            Seen::Pending
+        ));
+        assert!(matches!(
+            seen(&[done("success")], Some(1), &[status("pending")]),
+            Seen::Pending
+        ));
+        assert!(matches!(seen(&[], Some(0), &[]), Seen::Unlisted));
+        assert!(matches!(seen(&[], None, &[]), Seen::Unlisted));
+        assert_eq!(
+            seen(
+                &[done("success"), done("skipped"), done("neutral")],
+                Some(3),
+                &[status("success")]
+            ),
+            Seen::Green
         );
-        let runs = [done("success"), done("failure"), done("something-new")];
-        assert!(matches!(seen(&runs, Some(3)), Seen::Complete(failed) if failed.len() == 2));
+        assert_eq!(seen(&[], Some(0), &[status("success")]), Seen::Green);
+    }
+
+    #[test]
+    fn red_no_result_and_green_come_from_check_runs_and_commit_statuses_alike() {
+        let runs = [done("failure"), done("timed_out"), done("success")];
+        let failed = [status("failure")];
+        assert_eq!(
+            seen(&runs, Some(3), &failed),
+            Seen::Red(vec![&runs[0], &runs[1], &failed[0]])
+        );
+        let runs = [
+            done("cancelled"),
+            done("action_required"),
+            done("stale"),
+            done("something-new"),
+        ];
+        assert_eq!(
+            seen(&runs, Some(4), &[status("error")]),
+            Seen::NoResult(
+                "build cancelled, build action_required, build stale, build something-new, ci/deploy error"
+                    .into()
+            )
+        );
+        // red wins over no result
+        assert_eq!(
+            seen(&runs[..1], Some(1), &failed),
+            Seen::Red(vec![&failed[0]])
+        );
+    }
+
+    #[test]
+    fn a_log_keeps_no_more_than_its_last_20_000_bytes() {
+        let kept = tail(&format!(
+            "{}é{}",
+            "x".repeat(10_000),
+            "y".repeat(LOG_BYTES - 1)
+        ));
+        assert_eq!(kept, "y".repeat(LOG_BYTES - 1), "cut at a whole character");
     }
 
     #[test]
@@ -545,5 +907,19 @@ mod tests {
         let kept = tail(&log);
         assert!(kept.starts_with("line 120"));
         assert!(kept.ends_with("line 199"));
+    }
+
+    #[test]
+    fn a_log_ends_at_the_last_error_the_hosting_marks_in_it() {
+        let mut log: String = (0..200).map(|line| format!("line {line}\n")).collect();
+        log.push_str("Z ##[error]the test failed\n");
+        log.push_str("Z ##[error]Process completed with exit code 1.\n");
+        log.push_str("Z Post job cleanup.\n");
+        let kept = tail(&log);
+        assert!(kept.starts_with("line 122"), "{kept}");
+        assert!(
+            kept.ends_with("Z ##[error]Process completed with exit code 1."),
+            "{kept}"
+        );
     }
 }

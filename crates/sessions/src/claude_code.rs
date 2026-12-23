@@ -14,7 +14,7 @@ use crate::beneath::{names_beneath, open_beneath};
 use crate::harness::{
     Capability, HarnessSession, Observation, OverLimit, Usage, ended, exceeded, over_limit,
 };
-use crate::transcript::{Transcript, limits};
+use crate::transcript::{QUESTION_TOOL, Transcript, limits};
 
 pub const CLAUDE_CODE_CAPABILITIES: &[Capability] = &[
     Capability::ModelChoice,
@@ -24,13 +24,17 @@ pub const CLAUDE_CODE_CAPABILITIES: &[Capability] = &[
     Capability::LimitState,
     Capability::SkillDiscovery,
 ];
-pub const CLAUDE_CODE_VERSIONS: &[&str] = &["2.1.330"];
+pub const CLAUDE_CODE_VERSIONS: &[&str] = &["2.1.355"];
 
 const PROGRAM: &str = "/factory/harness/claude-code";
 const CONFIGURATION: &str = ".claude";
 pub const CLAUDE_CODE_LOGIN: &str = ".claude/.credentials.json";
 const SKILLS: &str = "skills";
 const STATUS: &str = "factory-status.json";
+const QUESTION: &str = "factory-question.json";
+const FIRST_MESSAGE: &str = "factory-first-message.md";
+// Linux refuses one argument of 131 072 bytes or more
+const ARGUMENT_BYTES: usize = 131_071;
 const ROWS: u16 = 50;
 const COLUMNS: u16 = 200;
 const POLL: Duration = Duration::from_millis(200);
@@ -38,7 +42,8 @@ const TYPED: Duration = Duration::from_millis(500);
 const STARTUP: Duration = Duration::from_secs(120);
 const STOPPING: Duration = Duration::from_secs(10);
 // The switches of Claude Code that keep a session from traffic, connectors and marketplaces a step does not need.
-const SWITCHES: [(&str, &str); 3] = [
+const SWITCHES: [(&str, &str); 4] = [
+    ("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1"),
     ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
     ("ENABLE_CLAUDEAI_MCP_SERVERS", "false"),
     ("CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL", "1"),
@@ -46,6 +51,7 @@ const SWITCHES: [(&str, &str); 3] = [
 
 pub struct ClaudeCode {
     pub program: PathBuf,
+    pub silence: Duration,
 }
 
 pub struct ClaudeLaunch<'a> {
@@ -128,6 +134,7 @@ const SUBAGENT: &str = "a subagent transcript";
 const SUBAGENTS: &str = "the subagent transcripts";
 const ALL_TRANSCRIPTS: &str = "the transcripts together";
 const STATUS_FILE: &str = "the status file";
+const QUESTION_FILE: &str = "the question file";
 const TERMINAL: &str = "the terminal output";
 
 fn read_subagents(
@@ -252,6 +259,9 @@ pub struct ClaudeCodeSession {
     turns_reported: u32,
     question_reported: Option<String>,
     started: Instant,
+    silence: Duration,
+    // when a transcript last grew: the sign of life of a Claude Code session
+    heard: Instant,
 }
 
 impl ClaudeCodeSession {
@@ -278,6 +288,9 @@ impl ClaudeCodeSession {
             json!({ "hasCompletedOnboarding": true, "projects": trusted }).to_string(),
         )?;
         let status = inside_home.join(CONFIGURATION).join(STATUS);
+        let question = inside_home.join(CONFIGURATION).join(QUESTION);
+        // moved into place, so that a poll never reads half a question
+        let ask = format!("cat > {0}.new && mv {0}.new {0}", question.display());
         fs::write(
             configuration.join("settings.json"),
             json!({
@@ -285,6 +298,10 @@ impl ClaudeCodeSession {
                 "includeCoAuthoredBy": false,
                 "attribution": { "commit": "", "pr": "" },
                 "statusLine": { "type": "command", "command": format!("cat > {}", status.display()) },
+                "hooks": { "PreToolUse": [{
+                    "matcher": QUESTION_TOOL,
+                    "hooks": [{ "type": "command", "command": ask }],
+                }] },
             })
             .to_string(),
         )?;
@@ -318,7 +335,16 @@ impl ClaudeCodeSession {
             arguments.push(added.to_string_lossy().into_owned());
         }
         arguments.push("--".into());
-        arguments.push(launch.first_message.into());
+        if launch.first_message.len() > ARGUMENT_BYTES {
+            // shortcut: no real session has read its message from this file yet; find another way in if Claude Code is seen to skip or cut it.
+            fs::write(configuration.join(FIRST_MESSAGE), launch.first_message)?;
+            arguments.push(format!(
+                "Your first message is too long for a command line and rests in the file {}. Read that file whole before anything else, in parts where a tool cuts it, and do what it says.",
+                inside_home.join(CONFIGURATION).join(FIRST_MESSAGE).display()
+            ));
+        } else {
+            arguments.push(launch.first_message.into());
+        }
         execution.program = PROGRAM.into();
         execution.arguments = arguments;
         execution.directory = launch.directory.to_path_buf();
@@ -347,6 +373,8 @@ impl ClaudeCodeSession {
             turns_reported: 0,
             question_reported: None,
             started: Instant::now(),
+            silence: harness.silence,
+            heard: Instant::now(),
         })
     }
 
@@ -354,7 +382,15 @@ impl ClaudeCodeSession {
         if let Some(failure) = &self.failure {
             return Err(io::Error::other(failure.clone()));
         }
+        let held = |session: &Self| {
+            session.main.as_ref().map_or(0, Tail::held)
+                + session.subagents.values().map(Tail::held).sum::<u64>()
+        };
+        let before = held(self);
         let read = self.read_files();
+        if held(self) != before {
+            self.heard = Instant::now();
+        }
         if let Err(error) = &read
             && let Some(failure) = over_limit(error)
         {
@@ -381,6 +417,15 @@ impl ClaudeCodeSession {
             Ok(file) => {
                 let status = read_capped(file, STATUS_FILE, caps.status)?;
                 self.limits = limits(&String::from_utf8_lossy(&status));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        match open_beneath(&self.home, &[CONFIGURATION], QUESTION) {
+            Ok(file) => {
+                let call = read_capped(file, QUESTION_FILE, caps.status)?;
+                self.transcript
+                    .read_question(&String::from_utf8_lossy(&call));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -424,12 +469,15 @@ impl HarnessSession for ClaudeCodeSession {
             {
                 let question = question.clone();
                 self.question_reported = Some(id.clone());
-                return Ok(Observation::Question(question));
+                return Ok(question.map_or_else(Observation::Unreadable, Observation::Question));
             }
             if self.main.is_none() && self.started.elapsed() > STARTUP {
                 return Err(io::Error::other(
                     "Claude Code wrote no transcript within two minutes of its start",
                 ));
+            }
+            if self.heard.elapsed() > self.silence {
+                return Ok(Observation::Silent);
             }
             thread::sleep(POLL);
         }
@@ -454,12 +502,17 @@ impl HarnessSession for ClaudeCodeSession {
         Ok(ended(self.isolated.wait()?))
     }
 
+    fn killer(&self) -> sandbox::Killer {
+        self.isolated.killer()
+    }
+
     fn usage(&mut self) -> Usage {
         let _ = self.read();
         Usage {
             tokens: self.main.as_ref().map(|_| self.transcript.tokens()),
             context_at_start: self.transcript.context_at_start,
             model: self.transcript.model.clone(),
+            harness_version: self.transcript.version.clone(),
             seconds: self.started.elapsed().as_secs(),
             limits: self.limits.clone(),
         }

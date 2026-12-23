@@ -11,6 +11,7 @@ pub(crate) const ECHOED_ID_BYTES: usize = 64;
 pub(crate) const REFUSAL: &str = "refused by the factory";
 const RECOMMENDED: &str = "(recommended)";
 const SAID_CHARS: usize = 300;
+const UNREADABLE_CHARS: usize = 2_000;
 
 #[derive(Debug, Default)]
 pub(crate) struct AppServer {
@@ -172,6 +173,12 @@ fn limit(window: &Value) -> Option<Limit> {
 
 pub(crate) fn live_question(params: &Value) -> Option<Vec<LiveQuestion>> {
     asked(params, "question")
+}
+
+// A call of the question tool in another shape, as the owner is told it: the tool and the input that came, bounded.
+pub(crate) fn unreadable_question(tool: &str, input: &Value) -> String {
+    let shown: String = input.to_string().chars().take(UNREADABLE_CHARS).collect();
+    format!("the question tool `{tool}` was called with an input the adapter cannot read: {shown}")
 }
 
 fn asked_in_message(item: &Value) -> Option<Vec<LiveQuestion>> {

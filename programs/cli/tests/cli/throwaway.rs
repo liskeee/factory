@@ -53,8 +53,9 @@ pub fn prepare(factory: &Factory, harness: &str) {
     for (skill, text) in [("tiny-plan", PLAN_SKILL), ("tiny-review", REVIEW_SKILL)] {
         fs::create_dir_all(factory.path(&format!("skills/{skill}"))).unwrap();
         factory.write(&format!("skills/{skill}/SKILL.md"), text);
+        factory.ok(&["skill", "add", &format!("skills/{skill}")]);
     }
-    let origin = "origins/tiny";
+    let origin = "state/factory/mirrors/github/owner/tiny.git";
     fs::create_dir_all(factory.path(origin)).unwrap();
     factory.git(origin, &["init", "--quiet", "--initial-branch=main"]);
     factory.write(&format!("{origin}/names.txt"), "Ada\nLinus\nMargaret\n");
@@ -67,7 +68,15 @@ pub fn prepare(factory: &Factory, harness: &str) {
     factory.note(&format!(
         "The owner sets up a throwaway project with its instructions and one standing answer, for works on {harness}."
     ));
-    factory.ok(&["project", "add", "throwaway", "--repository", "tiny"]);
+    factory.ok(&[
+        "project",
+        "add",
+        "throwaway",
+        "--repository",
+        "tiny=github:owner/tiny",
+        "--base",
+        "main",
+    ]);
     factory.ok(&["flow", "add", "build.flow"]);
     factory.ok(&["flow", "add", "once.flow"]);
     factory.ok(&["flow", "add", "asking.flow"]);
@@ -106,7 +115,7 @@ pub fn logs(factory: &Factory) -> (String, String) {
 pub fn branch_log(factory: &Factory) -> String {
     factory.git(
         "state/factory/works/w1/repositories/tiny",
-        &["log", "--format=%s", "factory/w1"],
+        &["log", "--format=%s", "factory/main/w1"],
     )
 }
 
@@ -189,11 +198,13 @@ pub fn asks_twice_and_finishes_after_two_answers(factory: &Factory, harness: &st
             .to_string(),
     );
     assert_eq!(
-        factory.git(CLONE, &["show", "factory/w1:hello.txt"]).trim(),
+        factory
+            .git(CLONE, &["show", "factory/main/w1:hello.txt"])
+            .trim(),
         "hi"
     );
     assert_eq!(
-        factory.git(CLONE, &["show", "factory/w1:draft.txt"]),
+        factory.git(CLONE, &["show", "factory/main/w1:draft.txt"]),
         draft,
         "the file left uncommitted before the first question is the one the last session committed"
     );
@@ -228,7 +239,7 @@ pub fn a_remark_of_the_owner_is_in_the_first_message(factory: &Factory, harness:
     );
     assert_eq!(sessions_ended(&engine), 2, "{engine}");
     assert_eq!(
-        factory.git(CLONE, &["show", "factory/w1:hello.txt"]),
+        factory.git(CLONE, &["show", "factory/main/w1:hello.txt"]),
         "hello\nremarked\n"
     );
 }

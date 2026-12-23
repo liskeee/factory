@@ -37,6 +37,8 @@ pub enum StepKind {
     Session {
         class: String,
         skill: Option<String>,
+        // the further skills delivered beside the skill of the step
+        skills: Vec<String>,
     },
     Operation(Operation),
     Consent,
@@ -50,6 +52,16 @@ pub struct Step {
 }
 
 impl Step {
+    // the skill of a session step and those it lists, which the factory delivers to its session
+    pub fn delivered_skills(&self) -> Vec<&str> {
+        match &self.kind {
+            StepKind::Session { skill, skills, .. } => {
+                skill.iter().chain(skills).map(String::as_str).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
     pub fn is_checking(&self) -> bool {
         matches!(self.kind, StepKind::Session { .. }) && self.back.is_some()
     }
@@ -61,6 +73,14 @@ pub struct Flow {
     pub rounds: u32,
     pub steps: Vec<Step>,
 }
+
+// The flows the owner's library starts with; one the owner adds under the same name replaces it.
+// shortcut: `audit` waits for `children=`, which comes with child works in stage 4
+pub const LIBRARY: [&str; 3] = [
+    include_str!("../flows/specification.flow"),
+    include_str!("../flows/build.flow"),
+    include_str!("../flows/fix.flow"),
+];
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct FlowError {
@@ -134,6 +154,7 @@ fn parse_step(keyword: &str, words: &[&str], earlier: &[Step]) -> Result<Step, S
     }
     let mut class = None;
     let mut skill = None;
+    let mut skills = Vec::new();
     let mut back = None;
     for setting in settings {
         let Some((key, value)) = setting.split_once('=') else {
@@ -142,6 +163,12 @@ fn parse_step(keyword: &str, words: &[&str], earlier: &[Step]) -> Result<Step, S
         match key {
             "class" if keyword == "session" => class = Some(value.to_string()),
             "skill" if keyword == "session" => skill = Some(value.to_string()),
+            "skills" if keyword == "session" => {
+                if value.split(',').any(str::is_empty) {
+                    return Err(format!("`{setting}` holds an empty name"));
+                }
+                skills = value.split(',').map(str::to_string).collect();
+            }
             "back" => {
                 let target = earlier
                     .iter()
@@ -153,10 +180,18 @@ fn parse_step(keyword: &str, words: &[&str], earlier: &[Step]) -> Result<Step, S
         }
     }
     let kind = match keyword {
-        "session" => StepKind::Session {
-            class: class.ok_or_else(|| format!("session step `{name}` needs a class"))?,
-            skill,
-        },
+        "session" => {
+            if skill.is_none() && !skills.is_empty() {
+                return Err(format!(
+                    "session step `{name}` lists skills and names no skill"
+                ));
+            }
+            StepKind::Session {
+                class: class.ok_or_else(|| format!("session step `{name}` needs a class"))?,
+                skill,
+                skills,
+            }
+        }
         "operation" => StepKind::Operation(
             Operation::from_id(name)
                 .ok_or_else(|| format!("`{name}` is not an operation of the factory"))?,
@@ -210,6 +245,33 @@ mod tests {
     #[test]
     fn refuses_a_consent_step_with_nowhere_to_go_back_to() {
         assert!(Flow::parse("flow f\nrounds 1\nconsent Approve\n").is_err());
+    }
+
+    #[test]
+    fn a_step_lists_further_skills_beside_its_own() {
+        let flow = Flow::parse(
+            "flow f\nrounds 1\nsession Build class=standard skill=build skills=executing-plans,test-driven-development\n",
+        )
+        .unwrap();
+        assert_eq!(
+            flow.steps[0].delivered_skills(),
+            ["build", "executing-plans", "test-driven-development"]
+        );
+        let empty = Flow::parse("flow f\nrounds 1\nsession A class=strong skill=a skills=b,\n")
+            .unwrap_err();
+        assert_eq!(empty.message, "`skills=b,` holds an empty name");
+        let alone = Flow::parse("flow f\nrounds 1\nsession A class=strong skills=b\n").unwrap_err();
+        assert_eq!(
+            alone.message,
+            "session step `A` lists skills and names no skill"
+        );
+    }
+
+    #[test]
+    fn the_library_flows_parse() {
+        for text in LIBRARY {
+            Flow::parse(text).unwrap();
+        }
     }
 
     #[test]

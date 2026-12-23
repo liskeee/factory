@@ -1,40 +1,41 @@
-use crate::acp::AcpConfiguration;
-use crate::harness::Capability;
+use serde_json::json;
+
+use crate::configuration::AcpConfiguration;
 
 // Snapshots are off: 1.x kept them in the data directory, which is the owner's own here.
 const CONFIG: &str = r#"{"update": "disable", "share": "disabled", "automations": false, "snapshots": false, "lsp": false, "permissions": [{"action": "*", "resource": "*", "effect": "allow"}], "policies": [{"action": "provider.use", "resource": "opencode", "effect": "deny"}]}
 "#;
 
 // Token usage is not declared: the usage of a turn leaves out the subagents (ticket 56).
-pub const OPENCODE: AcpConfiguration = AcpConfiguration {
-    name: "opencode",
-    title: "OpenCode",
-    program: "opencode",
-    arguments: &["acp"],
-    environment: &[
-        ("OPENCODE_DISABLE_AUTOUPDATE", "true"),
-        ("OPENCODE_DISABLE_MODELS_FETCH", "1"),
-    ],
-    // The login is a row of opencode.db, which SQLite keeps as three files it creates and removes;
-    // the owner's sessions, projects and logs rest in the same directory (ticket 56).
-    login: &[".local/share/opencode"],
-    files: &[(".config/opencode/opencode.json", CONFIG)],
-    directories: &[],
-    skills: ".config/opencode/skills",
-    models: &[
-        ("strong", "openai/gpt-6.2-sol", None),
-        ("standard", "openai/gpt-6.1-terra", None),
-        ("fast", "openai/gpt-6-luna", None),
-    ],
-    refused: &[],
-    question_tool: Some("question"),
-    capabilities: &[
-        Capability::ModelChoice,
-        Capability::Remark,
-        Capability::SkillDiscovery,
-    ],
-    versions: &["2.4.1"],
-};
+// The login is a row of opencode.db, which SQLite keeps as three files it creates and removes;
+// the owner's sessions, projects and logs rest in the same directory (ticket 56).
+pub fn opencode() -> AcpConfiguration {
+    AcpConfiguration::read(
+        &json!({
+            "name": "opencode",
+            "title": "OpenCode",
+            "program": "opencode",
+            "arguments": ["acp"],
+            "environment": {
+                "OPENCODE_DISABLE_AUTOUPDATE": "true",
+                "OPENCODE_DISABLE_MODELS_FETCH": "1"
+            },
+            "login": [".local/share/opencode"],
+            "files": { ".config/opencode/opencode.json": CONFIG },
+            "skills": ".config/opencode/skills",
+            "models": {
+                "strong": { "model": "openai/gpt-6.2-sol" },
+                "standard": { "model": "openai/gpt-6.1-terra" },
+                "fast": { "model": "openai/gpt-6-luna" }
+            },
+            "hosts": ["chatgpt.com"],
+            "question_tool": "question",
+            "versions": ["2.4.1"]
+        })
+        .to_string(),
+    )
+    .expect("the built-in configuration of OpenCode is of the form")
+}
 
 #[cfg(test)]
 mod tests {
@@ -42,12 +43,15 @@ mod tests {
 
     #[test]
     fn each_class_names_a_model() {
-        assert_eq!(OPENCODE.model("strong"), Some(("openai/gpt-6.2-sol", None)));
-        assert_eq!(
-            OPENCODE.model("standard"),
-            Some(("openai/gpt-6.1-terra", None))
-        );
-        assert_eq!(OPENCODE.model("fast"), Some(("openai/gpt-6-luna", None)));
-        assert_eq!(OPENCODE.model("huge"), None);
+        let opencode = opencode();
+        let model = |class| {
+            opencode
+                .model(class)
+                .map(|entry| (entry.model.as_str(), entry.effort.as_deref()))
+        };
+        assert_eq!(model("strong"), Some(("openai/gpt-6.2-sol", None)));
+        assert_eq!(model("standard"), Some(("openai/gpt-6.1-terra", None)));
+        assert_eq!(model("fast"), Some(("openai/gpt-6-luna", None)));
+        assert_eq!(model("huge"), None);
     }
 }

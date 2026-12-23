@@ -1,32 +1,54 @@
 mod arguments;
 mod client;
+mod interrupt;
 mod output;
 
 use std::fs;
-use std::path::{Component, Path};
+use std::io::{self, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
-use std::thread;
 use std::time::Duration;
 
-use contracts::{Failure, Keep, Reply, RepositoryChoice, Request, Response, StatusView};
+use contracts::{
+    Failure, Keep, Reply, RepositoryChoice, RepositorySetting, Request, Response, SentFile,
+    StatusView,
+};
 
 use arguments::Arguments;
+use interrupt::Interrupt;
 
 const HELP: &str = "factory - the native Software Factory
 
 Entry points:
-  factory project add <project> --repository <name>... [--forbid <operation>]
+  factory project add <project> --repository <name>=github:<owner>/<repository> --base <branch>... [--forbid <operation>]...
+  factory project repository <project> <name>=github:<owner>/<repository> --base <branch>
+  factory project forbid|toolchains|host-tools <project> [<word>]...
+  factory project harness <project> <harness>
+  factory project flow <project> [<flow>]
+  factory project show <project>
+  factory harness add <file>
+  factory harness program <harness> <path>  the program of a harness on this machine
+  factory harness list|show [<harness>]
   factory flow add <file> [--project <project>]
+  factory flow default <flow>
+  factory flow show <flow> [--project <project>]
+  factory flow list [--project <project>] [--harness <harness>]
+  factory skill add <directory> [--project <project>]
+  factory skill list [--project <project>]
   factory instructions set <project> <repository> <file>
   factory answers add|list|remove ...      standing answers
-  factory work file <project> --flow <flow> --harness <harness> <request>
+  factory work file <project> [--flow <flow>] [--harness <harness>] <request>
+  factory work list [--project <project>] [--all]
   factory work show|files|read|export <work> ...
-  factory work retry <work>                one more round for a work stopped at its round limit
   factory pending                          decisions waiting for the owner
-  factory answer <work> <text>             answer a question of a work
+  factory answer <work> <text>             answer a question or decline a flow proposal
   factory consent <work> pass|fail         end a consent step
+  factory work remark <work> <text>        send a remark to a work
+  factory work retry|back|pass|end <work>  answer a stop, or end a work
+  factory work flow <work> <flow>          change the flow of a waiting work
 
-Every command takes --json; work file, work retry, answer and consent take --wait.
+Every command takes --json. The commands that move a work take --wait.
+A request, an answer and a remark take --attach <file>, once for each file.
 ";
 
 enum Plan {
@@ -41,36 +63,96 @@ enum Plan {
     },
 }
 
-fn main() -> ExitCode {
-    let mut arguments = Arguments::new(std::env::args().skip(1).collect());
-    let json = arguments.flag("--json");
-    if arguments.is_empty() {
-        print!("{HELP}");
-        return ExitCode::SUCCESS;
+// Why a command sent nothing: the owner wrote it wrong, or this program could not carry it out.
+enum Fault {
+    Usage(String),
+    Failed(Failure),
+}
+
+impl From<String> for Fault {
+    fn from(usage: String) -> Fault {
+        Fault::Usage(usage)
     }
-    let plan = match plan(&mut arguments) {
-        Ok(plan) => plan,
-        Err(usage) => {
-            eprintln!("factory: {usage}\n\n{HELP}");
-            return ExitCode::from(2);
+}
+
+impl From<&str> for Fault {
+    fn from(usage: &str) -> Fault {
+        Fault::Usage(usage.into())
+    }
+}
+
+impl From<Failure> for Fault {
+    fn from(failure: Failure) -> Fault {
+        Fault::Failed(failure)
+    }
+}
+
+fn main() -> ExitCode {
+    // an argument that is not UTF-8 is one no command takes; `--json` beside it is read all the same
+    let mut words = Vec::new();
+    let mut not_utf8 = None;
+    for argument in std::env::args_os().skip(1) {
+        match argument.into_string() {
+            Ok(word) => words.push(word),
+            Err(argument) => {
+                not_utf8.get_or_insert(argument);
+            }
         }
+    }
+    let mut arguments = Arguments::new(words);
+    let json = arguments.flag("--json");
+    let done = match not_utf8 {
+        Some(argument) => Err(Fault::Usage(format!(
+            "the argument `{}` is not UTF-8",
+            argument.to_string_lossy()
+        ))),
+        None if arguments.is_empty() => output::write(HELP.as_bytes())
+            .map(|()| ExitCode::SUCCESS)
+            .map_err(Fault::Failed),
+        None => plan(&mut arguments).and_then(|plan| Ok(run(plan, json)?)),
     };
-    match run(plan, json) {
+    match done {
         Ok(code) => code,
-        Err(failure) => {
+        Err(Fault::Usage(usage)) => {
+            // a failure that cannot be written, to either stream, is told by the status alone
             if json {
-                output::json(&Response::Refused(failure));
+                let _ = output::json(&Response::Refused(Failure {
+                    code: "usage".into(),
+                    description: usage,
+                    retry_safe: false,
+                    problems: Vec::new(),
+                }));
             } else {
-                eprintln!(
+                let _ = writeln!(io::stderr(), "factory: {usage}\n\n{HELP}");
+            }
+            ExitCode::from(2)
+        }
+        Err(Fault::Failed(failure)) => {
+            let status = if failure.code == "wait-interrupted" {
+                130
+            } else {
+                1
+            };
+            if json {
+                let _ = output::json(&Response::Refused(failure));
+            } else {
+                let _ = writeln!(
+                    io::stderr(),
                     "factory: refused ({}): {}",
-                    failure.code, failure.description
+                    failure.code,
+                    failure.description
                 );
                 for problem in &failure.problems {
                     let field = problem.field.as_deref().unwrap_or("-");
-                    eprintln!("  {field}: {} ({})", problem.description, problem.code);
+                    let _ = writeln!(
+                        io::stderr(),
+                        "  {field}: {} ({})",
+                        problem.description,
+                        problem.code
+                    );
                 }
             }
-            ExitCode::FAILURE
+            ExitCode::from(status)
         }
     }
 }
@@ -83,29 +165,95 @@ fn send(request: Request, done: String) -> Plan {
     }
 }
 
-fn plan(arguments: &mut Arguments) -> Result<Plan, String> {
+fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
     let group = arguments.word("a command")?;
     let plan = match group.as_str() {
-        "project" => {
-            arguments.expect("add")?;
-            let repositories = arguments.all("--repository");
-            let forbidden = arguments.all("--forbid");
-            let project = arguments.word("a project")?;
-            let done = format!("added project {project}");
-            send(
-                Request::AddProject {
-                    project,
-                    repositories,
-                    forbidden,
-                },
-                done,
-            )
-        }
+        "project" => project_plan(arguments)?,
         "flow" => {
-            arguments.expect("add")?;
+            let action = arguments.word("add, default, show or list")?;
+            match action.as_str() {
+                "add" => {
+                    let project = arguments.option("--project");
+                    let text = read_text(&arguments.word("a flow file")?)?;
+                    send(Request::AddFlow { project, text }, String::new())
+                }
+                "default" => send(
+                    Request::SetOwnerDefaultFlow {
+                        flow: arguments.word("a flow")?,
+                    },
+                    "set the default flow".into(),
+                ),
+                "show" => {
+                    let project = arguments.option("--project");
+                    let flow = arguments.word("a flow")?;
+                    send(Request::ShowFlow { flow, project }, String::new())
+                }
+                "list" => {
+                    let project = arguments.option("--project");
+                    let harness = arguments.option("--harness");
+                    send(Request::ListFlows { project, harness }, String::new())
+                }
+                other => return Err(format!("unknown action `flow {other}`").into()),
+            }
+        }
+        "harness" => {
+            let action = arguments.word("add, program, list or show")?;
+            match action.as_str() {
+                "program" => {
+                    let harness = arguments.word("a harness")?;
+                    let path = arguments.word("the location of its program")?;
+                    let path = std::path::absolute(&path)
+                        .ok()
+                        .and_then(|path| path.to_str().map(str::to_string))
+                        .ok_or_else(|| format!("`{path}` cannot be made an absolute path"))?;
+                    let done = format!("set the program of {harness} to {path}");
+                    send(Request::NameHarnessProgram { harness, path }, done)
+                }
+                "add" => {
+                    let text = read_text(&arguments.word("a harness configuration file")?)?;
+                    send(Request::AddHarness { text }, String::new())
+                }
+                "list" => send(Request::ListHarnesses, String::new()),
+                "show" => send(
+                    Request::ShowHarness {
+                        harness: arguments.word("a harness")?,
+                    },
+                    String::new(),
+                ),
+                other => return Err(format!("unknown action `harness {other}`").into()),
+            }
+        }
+        "skill" => {
+            let action = arguments.word("add or list")?;
             let project = arguments.option("--project");
-            let text = read_text(&arguments.word("a flow file")?)?;
-            send(Request::AddFlow { project, text }, String::new())
+            match action.as_str() {
+                "add" => {
+                    let directory = arguments.word("a skill directory")?;
+                    // named after the path as the owner wrote it, links kept; one that ends in no name, as `.` does, is resolved
+                    let named = match Path::new(&directory).file_name() {
+                        Some(_) => PathBuf::from(&directory),
+                        None => fs::canonicalize(&directory)
+                            .map_err(|error| unreadable(&directory, error))?,
+                    };
+                    let skill = named
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_string)
+                        .ok_or_else(|| format!("{directory} names no skill"))?;
+                    let mut files = Vec::new();
+                    skill_files(Path::new(&directory), "", &mut files)?;
+                    send(
+                        Request::AddSkill {
+                            project,
+                            skill,
+                            files,
+                        },
+                        String::new(),
+                    )
+                }
+                "list" => send(Request::ListSkills { project }, String::new()),
+                other => return Err(format!("unknown action `skill {other}`").into()),
+            }
         }
         "instructions" => {
             arguments.expect("set")?;
@@ -124,19 +272,22 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, String> {
         }
         "answers" => {
             let action = arguments.word("add, list or remove")?;
-            let project = arguments.option("--project");
             match action.as_str() {
                 "add" => {
+                    let project = arguments.option("--project");
                     let text = arguments.word("a text")?;
                     send(Request::AddStandingAnswer { project, text }, String::new())
                 }
-                "list" => send(Request::ListStandingAnswers { project }, String::new()),
+                "list" => {
+                    let project = arguments.option("--project");
+                    send(Request::ListStandingAnswers { project }, String::new())
+                }
                 "remove" => {
                     let id = arguments.number("a standing answer id")?;
                     let done = format!("removed standing answer {id}");
                     send(Request::RemoveStandingAnswer { id }, done)
                 }
-                other => return Err(format!("unknown action `answers {other}`")),
+                other => return Err(format!("unknown action `answers {other}`").into()),
             }
         }
         "work" => work_plan(arguments)?,
@@ -150,24 +301,36 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, String> {
                 None => None,
                 Some("project") => Some(Keep::Project),
                 Some("all") => Some(Keep::All),
-                Some(other) => return Err(format!("--keep takes project or all, not `{other}`")),
+                Some(other) => {
+                    return Err(format!("--keep takes project or all, not `{other}`").into());
+                }
             };
+            let attachments = attachments(arguments)?;
             let work = arguments.word("a work")?;
             let text = arguments.word("an answer")?;
             Plan::Send {
                 done: format!("answered {work}"),
                 wait_for: wait.then(|| work.clone()),
-                request: Request::Answer { work, text, keep },
+                request: Request::Answer {
+                    work,
+                    text,
+                    keep,
+                    attachments,
+                },
             }
         }
         "consent" => {
             let wait = arguments.flag("--wait");
             let remark = arguments.option("--remark");
+            let attachments = attachments(arguments)?;
+            if remark.is_none() && !attachments.is_empty() {
+                return Err("--attach goes with --remark".into());
+            }
             let work = arguments.word("a work")?;
             let passed = match arguments.word("pass or fail")?.as_str() {
                 "pass" => true,
                 "fail" => false,
-                other => return Err(format!("consent takes pass or fail, not `{other}`")),
+                other => return Err(format!("consent takes pass or fail, not `{other}`").into()),
             };
             let verdict = if passed { "passed" } else { "did not pass" };
             Plan::Send {
@@ -177,24 +340,122 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, String> {
                     work,
                     passed,
                     remark,
+                    attachments,
                 },
             }
         }
-        other => return Err(format!("unknown command `{other}`")),
+        other => return Err(format!("unknown command `{other}`").into()),
     };
     arguments.finish()?;
     Ok(plan)
 }
 
-fn work_plan(arguments: &mut Arguments) -> Result<Plan, String> {
-    let action = arguments.word("file, show, files, read, retry or export")?;
+// `<name>=<address>` of a repository, with the base branch `--base` gave for it
+fn repository_setting(word: &str, base: String) -> Result<RepositorySetting, String> {
+    let (name, address) = word
+        .split_once('=')
+        .ok_or_else(|| format!("`{word}` is no <name>=github:<owner>/<repository>"))?;
+    Ok(RepositorySetting {
+        name: name.into(),
+        address: address.into(),
+        base,
+    })
+}
+
+fn project_plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
+    let action =
+        arguments.word("add, repository, forbid, toolchains, host-tools, harness, flow or show")?;
+    if action == "add" {
+        let repositories = arguments.all("--repository");
+        let bases = arguments.all("--base");
+        if repositories.len() != bases.len() {
+            return Err("project add takes one --base for each --repository".into());
+        }
+        let forbidden = arguments.all("--forbid");
+        let project = arguments.word("a project")?;
+        let repositories = repositories
+            .iter()
+            .zip(bases)
+            .map(|(word, base)| repository_setting(word, base))
+            .collect::<Result<_, _>>()?;
+        let done = format!("added project {project}");
+        return Ok(send(
+            Request::AddProject {
+                project,
+                repositories,
+                forbidden,
+            },
+            done,
+        ));
+    }
+    let base = arguments.option("--base");
+    if base.is_some() && action != "repository" {
+        return Err("--base goes with project add and project repository".into());
+    }
+    let project = arguments.word("a project")?;
+    let (request, done) = match action.as_str() {
+        "repository" => {
+            let word = arguments.word("<name>=github:<owner>/<repository>")?;
+            let repository =
+                repository_setting(&word, base.ok_or("project repository needs --base")?)?;
+            let done = format!("set repository {} of {project}", repository.name);
+            (
+                Request::SetRepository {
+                    project: project.clone(),
+                    repository,
+                },
+                done,
+            )
+        }
+        "forbid" => (
+            Request::SetForbidden {
+                project: project.clone(),
+                forbidden: arguments.words(),
+            },
+            format!("set the forbidden operations of {project}"),
+        ),
+        "toolchains" => (
+            Request::SetToolchains {
+                project: project.clone(),
+                toolchains: arguments.words(),
+            },
+            format!("set the toolchains of {project}"),
+        ),
+        "host-tools" => (
+            Request::SetHostTools {
+                project: project.clone(),
+                host_tools: arguments.words(),
+            },
+            format!("set the host tools of {project}"),
+        ),
+        "harness" => (
+            Request::SetHarness {
+                project: project.clone(),
+                harness: arguments.word("a harness")?,
+            },
+            format!("set the harness of {project}"),
+        ),
+        "flow" => (
+            Request::SetDefaultFlow {
+                project: project.clone(),
+                flow: arguments.word("a flow").ok(),
+            },
+            format!("set the default flow of {project}"),
+        ),
+        "show" => (Request::ShowProject { project }, String::new()),
+        other => return Err(format!("unknown command `project {other}`").into()),
+    };
+    Ok(send(request, done))
+}
+
+fn work_plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
+    let action = arguments
+        .word("file, list, show, files, read, export, remark, retry, back, pass, end or flow")?;
     Ok(match action.as_str() {
         "file" => {
             let wait = arguments.flag("--wait");
-            let flow = arguments.option("--flow").ok_or("work file needs --flow")?;
-            let harness = arguments
-                .option("--harness")
-                .ok_or("work file needs --harness")?;
+            let flow = arguments.option("--flow");
+            let harness = arguments.option("--harness");
             let earlier = arguments.option("--earlier");
             let writable = arguments.all("--repository");
             let read_only = arguments.all("--read-only");
@@ -202,8 +463,20 @@ fn work_plan(arguments: &mut Arguments) -> Result<Plan, String> {
                 .into_iter()
                 .map(|name| (name, true))
                 .chain(read_only.into_iter().map(|name| (name, false)))
-                .map(|(name, writable)| RepositoryChoice { name, writable })
+                .map(|(word, writable)| match word.split_once('=') {
+                    Some((name, base)) => RepositoryChoice {
+                        name: name.into(),
+                        writable,
+                        base: Some(base.into()),
+                    },
+                    None => RepositoryChoice {
+                        name: word,
+                        writable,
+                        base: None,
+                    },
+                })
                 .collect();
+            let attachments = attachments(arguments)?;
             let project = arguments.word("a project")?;
             let request = arguments.word("a request")?;
             Plan::Send {
@@ -214,10 +487,16 @@ fn work_plan(arguments: &mut Arguments) -> Result<Plan, String> {
                     earlier,
                     repositories,
                     request,
+                    attachments,
                 },
                 done: String::new(),
                 wait_for: wait.then(String::new),
             }
+        }
+        "list" => {
+            let project = arguments.option("--project");
+            let all = arguments.flag("--all");
+            send(Request::ListWorks { project, all }, String::new())
         }
         "show" => send(
             Request::ShowWork {
@@ -225,49 +504,196 @@ fn work_plan(arguments: &mut Arguments) -> Result<Plan, String> {
             },
             String::new(),
         ),
-        "files" => send(
-            Request::ListFiles {
-                work: arguments.word("a work")?,
-            },
-            String::new(),
-        ),
+        "files" => {
+            let unfinished = arguments.flag("--unfinished");
+            let work = arguments.word("a work")?;
+            let request = match unfinished {
+                true => Request::UnfinishedFiles { work, path: None },
+                false => Request::ListFiles { work },
+            };
+            send(request, String::new())
+        }
         "read" => {
+            let unfinished = arguments.flag("--unfinished");
             let step = arguments.option("--step");
-            let round = match arguments.option("--round") {
-                Some(round) => Some(round.parse().map_err(|_| "--round takes a number")?),
+            let visit = match arguments.option("--visit") {
+                Some(visit) => Some(visit.parse().map_err(|_| "--visit takes a number")?),
                 None => None,
             };
+            if visit.is_some() && step.is_none() {
+                return Err("--visit goes with --step".into());
+            }
+            if unfinished && step.is_some() {
+                return Err("--unfinished does not go with --step".into());
+            }
             let work = arguments.word("a work")?;
             let path = arguments.word("a path")?;
-            send(
-                Request::ReadFile {
+            let request = match unfinished {
+                true => Request::UnfinishedFiles {
+                    work,
+                    path: Some(path),
+                },
+                false => Request::ReadFile {
                     work,
                     path,
                     step,
-                    round,
+                    visit,
                 },
-                String::new(),
-            )
+            };
+            send(request, String::new())
+        }
+        "remark" => {
+            let attachments = attachments(arguments)?;
+            let work = arguments.word("a work")?;
+            let text = arguments.word("a remark")?;
+            let done = format!("added a remark to {work}");
+            let request = Request::Remark {
+                work,
+                text,
+                attachments,
+            };
+            send(request, done)
         }
         "retry" => {
             let wait = arguments.flag("--wait");
+            let rounds = match arguments.option("--rounds") {
+                Some(rounds) => match rounds.parse() {
+                    Ok(rounds) if rounds >= 1 => Some(rounds),
+                    _ => return Err("--rounds takes a whole number, 1 or more".into()),
+                },
+                None => None,
+            };
             let work = arguments.word("a work")?;
             Plan::Send {
-                done: format!("gave {work} one more round"),
+                done: format!("retried {work}"),
                 wait_for: wait.then(|| work.clone()),
-                request: Request::Retry { work },
+                request: Request::Retry { work, rounds },
+            }
+        }
+        "back" => {
+            let wait = arguments.flag("--wait");
+            let to = arguments.option("--to").ok_or("work back needs --to")?;
+            let remark = arguments
+                .option("--remark")
+                .ok_or("work back needs --remark")?;
+            let attachments = attachments(arguments)?;
+            let work = arguments.word("a work")?;
+            Plan::Send {
+                done: format!("sent {work} back to {to}"),
+                wait_for: wait.then(|| work.clone()),
+                request: Request::Back {
+                    work,
+                    to,
+                    remark,
+                    attachments,
+                },
+            }
+        }
+        "pass" => {
+            let wait = arguments.flag("--wait");
+            let work = arguments.word("a work")?;
+            Plan::Send {
+                done: format!("passed the stopped step of {work}"),
+                wait_for: wait.then(|| work.clone()),
+                request: Request::Pass { work },
+            }
+        }
+        "end" => {
+            let wait = arguments.flag("--wait");
+            let work = arguments.word("a work")?;
+            Plan::Send {
+                done: format!("ended {work}"),
+                wait_for: wait.then(|| work.clone()),
+                request: Request::End { work },
+            }
+        }
+        "flow" => {
+            let wait = arguments.flag("--wait");
+            let at = arguments.option("--at");
+            let work = arguments.word("a work")?;
+            let flow = arguments.word("a flow")?;
+            Plan::Send {
+                done: format!("changed the flow of {work} to {flow}"),
+                wait_for: wait.then(|| work.clone()),
+                request: Request::ChangeFlow { work, flow, at },
             }
         }
         "export" => Plan::Export {
             work: arguments.word("a work")?,
             directory: arguments.word("a directory")?,
         },
-        other => return Err(format!("unknown action `work {other}`")),
+        other => return Err(format!("unknown action `work {other}`").into()),
     })
 }
 
-fn read_text(file: &str) -> Result<String, String> {
-    fs::read_to_string(file).map_err(|error| format!("{file}: {error}"))
+// Every regular file under the directory of a skill, with its path inside it; links and special files stay behind,
+// and so does the `.git` of a checkout, which the store cannot keep.
+fn skill_files(directory: &Path, prefix: &str, files: &mut Vec<SentFile>) -> Result<(), Failure> {
+    let failed = |error| unreadable(&directory.display().to_string(), error);
+    let mut entries: Vec<_> = fs::read_dir(directory)
+        .and_then(|entries| entries.collect::<Result<_, _>>())
+        .map_err(failed)?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name = name.to_str().ok_or_else(|| {
+            client::local(format!(
+                "a file name in {} is not UTF-8",
+                directory.display()
+            ))
+        })?;
+        if name == ".git" {
+            continue;
+        }
+        let path = match prefix {
+            "" => name.to_string(),
+            _ => format!("{prefix}/{name}"),
+        };
+        let kind = entry.file_type().map_err(failed)?;
+        if kind.is_dir() {
+            skill_files(&entry.path(), &path, files)?;
+        } else if kind.is_file() {
+            let content = fs::read(entry.path()).map_err(failed)?;
+            files.push(SentFile { path, content });
+        }
+    }
+    Ok(())
+}
+
+fn read_text(file: &str) -> Result<String, Failure> {
+    fs::read_to_string(file).map_err(|error| unreadable(file, error))
+}
+
+fn unreadable(path: &str, error: std::io::Error) -> Failure {
+    client::local(format!("{path}: {error}"))
+}
+
+// Each file of `--attach`, under the last component of its path.
+fn attachments(arguments: &mut Arguments) -> Result<Vec<SentFile>, Fault> {
+    let mut files: Vec<SentFile> = Vec::new();
+    for path in arguments.all("--attach") {
+        let name = Path::new(&path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| format!("`{path}` names no file"))?;
+        if files.iter().any(|file| file.path == name) {
+            return Err(format!("two attachments are named `{name}`").into());
+        }
+        let failed = |error| unreadable(&path, error);
+        // a file over the limit is not read
+        if fs::metadata(&path).map_err(failed)?.len() > contracts::FILE_LIMIT {
+            return Err(client::local(format!(
+                "{path} holds more than the limit of {} bytes",
+                contracts::FILE_LIMIT
+            ))
+            .into());
+        }
+        files.push(SentFile {
+            path: name.into(),
+            content: fs::read(&path).map_err(failed)?,
+        });
+    }
+    Ok(files)
 }
 
 fn run(plan: Plan, json: bool) -> Result<ExitCode, Failure> {
@@ -281,9 +707,10 @@ fn run(plan: Plan, json: bool) -> Result<ExitCode, Failure> {
                 export(&directory, &file.path, &file.content)?;
             }
             if json {
-                output::json(&Response::Ok(reply));
+                output::exported(files)?;
             } else {
-                println!("exported {} files of {work} to {directory}", files.len());
+                let done = format!("exported {} files of {work} to {directory}\n", files.len());
+                output::write(done.as_bytes())?;
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -292,19 +719,35 @@ fn run(plan: Plan, json: bool) -> Result<ExitCode, Failure> {
             done,
             wait_for,
         } => {
-            let reply = client::send(request)?;
+            let ending = matches!(request, Request::End { .. });
+            let mut reply = client::send(request)?;
+            let views = match &mut reply {
+                Reply::Harness(view) => std::slice::from_mut(&mut **view),
+                Reply::Harnesses { harnesses } => harnesses.as_mut_slice(),
+                _ => &mut [],
+            };
+            for view in views {
+                // no executor on this machine names no location
+                let asked = Request::ShowHarnessProgram {
+                    harness: view.harness.clone(),
+                };
+                if let Ok(Reply::HarnessProgram { program }) = client::send(asked) {
+                    view.program = program;
+                }
+            }
             let Some(work) = wait_for else {
-                output::reply(&reply, &done, json);
+                output::reply(&reply, &done, json)?;
                 return Ok(ExitCode::SUCCESS);
             };
             let work = match &reply {
                 Reply::WorkFiled { work } => work.clone(),
                 _ => work,
             };
+            let interrupt = Interrupt::block();
             if !json {
-                output::reply(&reply, &done, json);
+                output::reply(&reply, &done, json)?;
             }
-            wait(&work, json)
+            wait(&work, ending, &interrupt, json)
         }
     }
 }
@@ -325,25 +768,60 @@ fn export(directory: &str, path: &str, content: &[u8]) -> Result<(), Failure> {
         .map_err(|error| client::local(format!("{}: {error}", target.display())))
 }
 
-fn wait(work: &str, json: bool) -> Result<ExitCode, Failure> {
+fn wait(work: &str, ending: bool, interrupt: &Interrupt, json: bool) -> Result<ExitCode, Failure> {
     loop {
         let reply = client::send(Request::ShowWork {
             work: work.to_string(),
-        })?;
+        })
+        .map_err(|failure| lost(work, failure))?;
         let Reply::Work(view) = &reply else {
             return Err(client::unexpected(&reply));
         };
-        let settled = match view.status {
-            StatusView::Running { .. } => None,
-            StatusView::Stopped { .. } | StatusView::WaitingForExecutor { .. } => {
-                Some(ExitCode::FAILURE)
-            }
-            _ => Some(ExitCode::SUCCESS),
-        };
-        if let Some(code) = settled {
-            output::reply(&reply, "", json);
-            return Ok(code);
+        if let Some(status) = exit_status(&view.status, ending) {
+            output::reply(&reply, "", json)?;
+            return Ok(ExitCode::from(status));
         }
-        thread::sleep(Duration::from_millis(20));
+        if interrupt.came_within(Duration::from_millis(20)) {
+            return Err(Failure {
+                code: "wait-interrupted".into(),
+                description: format!(
+                    "stopped waiting; the command was accepted and {work} goes on: see factory work show {work}"
+                ),
+                retry_safe: false,
+                problems: Vec::new(),
+            });
+        }
+    }
+}
+
+fn exit_status(status: &StatusView, ending: bool) -> Option<u8> {
+    Some(match status {
+        StatusView::Running { .. } | StatusView::WaitingForBudget { .. } => return None,
+        StatusView::WaitingAnswer { .. }
+        | StatusView::WaitingConsent { .. }
+        | StatusView::WaitingProposal { .. } => 10,
+        StatusView::Stopped { .. } => 11,
+        StatusView::WaitingForExecutor { .. } => 12,
+        StatusView::Ended { cleaned: false, .. } if ending => return None,
+        StatusView::Ended { outcome, .. } if outcome == "cancelled" && !ending => 13,
+        StatusView::Ended { .. } => 0,
+    })
+}
+
+fn lost(work: &str, failure: Failure) -> Failure {
+    if !matches!(
+        failure.code.as_str(),
+        "engine-unreachable" | "connection-lost"
+    ) {
+        return failure;
+    }
+    Failure {
+        code: "wait-lost".into(),
+        description: format!(
+            "lost the engine while waiting ({}); the command was accepted: see factory work show {work}",
+            failure.description
+        ),
+        retry_safe: false,
+        problems: Vec::new(),
     }
 }

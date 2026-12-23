@@ -1,29 +1,37 @@
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use contracts::{
-    FILE_LIMIT, FOLDER_LIMIT, Failure, FolderFile, LimitWindow, RepositoryCommit, SessionOrder,
-    SessionReport, SessionStart, SessionUsage,
+    FILE_LIMIT, FOLDER_LIMIT, Failure, FolderFile, LimitWindow, Progress, RepositoryCommit,
+    SessionOrder, SessionReport, SessionStart, SessionUsage, write_message,
 };
 use repositories::{Handed, WorkClone};
-use sandbox::{Execution, Grant, Mediation, Role, SESSION_HOME};
+use sandbox::{Execution, Grant, Killer, Mediation, Role, SESSION_HOME};
 use sessions::{
-    Acp, AcpConfiguration, AcpLaunch, AcpSession, Capability, ClaudeCode, ClaudeCodeSession,
-    ClaudeLaunch, Codex, CodexLaunch, CodexSession, FirstMessage, HarnessSession, LiveQuestion,
-    Observation, REMINDER, SessionRepository, SkillDelivery, StandInHarness, StandInSession, Usage,
+    Acp, AcpConfiguration, AcpLaunch, AcpSession, Capability, ClassEntry, ClaudeCode,
+    ClaudeCodeSession, ClaudeLaunch, Codex, CodexLaunch, CodexSession, FirstMessage,
+    HarnessSession, LiveQuestion, Observation, REMINDER, SessionRepository, SkillDelivery,
+    StandInHarness, StandInSession, Usage,
 };
 
 use crate::Options;
 
 pub const UNRESOLVED: &str = "unresolved-execution";
+const SILENT: &str = "the session showed no sign of life for 30 minutes";
 const STEPS: &str = "steps";
 const FACTORY_FILES: &str = "factory";
 const REQUEST: &str = "factory/request.md";
 const RESULT_LIMIT: u64 = 1_000_000;
+// the running total goes to the engine when it changed, at most once in this time
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 const ASKED_QUESTION_CHARS: usize = 100_000;
 const ASKED_RECOMMENDATION_CHARS: usize = 10_000;
 const FOLDER: &str = "/factory/folder";
@@ -33,16 +41,18 @@ const RESULT_FILE: &str = "/factory/result/result.json";
 const REPOSITORIES: &str = "/factory/repositories";
 const SKILLS: &str = "/factory/skills";
 const TOOLCHAINS: &str = "/factory/toolchains";
+const HARNESS_TOOLS: &str = "/factory/harness-tools";
 const CACHE: &str = "/factory/cache";
 // the caches of package managers that rest in the kept cache of the work
-const CACHES: [(&str, &str); 3] = [
+const CACHES: [(&str, &str); 4] = [
     ("COREPACK_HOME", "corepack"),
     ("npm_config_store_dir", "pnpm-store"),
     ("npm_config_cache", "npm"),
+    ("CARGO_HOME", "cargo"),
 ];
-const STAND_IN: &str = "stand-in";
-const CLAUDE_CODE: &str = "claude-code";
-const CODEX: &str = "codex";
+pub const STAND_IN: &str = "stand-in";
+pub const CLAUDE_CODE: &str = "claude-code";
+pub const CODEX: &str = "codex";
 
 struct Layout {
     folder: PathBuf,
@@ -64,18 +74,103 @@ struct HeldClone {
     clone: WorkClone,
 }
 
-pub fn run(options: &Options, order: &SessionOrder) -> SessionReport {
-    match run_session(options, order) {
+// The engine closes the connection of a session to stop it, as when the owner ends the work; a gone engine does the same.
+// The connection also carries the running total of the session to the engine.
+#[derive(Clone, Default)]
+pub struct EngineWatch {
+    held: Arc<Mutex<(bool, Option<Killer>)>>,
+    // the connection of the order and the running total last sent on it, with its time
+    progress: Option<Arc<Mutex<ToEngine>>>,
+}
+
+// a running total sent to the engine, and when
+type Sent = (u64, Instant);
+type ToEngine = (UnixStream, Option<Sent>);
+
+impl EngineWatch {
+    pub fn start(connection: &UnixStream) -> io::Result<EngineWatch> {
+        let watch = EngineWatch {
+            held: Arc::default(),
+            progress: Some(Arc::new(Mutex::new((connection.try_clone()?, None)))),
+        };
+        let mut connection = connection.try_clone()?;
+        let gone = watch.clone();
+        thread::spawn(move || {
+            // the engine sends nothing after the order, so a read returns only when it closes
+            let _ = connection.read(&mut [0]);
+            let mut held = gone
+                .held
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            held.0 = true;
+            if let Some(killer) = &held.1 {
+                let _ = killer.kill();
+            }
+        });
+        Ok(watch)
+    }
+
+    // a lost engine reads nothing, and the watch ends the session
+    fn progress(&self, tokens: u64) {
+        let Some(progress) = &self.progress else {
+            return;
+        };
+        let mut progress = progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let now = Instant::now();
+        if due(progress.1, tokens, now)
+            && write_message(&mut progress.0, &Progress { tokens }).is_ok()
+        {
+            progress.1 = Some((tokens, now));
+        }
+    }
+
+    fn session_started(&self, killer: Killer) {
+        let mut held = self
+            .held
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if held.0 {
+            let _ = killer.kill();
+        }
+        held.1 = Some(killer);
+    }
+}
+
+fn due(last: Option<Sent>, tokens: u64, now: Instant) -> bool {
+    last.is_none_or(|(sent, at)| sent != tokens && now.duration_since(at) >= PROGRESS_INTERVAL)
+}
+
+pub fn run(options: &Options, order: &SessionOrder, engine: &EngineWatch) -> SessionReport {
+    match run_session(options, order, engine) {
         Ok(report) => report,
-        Err(failed) => SessionReport::Refused {
+        // a known reason, as when the role is lost during a session, so the step starts fresh
+        Err(Failed::NotReady(role, said)) => {
+            eprintln!(
+                "factory-executor: {} {} visit {}: no session started: {said}",
+                order.work, order.step, order.visit
+            );
+            SessionReport::Unfinished {
+                reason: format!(
+                    "the {role} of the session was not ready, so the session did not start"
+                ),
+                known: true,
+                usage: SessionUsage::default(),
+            }
+        }
+        Err(Failed::Unresolved(description)) => SessionReport::Refused {
             failure: Failure {
-                code: match failed {
-                    Failed::Unresolved(_) => UNRESOLVED.into(),
-                    Failed::Other(_) => "executor-failed".into(),
-                },
-                description: match failed {
-                    Failed::Unresolved(description) | Failed::Other(description) => description,
-                },
+                code: UNRESOLVED.into(),
+                description: format!("work {}: {description}", order.work),
+                retry_safe: false,
+                problems: Vec::new(),
+            },
+        },
+        Err(Failed::Other(description)) => SessionReport::Refused {
+            failure: Failure {
+                code: "executor-failed".into(),
+                description,
                 retry_safe: false,
                 problems: Vec::new(),
             },
@@ -83,12 +178,9 @@ pub fn run(options: &Options, order: &SessionOrder) -> SessionReport {
     }
 }
 
-pub fn branch(work: &str) -> String {
-    format!("factory/{work}")
-}
-
 enum Failed {
     Unresolved(String),
+    NotReady(Role, String),
     Other(String),
 }
 
@@ -106,6 +198,9 @@ impl From<&str> for Failed {
 
 fn failed(context: &str, error: io::Error) -> Failed {
     let description = contracts::escaped(&format!("{context}: {error}"));
+    if let Some(role) = sandbox::not_ready(&error) {
+        return Failed::NotReady(role, description);
+    }
     match sandbox::unresolved(&error) {
         Some(_) => Failed::Unresolved(description),
         None => Failed::Other(description),
@@ -114,23 +209,19 @@ fn failed(context: &str, error: io::Error) -> Failed {
 
 enum Harness<'a> {
     StandIn(&'a Path),
-    ClaudeCode(&'a Path, &'static str, PathBuf),
-    Codex(&'a Path, &'static str, PathBuf),
-    Acp(
-        &'static AcpConfiguration,
-        &'a Path,
-        (&'static str, Option<&'static str>),
-        PathBuf,
-    ),
+    ClaudeCode(PathBuf, &'static str, PathBuf),
+    Codex(PathBuf, &'static str, PathBuf),
+    // with no class entry the session runs on the default model of the harness
+    Acp(Box<AcpConfiguration>, PathBuf, Option<ClassEntry>, PathBuf),
 }
 
 impl Harness<'_> {
-    fn capabilities(&self) -> &'static [Capability] {
+    fn capabilities(&self) -> Vec<Capability> {
         match self {
-            Harness::StandIn(_) => sessions::STAND_IN_CAPABILITIES,
-            Harness::ClaudeCode(..) => sessions::CLAUDE_CODE_CAPABILITIES,
-            Harness::Codex(..) => sessions::CODEX_CAPABILITIES,
-            Harness::Acp(configuration, ..) => configuration.capabilities,
+            Harness::StandIn(_) => sessions::STAND_IN_CAPABILITIES.to_vec(),
+            Harness::ClaudeCode(..) => sessions::CLAUDE_CODE_CAPABILITIES.to_vec(),
+            Harness::Codex(..) => sessions::CODEX_CAPABILITIES.to_vec(),
+            Harness::Acp(configuration, ..) => configuration.capabilities(),
         }
     }
 }
@@ -144,7 +235,7 @@ fn no_model(order: &SessionOrder) -> String {
     )
 }
 
-// shortcut: only the default place under HOME; honour CLAUDE_CONFIG_DIR and CODEX_HOME when an owner keeps a harness elsewhere.
+// Only the default place under HOME: a login kept elsewhere is a named limit of the first version (ticket 43).
 fn installed_login(options: &Options, title: &str, place: &str) -> Result<PathBuf, Failed> {
     let login = options.owner_home.as_deref().ok_or(NO_HOME)?.join(place);
     if !login.is_file() {
@@ -201,6 +292,8 @@ fn no_login(title: &str, place: &Path) -> Failed {
 }
 
 fn harness<'a>(options: &'a Options, order: &'a SessionOrder) -> Result<Harness<'a>, Failed> {
+    let located =
+        |program: Option<&str>| crate::programs::located(&options.state, &order.harness, program);
     match order.harness.as_str() {
         STAND_IN => {
             Ok(Harness::StandIn(options.harness.as_deref().ok_or(
@@ -208,67 +301,67 @@ fn harness<'a>(options: &'a Options, order: &'a SessionOrder) -> Result<Harness<
             )?))
         }
         CLAUDE_CODE => {
-            let program = options
-                .claude_code
-                .as_deref()
-                .ok_or("FACTORY_CLAUDE_CODE names no Claude Code program")?;
+            let program = located(None)?;
             let model = sessions::class_model(&order.class).ok_or_else(|| no_model(order))?;
             let login = installed_login(options, "Claude Code", sessions::CLAUDE_CODE_LOGIN)?;
             Ok(Harness::ClaudeCode(program, model, login))
         }
         CODEX => {
-            let release = options
-                .codex
-                .as_deref()
-                .ok_or("FACTORY_CODEX names no Codex release directory")?;
+            let release = located(None)?;
             let model = sessions::codex_model(&order.class).ok_or_else(|| no_model(order))?;
             let login = codex_login(options.owner_home.as_deref().ok_or(NO_HOME)?)?;
             Ok(Harness::Codex(release, model, login))
         }
-        name if name == sessions::OPENCODE.name => acp_harness(
-            &sessions::OPENCODE,
-            options.opencode.as_deref(),
-            "FACTORY_OPENCODE",
-            options,
-            order,
-        ),
-        name if name == sessions::ANTIGRAVITY.name => acp_harness(
-            &sessions::ANTIGRAVITY,
-            options.antigravity.as_deref(),
-            "FACTORY_ANTIGRAVITY",
-            options,
-            order,
-        ),
-        other => Err(format!("the executor has no adapter for the harness {other}").into()),
+        "opencode" => acp_harness(sessions::opencode(), located(None)?, options, order),
+        "antigravity" => acp_harness(sessions::antigravity(), located(None)?, options, order),
+        other => match &order.configuration {
+            Some(text) => {
+                let configuration = AcpConfiguration::read(text).map_err(|faults| {
+                    let faults: Vec<String> =
+                        faults.into_iter().map(|fault| fault.description).collect();
+                    contracts::escaped(&format!(
+                        "the configuration of the harness {other} is refused: {}",
+                        faults.join("; ")
+                    ))
+                })?;
+                let release = located(Some(&configuration.program))?;
+                acp_harness(configuration, release, options, order)
+            }
+            None => Err(format!("the executor has no adapter for the harness {other}").into()),
+        },
     }
 }
 
 fn acp_harness<'a>(
-    configuration: &'static AcpConfiguration,
-    release: Option<&'a Path>,
-    setting: &str,
+    configuration: AcpConfiguration,
+    release: PathBuf,
     options: &Options,
     order: &SessionOrder,
 ) -> Result<Harness<'a>, Failed> {
-    let release = release.ok_or_else(|| {
-        format!(
-            "{setting} names no {} release directory",
-            configuration.title
-        )
-    })?;
-    let model = configuration
-        .model(&order.class)
-        .ok_or_else(|| no_model(order))?;
+    let model = match &configuration.models {
+        None => None,
+        Some(_) => Some(
+            configuration
+                .model(&order.class)
+                .cloned()
+                .ok_or_else(|| no_model(order))?,
+        ),
+    };
     let home = options.owner_home.as_deref().ok_or(NO_HOME)?;
-    let missing = |place: &&&str| !home.join(place).exists();
+    let missing = |place: &&String| !home.join(place).exists();
     if let Some(place) = configuration.login.iter().find(missing) {
-        return Err(no_login(configuration.title, &home.join(place)));
+        return Err(no_login(&configuration.title, &home.join(place)));
     }
-    Ok(Harness::Acp(configuration, release, model, home.into()))
+    Ok(Harness::Acp(
+        Box::new(configuration),
+        release,
+        model,
+        home.into(),
+    ))
 }
 
 // The global Git identity of the machine, read before every session and recorded nowhere.
-fn identity() -> Result<(String, String), Failed> {
+pub fn identity() -> Option<(String, String)> {
     let read = |key: &str| {
         let output = Command::new("git")
             .args(["config", "--global", "--get", key])
@@ -278,47 +371,73 @@ fn identity() -> Result<(String, String), Failed> {
         (output.status.success() && !value.is_empty() && !value.contains(char::is_control))
             .then_some(value)
     };
-    match (read("user.name"), read("user.email")) {
-        (Some(name), Some(email)) => Ok((name, email)),
-        _ => Err("this machine has no Git identity for the commits of a session: set both with `git config --global user.name` and `git config --global user.email`".into()),
-    }
+    Some((read("user.name")?, read("user.email")?))
 }
 
-// Installs with mise, on the host and into a directory of the factory's own, what is not there yet.
-fn toolchains(options: &Options) -> Result<Vec<(&str, PathBuf)>, Failed> {
-    let data = options.state.join("toolchains");
+// Installs with mise, on the host and into a directory of the factory's own, what is not there
+// yet; a failure names the toolchain and its cause.
+pub fn toolchains(
+    state: &Path,
+    list: &[String],
+) -> Result<Vec<(String, PathBuf)>, (String, String)> {
+    let data = state.join("toolchains");
     let mut installed = Vec::new();
-    for (name, version) in &options.toolchains {
+    for toolchain in list {
+        let failed = |cause: &str| (contracts::escaped(toolchain), contracts::escaped(cause));
+        let plain = |word: &str| {
+            !word.is_empty()
+                && !word.starts_with('.')
+                && word
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+        };
+        let (name, version) = match toolchain.split_once('@') {
+            Some((name, version)) if plain(name) && plain(version) => (name, version),
+            _ => return Err(failed("it is no name@version")),
+        };
         let place = data.join("installs").join(name).join(version);
         if !place.join("bin").is_dir() {
-            let cannot = |cause: &str| {
-                contracts::escaped(&format!(
-                    "cannot install the toolchain {name} {version} with mise: {cause}"
-                ))
-            };
             let output = Command::new("mise")
-                .args(["install", "--yes", &format!("{name}@{version}")])
+                .args(["install", "--yes", toolchain])
                 .env("MISE_DATA_DIR", &data)
                 .env("MISE_CACHE_DIR", data.join("cache"))
                 // without its Corepack shims a session has no pnpm and no yarn on a read-only Node
                 .env("MISE_NODE_COREPACK", "1")
                 .output()
-                .map_err(|error| cannot(&error.to_string()))?;
-            if !output.status.success() || !place.join("bin").is_dir() {
+                .map_err(|error| failed(&format!("cannot run mise: {error}")))?;
+            if output.status.success() && !place.join("bin").is_dir() {
+                return Err(failed("mise installed it with no bin directory"));
+            }
+            if !output.status.success() {
                 let told = String::from_utf8_lossy(&output.stderr);
                 let end: String = told.trim().chars().rev().take(500).collect();
-                return Err(cannot(&end.chars().rev().collect::<String>()).into());
+                return Err(failed(&end.chars().rev().collect::<String>()));
             }
         }
-        installed.push((name.as_str(), place));
+        installed.push((name.to_string(), place));
     }
     Ok(installed)
 }
 
-fn run_session(options: &Options, order: &SessionOrder) -> Result<SessionReport, Failed> {
+fn run_session(
+    options: &Options,
+    order: &SessionOrder,
+    engine: &EngineWatch,
+) -> Result<SessionReport, Failed> {
+    if !crate::operation::branch(&order.branch) {
+        return Err(format!("refused the branch {}", contracts::escaped(&order.branch)).into());
+    }
     let harness = harness(options, order)?;
-    let identity = identity()?;
-    let toolchains = toolchains(options)?;
+    let identity = identity().ok_or("this machine has no commit identity")?;
+    let toolchains = toolchains(&options.state, &order.toolchains)
+        .map_err(|(toolchain, cause)| format!("the install of {toolchain} failed: {cause}"))?;
+    let harness_tools = match &harness {
+        Harness::Acp(configuration, ..) => self::toolchains(&options.state, &configuration.tools)
+            .map_err(|(tool, cause)| {
+            format!("the install of the harness tool {tool} failed: {cause}")
+        })?,
+        _ => Vec::new(),
+    };
     if !sandbox::available() {
         return Err(format!(
             "sessions run only under isolation, and {} is missing",
@@ -339,8 +458,14 @@ fn run_session(options: &Options, order: &SessionOrder) -> Result<SessionReport,
         login: root.join("session").join("login"),
         skills: root.join("session").join("skills"),
     };
-    let first = order.start == SessionStart::First;
+    // a fresh start keeps what was prepared here for this visit of the step; where the order before it
+    // was refused or its preparation cut, there is none, and it is prepared like a first start
+    let prepared = root.join("prepared");
+    let visit = format!("{} {}\n", order.step, order.visit);
+    let first = order.start == SessionStart::First
+        || fs::read_to_string(&prepared).ok().as_deref() != Some(visit.as_str());
     if first {
+        remove_file(&prepared)?;
         replace(
             &layout.folder,
             order.folder.iter().map(|file| (Path::new(""), file)),
@@ -349,11 +474,26 @@ fn run_session(options: &Options, order: &SessionOrder) -> Result<SessionReport,
         fs::create_dir_all(&steps).map_err(|error| format!("{}: {error}", steps.display()))?;
     }
     let factory_files = layout.folder.join(FACTORY_FILES);
-    for directory in [&factory_files, &layout.result, &layout.cache] {
+    if !first {
+        // the files of steps stay as the session before left them, and what the owner sent since is here;
+        // `factory/` rests in the root of the work folder, which the session may have left with no write
+        // permission, and is then made once more in a mended folder
+        if fresh_directory(&factory_files).is_err() {
+            make_writable(&layout.folder)
+                .map_err(|error| format!("{}: {error}", layout.folder.display()))?;
+            fresh_directory(&factory_files)?;
+        }
+        let sent = order.folder.iter();
+        let sent = sent.filter(|file| file.path.starts_with("factory/"));
+        write_files(&layout.folder, sent.map(|file| (Path::new(""), file)))?;
+    }
+    for directory in [&factory_files, &layout.cache] {
         fs::create_dir_all(directory)
             .map_err(|error| format!("{}: {error}", directory.display()))?;
     }
     fresh_directory(&layout.home)?;
+    // it holds the result file and nothing else, whatever a session left at that path
+    fresh_directory(&layout.result)?;
     replace(
         &layout.skills,
         order.skills.iter().map(|file| (Path::new(""), file)),
@@ -377,8 +517,10 @@ fn run_session(options: &Options, order: &SessionOrder) -> Result<SessionReport,
                 .map(|file| (Path::new(FOLDER).join(&file.path), factory_kind(&file.path))),
         )
         .collect();
-    remove_file(&layout.result_file)?;
     let clones = prepare_clones(options, order, &layout, first)?;
+    if first {
+        fs::write(&prepared, &visit).map_err(|error| format!("{}: {error}", prepared.display()))?;
+    }
     let repositories: Vec<SessionRepository> = clones
         .iter()
         .map(|clone| SessionRepository {
@@ -394,8 +536,15 @@ fn run_session(options: &Options, order: &SessionOrder) -> Result<SessionReport,
         Grant::writable(&layout.result, RESULT_DIRECTORY),
         Grant::writable(&layout.cache, CACHE),
     ];
+    // a harness with no place of its own for skills reads them at the path its first message names
+    if let (Some(skills), false) = (skills, native_skills) {
+        grants.push(Grant::read_only(skills, SKILLS));
+    }
     for (name, place) in &toolchains {
         grants.push(Grant::read_only(place, Path::new(TOOLCHAINS).join(name)));
+    }
+    for (name, place) in &harness_tools {
+        grants.push(Grant::read_only(place, Path::new(HARNESS_TOOLS).join(name)));
     }
     for clone in &clones {
         let inside = Path::new(REPOSITORIES).join(&clone.name);
@@ -412,7 +561,7 @@ fn run_session(options: &Options, order: &SessionOrder) -> Result<SessionReport,
     let message = FirstMessage {
         work: &order.work,
         step: &order.step,
-        round: order.round,
+        visit: order.visit,
         request: &order.request,
         folder: Path::new(FOLDER),
         inputs: &inputs,
@@ -428,7 +577,7 @@ fn run_session(options: &Options, order: &SessionOrder) -> Result<SessionReport,
     // a diagnostic file on the executor alone, like the terminal output of an adapter
     fs::write(root.join("session").join("first-message.md"), &message)
         .map_err(|error| format!("the first message: {error}"))?;
-    let mut execution = Execution {
+    let execution = Execution {
         directory: SESSION_HOME.into(),
         grants,
         home: Some(layout.home.clone()),
@@ -444,6 +593,11 @@ fn run_session(options: &Options, order: &SessionOrder) -> Result<SessionReport,
         path: toolchains
             .iter()
             .map(|(name, _)| Path::new(TOOLCHAINS).join(name).join("bin"))
+            .chain(
+                harness_tools
+                    .iter()
+                    .map(|(name, _)| Path::new(HARNESS_TOOLS).join(name).join("bin")),
+            )
             .collect(),
         identity: Some(identity.clone()),
         ..Execution::default()
@@ -453,10 +607,8 @@ fn run_session(options: &Options, order: &SessionOrder) -> Result<SessionReport,
             let stand_in = StandInHarness {
                 program: program.to_path_buf(),
                 scenes: options.scenes.clone(),
+                silence: options.stand_in_silence,
             };
-            if let Some(skills) = skills {
-                execution.grants.push(Grant::read_only(skills, SKILLS));
-            }
             Box::new(
                 StandInSession::start(&stand_in, &message, execution)
                     .map_err(|error| failed("cannot start the stand-in harness", error))?,
@@ -479,7 +631,8 @@ fn run_session(options: &Options, order: &SessionOrder) -> Result<SessionReport,
                 skills,
             };
             let claude_code = ClaudeCode {
-                program: program.to_path_buf(),
+                program,
+                silence: sessions::SILENCE,
             };
             Box::new(
                 ClaudeCodeSession::start(&claude_code, &launch, execution)
@@ -497,18 +650,19 @@ fn run_session(options: &Options, order: &SessionOrder) -> Result<SessionReport,
                 skills,
             };
             let codex = Codex {
-                release: release.to_path_buf(),
+                release,
+                silence: sessions::SILENCE,
             };
             Box::new(
                 CodexSession::start(&codex, &launch, execution)
                     .map_err(|error| failed("cannot start Codex", error))?,
             )
         }
-        Harness::Acp(configuration, release, (model, effort), home) => {
+        Harness::Acp(configuration, release, model, home) => {
             let launch = AcpLaunch {
                 first_message: &message,
-                model,
-                effort,
+                model: model.as_ref().map(|entry| entry.model.as_str()),
+                effort: model.as_ref().and_then(|entry| entry.effort.as_deref()),
                 owner_home: &home,
                 directory: Path::new(FOLDER),
                 home: &layout.home,
@@ -516,26 +670,40 @@ fn run_session(options: &Options, order: &SessionOrder) -> Result<SessionReport,
                 skills,
             };
             let acp = Acp {
-                configuration,
-                release: release.to_path_buf(),
+                configuration: *configuration,
+                release,
+                silence: sessions::SILENCE,
             };
             Box::new(
                 AcpSession::start(&acp, &launch, execution).map_err(|error| {
-                    failed(&format!("cannot start {}", configuration.title), error)
+                    failed(&format!("cannot start {}", acp.configuration.title), error)
                 })?,
             )
         }
     };
+    engine.session_started(session.killer());
     let mut supervised = Supervised {
         session: session.as_mut(),
         order,
         layout: &layout,
         clones: &clones,
         identity: &identity,
+        engine,
     };
-    let report = supervised.run();
-    if report.is_err() {
-        let _ = supervised.session.stop();
+    stopped(supervised.run(), supervised.session)
+}
+
+// An error of the session stops it. A stop that cannot confirm its end is then the error to report,
+// since the executor takes no more work after it.
+fn stopped(
+    report: Result<SessionReport, Failed>,
+    session: &mut dyn HarnessSession,
+) -> Result<SessionReport, Failed> {
+    if report.is_err()
+        && let Err(error) = session.stop()
+        && sandbox::unresolved(&error).is_some()
+    {
+        return Err(failed("the session", error));
     }
     report
 }
@@ -546,12 +714,13 @@ struct Supervised<'a> {
     layout: &'a Layout,
     clones: &'a [HeldClone],
     identity: &'a (String, String),
+    engine: &'a EngineWatch,
 }
 
 impl Supervised<'_> {
     fn run(&mut self) -> Result<SessionReport, Failed> {
         let mut reminded = false;
-        let mut remarked = false;
+        let mut remarked = Vec::new();
         loop {
             let observation = match self.session.observe() {
                 Ok(observation) => observation,
@@ -577,19 +746,33 @@ impl Supervised<'_> {
                 let problem = contracts::escaped(problem);
                 self.stop()?;
                 self.log(&format!("ended the session: {problem}"));
-                // not a known reason: a repeat does not mend it, so the owner is asked with no fresh start
-                return Ok(self.unfinished(problem, false));
+                // a repeat does not mend it, so the work stops for the owner with no fresh start
+                return Ok(SessionReport::UnreadableQuestion {
+                    problem,
+                    usage: self.usage(),
+                });
             }
             if self.layout.result_file.symlink_metadata().is_ok() {
-                match handed_back(self.layout, &self.order.folder, None) {
-                    Ok(_) => return self.hand_over(None),
-                    Err(problem) if !remarked && observation == Observation::TurnEnded => {
-                        remarked = true;
-                        self.log("remarked on the handover");
+                if observation != Observation::TurnEnded {
+                    return self.hand_over(None);
+                }
+                // checked while the session lives, so that it may put a fault right; the check after its end counts alone
+                let fault = match handed_back(self.layout, &self.order.folder, None) {
+                    Ok(_) => match commits(self.order, self.clones, self.identity)? {
+                        Commits::Descending(_) => None,
+                        Commits::Refused(fault) => Some(fault),
+                    },
+                    Err(fault) => Some(fault),
+                };
+                match fault {
+                    None => return self.hand_over(None),
+                    Some((kind, problem)) if !remarked.contains(&kind) => {
+                        remarked.push(kind);
+                        self.log(&format!("remarked on the {}", kind.name()));
                         self.session.remark(&problem).ok();
                         continue;
                     }
-                    Err(problem) => {
+                    Some((_, problem)) => {
                         self.stop()?;
                         return Ok(
                             self.unfinished(format!("the handover was refused: {problem}"), true)
@@ -622,6 +805,11 @@ impl Supervised<'_> {
                         false,
                     ));
                 }
+                Observation::Silent => {
+                    self.stop()?;
+                    self.log(&format!("ended the session: {SILENT}"));
+                    return Ok(self.unfinished(SILENT.into(), true));
+                }
                 Observation::RoleLost(role) => return Ok(self.lost(role)),
                 Observation::Question(_) | Observation::Unreadable(_) => {}
             }
@@ -632,9 +820,9 @@ impl Supervised<'_> {
         if let Observation::RoleLost(role) = self.stop()? {
             return Ok(self.lost(role));
         }
-        let (result, files) = match handed_back(self.layout, &self.order.folder, asked) {
+        let (result, files, removed) = match handed_back(self.layout, &self.order.folder, asked) {
             Ok(handed) => handed,
-            Err(problem) => {
+            Err((_, problem)) => {
                 return Ok(self.unfinished(format!("the handover was refused: {problem}"), true));
             }
         };
@@ -642,10 +830,11 @@ impl Supervised<'_> {
             Commits::Descending(commits) => SessionReport::HandedOver {
                 result,
                 files,
+                removed,
                 commits,
                 usage: self.usage(),
             },
-            Commits::Refused(problem) => {
+            Commits::Refused((_, problem)) => {
                 self.unfinished(format!("the handover was refused: {problem}"), true)
             }
         })
@@ -665,13 +854,14 @@ impl Supervised<'_> {
         };
         if let Some(tokens) = self.session.usage().tokens {
             self.log(&format!("{event}, running total {tokens} tokens"));
+            self.engine.progress(tokens);
         }
     }
 
     fn log(&self, event: &str) {
         eprintln!(
-            "factory-executor: {} {} round {}: {event}",
-            self.order.work, self.order.step, self.order.round
+            "factory-executor: {} {} visit {}: {event}",
+            self.order.work, self.order.step, self.order.visit
         );
     }
 
@@ -680,6 +870,7 @@ impl Supervised<'_> {
             tokens,
             context_at_start,
             model,
+            harness_version,
             seconds,
             limits,
         } = self.session.usage();
@@ -687,6 +878,7 @@ impl Supervised<'_> {
             tokens,
             context_at_start,
             model,
+            harness_version,
             seconds,
             limits: limits
                 .into_iter()
@@ -716,45 +908,32 @@ impl Supervised<'_> {
 }
 
 // One question result for one call of the question tool: every question, each with its own recommended option.
+// shortcut: the questions share one limit of characters and not of their number, so a call of very many
+// short questions could still pass the limit of the result file; bound the number if a harness ever sends that.
 fn asked(questions: &[LiveQuestion]) -> Vec<u8> {
-    let bounded = |text: String, limit: usize| text.chars().take(limit).collect::<String>();
-    let numbered = |texts: Vec<&str>, between: &str| match texts.as_slice() {
-        [only] => only.to_string(),
-        several => several
-            .iter()
-            .enumerate()
-            .map(|(index, text)| format!("{}. {text}", index + 1))
-            .collect::<Vec<_>>()
-            .join(between),
+    let take = |text: &str, left: &mut usize| {
+        let taken: String = text.chars().take(*left).collect();
+        *left -= taken.chars().count();
+        taken
     };
-    let question = numbered(
-        questions
-            .iter()
-            .map(|asked| asked.question.as_str())
-            .collect(),
-        "\n",
-    );
-    let mut result = serde_json::json!({
-        "verdict": "question",
-        "question": contracts::escaped_lines(&bounded(question, ASKED_QUESTION_CHARS)),
-    });
-    if questions.iter().any(|asked| asked.recommendation.is_some()) {
-        let recommendation = numbered(
-            questions
-                .iter()
-                .map(|asked| {
-                    asked
-                        .recommendation
-                        .as_deref()
-                        .unwrap_or("no recommendation")
-                })
-                .collect(),
-            "; ",
-        );
-        result["recommendation"] =
-            contracts::escaped(&bounded(recommendation, ASKED_RECOMMENDATION_CHARS)).into();
-    }
-    result.to_string().into_bytes()
+    let (mut questions_left, mut recommendations_left) =
+        (ASKED_QUESTION_CHARS, ASKED_RECOMMENDATION_CHARS);
+    let questions: Vec<_> = questions
+        .iter()
+        .map(|asked| {
+            let mut entry = serde_json::json!({
+                "question": contracts::escaped_lines(&take(&asked.question, &mut questions_left)),
+            });
+            if let Some(recommendation) = &asked.recommendation {
+                entry["recommendation"] =
+                    contracts::escaped(&take(recommendation, &mut recommendations_left)).into();
+            }
+            entry
+        })
+        .collect();
+    serde_json::json!({ "verdict": "question", "questions": questions })
+        .to_string()
+        .into_bytes()
 }
 
 fn input_kind(path: &Path) -> &'static str {
@@ -770,21 +949,43 @@ fn input_kind(path: &Path) -> &'static str {
     }
 }
 
-// shortcut: the kind of a file of the factory is read from its place in the folder, where the
-// skeleton has no attachments and keeps red checks and conflicts in one report; the specification names the kinds.
+// shortcut: there are no reviewer's remarks and no child works yet, so their kinds are not named; add each with the slice that writes its files.
 fn factory_kind(path: &str) -> &'static str {
     match path.split('/').nth(1) {
         Some("answers") => "answer",
         Some("remarks") => "remark",
-        Some("checks") => "report of red checks or a conflict",
+        Some("attachments") => "attachment",
+        Some("checks") => "log of red checks",
+        Some("conflicts") => "conflict report",
+        Some("open-pull-request.md") => "report of Open pull request",
         Some("pull-requests.md") => "pull requests",
         _ => "file of the factory",
     }
 }
 
+// The kinds of remark a session may get once each at the end of a turn, besides the reminder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    BadResult,
+    Size,
+    History,
+    Identity,
+}
+
+impl Fault {
+    fn name(self) -> &'static str {
+        match self {
+            Fault::BadResult => "bad result file",
+            Fault::Size => "size",
+            Fault::History => "history",
+            Fault::Identity => "commit identity",
+        }
+    }
+}
+
 enum Commits {
     Descending(Vec<RepositoryCommit>),
-    Refused(String),
+    Refused((Fault, String)),
 }
 
 fn commits(
@@ -795,30 +996,26 @@ fn commits(
     let mut commits = Vec::new();
     for clone in clones.iter().filter(|clone| clone.writable) {
         let in_repository = |error: io::Error| failed(&format!("repository {}", clone.name), error);
+        // both faults carry text of the session: what Git says of its clone, and the names in its commits
+        let refused = |fault, problem: String| {
+            let problem: String = problem.chars().take(500).collect();
+            let problem = format!("repository {}: {problem}", clone.name);
+            Commits::Refused((fault, contracts::escaped(&problem)))
+        };
         let commit = match clone
             .clone
-            .handed_back(&branch(&order.work), &clone.start)
+            .handed_back(&order.branch, &clone.start)
             .map_err(in_repository)?
         {
             Handed::Descends(commit) => commit,
-            Handed::Refused(problem) => {
-                return Ok(Commits::Refused(format!(
-                    "repository {}: {problem}",
-                    clone.name
-                )));
-            }
+            Handed::Refused(problem) => return Ok(refused(Fault::History, problem)),
         };
-        // shortcut: refused after the session ended, like a rewritten history; the decision gives one remark in the session first.
         if let Some(foreign) = clone
             .clone
             .foreign_commit(&commit, &clone.start, identity)
             .map_err(in_repository)?
         {
-            let foreign: String = foreign.chars().take(500).collect();
-            return Ok(Commits::Refused(contracts::escaped(&format!(
-                "repository {}: {foreign}",
-                clone.name
-            ))));
+            return Ok(refused(Fault::Identity, foreign));
         }
         commits.push(RepositoryCommit {
             repository: clone.name.clone(),
@@ -828,6 +1025,7 @@ fn commits(
     Ok(Commits::Descending(commits))
 }
 
+// The mirrors were refreshed by the preparation the engine ordered just before the session.
 fn prepare_clones(
     options: &Options,
     order: &SessionOrder,
@@ -836,44 +1034,50 @@ fn prepare_clones(
 ) -> Result<Vec<HeldClone>, Failed> {
     let mut clones = Vec::new();
     for repository in &order.repositories {
-        let origins = options
-            .origins
-            .as_deref()
-            .ok_or("FACTORY_ORIGINS names no directory of origin repositories")?;
+        let (mirror, _) = crate::operation::mirror_of(&options.state, &repository.address)?;
         let directory = name(&repository.name)?;
         let in_repository =
             |error: io::Error| failed(&format!("repository {}", repository.name), error);
         let place = layout.repositories.join(directory);
-        // before every session, so that a base that moved on the hosting reaches the clone
-        repositories::refresh(
-            &origins.join(directory),
-            &options.hosting_credential,
-            Mediation {
-                roles: options.roles.clone(),
-                runtime: layout.runtime.clone(),
-                refused: Vec::new(),
-            },
-        )
-        .map_err(|error| {
-            failed(
-                &format!("cannot refresh the mirror of {}", repository.name),
-                error,
-            )
-        })?;
         // after a question the clone stays as the session left it; one that is gone starts from the recorded commit
         let left = !order.answered.is_empty() && place.exists();
-        let clone = WorkClone::ensure(&origins.join(directory), &place).map_err(in_repository)?;
+        let clone = WorkClone::ensure(&mirror, &place).map_err(in_repository)?;
         let start = match (&repository.commit, repository.writable) {
             (Some(commit), true) => commit.clone(),
-            _ => clone.origin_head().map_err(in_repository)?,
+            _ => repository.start.clone(),
         };
         if first && !left {
-            if repository.writable {
-                clone.put_back(&branch(&order.work), &start)
-            } else {
-                clone.put_back_read_only(&start)
+            let put_back = || {
+                if repository.writable {
+                    clone.put_back(&order.branch, &start)
+                } else {
+                    clone.put_back_read_only(&start)
+                }
+            };
+            // a directory with no write permission holds Git, and so does the lock of the index that a
+            // killed Git left; Git then runs once more
+            match put_back() {
+                Err(error) if sandbox::unresolved(&error).is_none() => {
+                    let writable = make_writable(clone.path());
+                    remove_index_lock(clone.path());
+                    writable.and_then(|()| put_back())
+                }
+                put => put,
             }
             .map_err(in_repository)?;
+        } else if let Err(error) = clone.fetch() {
+            // a kept clone stays as the session left it, also where Git no longer runs in it
+            if sandbox::unresolved(&error).is_some() {
+                return Err(in_repository(error));
+            }
+            eprintln!(
+                "factory-executor: {} {} visit {}: the kept clone of {} did not take the heads of the mirror: {}",
+                order.work,
+                order.step,
+                order.visit,
+                repository.name,
+                contracts::escaped(&error.to_string())
+            );
         }
         clones.push(HeldClone {
             name: repository.name.clone(),
@@ -910,11 +1114,14 @@ fn replace<'a>(
     directory: &Path,
     files: impl Iterator<Item = (&'a Path, &'a FolderFile)>,
 ) -> Result<Vec<PathBuf>, String> {
-    match fs::remove_dir_all(directory) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("{}: {error}", directory.display())),
-    }
+    fresh_directory(directory)?;
+    write_files(directory, files)
+}
+
+fn write_files<'a>(
+    directory: &Path,
+    files: impl Iterator<Item = (&'a Path, &'a FolderFile)>,
+) -> Result<Vec<PathBuf>, String> {
     let mut written = Vec::new();
     for (prefix, file) in files {
         let target = directory.join(prefix).join(relative(&file.path)?);
@@ -924,17 +1131,54 @@ fn replace<'a>(
             .map_err(|error| format!("{}: {error}", target.display()))?;
         written.push(target);
     }
-    fs::create_dir_all(directory).map_err(|error| format!("{}: {error}", directory.display()))?;
     Ok(written)
 }
 
 fn fresh_directory(directory: &Path) -> Result<(), String> {
-    match fs::remove_dir_all(directory) {
+    match remove_tree(directory) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("{}: {error}", directory.display())),
     }
     fs::create_dir_all(directory).map_err(|error| format!("{}: {error}", directory.display()))
+}
+
+// A session runs as the user of the executor and may leave a directory that takes no write, as Go
+// leaves its module cache.
+pub fn remove_tree(directory: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(directory) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            make_writable(directory)?;
+            fs::remove_dir_all(directory)
+        }
+        removed => removed,
+    }
+}
+
+// Every directory of the tree, for the user alone; a link is neither followed nor changed.
+fn make_writable(path: &Path) -> io::Result<()> {
+    let found = fs::symlink_metadata(path)?;
+    if !found.is_dir() {
+        return Ok(());
+    }
+    let mut permissions = found.permissions();
+    permissions.set_mode(permissions.mode() | 0o700);
+    fs::set_permissions(path, permissions)?;
+    for entry in fs::read_dir(path)? {
+        make_writable(&entry?.path())?;
+    }
+    Ok(())
+}
+
+// The lock of the index that a Git killed with its session, or with the executor, left behind; no Git
+// of the work runs now. A session may have put a link in place of `.git`, and nothing outside the
+// clone is removed.
+// shortcut: the lock of a reference still refuses the start, remove those too once one is met.
+fn remove_index_lock(clone: &Path) {
+    let git = clone.join(".git");
+    if git.symlink_metadata().is_ok_and(|found| found.is_dir()) {
+        let _ = fs::remove_file(git.join("index.lock"));
+    }
 }
 
 fn remove_file(path: &Path) -> Result<(), String> {
@@ -945,15 +1189,22 @@ fn remove_file(path: &Path) -> Result<(), String> {
     }
 }
 
+type Handover = (Vec<u8>, Vec<FolderFile>, Vec<String>);
+
+// The result, the files of steps that changed and those of the order the session deleted.
 fn handed_back(
     layout: &Layout,
     sent: &[FolderFile],
     asked: Option<Vec<u8>>,
-) -> Result<(Vec<u8>, Vec<FolderFile>), String> {
-    let result = match asked {
-        Some(result) => result,
-        None => read_regular(&layout.result_file, RESULT_LIMIT)
-            .map_err(|problem| format!("the result file {problem}"))?,
+) -> Result<Handover, (Fault, String)> {
+    let size = |problem: String| (Fault::Size, problem);
+    let (result, written) = match asked {
+        Some(result) => (result, false),
+        None => (
+            read_regular(&layout.result_file, RESULT_LIMIT)
+                .map_err(|problem| (Fault::BadResult, format!("the result file {problem}")))?,
+            true,
+        ),
     };
     let folder = &layout.folder;
     let steps = folder.join(STEPS);
@@ -961,13 +1212,23 @@ fn handed_back(
     for directory in [folder, &steps] {
         match directory.symlink_metadata() {
             Ok(metadata) if metadata.is_dir() => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound && directory == &steps => {
-                return Ok((result, Vec::new()));
-            }
-            _ => return Err(format!("{} is not a directory", directory.display())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && directory == &steps => {}
+            _ => return Err(size(format!("{} is not a directory", directory.display()))),
         }
     }
-    list(&steps, STEPS, &mut found)?;
+    list(&steps, STEPS, &mut found).map_err(size)?;
+    if let Some(problem) = written
+        .then(|| contracts::result_fault(&result, &found))
+        .flatten()
+    {
+        return Err((Fault::BadResult, problem));
+    }
+    let removed = sent
+        .iter()
+        .map(|file| &file.path)
+        .filter(|path| path.starts_with(contracts::STEPS_PART) && !found.contains(path))
+        .cloned()
+        .collect();
     let sent: BTreeMap<&str, &[u8]> = sent
         .iter()
         .map(|file| (file.path.as_str(), file.content.as_slice()))
@@ -976,21 +1237,21 @@ fn handed_back(
     let mut changed = Vec::new();
     for path in found {
         let content = read_regular(&folder.join(&path), FILE_LIMIT)
-            .map_err(|problem| format!("{path} {problem}"))?;
+            .map_err(|problem| size(format!("{path} {problem}")))?;
         total += content.len() as u64;
         if total > FOLDER_LIMIT {
-            return Err(format!(
+            return Err(size(format!(
                 "the files of steps hold more than the limit of {FOLDER_LIMIT} bytes a folder"
-            ));
+            )));
         }
         if sent.get(path.as_str()) != Some(&content.as_slice()) {
             changed.push(FolderFile { path, content });
         }
     }
-    Ok((result, changed))
+    Ok((result, changed, removed))
 }
 
-fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+pub fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
     let file = OpenOptions::new()
         .read(true)
@@ -1033,6 +1294,12 @@ fn list(directory: &Path, prefix: &str, found: &mut Vec<String>) -> Result<(), S
             ));
         }
         let path = format!("{prefix}/{file_name}");
+        // the store is a Git repository: it keeps nothing of this name, and its Git would work inside it
+        if file_name.eq_ignore_ascii_case(".git") {
+            return Err(format!(
+                "{path} is named .git, which the work folder cannot keep"
+            ));
+        }
         let metadata = entry
             .path()
             .symlink_metadata()
@@ -1072,6 +1339,86 @@ fn name(word: &str) -> Result<&str, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // a session at its stop, whose end is confirmed or, with a namespace, is not
+    struct Stopping(Option<u64>);
+
+    impl HarnessSession for Stopping {
+        fn observe(&mut self) -> io::Result<Observation> {
+            unreachable!()
+        }
+
+        fn remark(&mut self, _: &str) -> io::Result<()> {
+            unreachable!()
+        }
+
+        fn stop(&mut self) -> io::Result<Observation> {
+            match self.0 {
+                Some(namespace) => Err(io::Error::other(sandbox::Unresolved { namespace })),
+                None => Ok(Observation::Exited(Some(0))),
+            }
+        }
+
+        fn usage(&mut self) -> Usage {
+            unreachable!()
+        }
+
+        fn killer(&self) -> Killer {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_stop_after_an_error_of_the_session_that_cannot_confirm_its_end_is_unresolved() {
+        let error = || Err(Failed::Other("the session: no valid UTF-8".into()));
+        assert!(matches!(
+            stopped(error(), &mut Stopping(Some(7))),
+            Err(Failed::Unresolved(description))
+                if description == "the session: unresolved execution: processes of pid namespace 7 are still alive"
+        ));
+        assert!(matches!(
+            stopped(error(), &mut Stopping(None)),
+            Err(Failed::Other(description)) if description == "the session: no valid UTF-8"
+        ));
+    }
+
+    #[test]
+    fn a_tree_with_a_directory_that_takes_no_write_is_removed_and_no_link_out_of_it_is_followed() {
+        let root = std::env::temp_dir().join(format!("remove-tree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (tree, outside) = (root.join("tree"), root.join("outside"));
+        fs::create_dir_all(tree.join("locked")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(tree.join("locked/file"), "left by a session").unwrap();
+        std::os::unix::fs::symlink(&outside, tree.join("locked/link")).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for directory in [&tree.join("locked"), &outside] {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o500)).unwrap();
+        }
+        remove_tree(&tree).unwrap();
+        assert!(!tree.exists());
+        assert_eq!(mode(&outside), 0o500);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_lock_of_an_index_is_removed_only_where_git_is_a_directory_and_no_link() {
+        let root = std::env::temp_dir().join(format!("index-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (clone, linked, outside) = (root.join("clone"), root.join("linked"), root.join("out"));
+        for directory in [&clone.join(".git"), &linked, &outside] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, linked.join(".git")).unwrap();
+        for directory in [&clone.join(".git"), &outside] {
+            fs::write(directory.join("index.lock"), "").unwrap();
+        }
+        remove_index_lock(&clone);
+        remove_index_lock(&linked);
+        assert!(!clone.join(".git/index.lock").exists());
+        assert!(outside.join("index.lock").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn the_codex_login_is_the_file_a_link_points_to_in_a_directory_of_its_own() {
@@ -1117,15 +1464,31 @@ mod tests {
     }
 
     #[test]
+    fn the_running_total_goes_when_it_changed_and_at_most_once_in_ten_seconds() {
+        let start = Instant::now();
+        assert!(due(None, 5, start));
+        assert!(!due(Some((5, start)), 7, start + Duration::from_secs(9)));
+        assert!(due(Some((5, start)), 7, start + PROGRESS_INTERVAL));
+        assert!(!due(Some((7, start)), 7, start + Duration::from_secs(60)));
+    }
+
+    #[test]
     fn a_live_question_of_any_length_stays_within_the_result_limit() {
-        let question = LiveQuestion {
+        let question = || LiveQuestion {
             question: "\u{1b}".repeat(5_000_000),
             recommendation: Some("\u{7}".repeat(5_000_000)),
         };
-        let result = asked(&[question]);
+        let result = asked(&[question(), question()]);
         assert!(result.len() as u64 <= RESULT_LIMIT, "{}", result.len());
         let result: serde_json::Value = serde_json::from_slice(&result).unwrap();
-        assert!(result["question"].as_str().unwrap().starts_with("\\u{1b}"));
+        let first = &result["questions"][0];
+        assert!(first["question"].as_str().unwrap().starts_with("\\u{1b}"));
+        assert_eq!(
+            first["question"].as_str().unwrap().len(),
+            ASKED_QUESTION_CHARS * 6,
+            "the questions of one call share one limit"
+        );
+        assert_eq!(result["questions"][1]["question"], "");
     }
 
     #[test]
@@ -1134,20 +1497,24 @@ mod tests {
             question: text.into(),
             recommendation: recommendation.map(str::to_string),
         };
-        let one: serde_json::Value =
-            serde_json::from_slice(&asked(&[question("a or b?", Some("a"))])).unwrap();
-        assert_eq!(
-            one,
-            serde_json::json!({ "verdict": "question", "question": "a or b?", "recommendation": "a" })
-        );
         let three = asked(&[
             question("a or b?", Some("a")),
-            question("c or d?", None),
+            question("c\nor d?", None),
             question("e or f?", Some("f")),
         ]);
         let three: serde_json::Value = serde_json::from_slice(&three).unwrap();
-        assert_eq!(three["question"], "1. a or b?\n2. c or d?\n3. e or f?");
-        assert_eq!(three["recommendation"], "1. a; 2. no recommendation; 3. f");
+        assert_eq!(
+            three,
+            serde_json::json!({ "verdict": "question", "questions": [
+                { "question": "a or b?", "recommendation": "a" },
+                { "question": "c\nor d?" },
+                { "question": "e or f?", "recommendation": "f" },
+            ] })
+        );
+        assert_eq!(
+            contracts::result_fault(&asked(&[question("a?", None)]), &[]),
+            None
+        );
     }
 
     #[test]
@@ -1163,6 +1530,14 @@ mod tests {
         assert!(matches!(
             failed("the session", typed),
             Failed::Unresolved(_)
+        ));
+        let not_ready = io::Error::other(sandbox::NotReady {
+            role: Role::Mediator,
+            said: "the network mediator did not become ready".into(),
+        });
+        assert!(matches!(
+            failed("cannot start the stand-in harness", not_ready),
+            Failed::NotReady(Role::Mediator, _)
         ));
     }
 }

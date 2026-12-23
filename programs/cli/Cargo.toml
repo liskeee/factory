@@ -11,8 +11,10 @@ path = "src/main.rs"
 [dependencies]
 contracts.workspace = true
 serde_json.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 factory-engine.workspace = true
 workflow.workspace = true
 domain.workspace = true
+sessions.workspace = true

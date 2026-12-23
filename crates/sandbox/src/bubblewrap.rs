@@ -21,8 +21,8 @@ use rustix::termios::Winsize;
 
 use crate::environment::{self, SESSION_HOME};
 use crate::{
-    BUBBLEWRAP, Ended, Execution, Exit, MEDIATOR_LOG, MEDIATOR_SOCKET, Mediation, ROLES_PROGRAM,
-    Role, Unresolved,
+    BUBBLEWRAP, Ended, Execution, Exit, MEDIATOR_LOG, MEDIATOR_SOCKET, Mediation, NotReady,
+    ROLES_PROGRAM, Role, Unresolved,
 };
 
 const SYSTEM_READ_ONLY: [&str; 4] = [
@@ -51,6 +51,16 @@ pub(crate) fn spawning() -> MutexGuard<'static, ()> {
 
 pub fn available() -> bool {
     Path::new(BUBBLEWRAP).is_file()
+}
+
+// kills the execution from any thread; an execution that already ended is left as it is
+#[derive(Clone)]
+pub struct Killer(Arc<OwnedFd>);
+
+impl Killer {
+    pub fn kill(&self) -> io::Result<()> {
+        signal(&self.0)
+    }
 }
 
 pub struct Ran {
@@ -177,6 +187,10 @@ impl Isolated {
 
     pub fn kill(&self) -> io::Result<()> {
         signal(&self.init)
+    }
+
+    pub fn killer(&self) -> Killer {
+        Killer(Arc::clone(&self.init))
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<Ended>> {
@@ -346,6 +360,13 @@ fn arguments(
     for (kind, host, inside) in binds {
         arguments.extend([kind.into(), host.into_os_string(), inside.into_os_string()]);
     }
+    for (content, inside) in &execution.files {
+        arguments.extend([
+            "--ro-bind-data".into(),
+            data(content, inherited_fds)?.into(),
+            inside.clone().into_os_string(),
+        ]);
+    }
     let mut push = |items: &[&str]| arguments.extend(items.iter().map(OsString::from));
     if execution.mediation.is_some() {
         let ssh = environment::ssh_configuration(ROLES_PROGRAM);
@@ -470,6 +491,13 @@ fn exit_of(status: ExitStatus) -> Exit {
     }
 }
 
+fn not_ready(said: String) -> io::Error {
+    io::Error::other(NotReady {
+        role: Role::Mediator,
+        said,
+    })
+}
+
 struct MediatorProcess {
     child: Option<Child>,
     pidfd: OwnedFd,
@@ -515,14 +543,14 @@ impl MediatorProcess {
             if let Some(child) = process.child.as_mut()
                 && let Some(status) = child.try_wait()?
             {
-                return Err(io::Error::other(format!(
+                return Err(not_ready(format!(
                     "the network mediator ended before it was ready: {status}"
                 )));
             }
             thread::sleep(POLL);
         }
-        Err(io::Error::other(
-            "the network mediator did not become ready",
+        Err(not_ready(
+            "the network mediator did not become ready".into(),
         ))
     }
 

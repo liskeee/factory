@@ -11,10 +11,10 @@ impl Arguments {
         self.rest.is_empty()
     }
 
+    // takes the first one alone: a flag given twice leaves a surplus argument on the line
     pub fn flag(&mut self, name: &str) -> bool {
-        let before = self.rest.len();
-        self.rest.retain(|argument| argument != name);
-        self.rest.len() != before
+        let at = self.rest.iter().position(|argument| argument == name);
+        at.map(|at| self.rest.remove(at)).is_some()
     }
 
     pub fn option(&mut self, name: &str) -> Option<String> {
@@ -40,6 +40,15 @@ impl Arguments {
             Some(first) => Err(format!("expected {what}, found `{first}`")),
             None => Err(format!("expected {what}")),
         }
+    }
+
+    // every word left, for a command that states a whole list
+    pub fn words(&mut self) -> Vec<String> {
+        let mut words = Vec::new();
+        while let Ok(word) = self.word("") {
+            words.push(word);
+        }
+        words
     }
 
     pub fn number(&mut self, what: &str) -> Result<u32, String> {

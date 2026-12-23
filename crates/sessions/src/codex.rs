@@ -53,6 +53,7 @@ const THREADS: usize = 256;
 
 pub struct Codex {
     pub release: PathBuf,
+    pub silence: Duration,
 }
 
 pub struct CodexLaunch<'a> {
@@ -80,7 +81,9 @@ pub struct CodexSession {
     next_id: u64,
     turns_reported: u32,
     question_reported: Option<Value>,
+    version: Option<String>,
     started: Instant,
+    silence: Duration,
 }
 
 impl CodexSession {
@@ -123,7 +126,9 @@ impl CodexSession {
             next_id: 0,
             turns_reported: 0,
             question_reported: None,
+            version: None,
             started: Instant::now(),
+            silence: harness.silence,
         };
         session.begin(launch)
     }
@@ -136,7 +141,8 @@ impl CodexSession {
                 "capabilities": { "experimentalApi": true, "requestAttestation": false },
             }),
         )?;
-        self.answer(initialize, "the start")?;
+        let initialize = self.answer(initialize, "the start")?;
+        self.version = harness_version(&initialize);
         self.lines.send(&json!({ "method": "initialized" }))?;
         let account = self.request("account/read", json!({ "refreshToken": false }))?;
         if self.answer(account, "to read its account")?["result"]["account"].is_null() {
@@ -282,6 +288,9 @@ impl HarnessSession for CodexSession {
                 self.pump_until_closed()?;
                 return Ok(ended(end));
             }
+            if self.lines.quiet() > self.silence {
+                return Ok(Observation::Silent);
+            }
             self.pump(POLL)?;
         }
     }
@@ -309,16 +318,29 @@ impl HarnessSession for CodexSession {
         Ok(ended(self.lines.isolated.wait()?))
     }
 
+    fn killer(&self) -> sandbox::Killer {
+        self.lines.isolated.killer()
+    }
+
     fn usage(&mut self) -> Usage {
         let _ = self.pump_available();
         Usage {
             tokens: self.server.thread.as_ref().map(|_| self.server.tokens()),
             context_at_start: self.server.context_at_start,
             model: self.server.model.clone(),
+            harness_version: self.version.clone(),
             seconds: self.started.elapsed().as_secs(),
             limits: self.server.limits.clone(),
         }
     }
+}
+
+// Codex names itself in `userAgent` as `<client>/<version> (<platform>)`.
+fn harness_version(initialize: &Value) -> Option<String> {
+    let agent = initialize["result"]["userAgent"].as_str()?;
+    let (_, rest) = agent.split_once('/')?;
+    let version = rest.split(' ').next()?;
+    crate::harness::plain_version(version).then(|| version.to_string())
 }
 
 #[cfg(test)]
@@ -331,5 +353,12 @@ mod tests {
         assert_eq!(codex_model("standard"), Some("gpt-6.1-terra"));
         assert_eq!(codex_model("fast"), Some("gpt-6-luna"));
         assert_eq!(codex_model("huge"), None);
+    }
+
+    #[test]
+    fn the_version_is_read_from_the_user_agent() {
+        let initialize = json!({ "result": { "userAgent": "factory/0.170.0 (Debian 13.0.0; x86_64) ghostty (factory; 0)" } });
+        assert_eq!(harness_version(&initialize).as_deref(), Some("0.170.0"));
+        assert_eq!(harness_version(&json!({ "result": {} })), None);
     }
 }
