@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::symlink;
 
 use crate::support::{Factory, passed};
 
@@ -159,6 +160,37 @@ fn a_work_gets_the_skills_its_step_names_from_the_store_and_the_library_starts_w
         factory
             .ok(&["flow", "show", "build"])
             .contains("skill=plan")
+    );
+}
+
+#[test]
+fn a_skill_takes_the_name_of_the_path_the_owner_gave_and_not_of_the_target_of_a_link() {
+    let factory = Factory::start("library-link");
+    skill(
+        &factory,
+        "vendor/review-2026-11",
+        &[("SKILL.md", "# review\n")],
+    );
+    fs::create_dir_all(factory.path("skills")).unwrap();
+    symlink("../vendor/review-2026-11", factory.path("skills/review")).unwrap();
+    assert_eq!(
+        factory.ok(&["skill", "add", "skills/review"]),
+        "added skill review\n"
+    );
+
+    // a path that ends in no name names the directory it leads to
+    let inside = factory
+        .command(&["skill", "add", "."])
+        .current_dir(factory.path("vendor/review-2026-11"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&inside.stdout),
+        "added skill review-2026-11\n"
+    );
+    assert_eq!(
+        factory.ok(&["skill", "list"]),
+        "review [all projects]\nreview-2026-11 [all projects]\n"
     );
 }
 

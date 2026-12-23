@@ -1,56 +1,83 @@
 use std::io::{self, Write};
 
 use contracts::{
-    ConsentView, EntryView, ExportedFile, FlowView, HarnessView, LimitsView, ProjectView, Reply,
-    ReportView, Response, SessionView, Spread, StatusView, WorkView,
+    ConsentView, EntryView, ExportedFile, Failure, FlowView, HarnessView, LimitsView, ProjectView,
+    Reply, ReportView, Response, SessionView, Spread, StatusView, WorkView,
 };
 use serde_json::json;
 
-pub fn json(response: &Response) {
-    println!("{}", serde_json::to_string(response).unwrap_or_default());
+use crate::client;
+
+// Standard output is written here alone, and flushed, since what stays in its buffer would fail
+// unseen at the exit. A reader that is gone ends the output and leaves the command its status;
+// any other write that fails is a failure of the command.
+fn print(
+    content: impl FnOnce(&mut io::StdoutLock<'static>) -> io::Result<()>,
+) -> Result<(), Failure> {
+    let mut out = io::stdout().lock();
+    match content(&mut out).and_then(|()| out.flush()) {
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
+            Err(client::local(format!("standard output: {error}")))
+        }
+        _ => Ok(()),
+    }
+}
+
+pub fn write(bytes: &[u8]) -> Result<(), Failure> {
+    print(|out| out.write_all(bytes))
+}
+
+pub fn json(response: &Response) -> Result<(), Failure> {
+    let object = serde_json::to_string(response).unwrap_or_default();
+    print(|out| writeln!(out, "{object}"))
 }
 
 // the files are in the directory, so the object names each with its length alone
-pub fn exported(files: &[ExportedFile]) {
+pub fn exported(files: &[ExportedFile]) -> Result<(), Failure> {
     let files: Vec<_> = files
         .iter()
         .map(|file| json!({"path": file.path, "bytes": file.content.len()}))
         .collect();
-    println!("{}", json!({"ok": {"reply": "export", "files": files}}));
+    let object = json!({"ok": {"reply": "export", "files": files}});
+    print(|out| writeln!(out, "{object}"))
 }
 
-pub fn reply(reply: &Reply, done: &str, as_json: bool) {
+pub fn reply(reply: &Reply, done: &str, as_json: bool) -> Result<(), Failure> {
     if as_json {
-        json(&Response::Ok(reply.clone()));
-        return;
+        return json(&Response::Ok(reply.clone()));
     }
+    print(|out| plain(out, reply, done))
+}
+
+fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
     match reply {
-        Reply::Done => println!("{done}"),
-        Reply::FlowAdded { flow } => println!("added flow {flow}"),
+        Reply::Done => writeln!(out, "{done}")?,
+        Reply::FlowAdded { flow } => writeln!(out, "added flow {flow}")?,
         Reply::Flow { text, .. } => match text.ends_with('\n') {
-            true => print!("{text}"),
-            false => println!("{text}"),
+            true => write!(out, "{text}")?,
+            false => writeln!(out, "{text}")?,
         },
-        Reply::SkillAdded { skill } => println!("added skill {skill}"),
+        Reply::SkillAdded { skill } => writeln!(out, "added skill {skill}")?,
         Reply::Skills { skills } => {
             for skill in skills {
                 let scope = skill.project.as_deref().unwrap_or("all projects");
-                println!("{} [{scope}]", skill.skill);
+                writeln!(out, "{} [{scope}]", skill.skill)?;
             }
         }
-        Reply::StandingAnswerAdded { id } => println!("added standing answer {id}"),
+        Reply::StandingAnswerAdded { id } => writeln!(out, "added standing answer {id}")?,
         Reply::StandingAnswers { answers } => {
             for answer in answers {
                 let scope = answer.project.as_deref().unwrap_or("all projects");
-                println!("{:>3}  [{scope}] {}", answer.id, answer.text);
+                writeln!(out, "{:>3}  [{scope}] {}", answer.id, answer.text)?;
             }
         }
-        Reply::WorkFiled { work } => println!("filed {work}"),
-        Reply::Work(view) => print!("{}", work(view)),
+        Reply::WorkFiled { work } => writeln!(out, "filed {work}")?,
+        Reply::Work(view) => write!(out, "{}", work(view))?,
         Reply::Works { works } => {
             for work in works {
                 let status = status(&work.status);
-                println!(
+                writeln!(
+                    out,
                     "{}  {}  {}  {}  {}",
                     work.work,
                     work.project,
@@ -58,49 +85,48 @@ pub fn reply(reply: &Reply, done: &str, as_json: bool) {
                     work.harness,
                     // the questions and the proposal of a status stand in the view of the work
                     status.lines().next().unwrap_or_default()
-                );
+                )?;
             }
         }
         Reply::Files { files } => {
             let width = files.iter().map(|file| file.path.len()).max().unwrap_or(0);
             for file in files {
-                println!("{:<width$}  {}", file.path, file.changed_by);
+                writeln!(out, "{:<width$}  {}", file.path, file.changed_by)?;
             }
         }
-        Reply::Content { content } => {
-            let _ = io::stdout().write_all(content);
-        }
-        Reply::Export { files } => println!("{} files", files.len()),
+        Reply::Content { content } => out.write_all(content)?,
+        Reply::Export { files } => writeln!(out, "{} files", files.len())?,
         Reply::Pending { decisions } => {
             if decisions.is_empty() {
-                println!("nothing waits for the owner");
+                writeln!(out, "nothing waits for the owner")?;
             }
             for decision in decisions {
-                println!(
+                writeln!(
+                    out,
                     "{} {}: {}",
                     decision.project, decision.work, decision.description
-                );
+                )?;
                 for command in &decision.commands {
-                    println!("    {command}");
+                    writeln!(out, "    {command}")?;
                 }
             }
         }
         Reply::Flows { harness, flows, .. } => {
             for flow in flows {
-                print!("{}", flow_text(flow, harness.as_deref()));
+                write!(out, "{}", flow_text(flow, harness.as_deref()))?;
             }
         }
-        Reply::Project(view) => print!("{}", project(view)),
-        Reply::HarnessAdded { harness } => println!("added harness {harness}"),
-        Reply::Harnesses { harnesses } => print!("{}", harness_lines(harnesses)),
-        Reply::Harness(view) => print!("{}", harness(view)),
-        Reply::HarnessProgram { program } => {
-            println!(
-                "{}",
-                program.as_deref().unwrap_or("none named on this machine")
-            )
-        }
+        Reply::Project(view) => write!(out, "{}", project(view))?,
+        Reply::HarnessAdded { harness } => writeln!(out, "added harness {harness}")?,
+        Reply::Harnesses { harnesses } => write!(out, "{}", harness_lines(harnesses))?,
+        Reply::Harness(view) => write!(out, "{}", harness(view))?,
+        Reply::HarnessProgram { program } => writeln!(
+            out,
+            "{}",
+            program.as_deref().unwrap_or("none named on this machine")
+        )?,
     }
+    Ok(())
 }
 
 // columns divided by two spaces: the name, the state, the sessions of the limit and the limit state

@@ -377,6 +377,14 @@ fn the_owner_names_the_program_of_a_harness_on_this_machine_and_an_added_harness
             .ok(&["harness", "show", "opencode"])
             .contains("program: none named on this machine\n")
     );
+    let json: Value = serde_json::from_str(&factory.ok(&["harness", "list", "--json"])).unwrap();
+    let listed = |harness: &str| {
+        let views = json["ok"]["harnesses"].as_array().unwrap();
+        let view = views.iter().find(|view| view["harness"] == harness);
+        view.unwrap()["program"].clone()
+    };
+    assert_eq!(listed("codex"), release.as_str());
+    assert_eq!(listed("opencode"), Value::Null);
 
     factory.note("The owner adds the fake ACP agent, names the directory that holds it, and a work runs on it.");
     factory.write("fake.json", FAKE);

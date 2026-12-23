@@ -4,7 +4,7 @@ mod interrupt;
 mod output;
 
 use std::fs;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -87,18 +87,35 @@ impl From<Failure> for Fault {
 }
 
 fn main() -> ExitCode {
-    let mut arguments = Arguments::new(std::env::args().skip(1).collect());
-    let json = arguments.flag("--json");
-    if arguments.is_empty() {
-        print!("{HELP}");
-        return ExitCode::SUCCESS;
+    // an argument that is not UTF-8 is one no command takes; `--json` beside it is read all the same
+    let mut words = Vec::new();
+    let mut not_utf8 = None;
+    for argument in std::env::args_os().skip(1) {
+        match argument.into_string() {
+            Ok(word) => words.push(word),
+            Err(argument) => {
+                not_utf8.get_or_insert(argument);
+            }
+        }
     }
-    let done = plan(&mut arguments).and_then(|plan| Ok(run(plan, json)?));
+    let mut arguments = Arguments::new(words);
+    let json = arguments.flag("--json");
+    let done = match not_utf8 {
+        Some(argument) => Err(Fault::Usage(format!(
+            "the argument `{}` is not UTF-8",
+            argument.to_string_lossy()
+        ))),
+        None if arguments.is_empty() => output::write(HELP.as_bytes())
+            .map(|()| ExitCode::SUCCESS)
+            .map_err(Fault::Failed),
+        None => plan(&mut arguments).and_then(|plan| Ok(run(plan, json)?)),
+    };
     match done {
         Ok(code) => code,
         Err(Fault::Usage(usage)) => {
             if json {
-                output::json(&Response::Refused(Failure {
+                // a failure that cannot be written is told by the status alone
+                let _ = output::json(&Response::Refused(Failure {
                     code: "usage".into(),
                     description: usage,
                     retry_safe: false,
@@ -116,7 +133,7 @@ fn main() -> ExitCode {
                 1
             };
             if json {
-                output::json(&Response::Refused(failure));
+                let _ = output::json(&Response::Refused(failure));
             } else {
                 eprintln!(
                     "factory: refused ({}): {}",
@@ -146,9 +163,9 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
         "project" => project_plan(arguments)?,
         "flow" => {
             let action = arguments.word("add, default, show or list")?;
-            let project = arguments.option("--project");
             match action.as_str() {
                 "add" => {
+                    let project = arguments.option("--project");
                     let text = read_text(&arguments.word("a flow file")?)?;
                     send(Request::AddFlow { project, text }, String::new())
                 }
@@ -159,10 +176,12 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
                     "set the default flow".into(),
                 ),
                 "show" => {
+                    let project = arguments.option("--project");
                     let flow = arguments.word("a flow")?;
                     send(Request::ShowFlow { flow, project }, String::new())
                 }
                 "list" => {
+                    let project = arguments.option("--project");
                     let harness = arguments.option("--harness");
                     send(Request::ListFlows { project, harness }, String::new())
                 }
@@ -202,8 +221,13 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
             match action.as_str() {
                 "add" => {
                     let directory = arguments.word("a skill directory")?;
-                    let skill = fs::canonicalize(&directory)
-                        .map_err(|error| unreadable(&directory, error))?
+                    // named after the path as the owner wrote it, links kept; one that ends in no name, as `.` does, is resolved
+                    let named = match Path::new(&directory).file_name() {
+                        Some(_) => PathBuf::from(&directory),
+                        None => fs::canonicalize(&directory)
+                            .map_err(|error| unreadable(&directory, error))?,
+                    };
+                    let skill = named
                         .file_name()
                         .and_then(|name| name.to_str())
                         .map(str::to_string)
@@ -240,13 +264,16 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
         }
         "answers" => {
             let action = arguments.word("add, list or remove")?;
-            let project = arguments.option("--project");
             match action.as_str() {
                 "add" => {
+                    let project = arguments.option("--project");
                     let text = arguments.word("a text")?;
                     send(Request::AddStandingAnswer { project, text }, String::new())
                 }
-                "list" => send(Request::ListStandingAnswers { project }, String::new()),
+                "list" => {
+                    let project = arguments.option("--project");
+                    send(Request::ListStandingAnswers { project }, String::new())
+                }
                 "remove" => {
                     let id = arguments.number("a standing answer id")?;
                     let done = format!("removed standing answer {id}");
@@ -672,9 +699,10 @@ fn run(plan: Plan, json: bool) -> Result<ExitCode, Failure> {
                 export(&directory, &file.path, &file.content)?;
             }
             if json {
-                output::exported(files);
+                output::exported(files)?;
             } else {
-                println!("exported {} files of {work} to {directory}", files.len());
+                let done = format!("exported {} files of {work} to {directory}\n", files.len());
+                output::write(done.as_bytes())?;
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -685,7 +713,12 @@ fn run(plan: Plan, json: bool) -> Result<ExitCode, Failure> {
         } => {
             let ending = matches!(request, Request::End { .. });
             let mut reply = client::send(request)?;
-            if let Reply::Harness(view) = &mut reply {
+            let views = match &mut reply {
+                Reply::Harness(view) => std::slice::from_mut(&mut **view),
+                Reply::Harnesses { harnesses } => harnesses.as_mut_slice(),
+                _ => &mut [],
+            };
+            for view in views {
                 // no executor on this machine names no location
                 let asked = Request::ShowHarnessProgram {
                     harness: view.harness.clone(),
@@ -695,7 +728,7 @@ fn run(plan: Plan, json: bool) -> Result<ExitCode, Failure> {
                 }
             }
             let Some(work) = wait_for else {
-                output::reply(&reply, &done, json);
+                output::reply(&reply, &done, json)?;
                 return Ok(ExitCode::SUCCESS);
             };
             let work = match &reply {
@@ -704,7 +737,7 @@ fn run(plan: Plan, json: bool) -> Result<ExitCode, Failure> {
             };
             let interrupt = Interrupt::block();
             if !json {
-                output::reply(&reply, &done, json);
+                output::reply(&reply, &done, json)?;
             }
             wait(&work, ending, &interrupt, json)
         }
@@ -737,7 +770,7 @@ fn wait(work: &str, ending: bool, interrupt: &Interrupt, json: bool) -> Result<E
             return Err(client::unexpected(&reply));
         };
         if let Some(status) = exit_status(&view.status, ending) {
-            output::reply(&reply, "", json);
+            output::reply(&reply, "", json)?;
             return Ok(ExitCode::from(status));
         }
         if interrupt.came_within(Duration::from_millis(20)) {

@@ -11,10 +11,10 @@ impl Arguments {
         self.rest.is_empty()
     }
 
+    // takes the first one alone: a flag given twice leaves a surplus argument on the line
     pub fn flag(&mut self, name: &str) -> bool {
-        let before = self.rest.len();
-        self.rest.retain(|argument| argument != name);
-        self.rest.len() != before
+        let at = self.rest.iter().position(|argument| argument == name);
+        at.map(|at| self.rest.remove(at)).is_some()
     }
 
     pub fn option(&mut self, name: &str) -> Option<String> {
