@@ -41,7 +41,7 @@ pub struct LocalExecutor {
     budget: Arc<Mutex<Option<(String, u64)>>>,
 }
 
-// A running session: the connection whose closing stops it, and its last running total.
+// A running session: the connection, which stops it once the engine closes its writing half, and its last running total.
 struct RunningSession {
     connection: UnixStream,
     tokens: Option<u64>,
@@ -308,7 +308,8 @@ impl Machine for LocalExecutor {
         let running = Arc::clone(&self.running);
         Arc::new(move |work| {
             if let Some(session) = lock(&running).get(work) {
-                let _ = session.connection.shutdown(Shutdown::Both);
+                // the reading half stays open: the step holds its place until the executor reports the end
+                let _ = session.connection.shutdown(Shutdown::Write);
             }
         })
     }
@@ -984,12 +985,25 @@ mod tests {
 
             Machine::stopper(&executor)("w1");
             assert!(closed(&mut of_first), "the session of w1 is not stopped");
-            first.join().unwrap().unwrap();
+            // the step ends with the word of the executor that the session has ended, and no sooner
+            let killed = SessionReport::Unfinished {
+                reason: "killed by SIGKILL".into(),
+                known: false,
+                usage: SessionUsage::default(),
+            };
+            write_message(&mut of_first, &killed).expect("the step of w1 ended before its session");
+            let end = first.join().unwrap().unwrap();
+            assert!(
+                matches!(end, StepEnd::Unfinished { known: false, .. }),
+                "{end:?}"
+            );
             // the session of w1 is over, and that of w2 runs on until its own stop
             write_message(&mut of_second, &Progress { tokens: 1000 }).unwrap();
             shows(None, Some(1000));
             Machine::stopper(&executor)("w2");
             assert!(closed(&mut of_second), "the session of w2 is not stopped");
+            // an executor that goes away before it has said so ends the step too
+            drop(of_second);
             second.join().unwrap().unwrap();
         });
         let _ = std::fs::remove_dir_all(root);

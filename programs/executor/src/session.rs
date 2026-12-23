@@ -76,8 +76,8 @@ struct HeldClone {
     clone: WorkClone,
 }
 
-// The engine closes the connection of a session to stop it, as when the owner ends the work; a gone engine does the same.
-// The connection also carries the running total of the session to the engine.
+// The engine closes its writing half of the connection of a session to stop it, as when the owner ends the work, and
+// waits for the report; a gone engine closes both. The connection also carries the running total of the session.
 #[derive(Clone, Default)]
 pub struct EngineWatch {
     held: Arc<Mutex<(bool, Option<Killer>)>>,

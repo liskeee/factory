@@ -143,7 +143,8 @@ pub trait Machine: Send + Sync {
         Vec::new()
     }
 
-    // stops the running session of a work from another thread; that step then ends with its end dropped
+    // stops the running session of a work from another thread; that step then returns once the session has ended, and
+    // its end is dropped
     fn stopper(&self) -> Stopper {
         Arc::new(|_| {})
     }
@@ -997,20 +998,15 @@ impl<S: Store> Factory<S> {
         })
     }
 
-    // The request of the first work that is ready at a step, or that work and why its request cannot be made. A
-    // work whose session has no recorded end gets no second one.
+    // The request of the work whose step starts next, or that work and why its request cannot be made. `skip` names
+    // the works that start nothing now, and `taken` the harness of each place that is taken.
     pub fn next_request(
         &self,
         state: &State,
         skip: &[String],
+        taken: &[String],
     ) -> Result<Option<StepRequest>, (String, Refusal)> {
-        let ready = state.works.iter().find_map(|work| match work.status {
-            Status::Ready { step } if work.session.is_none() && !skip.contains(&work.id) => {
-                Some((work, step))
-            }
-            _ => None,
-        });
-        ready
+        next_work(state, skip, taken)
             .map(|(work, step)| {
                 self.request(state, work, step)
                     .map_err(|refusal| (work.id.clone(), refusal))
@@ -1104,11 +1100,13 @@ impl<S: Store> Factory<S> {
             },
             _ => Start::First,
         };
+        // an operation runs on no harness, and its request names that of the work
+        let harness = work.harness_at(step).unwrap_or(&work.harness);
         Ok(StepRequest {
             work: work.id.clone(),
             project: work.project.clone(),
-            harness: work.harness.clone(),
-            configuration: state.harnesses.get(&work.harness).cloned(),
+            harness: harness.into(),
+            configuration: state.harnesses.get(harness).cloned(),
             step: definition.name.clone(),
             kind: definition.kind.clone(),
             visit: work.visit(step),
@@ -1697,6 +1695,60 @@ pub fn known_harness(state: &State, harness: &str) -> bool {
     sessions::BUILT_IN.contains(&harness) || state.harnesses.contains_key(harness)
 }
 
+// Every harness, built in first, then those the owner added, in the order of their names.
+pub fn harness_descriptions(state: &State) -> Vec<sessions::Description> {
+    let mut described = sessions::built_in();
+    described.extend(
+        state
+            .harnesses
+            .values()
+            .filter_map(|text| AcpConfiguration::read(text).ok())
+            .map(|configuration| configuration.describe(false)),
+    );
+    described
+}
+
+// The step a work is due at. A work whose session has no recorded end gets no second one.
+fn due(work: &Work, skip: &[String]) -> Option<usize> {
+    match work.status {
+        Status::Ready { step } if work.session.is_none() && !skip.contains(&work.id) => Some(step),
+        _ => None,
+    }
+}
+
+// The work whose step starts next: of those that are due and wait for no place, the one that became ready first.
+fn next_work<'a>(state: &'a State, skip: &[String], taken: &[String]) -> Option<(&'a Work, usize)> {
+    state
+        .works
+        .iter()
+        .filter(|work| waits_for_place(state, work, skip, taken).is_none())
+        .filter_map(|work| Some((work, due(work, skip)?)))
+        .min_by_key(|(work, _)| work.ready_record)
+}
+
+// The harness a work that is due waits for a free place on, if it does. A free place goes to the work that became ready
+// first, so the works before it count like the places taken.
+pub fn waits_for_place<'a>(
+    state: &State,
+    work: &'a Work,
+    skip: &[String],
+    taken: &[String],
+) -> Option<&'a str> {
+    let harness = work.harness_at(due(work, skip)?)?;
+    let limit = harness_descriptions(state)
+        .iter()
+        .find(|known| known.name == harness)?
+        .session_limit;
+    let taken = taken.iter().filter(|place| *place == harness).count();
+    let before = state
+        .works
+        .iter()
+        .filter(|other| other.ready_record < work.ready_record)
+        .filter(|other| due(other, skip).and_then(|step| other.harness_at(step)) == Some(harness))
+        .count();
+    (taken + before >= limit as usize).then_some(harness)
+}
+
 fn unknown_harness(harness: &str) -> Refusal {
     Refusal::one(
         "unknown-harness",
@@ -1719,4 +1771,117 @@ fn known_work<'a>(state: &'a State, work: &str) -> Result<&'a Work, Refusal> {
     state
         .work(work)
         .ok_or_else(|| Refusal::one("unknown-work", "work", format!("no work `{work}`")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FLOW: &str =
+        "flow checked\nrounds 1\nsession Build class=standard\noperation wait-for-checks\n";
+    // a harness of the owner that runs one session at a time
+    const SOLO: &str = r#"{"name": "solo", "title": "Solo", "program": "solo", "login": [],
+        "session_limit": 1, "versions": ["1.0.0"]}"#;
+
+    fn filed(work: &str, harness: &str) -> Event {
+        Event::WorkFiled {
+            work: work.into(),
+            project: "bookshop".into(),
+            flow: FLOW.into(),
+            harness: harness.into(),
+            earlier: None,
+            repositories: Vec::new(),
+            toolchains: Vec::new(),
+        }
+    }
+
+    fn build_ended(work: &str, verdict: Verdict) -> Event {
+        Event::StepEnded {
+            work: work.into(),
+            step: 0,
+            verdict,
+            files: Vec::new(),
+            removed: Vec::new(),
+            commits: Vec::new(),
+            conflicts: Vec::new(),
+            pull_requests: Vec::new(),
+            usage: None,
+        }
+    }
+
+    // the state after these events, each a record of the same second
+    fn state(events: &[Event]) -> State {
+        let solo = Event::HarnessAdded {
+            harness: "solo".into(),
+            text: SOLO.into(),
+        };
+        let records = [&solo].into_iter().chain(events).enumerate();
+        State::fold(records.map(|(record, event)| (record as u64, 0, event)))
+    }
+
+    // the harness each work waits for a free place on, and the work whose step starts next, with these places taken
+    fn decided<'a>(
+        state: &'a State,
+        skip: &[&str],
+        taken: &[&str],
+    ) -> (Vec<Option<&'a str>>, Option<&'a str>) {
+        let owned =
+            |words: &[&str]| -> Vec<String> { words.iter().map(|word| word.to_string()).collect() };
+        let (skip, taken) = (owned(skip), owned(taken));
+        let waits = |work| waits_for_place(state, work, &skip, &taken);
+        let next = next_work(state, &skip, &taken);
+        (
+            state.works.iter().map(waits).collect(),
+            next.map(|(work, _)| work.id.as_str()),
+        )
+    }
+
+    #[test]
+    fn works_with_no_free_place_wait_and_the_one_that_became_ready_first_starts_first() {
+        let asked = Verdict::Question {
+            questions: Vec::new(),
+        };
+        let state = state(&[
+            filed("w1", "solo"),
+            build_ended("w1", asked),
+            filed("w2", "solo"),
+            Event::QuestionAnswered {
+                work: "w1".into(),
+                file: "factory/answers/1.md".into(),
+            },
+        ]);
+        let solo = Some("solo");
+        assert_eq!(decided(&state, &[], &["solo"]), (vec![solo, solo], None));
+        // w1 was filed first and answered last: the one free place goes to w2
+        assert_eq!(decided(&state, &[], &[]), (vec![solo, None], Some("w2")));
+        // w2 comes back later, so nothing is before w1
+        assert_eq!(
+            decided(&state, &["w2"], &[]),
+            (vec![None, None], Some("w1"))
+        );
+    }
+
+    #[test]
+    fn an_operation_needs_no_place_and_each_harness_has_places_of_its_own() {
+        let passed = Verdict::Passed { report: None };
+        let state = state(&[
+            filed("w1", "solo"),
+            filed("w2", "solo"),
+            build_ended("w2", passed),
+            filed("w3", "codex"),
+        ]);
+        let solo = Some("solo");
+        assert_eq!(
+            decided(&state, &[], &["solo", "codex", "codex"]),
+            (vec![solo, None, None], Some("w2"))
+        );
+        assert_eq!(
+            decided(&state, &["w2"], &["solo", "codex", "codex"]),
+            (vec![solo, None, None], Some("w3"))
+        );
+        assert_eq!(
+            decided(&state, &["w2"], &["solo", "codex", "codex", "codex"]),
+            (vec![solo, None, Some("codex")], None)
+        );
+    }
 }

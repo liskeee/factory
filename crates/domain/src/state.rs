@@ -295,10 +295,12 @@ pub struct Work {
     // the checks of a pull request that came back red
     pub red_checks: u32,
     pub filed_at: u64,
-    // the time of the last event of the work before it ended
+    // the time of the last event of the work before it ended, and the number of its record
     pub last_at: u64,
-    // the time of the newest event that set the work at its step: a step's end or a command of the owner
+    pub last_record: u64,
+    // the same of the newest event that set the work at its step: a step's end or a command of the owner
     pub ready_at: u64,
+    pub ready_record: u64,
 }
 
 impl Work {
@@ -309,6 +311,14 @@ impl Work {
             .and_then(|step| self.visits.get(&step.name))
             .copied()
             .unwrap_or(0)
+    }
+
+    // the harness the sessions of the step run on; an operation and a consent run on none
+    pub fn harness_at(&self, step: usize) -> Option<&str> {
+        match self.flow.steps.get(step)?.kind {
+            StepKind::Session { .. } => Some(&self.harness),
+            _ => None,
+        }
     }
 
     // The history without what moved nothing: the remarks sent to the work, and a stop before a
@@ -485,6 +495,7 @@ impl Work {
     fn enter(&mut self, step: usize) {
         self.fresh_starts = 0;
         self.ready_at = self.last_at;
+        self.ready_record = self.last_record;
         if let Some(next) = self.flow.steps.get(step) {
             *self.visits.entry(next.name.clone()).or_default() += 1;
             // the checks are read again
@@ -597,7 +608,8 @@ pub struct State {
     // the configurations the owner added, each by its name, as the text was added
     pub harnesses: BTreeMap<String, String>,
     pub works: Vec<Work>,
-    // the time of the record being folded
+    // the number and the time of the record being folded
+    record: u64,
     at: u64,
 }
 
@@ -613,8 +625,8 @@ impl State {
                 .insert(flow.name.clone(), DefinedFlow { flow, text });
         }
         for (record, at, event) in records {
-            state.at = at;
-            state.apply(record, event);
+            (state.record, state.at) = (record, at);
+            state.apply(event);
         }
         state
     }
@@ -669,15 +681,15 @@ impl State {
     }
 
     fn work_mut(&mut self, id: &str) -> Option<&mut Work> {
-        let at = self.at;
+        let (record, at) = (self.record, self.at);
         let work = self.works.iter_mut().find(|work| work.id == id)?;
         if !work.status.is_ended() {
-            work.last_at = at;
+            (work.last_record, work.last_at) = (record, at);
         }
         Some(work)
     }
 
-    fn apply(&mut self, record: u64, event: &Event) {
+    fn apply(&mut self, event: &Event) {
         match event.clone() {
             Event::ProjectSet(data) => {
                 let instructions = self
@@ -772,7 +784,9 @@ impl State {
                     red_checks: 0,
                     filed_at: self.at,
                     last_at: self.at,
+                    last_record: self.record,
                     ready_at: self.at,
+                    ready_record: self.record,
                 };
                 work.enter(0);
                 self.works.push(work);
@@ -788,7 +802,7 @@ impl State {
                 pull_requests,
                 usage,
             } => {
-                let at = self.at;
+                let (record, at) = (self.record, self.at);
                 if let Some(work) = self.work_mut(&work) {
                     for mut pull in pull_requests {
                         let known = work.pull_requests.get(&pull.repository);
@@ -878,6 +892,7 @@ impl State {
                     work.history.push(Entry::Answer { file });
                     work.status = Status::Ready { step };
                     work.ready_at = work.last_at;
+                    work.ready_record = work.last_record;
                 }
             }
             Event::WorkRetried { work, rounds } => {
@@ -899,6 +914,7 @@ impl State {
                             // no session ran, so the visit goes on with its fresh starts
                             if work.before_session(&work.name(step), &reason) {
                                 work.ready_at = work.last_at;
+                                work.ready_record = work.last_record;
                                 work.status = Status::Ready { step };
                             } else {
                                 work.enter(step);
@@ -1691,6 +1707,90 @@ mod tests {
             (work.status, work.ready_at),
             (Status::Ready { step: 1 }, 50)
         );
+    }
+
+    #[test]
+    fn a_work_keeps_the_record_that_set_it_at_its_step() {
+        let work = || "w1".to_string();
+        let file = || "factory/said.md".to_string();
+        let question = Verdict::Question {
+            questions: Vec::new(),
+        };
+        // the events of a work in turn, and whether each sets it at its step
+        let walk = [
+            (filed().remove(0), true),
+            (
+                Event::RemarkSent {
+                    work: work(),
+                    file: file(),
+                },
+                false,
+            ),
+            (started(0, StartReason::FirstRun), false),
+            (unfinished(0, true), false),
+            (started(0, StartReason::FreshStart), false),
+            (ended(0, question), false),
+            (
+                Event::QuestionAnswered {
+                    work: work(),
+                    file: file(),
+                },
+                true,
+            ),
+            (ended(0, PASSED), true),
+            (ended(1, not_passed()), true),
+            (
+                Event::StepStopped {
+                    work: work(),
+                    step: 0,
+                    reason: StopReason::NoCommitIdentity,
+                },
+                false,
+            ),
+            (
+                Event::WorkRetried {
+                    work: work(),
+                    rounds: None,
+                },
+                true,
+            ),
+            (ended(0, not_passed()), false),
+            (
+                Event::WorkSentBack {
+                    work: work(),
+                    to: 0,
+                    remark: file(),
+                },
+                true,
+            ),
+            (ended(0, PASSED), true),
+            (ended(1, PASSED), true),
+            (
+                Event::ConsentGiven {
+                    work: work(),
+                    step: 2,
+                    passed: false,
+                    remark: None,
+                },
+                true,
+            ),
+        ];
+        let flow = "build".to_string();
+        let mut events = vec![Event::DefaultFlowSet { flow }];
+        let mut set = 0;
+        for (event, sets) in walk {
+            if sets {
+                set = events.len() as u64;
+            }
+            events.push(event);
+            let work = fold(&events);
+            assert_eq!(
+                (work.ready_record, work.ready_at),
+                (set, 10 * set),
+                "after {:?}",
+                events.last()
+            );
+        }
     }
 
     #[test]

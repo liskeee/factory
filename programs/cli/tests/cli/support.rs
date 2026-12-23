@@ -214,10 +214,12 @@ impl StandIn {
             let held = self.held.lock().unwrap();
             held.contains(&None) || held.contains(&own)
         };
-        // an order that is refused starts no session
+        // an order that is refused starts no session, and neither does a turn that ends as not yet
         let mut answer = self.next_answer(request, held())?;
-        let seen = match request.kind {
-            StepKind::Session { .. } => started(&[])?,
+        let not_yet = |end: &StepEnd| matches!(end, StepEnd::NotYet { .. });
+        let seen = match (&request.kind, &answer) {
+            (_, Some(Answer::Ends(end))) if not_yet(end) => request.clone(),
+            (StepKind::Session { .. }, _) => started(&[])?,
             _ => request.clone(),
         };
         self.seen.lock().unwrap().push(seen);

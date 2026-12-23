@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 14;
-pub const PROTOCOL_MAX: u32 = 14;
+pub const PROTOCOL_MIN: u32 = 15;
+pub const PROTOCOL_MAX: u32 = 15;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -543,6 +543,10 @@ pub enum StatusView {
     WaitingForBudget {
         step: String,
         resets_at: u64,
+    },
+    WaitingForPlace {
+        step: String,
+        harness: String,
     },
     WaitingAnswer {
         step: String,

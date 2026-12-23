@@ -796,7 +796,9 @@ fn wait(work: &str, ending: bool, interrupt: &Interrupt, json: bool) -> Result<E
 
 fn exit_status(status: &StatusView, ending: bool) -> Option<u8> {
     Some(match status {
-        StatusView::Running { .. } | StatusView::WaitingForBudget { .. } => return None,
+        StatusView::Running { .. }
+        | StatusView::WaitingForBudget { .. }
+        | StatusView::WaitingForPlace { .. } => return None,
         StatusView::WaitingAnswer { .. }
         | StatusView::WaitingConsent { .. }
         | StatusView::WaitingProposal { .. } => 10,

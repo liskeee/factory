@@ -35,7 +35,7 @@ pub fn project_view(project: &Project) -> ProjectView {
 }
 
 // one line of the list of works
-pub fn work_line(work: &Work, waiting: Option<&str>, budget: Option<u64>) -> WorkLine {
+pub fn work_line(work: &Work, status: StatusView) -> WorkLine {
     WorkLine {
         work: work.id.clone(),
         project: work.project.clone(),
@@ -43,25 +43,35 @@ pub fn work_line(work: &Work, waiting: Option<&str>, budget: Option<u64>) -> Wor
         harness: work.harness.clone(),
         // shortcut: no child works yet; they come with stage 4
         parent: None,
-        status: status_view(work, waiting, budget),
+        status,
     }
 }
 
-// `waiting` is why the work waits for an executor, and `budget` the reset of the request budget it waits out
-fn status_view(work: &Work, waiting: Option<&str>, budget: Option<u64>) -> StatusView {
+// `waiting` is why the work waits for an executor, `budget` the reset of the request budget it waits out, and `place`
+// the harness it waits for a free place on
+pub fn status_view(
+    work: &Work,
+    waiting: Option<&str>,
+    budget: Option<u64>,
+    place: Option<&str>,
+) -> StatusView {
     let name = |step: usize| work.flow.steps[step].name.clone();
     match &work.status {
-        Status::Ready { step } => match (waiting, budget) {
+        Status::Ready { step } => match (waiting, budget, place) {
             // the try that waits for the budget has come past the reason of the one before
-            (_, Some(resets_at)) => StatusView::WaitingForBudget {
+            (_, Some(resets_at), _) => StatusView::WaitingForBudget {
                 step: name(*step),
                 resets_at,
             },
-            (Some(reason), None) => StatusView::WaitingForExecutor {
+            (_, None, Some(harness)) => StatusView::WaitingForPlace {
+                step: name(*step),
+                harness: harness.into(),
+            },
+            (Some(reason), None, None) => StatusView::WaitingForExecutor {
                 step: name(*step),
                 reason: reason.into(),
             },
-            (None, None) => StatusView::Running { step: name(*step) },
+            (None, None, None) => StatusView::Running { step: name(*step) },
         },
         Status::WaitingAnswer { step, questions } => StatusView::WaitingAnswer {
             step: name(*step),
@@ -95,8 +105,7 @@ fn status_view(work: &Work, waiting: Option<&str>, budget: Option<u64>) -> Statu
 pub fn work_view(
     work: &Work,
     branch: String,
-    waiting: Option<&str>,
-    budget: Option<u64>,
+    status: StatusView,
     tokens: Option<u64>,
     now: u64,
     harnesses: &[sessions::Description],
@@ -120,7 +129,7 @@ pub fn work_view(
                 base: Some(repository.base.clone()),
             })
             .collect(),
-        status: status_view(work, waiting, budget),
+        status,
         rounds_used: work.rounds_used,
         round_limit: work.flow.rounds,
         commits: work
@@ -194,27 +203,18 @@ pub fn work_view(
     }
 }
 
-// Every harness, built in first, then those the owner added, in the order of their names.
-pub fn harness_descriptions(state: &State) -> Vec<sessions::Description> {
-    let mut described = sessions::built_in();
-    described.extend(
-        state
-            .harnesses
-            .values()
-            .filter_map(|text| sessions::AcpConfiguration::read(text).ok())
-            .map(|configuration| configuration.describe(false)),
-    );
-    described
-}
-
-pub fn harness_view(state: &State, harness: &sessions::Description) -> HarnessView {
-    let works = || {
-        state
-            .works
-            .iter()
-            .filter(|work| work.harness == harness.name)
-    };
-    let mut sessions: Vec<&Session> = works().flat_map(|work| work.sessions()).collect();
+// `taken` names the harness of each place that is taken
+pub fn harness_view(
+    state: &State,
+    harness: &sessions::Description,
+    taken: &[String],
+) -> HarnessView {
+    let mut sessions: Vec<&Session> = state
+        .works
+        .iter()
+        .filter(|work| work.harness == harness.name)
+        .flat_map(|work| work.sessions())
+        .collect();
     sessions.sort_by_key(|session| session.ended);
     let installed = sessions
         .iter()
@@ -245,7 +245,7 @@ pub fn harness_view(state: &State, harness: &sessions::Description) -> HarnessVi
         program: None,
         session_limit: harness.session_limit,
         session_limit_default: harness.session_limit,
-        sessions_running: works().filter(|work| work.session.is_some()).count() as u32,
+        sessions_running: taken.iter().filter(|place| **place == harness.name).count() as u32,
         classes: harness
             .models
             .iter()

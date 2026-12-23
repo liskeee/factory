@@ -230,8 +230,7 @@ fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Res
 }
 
 // The status with which the executor ends after an order, if it ends. An end that could not be confirmed counts also
-// when its report reaches no engine: the engine stops a session by closing the connection, and a gone engine leaves
-// it closed.
+// when its report reaches no engine, as where the engine is gone.
 fn status_after(written: io::Result<()>, refused: Option<Failure>) -> Option<i32> {
     if let Err(error) = written {
         failed_connection(&error);
@@ -392,8 +391,8 @@ mod tests {
         let options = options("given-up");
         let (engine, connection) = UnixStream::pair().unwrap();
         let order = Order::RunSession(Box::new(session_order(serde_json::json!([]))));
-        // the engine closes the connection of the session and then orders the cleanup, which may be done first where
-        // the order of the session is long to read
+        // an engine is lost and the next one orders the cleanup, which may be done first where the order of the
+        // session is long to read
         let cleanup = locks::lock(&options.state.join("works/w1"));
         let carried_out = thread::scope(|scope| {
             let session = scope.spawn(|| carry_out(&options, order, connection));
@@ -417,7 +416,7 @@ mod tests {
                 problems: Vec::new(),
             })
         };
-        // the engine stops a session by closing the connection of its order
+        // the engine is gone
         let closed = || Err(io::Error::from(io::ErrorKind::BrokenPipe));
         for written in [|| Ok(()), closed] {
             assert_eq!(

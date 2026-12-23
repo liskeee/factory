@@ -414,6 +414,9 @@ fn status(status: &StatusView) -> String {
             "waiting for the request budget of the hosting at {step}, resets {}",
             utc(*resets_at)
         ),
+        StatusView::WaitingForPlace { step, harness } => {
+            format!("waiting for a free place on {harness} at {step}")
+        }
         StatusView::WaitingAnswer { step, questions } => {
             let mut text = format!("waiting for the owner's answer at {step}");
             for (index, asked) in questions.iter().enumerate() {
