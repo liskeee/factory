@@ -258,14 +258,12 @@ fn git_command(root: &Path, arguments: &[&str]) -> Command {
         .current_dir(root)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args([
-            "-c",
-            "user.name=factory",
-            "-c",
-            "user.email=factory@localhost",
-            "-c",
-            "commit.gpgsign=false",
-        ])
+        // the identity as variables: `-c user.name` gives way to the ones that the environment of the engine holds
+        .env("GIT_AUTHOR_NAME", "factory")
+        .env("GIT_AUTHOR_EMAIL", "factory@localhost")
+        .env("GIT_COMMITTER_NAME", "factory")
+        .env("GIT_COMMITTER_EMAIL", "factory@localhost")
+        .args(["-c", "commit.gpgsign=false"])
         .args(arguments);
     // the repository is the one at the root or none: Git never works in that of a directory above
     let real = fs::canonicalize(root).ok();
@@ -717,6 +715,11 @@ mod tests {
                 named.join(".git/objects"),
             )
             .env("GIT_COMMON_DIR", named.join(".git"))
+            // and an identity: Git exports the author to a hook of `commit`, and a shell may hold all four
+            .env("GIT_AUTHOR_NAME", "owner")
+            .env("GIT_AUTHOR_EMAIL", "owner@localhost")
+            .env("GIT_COMMITTER_NAME", "owner")
+            .env("GIT_COMMITTER_EMAIL", "owner@localhost")
             .output()
             .unwrap();
         // the named repository is as it was: its file, its branch and its index
@@ -732,6 +735,12 @@ mod tests {
         assert!(child.status.success(), "{told}");
         let log = git(&root, &["log", "--format=%s"]).unwrap();
         assert_eq!(log, "record 1: first\nrecord 0: open the store\n");
+        // as the factory, whoever the environment names
+        let signed = git(&root, &["log", "-1", "--format=%an <%ae> %cn <%ce>"]).unwrap();
+        assert_eq!(
+            signed,
+            "factory <factory@localhost> factory <factory@localhost>\n"
+        );
         let kept = git(&root, &["show", "HEAD:works/w1/kept.txt"]).unwrap();
         assert_eq!(kept, "committed");
         fs::remove_dir_all(named).unwrap();

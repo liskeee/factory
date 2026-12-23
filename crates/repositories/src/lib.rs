@@ -509,20 +509,20 @@ mod tests {
 
     fn commit_all(directory: &Path, message: &str) {
         host_git(directory, &["add", "--all"]).unwrap();
-        host_git(
-            directory,
-            &[
-                "-c",
-                "user.name=test",
-                "-c",
-                "user.email=test@localhost",
-                "commit",
-                "--quiet",
-                "--message",
-                message,
-            ],
-        )
-        .unwrap();
+        // the identity as variables: `-c user.name` gives way to the author that Git exports to a hook that runs
+        // these tests
+        let mut environment = GIT_ENVIRONMENT.to_vec();
+        environment.extend([
+            ("GIT_AUTHOR_NAME", "test"),
+            ("GIT_AUTHOR_EMAIL", "test@localhost"),
+            ("GIT_COMMITTER_NAME", "test"),
+            ("GIT_COMMITTER_EMAIL", "test@localhost"),
+        ]);
+        let mut commit = GIT_SETTINGS.to_vec();
+        commit.extend(["commit", "--quiet", "--message", message]);
+        let ran = sandbox::run_unisolated("git", &commit, directory, &environment).unwrap();
+        let told = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "{told}");
     }
 
     fn origin(root: &Path) -> PathBuf {
@@ -603,6 +603,11 @@ mod tests {
                 named.join(".git/objects"),
             )
             .env("GIT_COMMON_DIR", named.join(".git"))
+            // and an identity: Git exports the author to a hook of `commit`, and a shell may hold all four
+            .env("GIT_AUTHOR_NAME", "hook")
+            .env("GIT_AUTHOR_EMAIL", "hook@localhost")
+            .env("GIT_COMMITTER_NAME", "hook")
+            .env("GIT_COMMITTER_EMAIL", "hook@localhost")
             .output()
             .unwrap();
         // the child read and wrote its own mirrors and clones: a mirror with no remote asked no token
