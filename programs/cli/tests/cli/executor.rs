@@ -734,11 +734,13 @@ fn a_chain_of_directories_deeper_than_any_path_holds_no_later_session_and_no_cle
     cd "$place"
     mkdir -p "$(printf 'd/%.0s' $(seq 15000))"
 done
+echo ignored > .git/info/exclude
+touch ignored
 printf '{"verdict":"passed"}' > "$result"
 "#,
     );
     after_remark(&factory, 1, "rm -r \"$folder/steps/d\"\n");
-    scene(&factory, 2, PASSED);
+    scene(&factory, 2, LISTED);
     scene(&factory, 3, PASSED);
 
     factory.note(
@@ -758,6 +760,8 @@ printf '{"verdict":"passed"}' > "$result"
             "d/".repeat(47)
         )
     );
+    // mended, since a clone made anew has no ignored files
+    assert_eq!(scene_file(&factory, "2.api-files"), "alert.rs\nignored\n");
 
     factory.note("The owner ends the work, and the cleanup removes its files on the executor.");
     let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
@@ -766,21 +770,31 @@ printf '{"verdict":"passed"}' > "$result"
 }
 
 #[test]
-fn the_locks_that_a_killed_git_left_do_not_hold_the_next_first_start() {
+fn the_locks_that_a_killed_git_left_hold_no_later_session() {
     let Some(factory) = Factory::start_processes("executor-git-locks") else {
         return;
     };
     set_up(&factory);
-    // as a Git that held them when the end of the session killed it: a commit, first in its editor and then at its end
-    let locks = "cd \"$(repository api)\"; for lock in index HEAD refs/heads/factory/main/w1; do : > \".git/$lock.lock\"; done";
+    // as a Git that held them when the end of the session killed it: a commit, first in its editor and then at its end,
+    // and a merge, whose lock the put back of the clone never meets
+    let locks = "cd \"$(repository api)\"; for lock in index HEAD ORIG_HEAD refs/heads/factory/main/w1; do : > \".git/$lock.lock\"; done";
+    let merges = r#"cd "$(repository api)"
+git checkout --quiet -b "side-$session" && git commit --quiet --allow-empty --message side &&
+    git checkout --quiet - && git merge --quiet "side-$session" && echo merged > "$scenes/$session.merge"
+"#;
     // Git runs again in this clone, whose ignored files stay
     let ignored = "echo ignored > .git/info/exclude; touch ignored";
-    scene(&factory, 1, &format!("{locks}\n{ignored}\n{PASSED}\n"));
-    scene(&factory, 2, LISTED);
-    scene(&factory, 3, PASSED);
+    scene(&factory, 1, &format!("{locks}\nexit 4\n"));
+    scene(
+        &factory,
+        2,
+        &format!("{merges}{locks}\n{ignored}\n{PASSED}\n"),
+    );
+    scene(&factory, 3, &format!("{merges}{LISTED}"));
+    scene(&factory, 4, PASSED);
 
     factory.note(
-        "A session leaves the locks of the index, of HEAD and of the branch of its clone behind.",
+        "A session leaves the locks of a commit and of a merge behind in its clone and ends with no result. The fresh one merges there, leaves such locks too and passes, and the session of the next step merges as well.",
     );
     let run = file_build_work(&factory, REQUEST);
     assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
@@ -789,7 +803,10 @@ fn the_locks_that_a_killed_git_left_do_not_hold_the_next_first_start() {
         "{}",
         run.stdout
     );
-    assert_eq!(scene_file(&factory, "2.api-files"), "alert.rs\nignored\n");
+    for merge in ["2.merge", "3.merge"] {
+        assert_eq!(scene_file(&factory, merge), "merged\n", "{merge}");
+    }
+    assert_eq!(scene_file(&factory, "3.api-files"), "alert.rs\nignored\n");
 }
 
 #[test]

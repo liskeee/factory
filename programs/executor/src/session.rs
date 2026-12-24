@@ -1227,10 +1227,12 @@ fn prepare_clones(
                 contracts::escaped(&error.to_string())
             ));
         };
+        let git = clone.path().join(".git");
+        // before each session, since the put back does not meet every lock that a Git killed with its session, or with
+        // the executor, left behind: that of a merge refuses each later merge alone
+        repositories::remove_locks(&git);
         // a clone with no repository in it is gone, whatever else a session left there
-        let gone = clone
-            .path()
-            .join(".git")
+        let gone = git
             .symlink_metadata()
             .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
         if gone {
@@ -1243,16 +1245,16 @@ fn prepare_clones(
                 fetch()?;
                 check_out(&clone)
             };
-            // a directory with no write permission holds Git, and so do one deeper than a path reaches and the locks that
-            // a Git killed with its session, or with the executor, left behind; Git then runs once more, but not where it
-            // ran past its limit, since it would hold the mirror for as long again
+            // a directory with no write permission holds Git, and so does one deeper than a path reaches; Git then runs
+            // once more, but not where it ran past its limit, since it would hold the mirror for as long again
             match put_back() {
                 Err(error)
                     if sandbox::unresolved(&error).is_none()
                         && error.kind() != io::ErrorKind::TimedOut =>
                 {
                     let mended = mend_tree(clone.path(), PATH_LIMIT);
-                    repositories::remove_locks(&clone.path().join(".git"));
+                    // those in a directory that took no write
+                    repositories::remove_locks(&git);
                     mended.and_then(|()| put_back())
                 }
                 put => put,
