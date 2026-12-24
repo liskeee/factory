@@ -16,6 +16,8 @@ use crate::session::{self, Failed};
 use crate::{Options, locks, readiness};
 
 pub const HOST: &str = "github.com";
+// what the owner does at a stop for a login that does not work
+const LOG_IN: &str = "; log in to `gh` on this machine and answer `retry`";
 
 // The mirror of `github:<owner>/<repository>` on this machine, and its address on the hosting.
 pub fn mirror_of(state: &Path, address: &str) -> Result<(std::path::PathBuf, String), String> {
@@ -36,7 +38,7 @@ pub fn mirror_of(state: &Path, address: &str) -> Result<(std::path::PathBuf, Str
 
 // The token of the login of `gh` on this machine, asked at every use and kept nowhere.
 fn hosting_token() -> Result<String, String> {
-    contracts::login_token(gh_auth_token(readiness::ANSWER))
+    contracts::login_token(gh_auth_token(readiness::ANSWER)).map_err(|refusal| refusal + LOG_IN)
 }
 
 // The question alone, which the readiness check asks too and whose answer it words itself.
@@ -330,7 +332,7 @@ fn regular_files(directory: &Path, prefix: &str, found: &mut Vec<String>) -> io:
 // git's answer to a token the hosting refused, with what the owner does about it
 fn login_said(cause: String) -> String {
     match cause.contains("Authentication failed") {
-        true => format!("{cause}; log in to `gh` on this machine and answer `retry`"),
+        true => cause + LOG_IN,
         false => cause,
     }
 }

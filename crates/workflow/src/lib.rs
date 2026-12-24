@@ -74,7 +74,7 @@ pub struct StepRequest {
     pub visit: u32,
     pub start: Start,
     pub start_reason: StartReason,
-    // the owner retried the stop at a closed pull request, so the operation opens it again
+    // the owner answered the stop at a closed pull request, so the operation opens it again
     pub reopen: bool,
     // how long the work has waited at the step since the event in the store that set it there
     pub waited: Duration,
@@ -1303,20 +1303,7 @@ impl<S: Store> Factory<S> {
             visit: work.visit(step),
             start,
             start_reason: work.start_reason(step),
-            reopen: matches!(
-                moves.as_slice(),
-                [
-                    ..,
-                    Entry::Stop {
-                        reason: StopReason::PullRequestClosed { .. },
-                        ..
-                    },
-                    Entry::Command {
-                        command: Command::Retry,
-                        ..
-                    }
-                ]
-            ),
+            reopen: reopens(work),
             waited: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1688,6 +1675,30 @@ fn visit<'a>(moves: &'a [&'a Entry], step: &str) -> (Option<&'a Entry>, Vec<&'a 
         rest = finished(earlier);
     }
     (rest.last().copied(), answers)
+}
+
+// Whether the owner answered a stop at a closed pull request and no operation has found the pull requests of the work
+// open since. One that ended its step has, and so has one whose checks gave no result, but an Open pull request that did
+// not pass asked the hosting for nothing. The retry of an incomplete merge opens none again.
+// shortcut: a refusal does not say what its operation found before it, so a pull request that was opened again ahead of
+// the refusal and closed by the owner once more is opened again too; let the stop say it once an owner meets that
+fn reopens(work: &Work) -> bool {
+    let known = |entry: &Entry| match entry {
+        Entry::Stop { reason, .. } => match reason {
+            StopReason::PullRequestClosed { .. } => Some(true),
+            StopReason::ChecksWithoutResult { .. } | StopReason::MergeIncomplete { .. } => {
+                Some(false)
+            }
+            _ => None,
+        },
+        Entry::Step(run) if run.session.is_none() => {
+            let asked = run.step != Operation::OpenPullRequest.id()
+                || matches!(run.verdict, Verdict::Passed { .. });
+            asked.then_some(false)
+        }
+        _ => None,
+    };
+    work.history.iter().rev().find_map(known).unwrap_or(false)
 }
 
 // The stop the work stands at, if it takes the command.
@@ -2174,9 +2185,13 @@ mod tests {
     }
 
     fn build_ended(work: &str, verdict: Verdict) -> Event {
+        step_ended(work, 0, verdict)
+    }
+
+    fn step_ended(work: &str, step: usize, verdict: Verdict) -> Event {
         Event::StepEnded {
             work: work.into(),
-            step: 0,
+            step,
             verdict,
             files: Vec::new(),
             removed: Vec::new(),
@@ -2457,5 +2472,85 @@ operation open-pull-request back=Publish
             decided(&state(&events), &[], &[], 100),
             (vec![limit, limit, None, None], Some("w3"))
         );
+    }
+
+    #[test]
+    fn the_answer_at_a_closed_pull_request_opens_it_again_until_an_operation_is_past_it() {
+        const HOSTED: &str = "flow hosted
+rounds 3
+session Build class=standard
+operation open-pull-request back=Build
+operation wait-for-checks back=Build
+operation merge back=Build
+";
+        let [work, cause] = ["w1", "no"].map(|text| move || text.to_string());
+        // what the word says happens at the step the work stands at
+        let events = |word: &str, step: usize| {
+            let stopped = |reason| Event::StepStopped {
+                work: work(),
+                step,
+                reason,
+            };
+            let ended = |verdict| {
+                let session = Event::SessionStarted {
+                    work: work(),
+                    step,
+                    reason: StartReason::FirstRun,
+                    starts: Vec::new(),
+                };
+                let sessions = (step == 0).then_some(session).into_iter();
+                sessions.chain([step_ended("w1", step, verdict)]).collect()
+            };
+            match word {
+                "passed" => ended(Verdict::Passed { report: None }),
+                "not-passed" => ended(Verdict::NotPassed {
+                    report: "factory/report.md".into(),
+                }),
+                "closed" => vec![stopped(StopReason::PullRequestClosed {
+                    repository: "api".into(),
+                })],
+                "refused" => vec![stopped(StopReason::HostingRefused { cause: cause() })],
+                "no-result" => vec![stopped(StopReason::ChecksWithoutResult { cause: cause() })],
+                "incomplete" => vec![stopped(StopReason::MergeIncomplete {
+                    repository: "web".into(),
+                    cause: cause(),
+                })],
+                "retry" => vec![Event::WorkRetried {
+                    work: work(),
+                    rounds: None,
+                }],
+                _ => vec![Event::WorkSentBack {
+                    work: work(),
+                    to: 0,
+                    remark: "factory/remarks/1.md".into(),
+                }],
+            }
+        };
+        for (story, reopened) in [
+            ("closed retry", true),
+            ("closed retry refused retry", true),
+            ("closed retry refused retry refused retry", true),
+            ("closed back passed", true),
+            // Open pull request found no description, so it has asked the hosting for nothing
+            ("closed back passed not-passed passed", true),
+            ("closed back passed passed", false),
+            ("closed retry not-passed passed", false),
+            ("closed retry no-result retry", false),
+            ("closed retry passed refused retry", false),
+            // Merge finds it closed
+            ("passed closed retry incomplete retry", false),
+        ] {
+            let mut filing = filed("w1", "codex");
+            if let Event::WorkFiled { flow, .. } = &mut filing {
+                *flow = HOSTED.into();
+            }
+            let mut told = vec![filing];
+            // Build and Open pull request pass first
+            for word in ["passed", "passed"].into_iter().chain(story.split(' ')) {
+                let step = state(&told).works[0].status.step().unwrap();
+                told.extend(events(word, step));
+            }
+            assert_eq!(reopens(&state(&told).works[0]), reopened, "{story}");
+        }
     }
 }

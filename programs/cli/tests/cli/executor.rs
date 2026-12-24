@@ -2490,6 +2490,8 @@ printf 'HTTP/1.1 502 Bad Gateway\r\n\r\n{"message":"Server\\nError"}'"#,
     // a hosting that takes a request and never answers holds no turn for good
     let ran = read(&factory.path("ran"));
     assert!(ran.contains(" --max-time 60 "), "{ran}");
+    // a `fail` in the `.curlrc` of the owner would hide every refusal; curl takes this as its first argument alone
+    assert!(ran.contains(" curl --disable "), "{ran}");
 }
 
 #[test]
@@ -2588,7 +2590,10 @@ fn a_wait_for_checks_stops_at_each_close_of_its_pull_request_and_ends_between_tw
         &factory,
         "curl",
         r#"request=$(cat)
-case $request in *PATCH*) echo open > scenes/pull ;; esac
+case $request in *PATCH*)
+[ -e scenes/gone ] && printf 'HTTP/1.1 422 Refused\r\n\r\n{"message":"the branch was deleted"}' && exit
+echo open > scenes/pull ;;
+esac
 case $request in
 *pulls\?*) found='[{"number":7}]' ;;
 *pulls/7*) found='{"number":7,"state":"'$(cat scenes/pull)'","mergeable":true,"head":{"sha":"'$(cat scenes/commit)'"}}' ;;
@@ -2621,7 +2626,14 @@ printf 'HTTP/1.1 200 OK\r\n\r\n%s' "$found""#,
     let shown = factory.exits(11, &[&filing[..], &["--wait"]].concat());
     assert!(shown.contains(closed), "{shown}");
 
-    factory.note("The retry opens it again, and the owner closes it once more.");
+    factory.note("Its branch is deleted there too, so the hosting refuses to open it again.");
+    factory.write("scenes/gone", "");
+    let shown = factory.exits(11, &["work", "retry", "w1", "--wait"]);
+    let refusal = "stopped at wait-for-checks: the hosting refused: PATCH /repos/owner/api/pulls/7 answered 422: the branch was deleted";
+    assert!(shown.contains(refusal), "{shown}");
+    fs::remove_file(factory.path("scenes/gone")).unwrap();
+
+    factory.note("The owner restores the branch. The retry opens the pull request again, and the owner closes it once more.");
     let waiting = factory.begin(&["work", "retry", "w1", "--wait"]);
     let opened = (0..1500).any(|_| {
         thread::sleep(Duration::from_millis(20));
@@ -3561,6 +3573,8 @@ fn the_cleanup_asks_the_hosting_only_about_a_work_that_stood_at_open_pull_reques
     factory.note("The owner ends a work that stood at Open pull request: the cleanup asks the hosting, where no scenario has a login.");
     let run = file_fix_work(&factory, "Fix the alert.");
     assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    let advice = "; log in to `gh` on this machine and answer `retry` (repository api)\n";
+    assert!(run.stdout.contains(advice), "{}", run.stdout);
     let ended = factory.exits(0, &["work", "end", "--wait", "w2"]);
     assert!(
         ended.contains(
@@ -3568,6 +3582,9 @@ fn the_cleanup_asks_the_hosting_only_about_a_work_that_stood_at_open_pull_reques
         ),
         "{ended}"
     );
+    // an ended work takes no `retry`
+    let mut left = ended.lines().filter(|line| line.contains("cleanup left"));
+    assert!(left.all(|line| !line.contains("retry")), "{ended}");
 }
 
 pub fn show_until(factory: &Factory, wanted: &str) -> String {

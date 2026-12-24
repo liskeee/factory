@@ -75,7 +75,7 @@ pub fn login_token(output: io::Result<Output>) -> Result<String, String> {
         }
     };
     Err(format!(
-        "the hosting login of `gh` on this machine does not work: {cause}; log in to `gh` on this machine and answer `retry`"
+        "the hosting login of `gh` on this machine does not work: {cause}"
     ))
 }
 
@@ -163,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plain_token_of_gh_is_taken_and_every_failure_says_to_log_in() {
+    fn only_a_plain_token_of_gh_is_taken_and_every_failure_names_the_login() {
         use std::os::unix::process::ExitStatusExt;
         let answered = |code: i32, stdout: &str, stderr: &str| {
             login_token(Ok(Output {
@@ -182,7 +182,7 @@ mod tests {
         for failure in failures {
             let said = failure.unwrap_err();
             assert!(
-                said.ends_with("log in to `gh` on this machine and answer `retry`"),
+                said.starts_with("the hosting login of `gh` on this machine does not work: "),
                 "{said}"
             );
         }
@@ -195,7 +195,7 @@ mod tests {
         let ran = io::Error::new(io::ErrorKind::TimedOut, "no answer within 60 s");
         let said = login_token(Err(ran)).unwrap_err();
         assert!(
-            said.contains(": `gh` gave no answer within 60 s; "),
+            said.ends_with(": `gh` gave no answer within 60 s"),
             "{said}"
         );
     }

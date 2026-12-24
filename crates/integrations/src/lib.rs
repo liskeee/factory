@@ -65,7 +65,7 @@ impl GitHub {
     }
 
     fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Answer, HostingError> {
-        let token = (self.credential)().map_err(HostingError::Refused)?;
+        let token = (self.credential)().map_err(HostingError::Login)?;
         let mut config = format!(
             "url = \"{}\"\nrequest = \"{method}\"\nheader = \"Authorization: Bearer {token}\"\nheader = \"Accept: application/vnd.github+json\"\nheader = \"X-GitHub-Api-Version: 2022-11-28\"\nheader = \"User-Agent: factory\"\n",
             quoted(&format!("{API}{path}"))?
@@ -73,7 +73,7 @@ impl GitHub {
         if let Some(body) = body {
             config.push_str(&format!(
                 "header = \"Content-Type: application/json\"\ndata-raw = \"{}\"\n",
-                quoted(&body.to_string())?
+                quoted_json(&body)?
             ));
         }
         self.requests.set(self.requests.get() + 1);
@@ -319,7 +319,7 @@ fn log_from(
     download: impl FnOnce(&str) -> Result<Answer, HostingError>,
 ) -> Result<String, HostingError> {
     let left_out = |error: &HostingError| match error {
-        HostingError::Refused(_) => true,
+        HostingError::Refused(_) | HostingError::Login(_) => true,
         HostingError::Transient(_) => last,
         HostingError::Spent { .. } => false,
     };
@@ -426,6 +426,8 @@ fn pull_of(pull: &Value) -> Result<PullRequest, HostingError> {
 fn curl(config: &str) -> Result<Answer, HostingError> {
     let mut child = Command::new("curl")
         .args([
+            // no `.curlrc` of the owner changes a request or hides its answer; curl takes this as its first argument alone
+            "--disable",
             "--silent",
             "--show-error",
             "--include",
@@ -488,6 +490,20 @@ fn quoted(text: &str) -> Result<String, HostingError> {
         ));
     }
     Ok(text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+// The JSON of a request body as a config value. `quoted` takes no control character, and serde_json escapes only those
+// below U+0020.
+fn quoted_json(body: &Value) -> Result<String, HostingError> {
+    let escaped: String = body
+        .to_string()
+        .chars()
+        .map(|letter| match letter.is_control() {
+            true => format!("\\u{:04x}", u32::from(letter)),
+            false => letter.into(),
+        })
+        .collect();
+    quoted(&escaped)
 }
 
 struct Checked {
@@ -613,8 +629,8 @@ fn judged(method: &str, path: &str, answer: Answer, now: u64) -> Result<Answer, 
         (405, _) if message(&answer).starts_with("Base branch was modified") => {
             Err(transient(method, path, &answer))
         }
-        (401, _) => Err(HostingError::Refused(format!(
-            "{method} {path} answered 401: {}; log in to `gh` on this machine and answer `retry`",
+        (401, _) => Err(HostingError::Login(format!(
+            "{method} {path} answered 401: {}",
             message(&answer)
         ))),
         _ => Err(HostingError::Refused(format!(
@@ -767,9 +783,8 @@ mod tests {
             };
             judged("GET", "/repos/o/r", answer, 1_000).err()
         };
-        for status in [401, 403] {
-            assert!(matches!(answered(status), Some(HostingError::Refused(_))));
-        }
+        assert!(matches!(answered(401), Some(HostingError::Login(_))));
+        assert!(matches!(answered(403), Some(HostingError::Refused(_))));
         assert!(matches!(answered(429), Some(HostingError::Transient(_))));
     }
 
@@ -928,6 +943,27 @@ mod tests {
         assert_eq!(pull_of(&merged).unwrap().state, PullState::Merged);
         assert_eq!(pull_of(&closed).unwrap().state, PullState::Closed);
         assert_eq!(pull_of(&conflicting).unwrap().conflicts, Some(true));
+    }
+
+    #[test]
+    fn a_request_body_reaches_the_hosting_with_every_character_it_holds() {
+        let letters = (0..0x180).filter_map(char::from_u32);
+        let text: String = letters
+            .chain(['\u{2028}', '\u{feff}', '\u{1f980}'])
+            .collect();
+        let body = json!({"title": text});
+        let value = quoted_json(&body).unwrap();
+        assert!(!value.contains(char::is_control), "{value:?}");
+        // as curl reads it: a backslash gives the character after it
+        let mut read = String::new();
+        let mut letters = value.chars();
+        while let Some(letter) = letters.next() {
+            read.push(match letter {
+                '\\' => letters.next().unwrap(),
+                other => other,
+            });
+        }
+        assert_eq!(serde_json::from_str::<Value>(&read).unwrap(), body);
     }
 
     #[test]

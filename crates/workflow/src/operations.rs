@@ -10,6 +10,9 @@ pub const PULL_REQUESTS_FILE: &str = "pull-requests.md";
 const OPEN_REPORT: &str = "open-pull-request.md";
 // an empty list of checks counts as not yet this long, fixed in the factory
 const UNLISTED_LIMIT: Duration = Duration::from_secs(300);
+// the most characters the hosting takes in the title and in the description of a pull request
+const TITLE_LIMIT: usize = 256;
+const DESCRIPTION_LIMIT: usize = 65_536;
 
 // The places among the files of the factory whose whole state an operation leaves at its result.
 pub fn report_places(operation: Operation) -> &'static [&'static str] {
@@ -75,6 +78,8 @@ pub enum Checks {
 pub enum HostingError {
     Transient(String),
     Refused(String),
+    // refused for want of a working login of `gh` on this machine
+    Login(String),
     // no request is left until `resets_at`, in seconds since the Unix epoch, as the hosting names it
     Spent { resets_at: u64 },
 }
@@ -82,9 +87,9 @@ pub enum HostingError {
 impl std::fmt::Display for HostingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            HostingError::Transient(problem) | HostingError::Refused(problem) => {
-                f.write_str(problem)
-            }
+            HostingError::Transient(problem)
+            | HostingError::Refused(problem)
+            | HostingError::Login(problem) => f.write_str(problem),
             HostingError::Spent { .. } => f.write_str("the request budget of the hosting is spent"),
         }
     }
@@ -210,7 +215,7 @@ struct Target {
 }
 
 impl Target {
-    // The owner's retry opens a closed pull request again, but not one that was closed again since.
+    // The owner's answer opens a closed pull request again, but not one that was closed again since.
     fn reopens(&self, request: &StepRequest) -> bool {
         request.reopen && self.seen.is_none()
     }
@@ -341,6 +346,11 @@ impl<H: Hosting, P: Publisher> Operations<'_, H, P> {
     fn failed(&self, hosted: &HostedRepository, error: &HostingError) -> StepEnd {
         let after = match error {
             HostingError::Refused(refusal) => return refused(hosted, refusal),
+            // said here and not in the error, since an ended work, whose cleanup names it too, takes no `retry`
+            HostingError::Login(refusal) => {
+                let advice = "log in to `gh` on this machine and answer `retry`";
+                return refused(hosted, &format!("{refusal}; {advice}"));
+            }
             HostingError::Transient(_) => self.waiting.interval,
             HostingError::Spent { .. } => {
                 let now = (self.now)();
@@ -380,12 +390,24 @@ impl<H: Hosting, P: Publisher> Operations<'_, H, P> {
         let mut descriptions = Vec::new();
         for target in targets {
             let file = description_file(&target.hosted.name);
-            match description(request, &file) {
-                Some(description) => descriptions.push(description),
-                None => missing.push_str(&format!(
+            let Some((title, body)) = description(request, &file) else {
+                missing.push_str(&format!(
                     "Open pull request needs `{file}` in the work folder: its first line is the title, the rest the description.\n"
-                )),
+                ));
+                continue;
+            };
+            for (part, name, text, limit) in [
+                ("first line", "title", &title, TITLE_LIMIT),
+                ("rest", "description", &body, DESCRIPTION_LIMIT),
+            ] {
+                let length = text.chars().count();
+                if length > limit {
+                    missing.push_str(&format!(
+                        "The {part} of `{file}` is the {name} of the pull request and has {length} characters, but the hosting takes at most {limit}.\n"
+                    ));
+                }
             }
+            descriptions.push((title, body));
         }
         if !missing.is_empty() {
             return Ok(not_passed(
@@ -744,7 +766,7 @@ impl<H: Hosting, P: Publisher> Operations<'_, H, P> {
         Ok(passed(Vec::new()))
     }
 
-    // The pull request of a published branch, opened again where the owner's retry asks for it.
+    // The pull request of a published branch, opened again where the owner's answer asks for it.
     fn current(
         &mut self,
         request: &StepRequest,
@@ -1687,6 +1709,34 @@ mod tests {
     }
 
     #[test]
+    fn a_title_or_a_description_longer_than_the_hosting_takes_does_not_pass_with_a_line_for_each() {
+        let title_line = "The first line of `steps/pull-request/api.md` is the title of the pull request and has 257 characters, but the hosting takes at most 256.\n";
+        let description_line = "The rest of `steps/pull-request/api.md` is the description of the pull request and has 65537 characters, but the hosting takes at most 65536.\n";
+        for (title, description, report) in [
+            (256, 65_536, String::new()),
+            (257, 65_536, title_line.into()),
+            (256, 65_537, description_line.into()),
+            (257, 65_537, format!("{title_line}{description_line}")),
+        ] {
+            // a letter of two bytes is one character
+            let [title, description] = [title, description].map(|length| "ł".repeat(length));
+            let text = format!("# {title}\n\n{description}\n");
+            let request = request(Operation::OpenPullRequest, Some(&text));
+            let hosting = FakeHosting::default();
+            let mut publisher = FakePublisher::default();
+            let end = run(&hosting, &mut publisher, 0, &request);
+            if report.is_empty() {
+                assert_eq!(verdict(&end), &PASSED);
+                assert_eq!(*hosting.opened.borrow(), [(title, description)]);
+                continue;
+            }
+            assert_eq!(file(&end, OPEN_REPORT), report);
+            assert!(publisher.pushed.is_empty(), "nothing is published");
+            assert_eq!(*hosting.requests.borrow(), 0);
+        }
+    }
+
+    #[test]
     fn a_transient_push_failure_is_retried_and_a_refusal_stops_the_work() {
         let hosting = FakeHosting::default();
         let mut publisher = FakePublisher {
@@ -1743,28 +1793,35 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_pull_request_stops_the_work_and_the_retry_opens_it_again() {
-        let hosting = FakeHosting {
-            existing: RefCell::new(Some(with(PullState::Closed))),
-            ..FakeHosting::default()
-        };
-        let mut publisher = FakePublisher::default();
-        let mut request = request(Operation::OpenPullRequest, Some("Title\n"));
-        let end = run(&hosting, &mut publisher, 0, &request);
-        assert_eq!(
-            stop(&end),
-            &StopReason::PullRequestClosed {
-                repository: "api".into()
-            }
-        );
-        assert!(publisher.pushed.is_empty());
+    fn a_closed_pull_request_stops_the_work_and_the_answer_opens_it_again() {
+        // after a retry it holds the commit, and after a way back that of the round before
+        for head in [COMMIT, BASE] {
+            let hosting = FakeHosting {
+                existing: RefCell::new(Some(PullRequest {
+                    state: PullState::Closed,
+                    ..open(head)
+                })),
+                ..FakeHosting::default()
+            };
+            let mut publisher = FakePublisher::default();
+            let mut request = request(Operation::OpenPullRequest, Some("Title\n"));
+            request.repositories[0].pull_request = Some(7);
+            let end = run(&hosting, &mut publisher, 0, &request);
+            assert_eq!(
+                stop(&end),
+                &StopReason::PullRequestClosed {
+                    repository: "api".into()
+                }
+            );
+            assert!(publisher.pushed.is_empty());
 
-        request.reopen = true;
-        let end = run(&hosting, &mut publisher, 0, &request);
-        assert_eq!(verdict(&end), &PASSED);
-        assert_eq!(*hosting.reopened.borrow(), [7]);
-        assert_eq!(publisher.pushed.len(), 1);
-        assert!(hosting.opened.borrow().is_empty());
+            request.reopen = true;
+            let end = run(&hosting, &mut publisher, 0, &request);
+            assert_eq!(verdict(&end), &PASSED);
+            assert_eq!(*hosting.reopened.borrow(), [7]);
+            assert_eq!(publisher.pushed.len(), 1);
+            assert!(hosting.opened.borrow().is_empty());
+        }
     }
 
     fn waiting(polls: Vec<Result<(PullRequest, Checks), HostingError>>) -> StepEnd {
@@ -3194,6 +3251,25 @@ mod tests {
             assert_eq!(clean_up(&hosting, &request, cancelled), left);
             assert!(hosting.closed.borrow().is_empty() && hosting.deleted.borrow().is_empty());
         }
+    }
+
+    #[test]
+    fn a_login_that_does_not_work_asks_for_a_retry_at_a_step_and_for_none_in_a_cleanup() {
+        let hosting = FakeHosting {
+            polls: RefCell::new([Err(HostingError::Login("401 at 1".into()))].into()),
+            ..FakeHosting::default()
+        };
+        let mut request = request(Operation::WaitForMerge, None);
+        request.repositories[0].pull_request = Some(7);
+        let end = run(&hosting, &mut FakePublisher::default(), 0, &request);
+        assert_eq!(
+            refusal(&end),
+            "401 at 1; log in to `gh` on this machine and answer `retry` (repository api)"
+        );
+        assert_eq!(
+            clean_up(&hosting, &request, false),
+            ["the branch factory/main/w1 of api may still be there: 401 at 1"]
+        );
     }
 
     #[test]
