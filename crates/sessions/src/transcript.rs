@@ -81,14 +81,11 @@ impl Transcript {
             Some("system") if record["subtype"] == COMPACTION => self.compactions += 1,
             Some("cost-state") => self.own_total = own_total(&record),
             Some("assistant") => {
-                // An error of the API ends the turn, mostly with no `turn_duration` behind it. The turn goes on after two:
-                // that of an image or a document which the next try leaves out, and that of a response which broke off
-                // behind a tool call, since the call runs all the same.
-                // shortcut: where one of the two ended the turn after all and no `turn_duration` follows, the session
-                // sits until the silence limit; read the hook `StopFailure` of Claude Code once that is seen
+                // An error of the API ends the turn, mostly with no `turn_duration` behind it. Where the turn goes on,
+                // Claude Code writes `tool_use` as the stop reason of the error: behind a tool call, which runs all the
+                // same, and where the next try leaves out an image or a document that the API refused.
                 let failed = record["isApiErrorMessage"] == true
-                    && record["apiError"] != "media_removed"
-                    && record["failedResponseHadNoToolCall"] != false;
+                    && record["message"]["stop_reason"] != "tool_use";
                 self.turns_ended += u32::from(failed);
                 self.failure = failed.then(|| said(&record, "no reason given"));
                 if record["error"] == "authentication_failed" {
@@ -336,18 +333,29 @@ mod tests {
 
     #[test]
     fn an_api_error_in_a_turn_that_goes_on_is_no_end_of_it() {
-        // of an image the API refused, which the next try leaves out, and of a response that broke off behind a tool
-        // call, which runs all the same
-        for told in [
-            r#""apiError":"media_removed","failedResponseHadNoToolCall":true"#,
-            r#""apiError":"connection_failed","failedResponseHadNoToolCall":false"#,
+        // read in the source of Claude Code 2.1.331, not seen in a transcript yet
+        for (told, stop_reason, ended) in [
+            // a response that broke off behind a tool call, and one that broke off behind text alone
+            (r#""apiError":"connection_failed""#, "tool_use", 0),
+            (
+                r#""apiError":"connection_failed","truncatedAfterOutput":true"#,
+                "stop_sequence",
+                1,
+            ),
+            // an image the API refused: the next try leaves it out, or the refusal ended the turn
+            (r#""apiError":"media_removed""#, "tool_use", 0),
+            (
+                r#""apiError":"media_removed","failedResponseHadNoToolCall":true"#,
+                "stop_sequence",
+                1,
+            ),
         ] {
             let mut transcript = Transcript::default();
             transcript.read_main(&format!(
-                r#"{{"type":"assistant","isApiErrorMessage":true,{told},"message":{{"model":"<synthetic>","content":[]}}}}"#
+                r#"{{"type":"assistant","isApiErrorMessage":true,{told},"message":{{"model":"<synthetic>","stop_reason":"{stop_reason}","content":[]}}}}"#
             ));
-            assert_eq!(transcript.turns_ended, 0, "{told}");
-            assert_eq!(transcript.failure, None, "{told}");
+            assert_eq!(transcript.turns_ended, ended, "{told}");
+            assert_eq!(transcript.failure.is_some(), ended == 1, "{told}");
             transcript.read_main(r#"{"type":"system","subtype":"turn_duration"}"#);
             assert_eq!(transcript.turns_ended, 1, "{told}");
         }
