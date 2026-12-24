@@ -275,6 +275,26 @@ sleep 60
 }
 
 #[test]
+fn a_refused_login_in_the_transcript_cuts_the_session() {
+    // Claude Code sits at its prompt after it
+    let script = r#"mkdir -p "$HOME/.claude/projects/-factory-folder"
+echo '{"type":"assistant","error":"authentication_failed","isApiErrorMessage":true,"message":{"model":"<synthetic>","content":[{"type":"text","text":"Login expired · Please run /login"}]}}' > "$HOME/.claude/projects/-factory-folder/$2.jsonl"
+sleep 60
+"#;
+    let Some(root) = root("login", script) else {
+        return;
+    };
+    let mut session = start(&root, None, "Write the result file.").unwrap();
+    assert_eq!(
+        sessions::cut(&session.observe().unwrap_err()),
+        Some(&Cut {
+            reason: "Claude Code has no working login on this machine: Login expired · Please run /login; log in with Claude Code itself".into(),
+            cause: Cause::Login,
+        })
+    );
+}
+
+#[test]
 fn a_limit_that_only_a_subagent_met_does_not_cut_the_session() {
     // the subagent wrote before the main conversation did, so the poll that finds the main transcript reads both
     let script = r#"transcript="$HOME/.claude/projects/-factory-folder/$2"

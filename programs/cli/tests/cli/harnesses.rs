@@ -830,6 +830,46 @@ fn a_work_on_a_harness_with_no_program_named_waits_with_no_session_and_walks_on_
 }
 
 #[test]
+fn a_harness_whose_login_is_missing_is_held_with_no_session_and_its_work_starts_after_the_resume() {
+    let Some(factory) = start_with_fake_agent("harness-no-login") else {
+        return;
+    };
+    factory.write("fake.json", FAKE);
+    factory.ok(&["harness", "add", "fake.json"]);
+    factory.ok(&["harness", "program", "fake", FAKE_AGENT]);
+    let login = factory.path("home/login/auth.json");
+    std::fs::remove_file(&login).unwrap();
+
+    factory.note("The owner files a work on the fake agent, whose login is not on this machine.");
+    let waiting = factory.exits(12, &filing("fake"));
+    let reason = format!(
+        "Fake has no login at {} on this machine: log in with Fake itself",
+        login.display()
+    );
+    let waits =
+        format!("status: waiting for fake to be resumed at Write: {reason}\nrounds used: 0 of 1\n");
+    assert!(waiting.contains(&waits), "{waiting}");
+    assert!(!waiting.contains("\nsession: "), "{waiting}");
+    assert!(waiting.ends_with("\nhistory:\n"), "{waiting}");
+    let events = || read(&factory.path("data/factory/workspace/events.jsonl"));
+    assert!(!events().contains("session-started"), "{}", events());
+    let folder = factory.path("state/factory/works/w1/folder");
+    assert!(!folder.exists(), "the agent was started");
+    let held = format!("harness fake: held: {reason}\n    factory harness resume fake\n");
+    assert_eq!(factory.ok(&["pending"]), held);
+
+    factory.note("The owner logs in and resumes the harness, and the work walks on.");
+    factory.write("home/login/auth.json", "{}");
+    factory.ok(&["harness", "resume", "fake"]);
+    let show = show_until(
+        &factory,
+        "status: waiting for the owner's answer at Write\n",
+    );
+    assert!(show.contains("; session fast, first, "), "{show}");
+    assert_eq!(events().matches("session-started").count(), 1, "{show}");
+}
+
+#[test]
 fn a_work_on_a_harness_with_no_program_named_runs_on_the_harness_the_owner_puts_it_on() {
     let Some(factory) = start_with_fake_agent("harness-changed") else {
         return;
@@ -1022,25 +1062,30 @@ fn a_mediator_lost_before_the_harness_answers_its_start_starts_the_step_fresh() 
 
 #[test]
 fn a_harness_that_exits_during_its_start_starts_fresh_and_one_killed_then_stops_the_work() {
-    for (harness, title, second) in [
-        ("fake", "Fake", "the session"),
-        ("codex", "Codex", "to read its account"),
+    // Codex is asked for its account before its thread
+    let account = r#"grep -q '"id":2'
+echo '{"id":2,"result":{"account":{}}}'"#;
+    for (harness, title, before, id, asked) in [
+        ("fake", "Fake", "", "2", "the session"),
+        ("codex", "Codex", account, "3", "the thread"),
     ] {
-        // every session tells its version and reads the second request; then the first exits, the second refuses the
+        // every session tells its version and reads the request; then the first exits, the second refuses the
         // request behind much other output and exits at once, and the third is killed
         let script = r#"read -r request
 echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"version":"9.9.9"},"userAgent":"fake/9.9.9"}}'
-grep -q '"id":2'
+BEFORE
+grep -q '"id":ID'
 [ -e steps/exited ] || { touch steps/exited; exit 3; }
 if [ ! -e steps/refused ]; then
   touch steps/refused
   yes '{}' | head -n 2000
-  echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"no"}}'
+  echo '{"jsonrpc":"2.0","id":ID,"error":{"code":-32603,"message":"no\u001b"}}'
   exit 1
 fi
 printf 'out of memory' >&2
 kill -KILL $$"#;
-        let Some(factory) = start_with_script("dead-start", harness, script) else {
+        let script = script.replace("BEFORE", before).replace("ID", id);
+        let Some(factory) = start_with_script("dead-start", harness, &script) else {
             return;
         };
         let stopped = factory.exits(11, &filing(harness));
@@ -1052,9 +1097,11 @@ kill -KILL $$"#;
         );
         let ended = [
             format!(
-                "cannot start {title}: {title} ended before it answered {second}: exit status 3; session fast, first, "
+                "cannot start {title}: {title} ended before it answered {asked}: exit status 3; session fast, first, "
             ),
-            format!("cannot start {title}: {title} refused {second}"),
+            format!(
+                "cannot start {title}: {title} refused {asked}: no\\u{{1b}}; session fast, fresh start, "
+            ),
             "SIGKILL: out of memory; session fast, fresh start, ".into(),
         ];
         assert_eq!(stopped.matches("did not finish").count(), 3, "{stopped}");
@@ -1069,6 +1116,39 @@ kill -KILL $$"#;
             first["harness_version"], "9.9.9",
             "the usage comes with the report of a start that failed: {show}"
         );
+    }
+}
+
+#[test]
+fn a_harness_that_refuses_its_login_at_its_start_is_held_after_that_one_session() {
+    for (harness, title, said) in [
+        ("fake", "Fake", "no"),
+        ("codex", "Codex", "Codex refused to read its account: no"),
+    ] {
+        // the second request is `session/new` or `account/read`
+        let script = r#"read -r request
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"version":"9.9.9"},"userAgent":"fake/9.9.9"}}'
+grep -q '"id":2'
+echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"no"}}'
+cat > /dev/null"#;
+        let Some(factory) = start_with_script("login-start", harness, script) else {
+            return;
+        };
+        let waiting = factory.exits(12, &filing(harness));
+        let reason = format!(
+            "{title} has no working login on this machine: {said}; log in with {title} itself"
+        );
+        for told in [
+            format!("status: waiting for {harness} to be resumed at Write: {reason}\n"),
+            format!("  Write visit 1: a session did not finish: {reason}; session fast, first, "),
+        ] {
+            assert!(waiting.contains(&told), "{told} in {waiting}");
+        }
+        assert_eq!(waiting.matches("did not finish").count(), 1, "{waiting}");
+        let show = factory.ok(&["work", "show", "w1", "--json"]);
+        let show: Value = serde_json::from_str(&show).unwrap();
+        let session = &show["ok"]["history"][0]["session"];
+        assert_eq!(session["harness_version"], "9.9.9", "{show}");
     }
 }
 
@@ -1298,6 +1378,37 @@ fn a_work_waits_for_the_limit_its_configuration_names_and_any_other_error_stands
         );
         assert!(stopped.contains(&told), "{stopped}");
     }
+}
+
+#[test]
+fn a_harness_that_refuses_its_login_on_a_prompt_is_held_and_its_session_gets_no_reminder() {
+    let Some(factory) = start_with_fake_agent("harness-login") else {
+        return;
+    };
+    factory.write("fake.json", FAKE);
+    factory.ok(&["harness", "add", "fake.json"]);
+    factory.ok(&["harness", "program", "fake", FAKE_AGENT]);
+
+    factory.note("The first prompt of the session ends in the error that ACP gives to a login.");
+    let mut failing = filing("fake");
+    failing[10] = "Fail with auth_required";
+    let waiting = factory.exits(12, &failing);
+    let reason = "Fake has no working login on this machine: Authentication required; log in with Fake itself";
+    for told in [
+        format!("status: waiting for fake to be resumed at Write: {reason}\nrounds used: 0 of 1\n"),
+        format!("  Write visit 1: a session did not finish: {reason}; session fast, first, "),
+    ] {
+        assert!(waiting.contains(&told), "{told} in {waiting}");
+    }
+    assert_eq!(waiting.matches("did not finish").count(), 1, "{waiting}");
+    assert_eq!(requests_of(&factory, "w1", "session/prompt").len(), 1);
+    let harness = factory.ok(&["harness", "show", "fake"]);
+    assert!(
+        harness.contains("versions: run against 0.4.2, installed 0.4.2\n"),
+        "what the session told of the harness came with its report: {harness}"
+    );
+    let held = format!("harness fake: held: {reason}\n    factory harness resume fake\n");
+    assert_eq!(factory.ok(&["pending"]), held);
 }
 
 #[test]

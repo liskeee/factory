@@ -170,6 +170,13 @@ impl LocalExecutor {
                 log_failure(request, &problem, after);
                 Err(StepEnd::NotYet { after })
             }
+            PrepareReport::Held { reason } => Err(StepEnd::Unfinished {
+                reason,
+                known: true,
+                usage: None,
+                stop: None,
+                cause: Some(Cause::Login),
+            }),
             PrepareReport::Refused { failure } => return Err(failure.description),
         })
     }
@@ -479,8 +486,10 @@ impl Machine for LocalExecutor {
                     known,
                     usage: Some(recorded(usage)),
                     stop: None,
-                    cause: cause
-                        .map(|SessionCause::Limit { resets_at }| Cause::Limit { resets_at }),
+                    cause: cause.map(|cause| match cause {
+                        SessionCause::Limit { resets_at } => Cause::Limit { resets_at },
+                        SessionCause::Login => Cause::Login,
+                    }),
                 })
             }
             SessionReport::UnreadableQuestion { problem, usage } => {
@@ -902,29 +911,62 @@ mod tests {
     }
 
     #[test]
-    fn a_session_cut_by_a_limit_ends_with_its_cause_its_reset_and_its_usage() {
+    fn a_session_its_harness_cut_ends_with_its_cause_the_reset_of_a_limit_and_its_usage() {
         let usage = SessionUsage {
             tokens: Some(1500),
             ..SessionUsage::default()
         };
-        for resets_at in [None, Some(1_788_000_000)] {
+        let resets_at = Some(1_788_000_000);
+        for (told, cause) in [
+            (
+                SessionCause::Limit { resets_at: None },
+                Cause::Limit { resets_at: None },
+            ),
+            (
+                SessionCause::Limit { resets_at },
+                Cause::Limit { resets_at },
+            ),
+            (SessionCause::Login, Cause::Login),
+        ] {
             let cut = SessionReport::Unfinished {
-                reason: "spent".into(),
+                reason: "said".into(),
                 known: true,
-                cause: Some(SessionCause::Limit { resets_at }),
+                cause: Some(told),
                 usage: usage.clone(),
             };
             assert_eq!(
-                ended_by("limit", cut),
+                ended_by("cut", cut),
                 Ok(StepEnd::Unfinished {
-                    reason: "spent".into(),
+                    reason: "said".into(),
                     known: true,
                     usage: Some(recorded(usage.clone())),
                     stop: None,
-                    cause: Some(Cause::Limit { resets_at }),
+                    cause: Some(cause),
                 })
             );
         }
+    }
+
+    #[test]
+    fn a_login_that_a_preparation_misses_ends_the_turn_by_its_cause_before_a_session_starts() {
+        let (root, listener, executor) = played("held");
+        let end = std::thread::scope(|scope| {
+            let step = scope.spawn(|| executor.run_step(request("w1"), &mut |_| panic!("started")));
+            let reason = "Fake has no login".into();
+            write_message(&mut ordered(&listener), &PrepareReport::Held { reason }).unwrap();
+            step.join().unwrap()
+        });
+        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(
+            end,
+            Ok(StepEnd::Unfinished {
+                reason: "Fake has no login".into(),
+                known: true,
+                usage: None,
+                stop: None,
+                cause: Some(Cause::Login),
+            })
+        );
     }
 
     #[test]

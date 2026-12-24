@@ -7,7 +7,7 @@ use sandbox::{Execution, Grant, SESSION_HOME};
 use serde_json::{Value, json};
 
 use crate::app_server::{AppServer, said};
-use crate::harness::{Capability, HarnessSession, Observation, Usage, ended, limited};
+use crate::harness::{Capability, HarnessSession, Observation, Usage, ended, limited, no_login};
 use crate::json_lines::{CAPS, JsonLines};
 use crate::transcript::plain;
 
@@ -28,7 +28,6 @@ const CONFIGURATION: &str = ".codex";
 pub const CODEX_LOGIN: &str = ".codex/auth.json";
 // Codex renews its login by a rename, which a file bound alone refuses: the directory is bound.
 const LOGIN_DIRECTORY: &str = "/factory/login/codex";
-const NO_LOGIN: &str = "Codex has no working login on this machine";
 const LOG: &str = "app-server.log";
 const CONFIG: &str = "check_for_update_on_startup = false
 
@@ -153,8 +152,13 @@ impl CodexSession {
         self.version = harness_version(&initialize);
         self.lines.send(&json!({ "method": "initialized" }))?;
         let account = self.request("account/read", json!({ "refreshToken": false }))?;
-        if self.answer(account, "to read its account")?["result"]["account"].is_null() {
-            return Err(io::Error::other(NO_LOGIN));
+        let label = "to read its account";
+        let account = self.response(account, label)?;
+        // shortcut: every error is the sign by part 4, so one for another cause, such as a network that is down, holds
+        // Codex too; tell them apart once the sentence or the code of such an error is seen
+        if account["result"]["account"].is_null() {
+            let said = account.get("error").map(|error| refused(label, error));
+            return Err(no_login("Codex", said.as_deref()));
         }
         let thread = self.request(
             "thread/start",
@@ -219,15 +223,18 @@ impl CodexSession {
     }
 
     fn answer(&mut self, id: u64, label: &str) -> io::Result<Value> {
+        let response = self.response(id, label)?;
+        match response.get("error") {
+            Some(error) => Err(io::Error::other(refused(label, error))),
+            None => Ok(response),
+        }
+    }
+
+    // also one that is an error
+    fn response(&mut self, id: u64, label: &str) -> io::Result<Value> {
         let deadline = Instant::now() + self.handshake;
         loop {
             if let Some(response) = self.server.responses.remove(&id) {
-                if let Some(error) = response.get("error") {
-                    return Err(io::Error::other(format!(
-                        "Codex refused {label}: {}",
-                        said(error)
-                    )));
-                }
                 return Ok(response);
             }
             if Instant::now() > deadline {
@@ -308,7 +315,7 @@ impl HarnessSession for CodexSession {
         loop {
             self.lines.check()?;
             if let Some(said) = &self.server.login_refused {
-                return Err(io::Error::other(format!("{NO_LOGIN}: {said}")));
+                return Err(no_login("Codex", Some(said)));
             }
             // the error names no reset: that of a spent window the adapter knows travels with the usage of the report
             if let Some(said) = &self.server.limited {
@@ -328,8 +335,8 @@ impl HarnessSession for CodexSession {
             }
             if let Some(end) = self.lines.isolated.try_wait()? {
                 self.pump_until_closed()?;
-                // the turn that names the limit may have stood behind other output
-                if self.server.limited.is_some() {
+                // the turn that names the limit or the login may have stood behind other output
+                if self.server.limited.is_some() || self.server.login_refused.is_some() {
                     continue;
                 }
                 return Ok(ended(end));
@@ -396,6 +403,10 @@ fn efforts<'a>(models: &'a Value, model: &str) -> Option<Vec<&'a str>> {
     let efforts = listed["supportedReasoningEfforts"].as_array()?.iter();
     let efforts = efforts.filter_map(|option| option["reasoningEffort"].as_str());
     Some(efforts.filter(|effort| plain(effort)).collect())
+}
+
+fn refused(label: &str, error: &Value) -> String {
+    format!("Codex refused {label}: {}", said(error))
 }
 
 // Codex names itself in `userAgent` as `<client>/<version> (<platform>)`.

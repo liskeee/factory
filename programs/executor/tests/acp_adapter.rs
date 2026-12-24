@@ -272,24 +272,82 @@ fn an_error_the_configuration_names_cuts_the_session_by_its_limit_and_any_other_
 }
 
 #[test]
-fn a_limit_an_agent_names_right_before_it_exits_is_read() {
-    let Some(root) = root("limit-exit") else {
+fn a_limit_or_a_login_an_agent_names_right_before_it_exits_is_read() {
+    for (named, cause) in [
+        ("provider.quota", Cause::Limit { resets_at: None }),
+        ("auth_required", Cause::Login),
+    ] {
+        let Some(root) = root("named-exit") else {
+            return;
+        };
+        let mut session = start(&root, Some("x/luna"), None).unwrap();
+        assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+        session
+            .remark(&format!("Fail with {named} and exit."))
+            .unwrap();
+        // the adapter looks at the session only after its end: the agent told it, and its log is whole once it is gone
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while root.lines("ended").is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!root.lines("ended").is_empty(), "the agent runs on");
+        session.log_file().unwrap();
+        let cut = session.observe().unwrap_err();
+        let sign = sessions::cut(&cut).map(|sign| sign.cause);
+        assert_eq!(sign, Some(cause), "{cut}");
+    }
+}
+
+#[test]
+fn a_required_login_cuts_a_start_or_a_session_and_no_other_error_of_a_start_does() {
+    let Some(root) = root("login") else {
         return;
     };
-    let mut session = start(&root, Some("x/luna"), None).unwrap();
+    let sign = Cut {
+        reason: "Fake has no working login on this machine: Authentication required; log in with Fake itself".into(),
+        cause: Cause::Login,
+    };
+    let mut session = start(&root, None, None).unwrap();
     assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
-    session
-        .remark("Fail with provider.quota and exit.")
-        .unwrap();
-    // the adapter looks at the session only after its end: the agent told it, and its log is whole once it is gone
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while root.lines("ended").is_empty() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(!root.lines("ended").is_empty(), "the agent runs on");
-    session.log_file().unwrap();
-    let cut = session.observe().unwrap_err();
-    assert!(sessions::cut(&cut).is_some(), "{cut}");
+    session.remark("Fail with auth_required").unwrap();
+    assert_eq!(sessions::cut(&session.observe().unwrap_err()), Some(&sign));
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
+
+    let refused_with = |code: i32, message: &str| {
+        let error = json!({ "code": code, "message": message });
+        fs::write(root.path("release/session-error.json"), error.to_string()).unwrap();
+        start(&root, None, None).err().unwrap()
+    };
+    let refused = refused_with(-32000, "Authentication required");
+    assert_eq!(sessions::cut(&refused), Some(&sign));
+    // the code with which OpenCode answers where it has no login at all
+    let said = "No models are available. ".repeat(13);
+    let refused = refused_with(-32603, &said);
+    assert_eq!(sessions::cut(&refused), None);
+    assert_eq!(
+        refused.to_string(),
+        format!("Fake refused the session: {}", &said[..300])
+    );
+}
+
+#[test]
+fn a_login_an_agent_refuses_at_its_start_is_read_also_where_it_is_killed_right_after() {
+    let Some(root) = root("login-killed") else {
+        return;
+    };
+    // the refusal stands behind other output, so the agent is gone before the adapter reads it
+    let script = r#"#!/bin/sh
+read -r request
+echo '{"id":1,"result":{"protocolVersion":1}}'
+read -r request
+yes '{}' | head -n 2000
+echo '{"id":2,"error":{"code":-32000,"message":"Authentication required"}}'
+kill -KILL $$
+"#;
+    fs::write(root.path("release/agent"), script).unwrap();
+    let refused = start(&root, None, None).err().expect("the kill is told");
+    let sign = sessions::cut(&refused).map(|sign| sign.cause);
+    assert_eq!(sign, Some(Cause::Login), "{refused}");
 }
 
 // the processor time this thread has used, in ticks of 10 ms

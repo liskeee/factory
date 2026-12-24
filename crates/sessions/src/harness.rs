@@ -102,6 +102,8 @@ pub fn over_limit(error: &io::Error) -> Option<&OverLimit> {
 pub enum Cause {
     // its limit is spent; `resets_at` in seconds since the Unix epoch, where the harness gave it
     Limit { resets_at: Option<u64> },
+    // it has no working login on this machine
+    Login,
 }
 
 // The sign of a harness that it cut its session. The reason is the whole sentence the owner reads. A part of it may be
@@ -142,6 +144,20 @@ pub(crate) fn limited(reason: String, resets_at: Option<u64>) -> io::Error {
     io::Error::other(Cut {
         reason,
         cause: Cause::Limit { resets_at },
+    })
+}
+
+// With what the harness said of its login, where it said anything. The reason is that of the hold too, so it names the
+// machine and what the owner is to do.
+pub(crate) fn no_login(title: &str, said: Option<&str>) -> io::Error {
+    let said = said.map_or(String::new(), |said| {
+        format!("{}; ", said.trim_end_matches('.'))
+    });
+    io::Error::other(Cut {
+        reason: format!(
+            "{title} has no working login on this machine: {said}log in with {title} itself"
+        ),
+        cause: Cause::Login,
     })
 }
 
@@ -187,5 +203,25 @@ mod tests {
             Observation::RoleLost(Role::Mediator),
             "a session the executor killed for a lost role was not killed from outside"
         );
+    }
+
+    #[test]
+    fn a_login_that_does_not_work_is_told_with_the_machine_and_what_the_owner_is_to_do() {
+        for (said, reason) in [
+            (
+                None,
+                "Fake has no working login on this machine: log in with Fake itself",
+            ),
+            (
+                Some("It expired. Sign in again."),
+                "Fake has no working login on this machine: It expired. Sign in again; log in with Fake itself",
+            ),
+        ] {
+            let sign = Cut {
+                reason: reason.into(),
+                cause: Cause::Login,
+            };
+            assert_eq!(cut(&no_login("Fake", said)), Some(&sign));
+        }
     }
 }

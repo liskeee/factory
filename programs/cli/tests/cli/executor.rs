@@ -596,6 +596,61 @@ fn a_result_that_a_session_left_before_a_limit_cut_it_is_handed_over() {
 }
 
 #[test]
+fn a_session_whose_login_does_not_work_gets_no_reminder_and_no_session_starts_until_the_resume() {
+    let Some(factory) = Factory::start_processes("executor-login") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    scene_of(
+        &factory,
+        "w1",
+        1,
+        "echo tokens 1500 >&3\necho no-login The token was refused. >&3\n",
+    );
+    scene_of(&factory, "w1", 2, PASSED);
+    scene_of(&factory, "w2", 1, PASSED);
+
+    factory
+        .note("The login of the stand-in harness does not work in the first Note session of w1.");
+    begin_asking_work(&factory);
+    let reason = "the stand-in harness has no working login on this machine: The token was refused; log in with the stand-in harness itself";
+    let waits = format!("status: waiting for stand-in to be resumed at Note: {reason}\n");
+    let show = show_until(&factory, &waits);
+    let cut = history_line(&show, "Note visit 1");
+    let told = format!(": a session did not finish: {reason}; session fast, first, ");
+    assert!(
+        cut.contains(&told) && cut.ends_with(" s, 1500 tokens"),
+        "{cut}"
+    );
+
+    factory.note("w2 is filed on the held harness, and no session of it starts.");
+    begin_asking_work(&factory);
+    show_work_until(&factory, "w2", &waits);
+    let held = format!("harness stand-in: held: {reason}\n    factory harness resume stand-in\n");
+    assert_eq!(factory.ok(&["pending"]), held);
+    assert_eq!(scene_file(&factory, "w1/sessions").trim(), "1");
+    assert!(!factory.path("scenes/w2/sessions").exists());
+
+    factory.note("The owner logs in and resumes the harness, and both works walk on.");
+    factory.ok(&["harness", "resume", "stand-in"]);
+    for (work, sessions) in [("w1", "2"), ("w2", "1")] {
+        let show = show_work_until(&factory, work, AT_CONSENT);
+        assert!(!show.contains("fresh start"), "{show}");
+        let ran = scene_file(&factory, &format!("{work}/sessions"));
+        assert_eq!(ran.trim(), sessions, "{work}");
+    }
+    assert!(
+        !factory.path("scenes/w1/1.remarks").exists(),
+        "the session got a reminder that its harness could not answer"
+    );
+    let message = scene_file(&factory, "w1/2.message");
+    let interrupted = format!("This step was interrupted: {reason}.");
+    assert!(message.contains(&interrupted), "{message}");
+}
+
+#[test]
 fn a_directory_a_session_left_at_the_path_of_its_result_does_not_hold_the_next_session() {
     let Some(factory) = Factory::start_processes("executor-result-directory") else {
         return;

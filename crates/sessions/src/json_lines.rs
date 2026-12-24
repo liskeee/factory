@@ -12,7 +12,7 @@ use sandbox::{Execution, Exit, Isolated};
 use serde_json::Value;
 
 use crate::claude_code::drain;
-use crate::harness::{Observation, OverLimit, ended, exceeded};
+use crate::harness::{Observation, OverLimit, cut, ended, exceeded};
 
 const OUTPUT: &str = "the harness output";
 const LINE: &str = "a line of the harness output";
@@ -177,10 +177,12 @@ impl JsonLines {
     }
 
     // What an error of the handshake comes to. A harness that was killed from outside or lost a role before it answered
-    // its start has not refused it: `observe` tells that end, as it does in a session that has begun.
+    // its start has not refused it: `observe` tells that end, as it does in a session that has begun. The sign of a cut
+    // wins over a kill, as it does there, and not over a lost role: a login may fail for the lost network alone.
     pub fn failed_start(&mut self, error: io::Error) -> io::Result<()> {
         match self.isolated.try_wait()?.map(ended) {
-            Some(Observation::Exited(Exit::Signal(_)) | Observation::RoleLost(_)) => Ok(()),
+            Some(Observation::RoleLost(_)) => Ok(()),
+            Some(Observation::Exited(Exit::Signal(_))) if cut(&error).is_none() => Ok(()),
             _ => Err(error),
         }
     }

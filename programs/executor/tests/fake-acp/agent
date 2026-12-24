@@ -8,6 +8,8 @@ import time
 
 FOLDER = "/factory/folder"
 HOME = os.environ["HOME"]
+# the error with which the agent answers `session/new`, where the file is there
+SCENE = os.path.join(os.path.dirname(os.path.realpath(__file__)), "session-error.json")
 
 
 def send(message):
@@ -63,6 +65,8 @@ for line in sys.stdin:
     ident = message.get("id")
     if method == "initialize":
         send({"id": ident, "result": {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": [], "agentInfo": {"name": "Fake", "version": "0.4.2"}}})
+    elif method == "session/new" and os.path.exists(SCENE):
+        send({"id": ident, "error": json.load(open(SCENE))})
     elif method == "session/new":
         send({"id": ident, "result": {"sessionId": "ses_1", "configOptions": options()}})
     elif method == "session/set_config_option":
@@ -71,10 +75,15 @@ for line in sys.stdin:
         update("ses_1", {"sessionUpdate": "config_option_update", "configOptions": options()})
         send({"id": ident, "result": {"configOptions": options()}})
     elif method == "session/prompt" and (failing or "Fail with " in message["params"]["prompt"][0]["text"]):
-        # this prompt and every later one end in the error of that name, in the form of OpenCode 2.4.1
+        # this prompt and every later one end in the error of that name, in the form of OpenCode 2.4.1; `auth_required`
+        # is the name that ACP gives to its own error for a login
         text = message["params"]["prompt"][0]["text"]
         failing = failing or text.split("Fail with ")[1].split()[0]
-        send({"id": ident, "error": {"code": -32603, "message": "Internal error: The usage limit has been reached\x1b", "data": {"service": "session", "errorName": failing}}})
+        if failing == "auth_required":
+            error = {"code": -32000, "message": "Authentication required", "data": {}}
+        else:
+            error = {"code": -32603, "message": "Internal error: The usage limit has been reached\x1b", "data": {"service": "session", "errorName": failing}}
+        send({"id": ident, "error": error})
         if "and exit" in text:
             break
     elif method == "session/prompt" and "Be killed." in message["params"]["prompt"][0]["text"]:

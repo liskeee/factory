@@ -11,7 +11,8 @@ use contracts::{
 use repositories::{Fetched, Push, Pushed};
 use sandbox::Mediation;
 
-use crate::{Options, locks, readiness, session};
+use crate::session::{self, Failed};
+use crate::{Options, locks, readiness};
 
 pub const HOST: &str = "github.com";
 
@@ -45,11 +46,16 @@ pub fn gh_auth_token() -> io::Result<Output> {
 
 // The checks of the harness and of the machine before a session of the work, then the refresh of its mirrors.
 pub fn prepare(options: &Options, order: &PrepareOrder) -> PrepareReport {
-    let harness = session::harness(options, &order.harness, order.configuration.as_deref());
-    if let Err(missing) = harness {
-        return PrepareReport::Refused {
-            failure: refusal(missing),
-        };
+    match session::harness(options, &order.harness, order.configuration.as_deref()) {
+        Ok(_) => {}
+        Err(Failed::Cut(reason, _)) => return PrepareReport::Held { reason },
+        Err(
+            Failed::Other(missing) | Failed::NotReady(_, missing) | Failed::Unresolved(missing),
+        ) => {
+            return PrepareReport::Refused {
+                failure: refusal(missing),
+            };
+        }
     }
     // before the identity is read: the owner of a machine with no Git would be told to set one
     if let Err(error) = readiness::gate() {
@@ -445,14 +451,14 @@ mod tests {
     }
 
     #[test]
-    fn a_harness_with_no_program_or_no_login_here_is_refused_before_the_machine_is_asked() {
+    fn a_missing_program_is_refused_and_a_missing_login_held_before_the_machine_is_asked() {
         if !sandbox::available() {
             eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
             return;
         }
         if std::env::var_os("GIT_CONFIG_GLOBAL").is_none_or(|config| config != "/dev/null") {
             // this test once more, on a machine with no commit identity
-            let name = "operation::tests::a_harness_with_no_program_or_no_login_here_is_refused_before_the_machine_is_asked";
+            let name = "operation::tests::a_missing_program_is_refused_and_a_missing_login_held_before_the_machine_is_asked";
             let ran = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", name])
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -463,8 +469,8 @@ mod tests {
             return;
         }
         let mut options = crate::tests::options("harness-missing");
-        let login = options.state.join("home").join(sessions::CLAUDE_CODE_LOGIN);
-        options.owner_home = Some(options.state.join("home"));
+        let home = options.state.join("home");
+        let login = home.join(sessions::CLAUDE_CODE_LOGIN);
         let order = PrepareOrder {
             work: "w1".into(),
             harness: session::CLAUDE_CODE.into(),
@@ -473,38 +479,63 @@ mod tests {
             toolchains: Vec::new(),
             host_tools: Vec::new(),
         };
-        let refused = || match prepare(&options, &order) {
+        let refused = |options: &Options, order: &PrepareOrder| match prepare(options, order) {
             PrepareReport::Refused { failure } => failure.description,
             report => panic!("{report:?}"),
         };
         assert_eq!(
-            refused(),
+            refused(&options, &order),
             "no location of the program of claude-code is named on this machine: name it with `factory harness program claude-code <path>`"
         );
         crate::programs::name(&options, &order.harness, "/usr/bin/true").unwrap();
+        let no_home = "HOME names no home directory to find the login of a harness in";
         assert_eq!(
-            refused(),
-            format!(
-                "Claude Code has no login at {} on this machine: log in with Claude Code itself",
-                login.display()
-            )
+            refused(&options, &order),
+            no_home,
+            "an executor with no home says nothing of the login"
         );
+        options.owner_home = Some(home.clone());
+        let no_login = |title: &str, login: &Path| PrepareReport::Held {
+            reason: format!(
+                "{title} has no login at {} on this machine: log in with {title} itself",
+                login.display()
+            ),
+        };
+        assert_eq!(prepare(&options, &order), no_login("Claude Code", &login));
         fs::create_dir_all(login.parent().unwrap()).unwrap();
         fs::write(&login, "{}").unwrap();
         let stop = MachineStop::NoCommitIdentity;
         assert_eq!(prepare(&options, &order), PrepareReport::Stopped { stop });
 
-        // the login places of an ACP harness are looked for by a check of their own
+        // the login places of an ACP harness and of Codex are looked for by checks of their own
         let release = options.state.join("release");
         fs::create_dir(&release).unwrap();
-        fs::write(release.join("opencode"), "").unwrap();
-        crate::programs::name(&options, "opencode", release.to_str().unwrap()).unwrap();
-        let harness = "opencode".into();
-        let report = prepare(&options, &PrepareOrder { harness, ..order });
+        for (harness, title, login) in [
+            ("opencode", "OpenCode", ".local/share/opencode"),
+            (session::CODEX, "Codex", sessions::CODEX_LOGIN),
+        ] {
+            fs::write(release.join(harness), "").unwrap();
+            crate::programs::name(&options, harness, release.to_str().unwrap()).unwrap();
+            let harness = harness.into();
+            let order = PrepareOrder {
+                harness,
+                ..order.clone()
+            };
+            options.owner_home = None;
+            assert_eq!(refused(&options, &order), no_home, "{title}");
+            options.owner_home = Some(home.clone());
+            let held = no_login(title, &home.join(login));
+            assert_eq!(prepare(&options, &order), held);
+        }
+        let unreadable = PrepareOrder {
+            harness: "fake".into(),
+            configuration: Some("{".into()),
+            ..order
+        };
+        let told = refused(&options, &unreadable);
         assert!(
-            matches!(&report, PrepareReport::Refused { failure }
-                if failure.description.starts_with("OpenCode has no login at ")),
-            "{report:?}"
+            told.starts_with("the configuration of the harness fake is refused: "),
+            "{told}"
         );
         fs::remove_dir_all(&options.state).unwrap();
     }

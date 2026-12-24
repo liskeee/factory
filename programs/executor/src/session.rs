@@ -172,6 +172,13 @@ pub fn run(options: &Options, order: &SessionOrder, engine: &EngineWatch) -> Ses
                 usage: SessionUsage::default(),
             }
         }
+        // its login went missing after the preparation
+        Err(Failed::Cut(reason, cause)) => SessionReport::Unfinished {
+            reason,
+            known: true,
+            cause: Some(cause),
+            usage: SessionUsage::default(),
+        },
         Err(Failed::Unresolved(description)) => SessionReport::Refused {
             failure: Failure {
                 code: contracts::UNRESOLVED_EXECUTION.into(),
@@ -191,9 +198,12 @@ pub fn run(options: &Options, order: &SessionOrder, engine: &EngineWatch) -> Ses
     }
 }
 
-enum Failed {
+#[derive(Debug)]
+pub enum Failed {
     Unresolved(String),
     NotReady(Role, String),
+    // the harness cut its session, or has no login to start one on
+    Cut(String, SessionCause),
     Other(String),
 }
 
@@ -213,6 +223,14 @@ fn failed(context: &str, error: io::Error) -> Failed {
     // the sentence of a cap is the whole reason, also where the harness passed the cap during its start
     if let Some(over) = sessions::over_limit(&error) {
         return Failed::Other(over.to_string());
+    }
+    // so is that of a harness that cut its session, also where it did so at its start
+    if let Some(sign) = sessions::cut(&error) {
+        let cause = match sign.cause {
+            sessions::Cause::Limit { resets_at } => SessionCause::Limit { resets_at },
+            sessions::Cause::Login => SessionCause::Login,
+        };
+        return Failed::Cut(contracts::escaped(&sign.reason), cause);
     }
     let description = contracts::escaped(&format!("{context}: {error}"));
     if let Some(role) = sandbox::not_ready(&error) {
@@ -252,7 +270,7 @@ fn model(order: &SessionOrder) -> Result<&str, String> {
 }
 
 // Only the default place under HOME: a login kept elsewhere is a named limit of the first version (ticket 43).
-fn installed_login(options: &Options, title: &str, place: &str) -> Result<PathBuf, String> {
+fn installed_login(options: &Options, title: &str, place: &str) -> Result<PathBuf, Failed> {
     let login = options.owner_home.as_deref().ok_or(NO_HOME)?.join(place);
     if !login.is_file() {
         return Err(no_login(title, &login));
@@ -262,7 +280,7 @@ fn installed_login(options: &Options, title: &str, place: &str) -> Result<PathBu
 
 // Codex renews its login by a rename, which a file bound alone refuses, so the directory behind
 // the link is bound with the right to write: it must hold the login and its lock alone.
-fn codex_login(home: &Path) -> Result<PathBuf, String> {
+fn codex_login(home: &Path) -> Result<PathBuf, Failed> {
     let place = home.join(sessions::CODEX_LOGIN);
     if !place.is_file() {
         return Err(no_login("Codex", &place));
@@ -272,10 +290,10 @@ fn codex_login(home: &Path) -> Result<PathBuf, String> {
         place.display()
     );
     if !place.is_symlink() {
-        return Err(format!(
-            "Codex keeps its login in a plain file at {}: {own_directory}",
+        return Err(held(&format!(
+            "Codex keeps its login in a plain file at {} on this machine: {own_directory}",
             place.display()
-        ));
+        )));
     }
     let unreadable = |error: io::Error| format!("{}: {error}", place.display());
     let login = place.canonicalize().map_err(unreadable)?;
@@ -287,8 +305,8 @@ fn codex_login(home: &Path) -> Result<PathBuf, String> {
     for entry in fs::read_dir(directory).map_err(unreadable)? {
         let name = entry.map_err(unreadable)?.file_name();
         if name != file && name != lock {
-            return Err(contracts::escaped(&format!(
-                "the Codex login rests in {} beside {}: {own_directory}",
+            return Err(held(&format!(
+                "the Codex login rests in {} beside {} on this machine: {own_directory}",
                 directory.display(),
                 name.to_string_lossy()
             )));
@@ -297,11 +315,16 @@ fn codex_login(home: &Path) -> Result<PathBuf, String> {
     Ok(login)
 }
 
-fn no_login(title: &str, place: &Path) -> String {
-    format!(
+fn no_login(title: &str, place: &Path) -> Failed {
+    held(&format!(
         "{title} has no login at {} on this machine: log in with {title} itself",
         place.display()
-    )
+    ))
+}
+
+// the harness is held with this reason, and no session starts
+fn held(reason: &str) -> Failed {
+    Failed::Cut(contracts::escaped(reason), SessionCause::Login)
 }
 
 // Asked before the start of a session is recorded, so that a work whose harness is not on this machine waits, and again
@@ -310,7 +333,7 @@ pub fn harness<'a>(
     options: &'a Options,
     harness: &str,
     configuration: Option<&str>,
-) -> Result<Harness<'a>, String> {
+) -> Result<Harness<'a>, Failed> {
     let located = |program: Option<&str>| crate::programs::located(options, harness, program);
     match harness {
         STAND_IN => {
@@ -343,9 +366,7 @@ pub fn harness<'a>(
                 let release = located(Some(&configuration.program))?;
                 acp_harness(configuration, release, options)
             }
-            None => Err(format!(
-                "the executor has no adapter for the harness {other}"
-            )),
+            None => Err(format!("the executor has no adapter for the harness {other}").into()),
         },
     }
 }
@@ -354,7 +375,7 @@ fn acp_harness<'a>(
     configuration: AcpConfiguration,
     release: PathBuf,
     options: &Options,
-) -> Result<Harness<'a>, String> {
+) -> Result<Harness<'a>, Failed> {
     let home = options.owner_home.as_deref().ok_or(NO_HOME)?;
     let missing = |place: &&String| !home.join(place).exists();
     if let Some(place) = configuration.login.iter().find(missing) {
@@ -707,23 +728,25 @@ fn run_session(
 }
 
 // The report of a session that an error ended, as where its harness refuses the start: it is stopped, and the step
-// starts fresh. A stop that cannot confirm its end is then the error to report, since the executor takes no more work
-// after it.
+// starts fresh or, where the harness cut the session, waits for the harness. A stop that cannot confirm its end is then
+// the error to report, since the executor takes no more work after it.
 fn stopped(error: Failed, session: &mut dyn HarnessSession) -> Result<SessionReport, Failed> {
     if let Err(error) = session.stop()
         && sandbox::unresolved(&error).is_some()
     {
         return Err(failed("the session", error));
     }
-    match error {
-        Failed::Other(reason) => Ok(SessionReport::Unfinished {
-            reason,
-            known: true,
-            cause: None,
-            usage: usage(session),
-        }),
-        error => Err(error),
-    }
+    let (reason, cause) = match error {
+        Failed::Other(reason) => (reason, None),
+        Failed::Cut(reason, cause) => (reason, Some(cause)),
+        error => return Err(error),
+    };
+    Ok(SessionReport::Unfinished {
+        reason,
+        known: true,
+        cause,
+        usage: usage(session),
+    })
 }
 
 fn usage(session: &mut dyn HarnessSession) -> SessionUsage {
@@ -768,9 +791,9 @@ impl Supervised<'_> {
         loop {
             let observation = match self.session.observe() {
                 Ok(observation) => observation,
-                Err(error) => match sessions::cut(&error) {
-                    Some(sign) => return self.cut(sign),
-                    None => return Err(failed("the session", error)),
+                Err(error) => match failed("the session", error) {
+                    cut @ Failed::Cut(..) => return self.cut(cut),
+                    error => return Err(error),
                 },
             };
             if let Observation::RoleLost(role) = observation {
@@ -919,14 +942,14 @@ impl Supervised<'_> {
     }
 
     // A valid result that the session left before its harness cut it stands, as that of a killed harness does.
-    // shortcut: the handover does not tell the limit, so the next session on the harness starts and is cut as well; let
-    // the handover carry the cause once such a start is seen to cost more than seconds
-    fn cut(&mut self, sign: &sessions::Cut) -> Result<SessionReport, Failed> {
+    // shortcut: the handover tells neither the limit nor the login, so the next session on the harness starts and is
+    // cut as well; let the handover carry the cause once such a start is seen to cost more than seconds
+    fn cut(&mut self, cut: Failed) -> Result<SessionReport, Failed> {
         match self.hand_over(None) {
             handed @ (Ok(SessionReport::HandedOver { .. }) | Err(Failed::Unresolved(_))) => {
                 return handed;
             }
-            // the harness is limited also where the machine fails here
+            // the harness has cut the session also where the machine fails here
             Err(Failed::Other(error)) => {
                 self.log(&format!(
                     "cannot hand over what the cut session left: {error}"
@@ -935,13 +958,7 @@ impl Supervised<'_> {
             _ => {}
         }
         // the stop may be what failed, so the session is stopped once more
-        let reason = contracts::escaped(&sign.reason);
-        let mut report = stopped(Failed::Other(reason), self.session)?;
-        if let SessionReport::Unfinished { cause, .. } = &mut report {
-            let sessions::Cause::Limit { resets_at } = sign.cause;
-            *cause = Some(SessionCause::Limit { resets_at });
-        }
-        Ok(report)
+        stopped(cut, self.session)
     }
 
     // where the last turn ended in an error, the reason ends with what the harness said of it
@@ -1565,20 +1582,38 @@ exit 1
         fs::remove_dir_all(&options.state).unwrap();
     }
 
-    // a session that the limit of its harness cut, with the errors of its stops in reverse; a stop with none ends it
-    struct Stopping(Vec<io::Error>);
+    // a session that its harness cut for the cause, with the errors of its stops in reverse; a stop with none ends it
+    struct Stopping(sessions::Cause, Vec<io::Error>);
+
+    const LIMIT: sessions::Cause = sessions::Cause::Limit {
+        resets_at: Some(1_788_000_000),
+    };
+
+    // each cause for which a harness cuts its session, and the same in the report
+    const SIGNS: [(sessions::Cause, SessionCause); 2] = [
+        (
+            LIMIT,
+            SessionCause::Limit {
+                resets_at: Some(1_788_000_000),
+            },
+        ),
+        (sessions::Cause::Login, SessionCause::Login),
+    ];
 
     fn unresolved() -> io::Error {
         io::Error::other(sandbox::Unresolved { namespace: 7 })
     }
 
+    fn cut_by(cause: sessions::Cause) -> io::Error {
+        io::Error::other(sessions::Cut {
+            reason: "Fake says so\u{1b}".into(),
+            cause,
+        })
+    }
+
     impl HarnessSession for Stopping {
         fn observe(&mut self) -> io::Result<Observation> {
-            let resets_at = Some(1_788_000_000);
-            Err(io::Error::other(sessions::Cut {
-                reason: "Fake has reached its usage limit: spent\u{1b}".into(),
-                cause: sessions::Cause::Limit { resets_at },
-            }))
+            Err(cut_by(self.0))
         }
 
         fn remark(&mut self, _: &str) -> io::Result<()> {
@@ -1586,7 +1621,7 @@ exit 1
         }
 
         fn stop(&mut self) -> io::Result<Observation> {
-            match self.0.pop() {
+            match self.1.pop() {
                 Some(error) => Err(error),
                 None => Ok(Observation::Exited(Exit::Code(0))),
             }
@@ -1608,29 +1643,64 @@ exit 1
     fn an_error_ends_a_session_unfinished_with_its_usage_unless_its_end_is_not_confirmed() {
         let error = || Failed::Other("the session: no valid UTF-8".into());
         assert!(matches!(
-            stopped(error(), &mut Stopping(vec![])),
+            stopped(error(), &mut Stopping(LIMIT, vec![])),
             Ok(SessionReport::Unfinished { reason, known: true, cause: None, usage })
                 if reason == "the session: no valid UTF-8" && usage.tokens == Some(1500)
         ));
         assert!(matches!(
-            stopped(error(), &mut Stopping(vec![unresolved()])),
+            stopped(error(), &mut Stopping(LIMIT, vec![unresolved()])),
             Err(Failed::Unresolved(description))
                 if description == "the session: unresolved execution: processes of pid namespace 7 are still alive"
         ));
         let earlier = Failed::Unresolved("the session: unresolved execution".into());
         assert!(matches!(
-            stopped(earlier, &mut Stopping(vec![])),
+            stopped(earlier, &mut Stopping(LIMIT, vec![])),
             Err(Failed::Unresolved(_))
         ));
         let not_ready = Failed::NotReady(Role::Mediator, "the network mediator".into());
         assert!(matches!(
-            stopped(not_ready, &mut Stopping(vec![])),
+            stopped(not_ready, &mut Stopping(LIMIT, vec![])),
             Err(Failed::NotReady(Role::Mediator, _))
         ));
     }
 
     #[test]
-    fn a_session_its_harness_cut_ends_by_the_limit_unless_its_result_can_be_handed_over() {
+    fn a_harness_that_cuts_its_start_is_told_by_its_own_reason_and_its_cause_with_the_usage() {
+        for (sign, told) in SIGNS {
+            let error = failed("cannot start Fake", cut_by(sign));
+            assert!(matches!(
+                stopped(error, &mut Stopping(sign, vec![])),
+                Ok(SessionReport::Unfinished { reason, known: true, cause: Some(cause), usage })
+                    if reason == "Fake says so\\u{1b}" && cause == told && usage.tokens == Some(1500)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_login_gone_after_the_preparation_ends_the_session_by_its_cause_with_unknown_usage() {
+        let mut options = crate::tests::options("login-gone");
+        let home = options.state.join("home");
+        options.owner_home = Some(home.clone());
+        crate::programs::name(&options, CLAUDE_CODE, "/usr/bin/true").unwrap();
+        let mut order = crate::tests::session_order(serde_json::json!([]));
+        order.harness = CLAUDE_CODE.into();
+        assert_eq!(
+            run(&options, &order, &EngineWatch::default()),
+            SessionReport::Unfinished {
+                reason: format!(
+                    "Claude Code has no login at {} on this machine: log in with Claude Code itself",
+                    home.join(sessions::CLAUDE_CODE_LOGIN).display()
+                ),
+                known: true,
+                cause: Some(SessionCause::Login),
+                usage: SessionUsage::default(),
+            }
+        );
+        fs::remove_dir_all(&options.state).unwrap();
+    }
+
+    #[test]
+    fn a_session_its_harness_cut_ends_by_its_cause_unless_its_result_can_be_handed_over() {
         let root = std::env::temp_dir().join(format!("session-cut-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let at = |place: &str| root.join(place);
@@ -1659,9 +1729,9 @@ exit 1
         // a file in the place where the executor checks the commits of api, so the check itself fails
         fs::write(at("verification"), "").unwrap();
         let order = crate::tests::session_order(serde_json::json!([]));
-        let ended = |clones: &[HeldClone], stops| {
+        let ended = |sign, clones: &[HeldClone], stops| {
             Supervised {
-                session: &mut Stopping(stops),
+                session: &mut Stopping(sign, stops),
                 order: &order,
                 layout: &layout,
                 clones,
@@ -1670,33 +1740,34 @@ exit 1
             }
             .run()
         };
-        let by_the_limit = |report| {
-            matches!(
-                report,
-                Ok(SessionReport::Unfinished {
-                    reason,
-                    known: true,
-                    cause: Some(SessionCause::Limit { resets_at: Some(1_788_000_000) }),
-                    usage,
-                }) if reason == "Fake has reached its usage limit: spent\\u{1b}"
-                    && usage.tokens == Some(1500)
-            )
-        };
+        for (sign, told) in SIGNS {
+            let by_its_cause = |report| {
+                matches!(
+                    report,
+                    Ok(SessionReport::Unfinished { reason, known: true, cause: Some(cause), usage })
+                        if reason == "Fake says so\\u{1b}" && cause == told && usage.tokens == Some(1500)
+                )
+            };
 
-        assert!(by_the_limit(ended(&[], vec![])), "it left no result");
-        fs::write(&layout.result_file, r#"{"verdict":"passed"}"#).unwrap();
-        assert!(matches!(
-            ended(&[], vec![]),
-            Ok(SessionReport::HandedOver { .. })
-        ));
-        assert!(
-            by_the_limit(ended(&api, vec![])),
-            "a check that failed hid the limit"
-        );
-        // an end that is not confirmed is told before the limit, also where the first stop failed for another reason
-        let unreadable = io::Error::other("cannot read /proc");
-        for stops in [vec![unresolved()], vec![unresolved(), unreadable]] {
-            assert!(matches!(ended(&[], stops), Err(Failed::Unresolved(_))));
+            assert!(by_its_cause(ended(sign, &[], vec![])), "it left no result");
+            fs::write(&layout.result_file, r#"{"verdict":"passed"}"#).unwrap();
+            assert!(matches!(
+                ended(sign, &[], vec![]),
+                Ok(SessionReport::HandedOver { .. })
+            ));
+            assert!(
+                by_its_cause(ended(sign, &api, vec![])),
+                "a check that failed hid {told:?}"
+            );
+            // an end that is not confirmed is told before the cause, also where the first stop failed for another reason
+            let unreadable = io::Error::other("cannot read /proc");
+            for stops in [vec![unresolved()], vec![unresolved(), unreadable]] {
+                assert!(matches!(
+                    ended(sign, &[], stops),
+                    Err(Failed::Unresolved(_))
+                ));
+            }
+            fs::remove_file(&layout.result_file).unwrap();
         }
         fs::remove_dir_all(&root).unwrap();
     }
@@ -1812,10 +1883,23 @@ exit 1
         fs::create_dir_all(root.join(".codex")).unwrap();
         fs::create_dir_all(root.join("login")).unwrap();
         let place = root.join(".codex/auth.json");
-        let refused = |home: &Path| codex_login(home).unwrap_err();
-        assert!(refused(&root).contains("has no login at"));
+        let shown = place.display();
+        let held = |home: &Path| match codex_login(home) {
+            Err(Failed::Cut(reason, SessionCause::Login)) => reason,
+            _ => panic!("it holds nothing"),
+        };
+        assert_eq!(
+            held(&root),
+            format!("Codex has no login at {shown} on this machine: log in with Codex itself")
+        );
         fs::write(&place, "{}").unwrap();
-        assert!(refused(&root).starts_with("Codex keeps its login in a plain file at"));
+        let mend = format!(
+            "move the login into a directory that holds nothing else and leave a link to it at {shown}"
+        );
+        assert_eq!(
+            held(&root),
+            format!("Codex keeps its login in a plain file at {shown} on this machine: {mend}")
+        );
         fs::rename(&place, root.join("login/auth.json")).unwrap();
         std::os::unix::fs::symlink(root.join("login/auth.json"), &place).unwrap();
         fs::write(root.join("login/auth.json.lock"), "").unwrap();
@@ -1824,9 +1908,25 @@ exit 1
             login,
             root.join("login").canonicalize().unwrap().join("auth.json")
         );
+        let set_mode = |mode| {
+            let mode = fs::Permissions::from_mode(mode);
+            fs::set_permissions(root.join("login"), mode).unwrap();
+        };
+        set_mode(0o300);
+        let unreadable = codex_login(&root);
+        set_mode(0o700);
+        assert!(
+            matches!(unreadable, Err(Failed::Other(_))),
+            "a login directory that cannot be read holds no harness: {unreadable:?}"
+        );
         fs::write(root.join("login/history\n.jsonl"), "").unwrap();
-        let beside = refused(&root);
-        assert!(beside.contains("beside history\\u{a}.jsonl"), "{beside}");
+        let directory = login.parent().unwrap().display();
+        assert_eq!(
+            held(&root),
+            format!(
+                "the Codex login rests in {directory} beside history\\u{{a}}.jsonl on this machine: {mend}"
+            )
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 

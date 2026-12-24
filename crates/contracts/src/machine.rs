@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::messages::{Asked, Failure, ProtocolRange, RepositoryCommit};
 
-pub const MACHINE_PROTOCOL_MIN: u32 = 17;
-pub const MACHINE_PROTOCOL_MAX: u32 = 17;
+pub const MACHINE_PROTOCOL_MIN: u32 = 18;
+pub const MACHINE_PROTOCOL_MAX: u32 = 18;
 pub const FILE_LIMIT: u64 = 20_000_000;
 pub const FOLDER_LIMIT: u64 = 200_000_000;
 
@@ -160,6 +160,8 @@ pub enum PrepareReport {
     Stopped { stop: MachineStop },
     // a refresh that failed for a transient cause, ordered again after an interval
     Failed { reason: String },
+    // the login of the harness is not there to start a session on, so the harness is held
+    Held { reason: String },
     Refused { failure: Failure },
 }
 
@@ -304,6 +306,8 @@ pub enum SessionMessage {
 pub enum SessionCause {
     // its limit is spent; `resets_at` in seconds since the Unix epoch, where the harness gave it
     Limit { resets_at: Option<u64> },
+    // it has no working login on this machine
+    Login,
 }
 
 // The code of a refusal where the executor could not confirm that what an order started has ended: it takes no
@@ -485,7 +489,17 @@ mod tests {
     }
 
     #[test]
-    fn the_report_of_a_session_cut_by_a_limit_names_its_cause_and_its_reset() {
+    fn a_held_preparation_gives_the_reason_of_the_hold() {
+        let text = r#"{"prepare":"held","reason":"Fake has no login"}"#;
+        let report = PrepareReport::Held {
+            reason: "Fake has no login".into(),
+        };
+        assert_eq!(serde_json::to_string(&report).unwrap(), text);
+        assert_eq!(serde_json::from_str::<PrepareReport>(text).unwrap(), report);
+    }
+
+    #[test]
+    fn the_report_of_a_session_its_harness_cut_names_its_cause_and_the_reset_of_a_limit() {
         let usage = r#"{"tokens":1500,"context_at_start":null,"model":null,"harness_version":null,"seconds":4,"limits":[]}"#;
         for (text, cause) in [
             (
@@ -498,6 +512,7 @@ mod tests {
                 r#"{"cause":"limit","resets_at":null}"#,
                 Some(SessionCause::Limit { resets_at: None }),
             ),
+            (r#"{"cause":"login"}"#, Some(SessionCause::Login)),
             ("null", None),
         ] {
             let text = format!(

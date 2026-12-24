@@ -269,16 +269,23 @@ fn a_session_with_an_effort_does_its_work_on_the_real_codex() {
     session.stop().unwrap();
 }
 
+// the sign of a login that does not work, with what Codex said of it
+fn no_login(said: &str) -> Cut {
+    Cut {
+        reason: format!(
+            "Codex has no working login on this machine: {said}log in with Codex itself"
+        ),
+        cause: Cause::Login,
+    }
+}
+
 #[test]
-fn a_codex_with_no_working_login_ends_the_start() {
+fn a_codex_with_no_working_login_cuts_the_start() {
     let Some(root) = root("refused", Some("account")) else {
         return;
     };
     let refused = start(&root, None).err().unwrap();
-    assert_eq!(
-        refused.to_string(),
-        "Codex has no working login on this machine"
-    );
+    assert_eq!(sessions::cut(&refused), Some(&no_login("")));
     let methods: Vec<String> = root
         .lines("requests.jsonl")
         .iter()
@@ -290,7 +297,8 @@ fn a_codex_with_no_working_login_ends_the_start() {
     );
 }
 
-const SENTENCE: &str = "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.";
+// what the fake Codex says of its login, without the period that ends it
+const SENTENCE: &str = "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again";
 
 #[test]
 fn a_codex_that_refuses_to_read_its_account_says_why_in_its_own_sentence() {
@@ -298,10 +306,8 @@ fn a_codex_that_refuses_to_read_its_account_says_why_in_its_own_sentence() {
         return;
     };
     let refused = start(&root, None).err().unwrap();
-    assert_eq!(
-        refused.to_string(),
-        format!("Codex refused to read its account: {SENTENCE}")
-    );
+    let said = format!("Codex refused to read its account: {SENTENCE}; ");
+    assert_eq!(sessions::cut(&refused), Some(&no_login(&said)));
 }
 
 #[test]
@@ -311,10 +317,8 @@ fn a_turn_failed_as_unauthorized_ends_the_session_as_a_login_that_does_not_work(
     };
     let mut session = start(&root, None).unwrap();
     let refused = session.observe().err().unwrap();
-    assert_eq!(
-        refused.to_string(),
-        format!("Codex has no working login on this machine: {SENTENCE}")
-    );
+    let said = format!("{SENTENCE}; ");
+    assert_eq!(sessions::cut(&refused), Some(&no_login(&said)));
     assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
 }
 
@@ -350,37 +354,52 @@ fn the_error_of_a_spent_limit_cuts_the_session_and_any_other_ends_the_turn() {
 }
 
 #[test]
-fn a_limit_codex_names_right_before_it_exits_is_read() {
-    let Some(root) = root("limit-exit", None) else {
-        return;
-    };
-    let mut session = start(&root, None).unwrap();
-    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
-    session
-        .remark("Fail with usageLimitExceeded and exit.")
-        .unwrap();
-    // the adapter looks at the session only after its end: the fake told it, and its log is whole once it is gone
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while root.lines("ended").is_empty() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
+fn a_limit_or_a_login_codex_names_right_before_it_exits_is_read() {
+    for (named, cause) in [
+        ("usageLimitExceeded", Cause::Limit { resets_at: None }),
+        ("unauthorized", Cause::Login),
+    ] {
+        let Some(root) = root("named-exit", None) else {
+            return;
+        };
+        let mut session = start(&root, None).unwrap();
+        assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+        session
+            .remark(&format!("Fail with {named} and exit."))
+            .unwrap();
+        // the adapter looks at the session only after its end: the fake told it, and its log is whole once it is gone
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while root.lines("ended").is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!root.lines("ended").is_empty(), "the fake runs on");
+        session.log_file().unwrap();
+        let cut = session.observe().unwrap_err();
+        let sign = sessions::cut(&cut).map(|sign| sign.cause);
+        assert_eq!(sign, Some(cause), "{cut}");
     }
-    assert!(!root.lines("ended").is_empty(), "the fake runs on");
-    session.log_file().unwrap();
-    let cut = session.observe().unwrap_err();
-    assert!(sessions::cut(&cut).is_some(), "{cut}");
 }
 
 #[test]
 fn an_app_server_that_does_not_answer_its_start_in_time_ends_the_start() {
-    let Some(root) = root("no-answer", None) else {
-        return;
-    };
-    fs::write(root.path("release/codex"), "#!/bin/sh\ncat > /dev/null\n").unwrap();
-    let late = start_within(&root, None, Duration::from_secs(1), sessions::SILENCE).err();
-    assert_eq!(
-        late.unwrap().to_string(),
-        "Codex did not answer the start in time"
-    );
+    let answers_the_first = r#"read -r request; echo '{"id":1,"result":{}}'"#;
+    for (answers, late) in [
+        ("", "the start"),
+        (answers_the_first, "to read its account"),
+    ] {
+        let Some(root) = root("no-answer", None) else {
+            return;
+        };
+        let script = format!("#!/bin/sh\n{answers}\ncat > /dev/null\n");
+        fs::write(root.path("release/codex"), script).unwrap();
+        let ended = start_within(&root, None, Duration::from_secs(1), sessions::SILENCE).err();
+        let ended = ended.unwrap();
+        assert_eq!(
+            ended.to_string(),
+            format!("Codex did not answer {late} in time")
+        );
+        assert_eq!(sessions::cut(&ended), None);
+    }
 }
 
 #[test]

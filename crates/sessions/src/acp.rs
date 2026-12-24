@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::app_server::{ECHOED_ID_BYTES, REFUSAL, live_question, said, unreadable_question};
 use crate::configuration::AcpConfiguration;
 use crate::harness::{
-    Capability, HarnessSession, LiveQuestion, Observation, Usage, ended, limited,
+    Capability, HarnessSession, LiveQuestion, Observation, Usage, ended, limited, no_login,
 };
 use crate::json_lines::{CAPS, JsonLines};
 
@@ -21,8 +21,6 @@ const STOPPING: Duration = Duration::from_secs(10);
 const DRAINING: Duration = Duration::from_secs(2);
 const ID_BYTES: usize = 128;
 const LOGIN_REQUIRED: i64 = -32000;
-const LOGIN_REQUIRED_SAID: &str =
-    "says a login is required: log in with the harness itself on this machine";
 const BETWEEN_TURNS: &str = "the harness takes a remark only between turns";
 
 pub struct Acp {
@@ -49,7 +47,7 @@ struct Agent {
     session: Option<String>,
     prompt: Option<u64>,
     turns_ended: u32,
-    login_refused: bool,
+    login_refused: Option<String>,
     // the names of the errors that say the limit is spent, and the sentence of the one that came
     limit_errors: Vec<String>,
     limited: Option<String>,
@@ -82,8 +80,10 @@ impl Agent {
                     if self.prompt == Some(id) {
                         self.prompt = None;
                         self.turns_ended += 1;
-                        self.login_refused |= message["error"]["code"] == LOGIN_REQUIRED;
                         self.failure = message.get("error").map(said);
+                        if message["error"]["code"] == LOGIN_REQUIRED {
+                            self.login_refused = self.failure.clone();
+                        }
                         let named = &message["error"]["data"]["errorName"];
                         if self.limit_errors.iter().any(|error| named == error) {
                             self.limited = self.failure.clone();
@@ -113,7 +113,8 @@ impl Agent {
                 json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": allowed(params) } }),
             );
         }
-        Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": REFUSAL } }))
+        // the code of an unknown method: an agent may end its prompt in this error, which is no sign of a login
+        Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": REFUSAL } }))
     }
 
     fn update(&mut self, update: &Value) {
@@ -371,13 +372,13 @@ impl AcpSession {
         let deadline = Instant::now() + self.handshake;
         loop {
             if let Some(response) = self.agent.responses.remove(&id) {
-                if response["error"]["code"] == LOGIN_REQUIRED {
-                    return Err(self.said(LOGIN_REQUIRED_SAID));
+                let Some(error) = response.get("error") else {
+                    return Ok(response);
+                };
+                if error["code"] == LOGIN_REQUIRED {
+                    return Err(no_login(&self.title, Some(&said(error))));
                 }
-                if response.get("error").is_some() {
-                    return Err(self.said(&format!("refused {label}")));
-                }
-                return Ok(response);
+                return Err(self.said(&format!("refused {label}: {}", said(error))));
             }
             if Instant::now() > deadline {
                 return Err(self.said(&format!("did not answer {label} in time")));
@@ -448,8 +449,8 @@ impl HarnessSession for AcpSession {
     fn observe(&mut self) -> io::Result<Observation> {
         loop {
             self.lines.check()?;
-            if self.agent.login_refused {
-                return Err(self.said(LOGIN_REQUIRED_SAID));
+            if let Some(said) = &self.agent.login_refused {
+                return Err(no_login(&self.title, Some(said)));
             }
             if let Some(problem) = self.agent.unreadable.take() {
                 return Ok(Observation::Unreadable(problem));
@@ -472,8 +473,8 @@ impl HarnessSession for AcpSession {
             }
             if let Some(end) = self.lines.isolated.try_wait()? {
                 self.pump_until_closed()?;
-                // the answer that names the limit may have stood behind other output
-                if self.agent.limited.is_some() {
+                // the answer that names the limit or the login may have stood behind other output
+                if self.agent.limited.is_some() || self.agent.login_refused.is_some() {
                     continue;
                 }
                 return Ok(ended(end));
@@ -588,14 +589,17 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"totalTokens":5}}}"#,
         );
         assert_eq!((agent.turns_ended, agent.tokens), (3, None));
-        assert!(!agent.login_refused);
+        assert_eq!(agent.login_refused, None);
         agent.awaited.push(7);
         agent.prompt = Some(7);
         take(
             &mut agent,
             r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"Authentication required: provider authentication required","data":{}}}"#,
         );
-        assert!(agent.login_refused);
+        assert_eq!(
+            agent.login_refused.as_deref(),
+            Some("Authentication required: provider authentication required")
+        );
         take(&mut agent, r#"{"jsonrpc":"2.0","id":9,"result":{}}"#);
         assert!(agent.responses.is_empty());
     }
@@ -668,7 +672,10 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":"t","method":"terminal/create","params":{}}"#,
         )
         .unwrap();
-        assert_eq!(reply["error"]["message"], REFUSAL);
+        assert_eq!(
+            reply["error"],
+            json!({ "code": -32601, "message": REFUSAL })
+        );
         let long = format!(
             r#"{{"jsonrpc":"2.0","id":"{}","method":"fs/read_text_file"}}"#,
             "i".repeat(65)
