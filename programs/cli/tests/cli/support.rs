@@ -1,6 +1,7 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,60 +9,124 @@ use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::Duration;
 
+use contracts::{Greeting, Hello, ProtocolRange, Request, Response};
 use domain::{Asked, StepKind, Usage, Verdict};
 use workflow::{
     Budget, FileEntry, Machine, RunningTotal, StepEnd, StepOutcome, StepRepository, StepRequest,
     Stopper,
 };
 
+// What the stand-in does with the order of a step.
+enum Answer {
+    // refuses it before the session starts, as where no executor takes it
+    Refuses(String),
+    // ends it before the session starts
+    Unstarted(Box<StepEnd>),
+    Ends(Box<StepEnd>),
+    // fails once the start of the session is recorded
+    Fails(String),
+    // the thread of the step dies, once the start of the session is recorded
+    Dies,
+}
+
+// The steps the engine is to run, in turn, each with its answer.
+type Script = VecDeque<(String, Answer)>;
+
 #[derive(Clone, Default)]
 pub struct StandIn {
-    script: Arc<Mutex<VecDeque<(String, StepEnd)>>>,
+    // the work whose script, hold and running total this one sets and whose steps it shows; with none it sets the
+    // script and the running total of every work that has none of its own, and holds every work
+    work: Option<String>,
+    script: Arc<Mutex<BTreeMap<Option<String>, Script>>>,
     seen: Arc<Mutex<Vec<StepRequest>>>,
     // each work the engine had cleaned up, with the `cancelled` of the order
     cleaned: Arc<Mutex<Vec<(String, bool)>>>,
     left: Arc<Mutex<Vec<String>>>,
     stopped: Arc<Mutex<Vec<String>>>,
-    held: Arc<AtomicBool>,
-    running_total: Arc<Mutex<Option<u64>>>,
-    budget: Arc<Mutex<Option<u64>>>,
+    held: Arc<Mutex<BTreeSet<Option<String>>>>,
+    running_total: Arc<Mutex<BTreeMap<Option<String>, u64>>>,
+    budget: Arc<Budget>,
+    // the works whose step runs
+    running: Arc<Mutex<BTreeSet<String>>>,
+    cleanups_held: Arc<AtomicBool>,
+    dies_at_cleanup: Arc<AtomicBool>,
+    // what the engine did that it never may
+    faults: Arc<Mutex<Vec<String>>>,
 }
 
 impl StandIn {
+    // the stand-in as one work meets it
+    pub fn of(&self, work: &str) -> StandIn {
+        StandIn {
+            work: Some(work.to_string()),
+            ..self.clone()
+        }
+    }
+
     pub fn then(&self, step: &str, outcome: StepOutcome) -> &StandIn {
         self.then_end(step, StepEnd::Handed(outcome))
     }
 
     pub fn then_end(&self, step: &str, end: StepEnd) -> &StandIn {
-        self.script
-            .lock()
-            .unwrap()
-            .push_back((step.to_string(), end));
+        self.script(step, Answer::Ends(Box::new(end)))
+    }
+
+    pub fn then_unstarted(&self, step: &str, end: StepEnd) -> &StandIn {
+        self.script(step, Answer::Unstarted(Box::new(end)))
+    }
+
+    pub fn then_refusal(&self, step: &str, reason: &str) -> &StandIn {
+        self.script(step, Answer::Refuses(reason.to_string()))
+    }
+
+    pub fn then_failure(&self, step: &str, reason: &str) -> &StandIn {
+        self.script(step, Answer::Fails(reason.to_string()))
+    }
+
+    pub fn then_death(&self, step: &str) -> &StandIn {
+        self.script(step, Answer::Dies)
+    }
+
+    fn script(&self, step: &str, answer: Answer) -> &StandIn {
+        let mut script = self.script.lock().unwrap();
+        let queue = script.entry(self.work.clone()).or_default();
+        queue.push_back((step.to_string(), answer));
         self
     }
 
-    // a step that starts while the stand-in is held runs until it is released
+    // a step that starts while the stand-in is held runs until it is released, and its answer is read then
     pub fn hold(&self) {
-        self.held.store(true, Ordering::SeqCst);
+        self.held.lock().unwrap().insert(self.work.clone());
     }
 
     // the running total the held session reports
     pub fn progress(&self, tokens: u64) {
-        *self.running_total.lock().unwrap() = Some(tokens);
+        let mut totals = self.running_total.lock().unwrap();
+        totals.insert(self.work.clone(), tokens);
     }
 
-    // the reset of a spent request budget the held step waits out
+    // the hosting has no request left for any work until this reset
     pub fn spend_budget(&self, resets_at: u64) {
-        *self.budget.lock().unwrap() = Some(resets_at);
+        self.budget.spend(resets_at);
     }
 
     pub fn release(&self) {
-        self.held.store(false, Ordering::SeqCst);
+        self.held.lock().unwrap().remove(&self.work);
     }
 
     // what the cleanup of every work leaves
     pub fn leave(&self, sentence: &str) {
         self.left.lock().unwrap().push(sentence.to_string());
+    }
+
+    // a cleanup that starts while the cleanups are held runs until they are held no more
+    pub fn hold_cleanups(&self, held: bool) {
+        self.cleanups_held.store(held, Ordering::SeqCst);
+    }
+
+    // the thread of every cleanup dies
+    pub fn die_at_cleanup(&self) {
+        self.dies_at_cleanup.store(true, Ordering::SeqCst);
     }
 
     pub fn stopped(&self, work: &str) -> bool {
@@ -79,7 +144,10 @@ impl StandIn {
     }
 
     pub fn seen(&self) -> Vec<StepRequest> {
-        self.seen.lock().unwrap().clone()
+        let seen = self.seen.lock().unwrap();
+        let of_work =
+            |request: &&StepRequest| self.work.as_ref().is_none_or(|w| *w == request.work);
+        seen.iter().filter(of_work).cloned().collect()
     }
 
     pub fn last_seen(&self, step: &str) -> StepRequest {
@@ -91,7 +159,8 @@ impl StandIn {
     }
 
     pub fn script_is_spent(&self) -> bool {
-        self.script.lock().unwrap().is_empty()
+        let script = self.script.lock().unwrap();
+        script.values().all(VecDeque::is_empty)
     }
 
     pub fn cleaned(&self, work: &str) -> bool {
@@ -111,53 +180,140 @@ impl StandIn {
         }
         None
     }
-}
 
-impl Machine for StandIn {
-    fn run_step(
-        &mut self,
-        request: StepRequest,
-        started: &mut dyn FnMut(&[domain::RecordedCommit]) -> Result<(), String>,
-    ) -> Result<StepEnd, String> {
-        if matches!(request.kind, StepKind::Session { .. }) {
-            started(&[])?;
-        }
-        self.seen.lock().unwrap().push(request.clone());
-        while self.held.load(Ordering::SeqCst) && !self.stopped(&request.work) {
-            thread::sleep(Duration::from_millis(10));
-        }
-        if self.stopped(&request.work) {
-            return Ok(StepEnd::Unfinished {
-                reason: "the session was stopped".into(),
-                known: true,
-                usage: None,
-                stop: None,
-            });
-        }
-        match self.script.lock().unwrap().pop_front() {
-            Some((step, end)) if step == request.step => Ok(end),
-            Some((step, _)) => Err(format!(
+    // a second step of a work whose step still runs, a cleanup beside a step of its work, a second cleanup and a
+    // step after the cleanup
+    pub fn faults(&self) -> Vec<String> {
+        self.faults.lock().unwrap().clone()
+    }
+
+    fn fault(&self, fault: String) -> String {
+        self.faults.lock().unwrap().push(fault.clone());
+        fault
+    }
+
+    // The answer the script has for the order; an order it refuses or has nothing for is an error. A held step has
+    // no answer before its release, but an order that starts no session does not wait for one.
+    fn next_answer(&self, request: &StepRequest, held: bool) -> Result<Option<Answer>, String> {
+        let own = Some(request.work.clone());
+        let mut script = self.script.lock().unwrap();
+        // a work with no script of its own takes the next entry of the one queue
+        let queue = if script.contains_key(&own) { own } else { None };
+        let queue = script.entry(queue).or_default();
+        let unstarted =
+            |answer: &Answer| matches!(answer, Answer::Refuses(_) | Answer::Unstarted(_));
+        match queue.pop_front_if(|(_, answer)| !held || unstarted(answer)) {
+            Some((step, _)) if step != request.step => Err(format!(
                 "the stand-in expected {step}, the engine ran {}",
                 request.step
             )),
+            Some((_, Answer::Refuses(reason))) => Err(reason),
+            Some((_, answer)) => Ok(Some(answer)),
+            None if held => Ok(None),
             None => Err(format!("the stand-in has no result for {}", request.step)),
         }
     }
 
-    fn end_work(&mut self, work: &str, _: &[StepRepository], cancelled: bool) -> Vec<String> {
-        let ordered = (work.to_string(), cancelled);
-        self.cleaned.lock().unwrap().push(ordered);
+    fn scripted(
+        &self,
+        request: &StepRequest,
+        started: &mut dyn FnMut(&[domain::RecordedCommit]) -> Result<StepRequest, String>,
+    ) -> Result<Answer, String> {
+        let own = Some(request.work.clone());
+        let held = || {
+            let held = self.held.lock().unwrap();
+            held.contains(&None) || held.contains(&own)
+        };
+        // no session starts for an order that is refused or ended before its start, nor in a turn that ends as not yet
+        let mut answer = self.next_answer(request, held())?;
+        let not_yet = |end: &StepEnd| matches!(end, StepEnd::NotYet { .. });
+        let seen = match (&request.kind, &answer) {
+            (_, Some(Answer::Unstarted(_))) => request.clone(),
+            (_, Some(Answer::Ends(end))) if not_yet(end) => request.clone(),
+            (StepKind::Session { .. }, _) => started(&[])?,
+            _ => request.clone(),
+        };
+        self.seen.lock().unwrap().push(seen);
+        while answer.is_none() && !self.stopped(&request.work) {
+            thread::sleep(Duration::from_millis(10));
+            if !held() {
+                answer = self.next_answer(request, false)?;
+            }
+        }
+        match answer {
+            Some(answer) if !self.stopped(&request.work) => Ok(answer),
+            _ => {
+                // a stopped session takes a while to end, and no cleanup of its work begins before it has
+                thread::sleep(Duration::from_millis(50));
+                Ok(Answer::Ends(Box::new(StepEnd::Unfinished {
+                    reason: "the session was stopped".into(),
+                    known: true,
+                    usage: None,
+                    stop: None,
+                    cause: None,
+                })))
+            }
+        }
+    }
+}
+
+impl Machine for StandIn {
+    fn run_step(
+        &self,
+        request: StepRequest,
+        started: &mut dyn FnMut(&[domain::RecordedCommit]) -> Result<StepRequest, String>,
+    ) -> Result<StepEnd, String> {
+        let (work, step) = (request.work.clone(), request.step.clone());
+        let cleaned = self.cleaned.lock().unwrap().clone();
+        if cleaned.iter().any(|(id, _)| *id == work) {
+            return Err(self.fault(format!("the engine ran {step} of {work} after its cleanup")));
+        }
+        if !self.running.lock().unwrap().insert(work.clone()) {
+            return Err(self.fault(format!(
+                "the engine ran {step} of {work} while a step of {work} ran"
+            )));
+        }
+        let answer = self.scripted(&request, started);
+        self.running.lock().unwrap().remove(&work);
+        match answer? {
+            Answer::Ends(end) | Answer::Unstarted(end) => Ok(*end),
+            Answer::Refuses(reason) | Answer::Fails(reason) => Err(reason),
+            Answer::Dies => panic!("the stand-in died at {step} of {work}"),
+        }
+    }
+
+    fn end_work(&self, work: &str, _: &[StepRepository], cancelled: bool) -> Vec<String> {
+        if self.running.lock().unwrap().contains(work) {
+            self.fault(format!(
+                "the engine cleaned {work} up while a step of it ran"
+            ));
+        }
+        let mut cleaned = self.cleaned.lock().unwrap();
+        if cleaned.iter().any(|(id, _)| id == work) {
+            self.fault(format!("the engine cleaned {work} up twice"));
+        }
+        cleaned.push((work.to_string(), cancelled));
+        drop(cleaned);
+        while self.cleanups_held.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if self.dies_at_cleanup.load(Ordering::SeqCst) {
+            panic!("the stand-in died at the cleanup of {work}");
+        }
         self.left.lock().unwrap().clone()
     }
 
     fn running_total(&self) -> RunningTotal {
-        let total = Arc::clone(&self.running_total);
-        Arc::new(move |_| *total.lock().unwrap())
+        let totals = Arc::clone(&self.running_total);
+        Arc::new(move |work| {
+            let totals = totals.lock().unwrap();
+            let own = totals.get(&Some(work.to_string()));
+            own.or(totals.get(&None)).copied()
+        })
     }
 
-    fn budget(&self) -> Budget {
-        let budget = Arc::clone(&self.budget);
-        Arc::new(move |_| *budget.lock().unwrap())
+    fn budget(&self) -> Arc<Budget> {
+        Arc::clone(&self.budget)
     }
 
     fn stopper(&self) -> Stopper {
@@ -175,11 +331,12 @@ pub fn file(path: &str, content: &str) -> FileEntry {
 
 pub fn passed(files: Vec<FileEntry>) -> StepOutcome {
     StepOutcome {
-        verdict: Verdict::Passed,
+        verdict: Verdict::Passed { report: None },
         files,
         removed: Vec::new(),
         commits: Vec::new(),
         conflicts: Vec::new(),
+        pull_requests: Vec::new(),
         usage: None,
     }
 }
@@ -187,12 +344,13 @@ pub fn passed(files: Vec<FileEntry>) -> StepOutcome {
 pub fn not_passed(report: &str, files: Vec<FileEntry>) -> StepOutcome {
     StepOutcome {
         verdict: Verdict::NotPassed {
-            report: Some(report.into()),
+            report: report.into(),
         },
         files,
         removed: Vec::new(),
         commits: Vec::new(),
         conflicts: Vec::new(),
+        pull_requests: Vec::new(),
         usage: None,
     }
 }
@@ -216,6 +374,7 @@ pub fn questions(asked: &[(&str, Option<&str>)]) -> StepOutcome {
         removed: Vec::new(),
         commits: Vec::new(),
         conflicts: Vec::new(),
+        pull_requests: Vec::new(),
         usage: None,
     }
 }
@@ -229,6 +388,7 @@ pub fn proposal(report: &str, files: Vec<FileEntry>) -> StepOutcome {
         removed: Vec::new(),
         commits: Vec::new(),
         conflicts: Vec::new(),
+        pull_requests: Vec::new(),
         usage: None,
     }
 }
@@ -324,10 +484,21 @@ impl Drop for Factory {
             let _ = process.child.wait();
         }
         // a failed scenario keeps its root with the logs of its programs
-        // shortcut: the engine of `start` runs on in the test process, and what it writes while its root is
-        // removed stays; stop it first once an engine can be stopped
-        if !thread::panicking() {
+        if thread::panicking() {
+            return;
+        }
+        // The engine of `start` runs on in the test process and may record as the scenario ends, as it does the
+        // cleanup of a work that walked its flow. So does the Git of an engine that was killed above. What they
+        // write while the root is removed stays, and once the root is gone they write nothing: the root is removed
+        // until it stays away.
+        // shortcut: a record that is longer on its way than one pause leaves its files; stop the engine first
+        // once an engine can be stopped
+        for _ in 0..100 {
             let _ = fs::remove_dir_all(&self.root);
+            thread::sleep(Duration::from_millis(20));
+            if !self.root.exists() {
+                return;
+            }
         }
     }
 }
@@ -359,7 +530,13 @@ fn wait_for(channel: &Path, log: &Path) {
         }
         thread::sleep(Duration::from_millis(10));
     }
-    panic!("no process listens at {}: {}", channel.display(), read(log));
+    // a scenario may give its program a device for a log, which never ends
+    let told = if log.is_file() {
+        read(log)
+    } else {
+        String::new()
+    };
+    panic!("no process listens at {}: {told}", channel.display());
 }
 
 impl Factory {
@@ -367,6 +544,7 @@ impl Factory {
         let root = fresh_root(name);
         let stand_in = StandIn::default();
         let options = factory_engine::Options {
+            instance: "main".into(),
             workspace: root.join("data/factory/workspace"),
             channel: root.join("run/factory/engine.sock"),
         };
@@ -448,7 +626,7 @@ impl Factory {
                     .map(|(variable, value)| (variable.to_string(), PathBuf::from(value))),
             )
             .collect();
-        let child = self.launch(name, &variables, channel);
+        let child = self.launch(&[], name, &variables, channel);
         self.processes.push(Process {
             name: name.into(),
             variables,
@@ -457,26 +635,47 @@ impl Factory {
         });
     }
 
-    // kills the program at once, as a crash would
-    pub fn kill(&mut self, name: &str) {
+    // kills the program at once, as a crash would; a program that ended before gives the status it ended with
+    pub fn kill(&mut self, name: &str) -> Option<i32> {
         let process = self.process(name);
         process.child.kill().unwrap();
-        process.child.wait().unwrap();
+        process.child.wait().unwrap().code()
     }
 
     pub fn start_again(&mut self, name: &str) {
+        self.start_again_behind(name, &[]);
+    }
+
+    // the same with the words of another program in front, which starts it, as bubblewrap does on a changed machine
+    pub fn start_again_behind(&mut self, name: &str, front: &[&str]) {
         let process = self.process(name);
         let (variables, channel) = (process.variables.clone(), process.channel.clone());
         let _ = fs::remove_file(self.root.join(&channel));
-        let child = self.launch(name, &variables, &channel);
+        let child = self.launch(front, name, &variables, &channel);
         self.process(name).child = child;
     }
 
-    // a setting of the program from its next start on; with none it starts as in every scenario
-    pub fn set(&mut self, name: &str, variable: &str, value: Option<&str>) {
-        let variables = &mut self.process(name).variables;
-        variables.retain(|(known, _)| known != variable);
-        variables.extend(value.map(|value| (variable.to_string(), PathBuf::from(value))));
+    // the program starts again with a log that takes no line, as on a full disk
+    pub fn start_again_with_full_log(&mut self, name: &str) {
+        self.kill(name);
+        let log = self.path(&format!("{name}.log"));
+        fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink("/dev/full", &log).unwrap();
+        self.start_again(name);
+    }
+
+    // The program gets one more thread or process only while its user has fewer than this many; gives the limit it had.
+    pub fn limit_threads(&mut self, name: &str, most: u64) -> u64 {
+        let pid = self.process(name).child.id() as libc::pid_t;
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let exchange = |new, old| unsafe { libc::prlimit(pid, libc::RLIMIT_NPROC, new, old) };
+        assert_eq!(exchange(std::ptr::null(), &mut limit), 0);
+        let before = std::mem::replace(&mut limit.rlim_cur, most);
+        assert_eq!(exchange(&limit, std::ptr::null_mut()), 0);
+        before
     }
 
     fn process(&mut self, name: &str) -> &mut Process {
@@ -486,7 +685,13 @@ impl Factory {
             .unwrap()
     }
 
-    fn launch(&self, name: &str, variables: &[(String, PathBuf)], channel: &str) -> Child {
+    fn launch(
+        &self,
+        front: &[&str],
+        name: &str,
+        variables: &[(String, PathBuf)],
+        channel: &str,
+    ) -> Child {
         let log = self.root.join(format!("{name}.log"));
         // the Git identity of the machine, which the commits of a session carry
         let identity = self.root.join("gitconfig");
@@ -495,8 +700,11 @@ impl Factory {
             "[user]\n\tname = owner\n\temail = owner@localhost\n",
         )
         .unwrap();
-        let mut command = Command::new(program(name));
+        let program = program(name);
+        let mut words = front.iter().map(Path::new).chain([program.as_path()]);
+        let mut command = Command::new(words.next().unwrap());
         command
+            .args(words)
             .current_dir(&self.root)
             .env("GIT_CONFIG_GLOBAL", identity)
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
@@ -585,8 +793,16 @@ impl Factory {
     }
 
     pub fn command(&self, arguments: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_factory"));
+        // a command that still waits after this time fails its scenario and does not hold the run for good; a gated
+        // scenario waits for minutes on the hosting, and on a harness whose usage limit is spent it would for hours
+        let seconds = if self.processes.is_empty() {
+            "60"
+        } else {
+            "1800"
+        };
+        let mut command = Command::new("timeout");
         command
+            .args([seconds, env!("CARGO_BIN_EXE_factory")])
             .args(arguments)
             .current_dir(&self.root)
             .env("XDG_RUNTIME_DIR", self.root.join("run"));
@@ -603,6 +819,22 @@ impl Factory {
         };
         self.record(&shown(arguments), &run);
         run
+    }
+
+    // the answer of the engine to a request that no command of the CLI sends
+    pub fn exchange(&self, request: Request) -> Response {
+        let stream = UnixStream::connect(self.path("run/factory/engine.sock")).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let hello = Hello {
+            component: "test".into(),
+            version: "0".into(),
+            protocol: ProtocolRange::supported(),
+        };
+        contracts::write_message(&mut writer, &hello).unwrap();
+        let _: Greeting = contracts::read_message(&mut reader).unwrap();
+        contracts::write_message(&mut writer, &request).unwrap();
+        contracts::read_message(&mut reader).unwrap()
     }
 
     // a command that goes on in the background while the test runs others
@@ -674,6 +906,10 @@ pub fn host_git(directory: &Path) -> Command {
 }
 
 fn fresh_root(name: &str) -> PathBuf {
+    // all scenarios run in one process, so a second of the same name would remove the root of the first as it runs
+    static NAMES: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let first = NAMES.lock().unwrap().insert(name.into());
+    assert!(first, "two scenarios are named {name}");
     let root = std::env::temp_dir().join(format!("factory-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();

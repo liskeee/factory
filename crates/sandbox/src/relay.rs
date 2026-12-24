@@ -4,6 +4,9 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitCode};
 use std::thread;
+use std::time::Duration;
+
+use rustix::process::{Pid, Signal};
 
 use crate::MEDIATOR_SOCKET;
 use crate::environment::RELAY_ADDRESS;
@@ -51,17 +54,35 @@ pub fn session_entry(program: &str, arguments: &[String]) -> ExitCode {
     let listener = match TcpListener::bind(RELAY_ADDRESS) {
         Ok(listener) => listener,
         Err(error) => {
-            eprintln!("factory-executor session-entry: cannot listen on {RELAY_ADDRESS}: {error}");
+            crate::log(&format!(
+                "factory-executor session-entry: cannot listen on {RELAY_ADDRESS}: {error}"
+            ));
             return ExitCode::from(125);
         }
     };
     thread::spawn(move || {
         for client in listener.incoming().flatten() {
-            thread::spawn(move || {
+            // `thread::spawn` would panic where the system refuses a thread, and end the only way out of the session
+            let _ = thread::Builder::new().spawn(move || {
                 if let Ok(mediator) = UnixStream::connect(MEDIATOR_SOCKET) {
                     bridge(client, mediator);
                 }
             });
+        }
+    });
+    // Bubblewrap binds the sandbox to the executor only some milliseconds after its start, and an executor that ended
+    // before that leaves it running. The mediator is bound from its first moment, so in the first seconds its end
+    // tells. The pause before the kill is for an executor that lives: it ends the session itself, and reports the
+    // mediator as lost.
+    thread::spawn(|| {
+        for _ in 0..50 {
+            let mediator = UnixStream::connect(MEDIATOR_SOCKET);
+            thread::sleep(Duration::from_millis(100));
+            if mediator.is_err_and(|error| error.kind() == io::ErrorKind::ConnectionRefused) {
+                // kill(-1): every process of the namespace but its init, which ends after them; the program may start
+                // after it, and the next one ends it
+                let _ = rustix::process::kill_process_group(Pid::INIT, Signal::KILL);
+            }
         }
     });
     match Command::new(program).args(arguments).status() {
@@ -74,7 +95,9 @@ pub fn session_entry(program: &str, arguments: &[String]) -> ExitCode {
             ExitCode::from(u8::try_from(code & 0xff).unwrap_or(u8::MAX))
         }
         Err(error) => {
-            eprintln!("factory-executor session-entry: cannot start {program}: {error}");
+            crate::log(&format!(
+                "factory-executor session-entry: cannot start {program}: {error}"
+            ));
             ExitCode::from(127)
         }
     }

@@ -34,7 +34,7 @@ pub fn antigravity() -> AcpConfiguration {
                 "oauth2.googleapis.com"
             ],
             "question_tool": "Run ask_question",
-            "versions": ["1.5.23"]
+            "versions": ["1.6.2"]
         })
         .to_string(),
     )
@@ -46,16 +46,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn no_error_of_a_spent_limit_is_named_since_none_was_seen() {
+        assert!(antigravity().limit_errors.is_empty());
+    }
+
+    #[test]
     fn each_class_names_a_model_and_its_effort() {
-        let antigravity = antigravity();
+        let models = antigravity().models.unwrap();
         let model = |class| {
-            antigravity
-                .model(class)
-                .map(|entry| (entry.model.as_str(), entry.effort.as_deref()))
+            (
+                models[class].model.as_str(),
+                models[class].effort.as_deref(),
+            )
         };
-        assert_eq!(model("strong"), Some(("gemini-4-neon", Some("high"))));
-        assert_eq!(model("standard"), Some(("gemini-4-carbon", Some("medium"))));
-        assert_eq!(model("fast"), Some(("gemini-4-hydrogen", Some("medium"))));
-        assert_eq!(model("huge"), None);
+        assert_eq!(model("strong"), ("gemini-4-neon", Some("high")));
+        assert_eq!(model("standard"), ("gemini-4-carbon", Some("medium")));
+        assert_eq!(model("fast"), ("gemini-4-hydrogen", Some("medium")));
     }
 }

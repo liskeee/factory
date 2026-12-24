@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::event::{
-    Asked, Conflict, Event, ProjectData, ProjectRepository, RecordedCommit, Usage, Verdict,
-    WorkRepository,
+    Asked, ClassEntry, Conflict, Event, ProjectData, ProjectRepository, RecordedCommit,
+    RecordedPullRequest, Usage, Verdict, WorkRepository,
 };
 use crate::flow::{Flow, LIBRARY, Operation, StepKind};
 
@@ -13,6 +13,12 @@ pub const STEPS_PART: &str = "steps/";
 pub const FACTORY_PART: &str = "factory/";
 // sessions a visit may start again after one ended with a known reason
 pub const FRESH_STARTS: u32 = 2;
+// the seconds a harness counts as limited where it does not say when its limit passes
+const LIMIT_PAUSE: u64 = 900;
+// the seconds of the longest window a harness reports, which is seven days
+// shortcut: the reset of a longer limit, such as one of a month, counts as unknown, so the harness is tried again after
+// each LIMIT_PAUSE; raise this once a harness is seen to name such a reset
+const LONGEST_WINDOW: u64 = 7 * 86_400;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Project {
@@ -34,14 +40,13 @@ impl Project {
     }
 
     pub fn forbidden_in(&self, flow: &Flow) -> Vec<Operation> {
-        self.forbidden
+        flow.steps
             .iter()
-            .copied()
-            .filter(|operation| {
-                flow.steps
-                    .iter()
-                    .any(|step| step.kind == StepKind::Operation(*operation))
+            .filter_map(|step| match step.kind {
+                StepKind::Operation(operation) => Some(operation),
+                _ => None,
             })
+            .filter(|operation| self.forbidden.contains(operation))
             .collect()
     }
 }
@@ -84,6 +89,8 @@ pub struct Session {
 pub struct Running {
     pub reason: StartReason,
     pub at: u64,
+    // the number of the record of its start
+    pub record: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +100,7 @@ pub enum Command {
     Pass,
     End,
     Flow,
+    Harness,
 }
 
 impl Command {
@@ -103,6 +111,7 @@ impl Command {
             Command::Pass => "pass",
             Command::End => "end",
             Command::Flow => "flow",
+            Command::Harness => "harness",
         }
     }
 }
@@ -116,6 +125,7 @@ pub enum Entry {
         visit: u32,
         fresh_starts: u32,
         reason: String,
+        cause: Option<Cause>,
         session: Option<Session>,
     },
     Consent {
@@ -148,18 +158,41 @@ pub enum StopReason {
     RoundLimit,
     NoWayBack,
     Unfinished,
-    ConflictReturned { repository: String, base: String },
-    ChecksWithoutResult { cause: String },
-    PullRequestClosed { repository: String },
-    HostingRefused { cause: String },
+    ConflictReturned {
+        repository: String,
+        base: String,
+    },
+    ChecksWithoutResult {
+        cause: String,
+    },
+    PullRequestClosed {
+        repository: String,
+    },
+    HostingRefused {
+        cause: String,
+        // the repositories whose pull request the operation had found open before the refusal
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        open: Vec<String>,
+    },
     // a merged pull request is not undone, so the work does not go back; `repository` is the last one merged
-    MergeIncomplete { repository: String, cause: String },
+    MergeIncomplete {
+        repository: String,
+        cause: String,
+    },
     // the machine of the executor could not prepare the first session of a step
     NoCommitIdentity,
-    ToolchainInstallFailed { toolchain: String, cause: String },
-    HostToolMissing { tool: String },
+    ToolchainInstallFailed {
+        toolchain: String,
+        cause: String,
+    },
+    HostToolMissing {
+        tool: String,
+    },
     // a call of the question tool the adapter cannot read; the entry of the session names the tool and the input
     UnreadableQuestion,
+    // a harness killed by a signal from outside the factory; the entry of the session names it and quotes the log,
+    // where the harness has one
+    UnknownEnd,
 }
 
 impl StopReason {
@@ -177,6 +210,7 @@ impl StopReason {
             StopReason::ToolchainInstallFailed { .. } => "toolchain-install-failed",
             StopReason::HostToolMissing { .. } => "host-tool-missing",
             StopReason::UnreadableQuestion => "unreadable-question",
+            StopReason::UnknownEnd => "unknown-end",
         }
     }
 
@@ -190,7 +224,8 @@ impl StopReason {
             | StopReason::Unfinished
             | StopReason::ConflictReturned { .. }
             | StopReason::PullRequestClosed { .. }
-            | StopReason::UnreadableQuestion => &[Command::Retry, Command::Back, Command::End],
+            | StopReason::UnreadableQuestion
+            | StopReason::UnknownEnd => &[Command::Retry, Command::Back, Command::End],
             StopReason::HostingRefused { .. }
             | StopReason::MergeIncomplete { .. }
             | StopReason::NoCommitIdentity
@@ -198,6 +233,16 @@ impl StopReason {
             | StopReason::HostToolMissing { .. } => &[Command::Retry, Command::End],
         }
     }
+}
+
+// why a harness ended a session with no result
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cause", rename_all = "kebab-case")]
+pub enum Cause {
+    // its limit is reached; `resets_at` in seconds since the Unix epoch, where the harness said it with that
+    Limit { resets_at: Option<u64> },
+    // it has no working login
+    Login,
 }
 
 // why a session of a step starts; a command of the owner is `retry` or `back`, and its entry says which
@@ -208,8 +253,18 @@ pub enum StartReason {
     FirstRun,
     Round,
     FreshStart,
+    AfterLimit,
     AfterAnswer,
     OwnerCommand,
+}
+
+// The limit of a harness, known from a session it cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limit {
+    // the reset the harness named, in seconds since the Unix epoch
+    pub resets_at: Option<u64>,
+    // the second from which steps start on the harness again
+    pub over_at: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -264,6 +319,8 @@ pub struct Work {
     pub project: String,
     pub flow: Flow,
     pub harness: String,
+    // the checking harness of the project when the work was filed, until the owner changes the harness of the work
+    pub checking_harness: Option<String>,
     pub earlier: Option<String>,
     pub repositories: Vec<WorkRepository>,
     // the toolchains of the project when the work was filed, in the order of PATH
@@ -282,16 +339,20 @@ pub struct Work {
     pub starts: BTreeMap<String, String>,
     // the commit of the base branch each repository last conflicted with
     pub conflicts: BTreeMap<String, String>,
+    // the pull request of each repository, with its checks as the last Wait for checks read them on the recorded commit
+    pub pull_requests: BTreeMap<String, RecordedPullRequest>,
     pub status: Status,
     // what the cleanup of the ended work left, once it ran
     pub cleanup: Option<Vec<String>>,
     // the checks of a pull request that came back red
     pub red_checks: u32,
     pub filed_at: u64,
-    // the time of the last event of the work before it ended
+    // the time of the last event of the work before it ended, and the number of its record
     pub last_at: u64,
-    // the time of the newest event that set the work at its step: a step's end or a command of the owner
+    pub last_record: u64,
+    // the same of the newest event that set the work at its step: a step's end or a command of the owner
     pub ready_at: u64,
+    pub ready_record: u64,
 }
 
 impl Work {
@@ -304,15 +365,30 @@ impl Work {
             .unwrap_or(0)
     }
 
-    // The history without what moved nothing: the remarks sent to the work, and a stop before a
-    // session with the retry that answers it. What reads the history by the place of its entries
-    // reads this.
+    // the harness the sessions of the step run on: those of a checking step on the checking harness, where the work has
+    // one; an operation and a consent run on none
+    pub fn harness_at(&self, step: usize) -> Option<&str> {
+        let step = self.flow.steps.get(step)?;
+        match (&step.kind, &self.checking_harness) {
+            (_, Some(checking)) if step.is_checking() => Some(checking),
+            (StepKind::Session { .. }, _) => Some(&self.harness),
+            _ => None,
+        }
+    }
+
+    // The history without what moved nothing: the remarks sent to the work, the changes of its
+    // harness, and a stop before a session with the retry that answers it. What reads the history
+    // by the place of its entries reads this.
     pub fn moves(&self) -> Vec<&Entry> {
         let mut stopped = false;
         self.history
             .iter()
             .filter(|entry| match entry {
-                Entry::Remark { sent: true, .. } => false,
+                Entry::Remark { sent: true, .. }
+                | Entry::Command {
+                    command: Command::Harness,
+                    ..
+                } => false,
                 Entry::Stop { step, reason } if self.before_session(step, reason) => {
                     stopped = true;
                     false
@@ -353,6 +429,22 @@ impl Work {
     // why the next session of the step the work is ready at starts
     pub fn start_reason(&self, step: usize) -> StartReason {
         match self.moves().as_slice() {
+            [
+                ..,
+                Entry::Unfinished {
+                    cause: Some(Cause::Limit { .. }),
+                    ..
+                },
+            ] => StartReason::AfterLimit,
+            // the session that met no working login starts over
+            [
+                ..,
+                Entry::Unfinished {
+                    cause: Some(Cause::Login),
+                    session: Some(session),
+                    ..
+                },
+            ] => session.reason,
             [.., Entry::Unfinished { .. }] => StartReason::FreshStart,
             [.., Entry::Answer { .. }] => StartReason::AfterAnswer,
             [
@@ -441,14 +533,10 @@ impl Work {
     // the step and the visit whose unfinished session left its files on the executor: they last
     // until a session of another visit starts or the work ends
     pub fn unfinished_step(&self) -> Option<(&str, u32)> {
-        let replaced = self
-            .session
-            .is_some_and(|running| running.reason != StartReason::FreshStart);
-        if replaced || self.status.is_ended() {
-            return None;
-        }
+        let at = self.status.step()?;
         // an operation has no session and leaves the files as they were
-        self.history
+        let (step, visit) = self
+            .history
             .iter()
             .rev()
             .find_map(|entry| match entry {
@@ -456,7 +544,9 @@ impl Work {
                 Entry::Step(run) if run.session.is_some() => Some(None),
                 _ => None,
             })
-            .flatten()
+            .flatten()?;
+        let same_visit = self.flow.steps[at].name == step && self.visit(at) == visit;
+        (self.session.is_none() || same_visit).then_some((step, visit))
     }
 
     // ends the running session of the step with what its report carried
@@ -466,7 +556,7 @@ impl Work {
             return None;
         };
         Some(Session {
-            harness: self.harness.clone(),
+            harness: self.harness_at(step)?.to_string(),
             class: class.clone(),
             reason: running.reason,
             seconds: at.saturating_sub(running.at),
@@ -478,8 +568,15 @@ impl Work {
     fn enter(&mut self, step: usize) {
         self.fresh_starts = 0;
         self.ready_at = self.last_at;
+        self.ready_record = self.last_record;
         if let Some(next) = self.flow.steps.get(step) {
             *self.visits.entry(next.name.clone()).or_default() += 1;
+            // the checks are read again
+            if next.kind == StepKind::Operation(Operation::WaitForChecks) {
+                for pull in self.pull_requests.values_mut() {
+                    pull.green = None;
+                }
+            }
         }
         self.status = match self.flow.steps.get(step) {
             None => Status::Ended { by_owner: false },
@@ -511,12 +608,18 @@ impl Work {
                 .insert(conflict.repository.clone(), conflict.commit.clone());
         }
         for recorded in &run.commits {
-            self.commits
+            let before = self
+                .commits
                 .insert(recorded.repository.clone(), recorded.commit.clone());
+            if before.as_ref() != Some(&recorded.commit)
+                && let Some(pull) = self.pull_requests.get_mut(&recorded.repository)
+            {
+                pull.green = None;
+            }
         }
         self.history.push(Entry::Step(run));
         match verdict {
-            Verdict::Passed => self.enter(step + 1),
+            Verdict::Passed { .. } => self.enter(step + 1),
             Verdict::Question { questions } => {
                 self.status = Status::WaitingAnswer { step, questions }
             }
@@ -577,8 +680,19 @@ pub struct State {
     pub standing_answers: Vec<StandingAnswer>,
     // the configurations the owner added, each by its name, as the text was added
     pub harnesses: BTreeMap<String, String>,
+    // the session limits the owner set in place of those of the configurations, each by the name of its harness
+    pub session_limits: BTreeMap<String, u32>,
+    // the entries of the class tables the owner set in place of those of the configurations, each by its harness and class
+    pub class_entries: BTreeMap<(String, String), ClassEntry>,
+    // the last limit of each harness that cut a session, by its name; it may be over
+    pub limits: BTreeMap<String, Limit>,
+    // why each held harness is held, by its name
+    pub held: BTreeMap<String, String>,
+    // the number of the record in which the owner last resumed each harness, by its name
+    pub resumed: BTreeMap<String, u64>,
     pub works: Vec<Work>,
-    // the time of the record being folded
+    // the number and the time of the record being folded
+    record: u64,
     at: u64,
 }
 
@@ -594,8 +708,8 @@ impl State {
                 .insert(flow.name.clone(), DefinedFlow { flow, text });
         }
         for (record, at, event) in records {
-            state.at = at;
-            state.apply(record, event);
+            (state.record, state.at) = (record, at);
+            state.apply(event);
         }
         state
     }
@@ -642,6 +756,11 @@ impl State {
             .collect()
     }
 
+    // the limit the harness is in at `now`, in seconds since the Unix epoch
+    pub fn limit(&self, harness: &str, now: u64) -> Option<&Limit> {
+        self.limits.get(harness).filter(|limit| now < limit.over_at)
+    }
+
     // ended works whose cleanup has not run, in the order of filing
     pub fn owed_cleanups(&self) -> impl Iterator<Item = &Work> {
         self.works
@@ -649,16 +768,33 @@ impl State {
             .filter(|work| work.status.is_ended() && work.cleanup.is_none())
     }
 
-    fn work_mut(&mut self, id: &str) -> Option<&mut Work> {
+    // The limit of the harness cut a session: the reset `named` with the cut holds where it is still ahead, or else the
+    // latest one ahead among its `spent` windows, since the harness is free again once the last of them resets.
+    // One further ahead than the longest window counts as unknown: a session may write any number where its adapter
+    // reads the reset, and nothing ends a limit before that.
+    // Sessions that ran side by side are cut one after another, and not each of them names a reset, so the latest one
+    // known holds for the harness.
+    fn limited(&mut self, harness: String, named: Option<u64>, spent: Vec<u64>) {
         let at = self.at;
+        let ahead = |resets_at: &u64| *resets_at > at && *resets_at <= at + LONGEST_WINDOW;
+        let known = self.limits.get(&harness).and_then(|limit| limit.resets_at);
+        let spent = spent.into_iter().filter(ahead).max();
+        let resets_at = named.filter(ahead).or(spent).max(known.filter(ahead));
+        // one second past the reset, since the harness names it to the second
+        let over_at = resets_at.unwrap_or(at + LIMIT_PAUSE) + 1;
+        self.limits.insert(harness, Limit { resets_at, over_at });
+    }
+
+    fn work_mut(&mut self, id: &str) -> Option<&mut Work> {
+        let (record, at) = (self.record, self.at);
         let work = self.works.iter_mut().find(|work| work.id == id)?;
         if !work.status.is_ended() {
-            work.last_at = at;
+            (work.last_record, work.last_at) = (record, at);
         }
         Some(work)
     }
 
-    fn apply(&mut self, record: u64, event: &Event) {
+    fn apply(&mut self, event: &Event) {
         match event.clone() {
             Event::ProjectSet(data) => {
                 let instructions = self
@@ -698,6 +834,30 @@ impl State {
             Event::HarnessAdded { harness, text } => {
                 self.harnesses.insert(harness, text);
             }
+            // one resume ends the hold, and the owner has read its first reason
+            Event::HarnessHeld { harness, reason } => {
+                self.held.entry(harness).or_insert(reason);
+            }
+            Event::HarnessResumed { harness } => {
+                self.held.remove(&harness);
+                self.resumed.insert(harness, self.record);
+            }
+            Event::HarnessLimitSet { harness, limit } => {
+                match limit {
+                    Some(limit) => self.session_limits.insert(harness, limit),
+                    None => self.session_limits.remove(&harness),
+                };
+            }
+            Event::HarnessClassSet {
+                harness,
+                class,
+                entry,
+            } => {
+                match entry {
+                    Some(entry) => self.class_entries.insert((harness, class), entry),
+                    None => self.class_entries.remove(&(harness, class)),
+                };
+            }
             Event::SkillAdded { project, skill } => {
                 self.skills.insert((project, skill));
             }
@@ -723,6 +883,7 @@ impl State {
                 project,
                 flow,
                 harness,
+                checking_harness,
                 earlier,
                 repositories,
                 toolchains,
@@ -734,6 +895,7 @@ impl State {
                     id: work,
                     project,
                     harness,
+                    checking_harness,
                     earlier,
                     repositories,
                     toolchains,
@@ -747,12 +909,15 @@ impl State {
                     commits: BTreeMap::new(),
                     starts: BTreeMap::new(),
                     conflicts: BTreeMap::new(),
+                    pull_requests: BTreeMap::new(),
                     status: Status::Ended { by_owner: false },
                     cleanup: None,
                     red_checks: 0,
                     filed_at: self.at,
                     last_at: self.at,
+                    last_record: self.record,
                     ready_at: self.at,
+                    ready_record: self.record,
                 };
                 work.enter(0);
                 self.works.push(work);
@@ -765,10 +930,17 @@ impl State {
                 removed,
                 commits,
                 conflicts,
+                pull_requests,
                 usage,
             } => {
-                let at = self.at;
+                let (record, at) = (self.record, self.at);
                 if let Some(work) = self.work_mut(&work) {
+                    for mut pull in pull_requests {
+                        let known = work.pull_requests.get(&pull.repository);
+                        // Open pull request reads no checks
+                        pull.green = pull.green.or(known.and_then(|known| known.green));
+                        work.pull_requests.insert(pull.repository.clone(), pull);
+                    }
                     let session = work.end_session(step, usage, at);
                     work.end_step(
                         step,
@@ -792,13 +964,21 @@ impl State {
                 starts,
                 ..
             } => {
-                let at = self.at;
+                let (record, at) = (self.record, self.at);
                 if let Some(work) = self.work_mut(&work) {
                     for start in starts {
                         work.starts.entry(start.repository).or_insert(start.commit);
                     }
-                    work.session = Some(Running { reason, at });
-                    if reason == StartReason::FreshStart {
+                    work.session = Some(Running { reason, at, record });
+                    // a fresh start that met no working login is counted already
+                    let again = matches!(
+                        work.moves().last(),
+                        Some(Entry::Unfinished {
+                            cause: Some(Cause::Login),
+                            ..
+                        })
+                    );
+                    if reason == StartReason::FreshStart && !again {
                         work.fresh_starts += 1;
                     }
                 }
@@ -810,9 +990,16 @@ impl State {
                 known,
                 usage,
                 stop,
+                cause,
                 lost,
             } => {
                 let at = self.at;
+                let spent = usage
+                    .iter()
+                    .flat_map(|usage| &usage.limits)
+                    .filter(|window| window.used_percent >= 100)
+                    .map(|window| window.resets_at)
+                    .collect();
                 if let Some(work) = self.work_mut(&work) {
                     let mut session = work.end_session(step, usage, at);
                     // shortcut: a session lost with the engine counts no time, though it may have run until the engine went; record it with no duration once the reply `work` can hold one.
@@ -824,13 +1011,25 @@ impl State {
                         visit: work.visit(step),
                         fresh_starts: work.fresh_starts,
                         reason,
+                        cause,
                         session,
                     });
-                    // with a known reason and a fresh start left the work stays ready at the step
+                    // the owner ended the work before its session ended: that is recorded, and nothing comes of it
+                    if work.status.is_ended() {
+                        return;
+                    }
+                    // with a known reason and a fresh start left the work stays ready at the step; a session its
+                    // harness cut needs none
                     if let Some(stop) = stop {
                         work.stop(step, stop);
-                    } else if !known || work.fresh_starts >= FRESH_STARTS {
+                    } else if !known {
+                        work.stop(step, StopReason::UnknownEnd);
+                    } else if cause.is_none() && work.fresh_starts >= FRESH_STARTS {
                         work.stop(step, StopReason::Unfinished);
+                    }
+                    let harness = work.harness_at(step).map(str::to_string);
+                    if let (Some(Cause::Limit { resets_at }), Some(harness)) = (cause, harness) {
+                        self.limited(harness, resets_at, spent);
                     }
                 }
             }
@@ -849,6 +1048,7 @@ impl State {
                     work.history.push(Entry::Answer { file });
                     work.status = Status::Ready { step };
                     work.ready_at = work.last_at;
+                    work.ready_record = work.last_record;
                 }
             }
             Event::WorkRetried { work, rounds } => {
@@ -860,8 +1060,9 @@ impl State {
                             let more = rounds.unwrap_or(1);
                             let rounds = if more == 1 { "round" } else { "rounds" };
                             work.command(Command::Retry, step, format!("{more} more {rounds}"));
-                            // the way back the limit held is taken now and uses one of the new rounds
-                            work.flow.rounds = work.flow.rounds.saturating_add(more);
+                            // counted from the rounds used, which can lie above the limit of a flow the owner
+                            // changed to; the way back the limit held is taken now and uses one of the new rounds
+                            work.flow.rounds = work.rounds_used.saturating_add(more);
                             work.rounds_used += 1;
                             work.enter(back);
                         }
@@ -870,6 +1071,7 @@ impl State {
                             // no session ran, so the visit goes on with its fresh starts
                             if work.before_session(&work.name(step), &reason) {
                                 work.ready_at = work.last_at;
+                                work.ready_record = work.last_record;
                                 work.status = Status::Ready { step };
                             } else {
                                 work.enter(step);
@@ -915,7 +1117,7 @@ impl State {
                     && let Some(step) = work.status.step()
                 {
                     work.command(Command::End, step, String::new());
-                    work.session = None;
+                    // a session that runs stays open for the record of its end
                     work.status = Status::Ended { by_owner: true };
                 }
             }
@@ -938,6 +1140,16 @@ impl State {
                     // the rounds used stay, the limit comes from the new flow
                     work.flow = flow;
                     work.enter(at);
+                }
+            }
+            // the checking steps too, so that the work leaves a held harness, whichever of its two that is
+            Event::HarnessChanged { work, harness } => {
+                if let Some(work) = self.work_mut(&work)
+                    && let Some(step) = work.status.step()
+                {
+                    work.command(Command::Harness, step, format!("to {harness}"));
+                    work.harness = harness;
+                    work.checking_harness = None;
                 }
             }
             Event::ConsentGiven {
@@ -965,8 +1177,10 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::LimitWindow;
 
     const FLOW: &str = "flow build\nrounds 2\nsession Build class=standard\nsession Review class=strong back=Build\nconsent Approve back=Build\n";
+    const PASSED: Verdict = Verdict::Passed { report: None };
 
     fn filed() -> Vec<Event> {
         vec![Event::WorkFiled {
@@ -974,6 +1188,7 @@ mod tests {
             project: "shop".into(),
             flow: FLOW.into(),
             harness: "harness".into(),
+            checking_harness: None,
             earlier: None,
             repositories: Vec::new(),
             toolchains: Vec::new(),
@@ -995,6 +1210,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             conflicts: Vec::new(),
+            pull_requests: Vec::new(),
             usage: None,
         }
     }
@@ -1003,7 +1219,7 @@ mod tests {
     fn reviews_not_passed(times: usize) -> Vec<Event> {
         let mut events = filed();
         for _ in 0..times {
-            events.push(ended(0, Verdict::Passed));
+            events.push(ended(0, PASSED));
             events.push(ended(1, not_passed()));
         }
         events
@@ -1040,7 +1256,7 @@ mod tests {
 
     fn not_passed() -> Verdict {
         Verdict::NotPassed {
-            report: Some("steps/report.md".into()),
+            report: "steps/report.md".into(),
         }
     }
 
@@ -1052,6 +1268,18 @@ mod tests {
         assert_eq!(work.visit(0), 2, "every way back makes a new visit");
         assert_eq!(work.visit(1), 1);
         assert_eq!(work.commits["api"], "build");
+    }
+
+    #[test]
+    fn the_report_a_passed_step_names_is_kept_with_its_run() {
+        let naming = Verdict::Passed {
+            report: Some("steps/report.md".into()),
+        };
+        let mut events = filed();
+        events.extend([ended(0, PASSED), ended(1, naming.clone())]);
+        let work = fold(&events);
+        assert_eq!(work.status, Status::WaitingConsent { step: 2 });
+        assert_eq!(work.last_run_of("Review", None).unwrap().verdict, naming);
     }
 
     #[test]
@@ -1087,7 +1315,7 @@ mod tests {
             [(Command::Retry, "Review", "1 more round")]
         );
 
-        events.push(ended(0, Verdict::Passed));
+        events.push(ended(0, PASSED));
         events.push(ended(1, not_passed()));
         assert_eq!(fold(&events).status, stopped(1, StopReason::RoundLimit));
 
@@ -1154,6 +1382,7 @@ mod tests {
             known: true,
             usage: None,
             stop: None,
+            cause: None,
             lost: false,
         });
         let mut retried = reviews_not_passed(3);
@@ -1254,8 +1483,8 @@ mod tests {
     // Build and Open pull request pass, and Wait for checks finds a conflict with `commit` of main
     fn conflict_with(commit: &str) -> Vec<Event> {
         vec![
-            ended(0, Verdict::Passed),
-            ended(1, Verdict::Passed),
+            ended(0, PASSED),
+            ended(1, PASSED),
             Event::StepEnded {
                 work: "w1".into(),
                 step: 2,
@@ -1268,6 +1497,7 @@ mod tests {
                     base: "main".into(),
                     commit: commit.into(),
                 }],
+                pull_requests: Vec::new(),
                 usage: None,
             },
         ]
@@ -1283,9 +1513,67 @@ mod tests {
     }
 
     #[test]
+    fn a_pull_request_keeps_the_checks_the_last_wait_read_until_another_commit_is_recorded() {
+        let built = |commit: &str| {
+            let mut built = ended(0, PASSED);
+            if let Event::StepEnded { commits, .. } = &mut built {
+                commits[0].commit = commit.into();
+            }
+            built
+        };
+        // an operation that ends with the pull request of api as it read it
+        let read = |step, verdict, number, green| {
+            let mut read = ended(step, verdict);
+            if let Event::StepEnded { pull_requests, .. } = &mut read {
+                pull_requests.push(RecordedPullRequest {
+                    repository: "api".into(),
+                    number,
+                    url: format!("https://hosting/pull/{number}"),
+                    green,
+                });
+            }
+            read
+        };
+        let consent = |step, passed| Event::ConsentGiven {
+            work: "w1".into(),
+            step,
+            passed,
+            remark: None,
+        };
+        let mut events = filed();
+        if let Event::WorkFiled { flow, .. } = &mut events[0] {
+            *flow = "flow build\nrounds 1\nsession Build class=standard\noperation open-pull-request back=Build\nconsent Look back=Build\noperation wait-for-checks back=Build\nconsent Approve back=Build\n".into();
+        }
+        for (event, known) in [
+            (built("one"), vec![]),
+            (read(1, PASSED, 7, None), vec![(7, None)]),
+            (consent(2, true), vec![(7, None)]),
+            (
+                read(3, not_passed(), 7, Some(false)),
+                vec![(7, Some(false))],
+            ),
+            // Build leaves the commit as it was, and Open pull request reads no checks
+            (built("one"), vec![(7, Some(false))]),
+            (read(1, PASSED, 7, None), vec![(7, Some(false))]),
+            // the wait that begins reads them again
+            (consent(2, true), vec![(7, None)]),
+            (read(3, PASSED, 7, Some(true)), vec![(7, Some(true))]),
+            (consent(4, false), vec![(7, Some(true))]),
+            (built("two"), vec![(7, None)]),
+            // #7 was merged meanwhile, so the new commit got a pull request of its own
+            (read(1, PASSED, 8, None), vec![(8, None)]),
+        ] {
+            events.push(event);
+            let pulls = fold(&events).pull_requests;
+            let pulls: Vec<_> = pulls.values().map(|p| (p.number, p.green)).collect();
+            assert_eq!(pulls, known, "after {:?}", events.last());
+        }
+    }
+
+    #[test]
     fn a_conflict_with_the_base_sends_the_work_back_and_uses_no_round() {
         let mut red = hosted(&[]);
-        red.extend([ended(0, Verdict::Passed), ended(1, Verdict::Passed)]);
+        red.extend([ended(0, PASSED), ended(1, PASSED)]);
         red.push(Event::StepEnded {
             work: "w1".into(),
             step: 2,
@@ -1294,6 +1582,7 @@ mod tests {
             removed: Vec::new(),
             commits: Vec::new(),
             conflicts: Vec::new(),
+            pull_requests: Vec::new(),
             usage: None,
         });
         assert!(fold(&red).files().contains_key("factory/checks/api.md"));
@@ -1310,7 +1599,7 @@ mod tests {
         assert_eq!(work.rounds_used, 0);
 
         let mut events = hosted(&["base-1"]);
-        events.extend([ended(0, Verdict::Passed), ended(1, Verdict::Passed)]);
+        events.extend([ended(0, PASSED), ended(1, PASSED)]);
         events.push(ended(2, not_passed()));
         events.extend(conflict_with("base-2"));
         let work = fold(&events);
@@ -1354,6 +1643,7 @@ mod tests {
         };
         let refused = StopReason::HostingRefused {
             cause: "no right to push".into(),
+            open: Vec::new(),
         };
         let no_result = StopReason::ChecksWithoutResult {
             cause: "the checks did not end within 3600 s".into(),
@@ -1377,7 +1667,7 @@ mod tests {
         );
 
         let mut events = hosted(&[]);
-        events.extend([ended(0, Verdict::Passed), ended(1, Verdict::Passed)]);
+        events.extend([ended(0, PASSED), ended(1, PASSED)]);
         events.push(Event::StepStopped {
             work: "w1".into(),
             step: 2,
@@ -1474,6 +1764,7 @@ mod tests {
             known,
             usage: None,
             stop: None,
+            cause: None,
             lost: false,
         }
     }
@@ -1546,6 +1837,174 @@ mod tests {
         );
     }
 
+    // a work of the flow that recorded this checking harness at its filing
+    fn filed_with(text: &str, checking: Option<&str>) -> Vec<Event> {
+        let mut events = filed();
+        if let Event::WorkFiled {
+            flow,
+            checking_harness,
+            ..
+        } = &mut events[0]
+        {
+            *flow = text.into();
+            *checking_harness = checking.map(str::to_string);
+        }
+        events
+    }
+
+    #[test]
+    fn a_checking_step_runs_on_the_checking_harness_of_the_work_and_every_other_session_on_its_own()
+    {
+        let flow = "flow build\nrounds 2\nsession Build class=standard\nsession Review class=strong back=Build\noperation open-pull-request back=Build\nconsent Approve back=Build\nsession Publish class=fast\n";
+        for (checking, reviews) in [(Some("checking"), "checking"), (None, "harness")] {
+            let work = fold(&filed_with(flow, checking));
+            let steps = 0..work.flow.steps.len();
+            let harnesses: Vec<_> = steps.map(|step| work.harness_at(step)).collect();
+            assert_eq!(
+                harnesses,
+                [Some("harness"), Some(reviews), None, None, Some("harness")]
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_is_recorded_under_the_harness_its_step_runs_on_whatever_it_starts_for() {
+        use StartReason::{AfterAnswer, FirstRun, FreshStart, Round};
+        let asked = Verdict::Question {
+            questions: Vec::new(),
+        };
+        let mut events = filed_with(FLOW, Some("checking"));
+        events.extend([
+            started(0, FirstRun),
+            ended(0, PASSED),
+            started(1, FirstRun),
+            unfinished(1, true),
+            started(1, FreshStart),
+            ended(1, asked),
+            Event::QuestionAnswered {
+                work: "w1".into(),
+                file: "factory/answers/1.md".into(),
+            },
+            started(1, AfterAnswer),
+            ended(1, not_passed()),
+            started(0, Round),
+            ended(0, PASSED),
+            started(1, Round),
+            ended(1, PASSED),
+        ]);
+        let work = fold(&events);
+        let sessions = work.sessions();
+        let recorded: Vec<_> = sessions.map(|s| (s.harness.as_str(), s.reason)).collect();
+        assert_eq!(
+            recorded,
+            [
+                ("harness", FirstRun),
+                ("checking", FirstRun),
+                ("checking", FreshStart),
+                ("checking", AfterAnswer),
+                ("harness", Round),
+                ("checking", Round),
+            ]
+        );
+    }
+
+    fn harness_changed(harness: &str) -> Event {
+        Event::HarnessChanged {
+            work: "w1".into(),
+            harness: harness.into(),
+        }
+    }
+
+    #[test]
+    fn a_change_of_the_harness_puts_every_step_on_the_named_one_and_moves_nothing() {
+        use StartReason::{AfterAnswer, AfterLimit, FirstRun, FreshStart, OwnerCommand, Round};
+        let work = || "w1".to_string();
+        let asked = || Verdict::Question {
+            questions: Vec::new(),
+        };
+        let answered = Event::QuestionAnswered {
+            work: work(),
+            file: "factory/answers/1.md".into(),
+        };
+        let retried = Event::WorkRetried {
+            work: work(),
+            rounds: None,
+        };
+        let sent_back = Event::WorkSentBack {
+            work: work(),
+            to: 0,
+            remark: "factory/remarks/1.md".into(),
+        };
+        // what the work went through before the change, and why its Build starts next, also where the owner is asked first
+        for (went, reason) in [
+            (vec![], FirstRun),
+            (vec![ended(0, asked())], FirstRun),
+            (vec![ended(0, PASSED), ended(1, PASSED)], FirstRun),
+            (vec![unfinished(0, true)], FreshStart),
+            (vec![limited(None)], AfterLimit),
+            // a fresh start that met no working login: the next one takes its place and is not counted again
+            (
+                vec![started(0, FreshStart), caused(Cause::Login)],
+                FreshStart,
+            ),
+            (vec![ended(0, asked()), answered], AfterAnswer),
+            (vec![ended(0, PASSED), ended(1, not_passed())], Round),
+            (vec![ended(0, not_passed()), retried], OwnerCommand),
+            (vec![ended(0, not_passed()), sent_back], OwnerCommand),
+        ] {
+            let mut events = filed_with(FLOW, Some("checking"));
+            events.extend(went);
+            let before = fold(&events);
+            events.push(harness_changed("kilo"));
+            let last = events.len() as u64 - 1;
+            let mut expected = Work {
+                harness: "kilo".into(),
+                checking_harness: None,
+                last_at: 10 * last,
+                last_record: last,
+                ..before.clone()
+            };
+            expected.history.push(Entry::Command {
+                command: Command::Harness,
+                step: before.name(before.status.step().unwrap()),
+                description: "to kilo".into(),
+            });
+            let work = fold(&events);
+            assert_eq!(work, expected, "only the harnesses change");
+            assert_eq!(work.moves(), before.moves());
+            assert_eq!(work.start_reason(0), reason);
+
+            let after_a_start = |mut events: Vec<Event>| {
+                events.push(started(0, reason));
+                fold(&events).fresh_starts
+            };
+            let mut unchanged = events.clone();
+            unchanged.pop();
+            assert_eq!(after_a_start(events), after_a_start(unchanged));
+        }
+        assert_eq!(Command::Harness.id(), "harness");
+    }
+
+    #[test]
+    fn after_a_change_of_the_harness_every_session_is_recorded_under_the_named_one() {
+        use StartReason::{FirstRun, FreshStart, Round};
+        let mut events = filed_with(FLOW, Some("checking"));
+        events.extend([
+            started(0, FirstRun),
+            ended(0, PASSED),
+            started(1, FirstRun),
+            unfinished(1, true),
+            harness_changed("kilo"),
+            started(1, FreshStart),
+            ended(1, not_passed()),
+            started(0, Round),
+            ended(0, PASSED),
+        ]);
+        let work = fold(&events);
+        let recorded: Vec<&str> = work.sessions().map(|s| s.harness.as_str()).collect();
+        assert_eq!(recorded, ["harness", "checking", "kilo", "kilo"]);
+    }
+
     #[test]
     fn an_added_harness_is_kept_by_its_name_and_a_second_replaces_it() {
         let added = |text: &str| Event::HarnessAdded {
@@ -1562,9 +2021,72 @@ mod tests {
     }
 
     #[test]
+    fn the_last_session_limit_the_owner_set_for_a_harness_holds_until_it_is_withdrawn() {
+        let set = |harness: &str, limit| Event::HarnessLimitSet {
+            harness: harness.into(),
+            limit,
+        };
+        let limits = |events: &[Event]| {
+            let records = events.iter().enumerate();
+            State::fold(records.map(|(record, event)| (record as u64, 0, event))).session_limits
+        };
+        let mut events = vec![
+            set("kilo", Some(1)),
+            set("codex", Some(5)),
+            set("kilo", Some(2)),
+            Event::HarnessAdded {
+                harness: "kilo".into(),
+                text: "again".into(),
+            },
+        ];
+        let (codex, kilo) = (("codex".to_string(), 5), ("kilo".to_string(), 2));
+        assert_eq!(limits(&events), BTreeMap::from([codex.clone(), kilo]));
+        events.push(set("kilo", None));
+        assert_eq!(limits(&events), BTreeMap::from([codex]));
+    }
+
+    #[test]
+    fn the_last_entry_the_owner_set_for_a_class_of_a_harness_holds_until_it_is_withdrawn() {
+        let entry = |model: &str, effort: Option<&str>| ClassEntry {
+            model: model.into(),
+            effort: effort.map(str::to_string),
+        };
+        let set = |harness: &str, class: &str, entry| Event::HarnessClassSet {
+            harness: harness.into(),
+            class: class.into(),
+            entry,
+        };
+        let entries = |events: &[Event]| {
+            let records = events.iter().enumerate();
+            State::fold(records.map(|(record, event)| (record as u64, 0, event))).class_entries
+        };
+        let of = |harness: &str, class: &str| (harness.to_string(), class.to_string());
+        let mut events = vec![
+            set("kilo", "fast", Some(entry("k/first", Some("high")))),
+            set("codex", "fast", Some(entry("c/fast", Some("low")))),
+            set("kilo", "strong", Some(entry("k/strong", None))),
+            set("kilo", "fast", Some(entry("k/second", None))),
+            Event::HarnessAdded {
+                harness: "kilo".into(),
+                text: "again".into(),
+            },
+        ];
+        let mut held = BTreeMap::from([
+            (of("codex", "fast"), entry("c/fast", Some("low"))),
+            (of("kilo", "strong"), entry("k/strong", None)),
+            // the effort of the entry before it goes with that entry
+            (of("kilo", "fast"), entry("k/second", None)),
+        ]);
+        assert_eq!(entries(&events), held);
+        events.push(set("kilo", "fast", None));
+        held.remove(&of("kilo", "fast"));
+        assert_eq!(entries(&events), held);
+    }
+
+    #[test]
     fn a_work_is_ready_at_its_step_from_the_event_that_set_it_there() {
         let mut events = filed();
-        events.push(ended(0, Verdict::Passed));
+        events.push(ended(0, PASSED));
         events.push(started(1, StartReason::FirstRun));
         events.push(unfinished(1, true));
         let work = fold(&events);
@@ -1591,11 +2113,473 @@ mod tests {
     }
 
     #[test]
+    fn a_work_keeps_the_record_that_set_it_at_its_step() {
+        let work = || "w1".to_string();
+        let file = || "factory/said.md".to_string();
+        let question = Verdict::Question {
+            questions: Vec::new(),
+        };
+        // the events of a work in turn, and whether each sets it at its step
+        let walk = [
+            (filed().remove(0), true),
+            (
+                Event::RemarkSent {
+                    work: work(),
+                    file: file(),
+                },
+                false,
+            ),
+            (started(0, StartReason::FirstRun), false),
+            (unfinished(0, true), false),
+            (started(0, StartReason::FreshStart), false),
+            (ended(0, question), false),
+            (
+                Event::QuestionAnswered {
+                    work: work(),
+                    file: file(),
+                },
+                true,
+            ),
+            (ended(0, PASSED), true),
+            (ended(1, not_passed()), true),
+            (
+                Event::StepStopped {
+                    work: work(),
+                    step: 0,
+                    reason: StopReason::NoCommitIdentity,
+                },
+                false,
+            ),
+            (
+                Event::WorkRetried {
+                    work: work(),
+                    rounds: None,
+                },
+                true,
+            ),
+            (ended(0, not_passed()), false),
+            (
+                Event::WorkSentBack {
+                    work: work(),
+                    to: 0,
+                    remark: file(),
+                },
+                true,
+            ),
+            (ended(0, PASSED), true),
+            (ended(1, PASSED), true),
+            (
+                Event::ConsentGiven {
+                    work: work(),
+                    step: 2,
+                    passed: false,
+                    remark: None,
+                },
+                true,
+            ),
+        ];
+        let flow = "build".to_string();
+        let mut events = vec![Event::DefaultFlowSet { flow }];
+        let mut set = 0;
+        for (event, sets) in walk {
+            if sets {
+                set = events.len() as u64;
+            }
+            events.push(event);
+            let work = fold(&events);
+            assert_eq!(
+                (work.ready_record, work.ready_at),
+                (set, 10 * set),
+                "after {:?}",
+                events.last()
+            );
+        }
+    }
+
+    #[test]
     fn a_session_ended_with_no_known_reason_stops_the_work_at_once() {
+        let unknown = StopReason::UnknownEnd;
+        assert_eq!(unknown.id(), "unknown-end");
+        assert_eq!(
+            unknown.takes(),
+            [Command::Retry, Command::Back, Command::End]
+        );
+
         let mut events = filed();
         events.push(started(0, StartReason::FirstRun));
         events.push(unfinished(0, false));
-        assert_eq!(fold(&events).status, stopped(0, StopReason::Unfinished));
+        let work = fold(&events);
+        assert_eq!(work.status, stopped(0, unknown.clone()));
+        assert_eq!(work.fresh_starts, 0, "no fresh start was tried");
+
+        events.push(Event::WorkRetried {
+            work: "w1".into(),
+            rounds: None,
+        });
+        let work = fold(&events);
+        assert_eq!(work.status, Status::Ready { step: 0 });
+        assert_eq!(work.visit(0), 2, "the retry begins a new visit");
+        assert_eq!(work.start_reason(0), StartReason::OwnerCommand);
+
+        let mut spent = filed();
+        spent.push(started(0, StartReason::FirstRun));
+        for _ in 0..FRESH_STARTS {
+            spent.extend([unfinished(0, true), started(0, StartReason::FreshStart)]);
+        }
+        spent.push(unfinished(0, false));
+        assert_eq!(
+            fold(&spent).status,
+            stopped(0, unknown),
+            "the reason of the last end counts, not the fresh starts before it"
+        );
+    }
+
+    // the end of a session of Build that its harness ended for this cause
+    fn caused(by: Cause) -> Event {
+        let mut event = unfinished(0, true);
+        if let Event::StepUnfinished { cause, .. } = &mut event {
+            *cause = Some(by);
+        }
+        event
+    }
+
+    // that of one the limit of its harness cut, with the reset the harness named with it
+    fn limited(resets_at: Option<u64>) -> Event {
+        caused(Cause::Limit { resets_at })
+    }
+
+    #[test]
+    fn a_session_cut_by_a_limit_starts_again_with_no_fresh_start_and_no_round() {
+        let mut events = filed();
+        events.push(started(0, StartReason::FirstRun));
+        // one more than a visit has fresh starts
+        for _ in 0..=FRESH_STARTS {
+            events.push(limited(None));
+            let work = fold(&events);
+            assert_eq!(work.status, Status::Ready { step: 0 });
+            assert_eq!(work.start_reason(0), StartReason::AfterLimit);
+            events.push(started(0, StartReason::AfterLimit));
+            let work = fold(&events);
+            assert_eq!((work.fresh_starts, work.rounds_used), (0, 0));
+            assert_eq!(work.visit(0), 1);
+            assert_eq!(
+                work.unfinished_step(),
+                Some(("Build", 1)),
+                "the session goes on in the files of the one that was cut"
+            );
+        }
+
+        // the session after a limit takes the place of the fresh start the limit cut
+        for fresh in 1..=FRESH_STARTS {
+            events.push(unfinished(0, true));
+            assert_eq!(fold(&events).start_reason(0), StartReason::FreshStart);
+            events.extend([started(0, StartReason::FreshStart), limited(None)]);
+            let work = fold(&events);
+            assert_eq!(work.status, Status::Ready { step: 0 });
+            assert_eq!(work.start_reason(0), StartReason::AfterLimit);
+            events.push(started(0, StartReason::AfterLimit));
+            assert_eq!(fold(&events).fresh_starts, fresh);
+        }
+        events.push(unfinished(0, true));
+        assert_eq!(
+            fold(&events).status,
+            stopped(0, StopReason::Unfinished),
+            "a visit has its two fresh starts and no third"
+        );
+    }
+
+    // the same event of w2
+    fn of_w2(mut event: Event) -> Event {
+        if let Event::WorkFiled { work, .. }
+        | Event::SessionStarted { work, .. }
+        | Event::StepEnded { work, .. }
+        | Event::StepUnfinished { work, .. } = &mut event
+        {
+            *work = "w2".into();
+        }
+        event
+    }
+
+    // The state once sessions of w1 were cut, each at its time with the reset read with the sign, and the share used and
+    // the reset of each window of its report. Beside w1 stands w2, which only waits.
+    type Cut<'a> = (u64, Option<u64>, &'a [(u32, u64)]);
+    fn cut(cuts: &[Cut]) -> State {
+        let mut records = vec![(0, filed().remove(0)), (0, of_w2(filed().remove(0)))];
+        for (at, resets_at, windows) in cuts {
+            let window = |(used_percent, resets_at): &(u32, u64)| LimitWindow {
+                window: "five_hour".into(),
+                used_percent: *used_percent,
+                resets_at: *resets_at,
+            };
+            let mut event = limited(*resets_at);
+            if let Event::StepUnfinished { usage, .. } = &mut event {
+                *usage = Some(Usage {
+                    limits: windows.iter().map(window).collect(),
+                    ..Usage::default()
+                });
+            }
+            records.push((*at, event));
+        }
+        State::fold(
+            records
+                .iter()
+                .enumerate()
+                .map(|(record, (at, event))| (record as u64, *at, event)),
+        )
+    }
+
+    #[test]
+    fn a_harness_that_cut_a_session_is_limited_until_its_reset() {
+        for (resets_at, windows, known) in [
+            // the time read with the sign holds before those of the windows
+            (Some(5000), &[(100, 7000)][..], Some(5000)),
+            // of the windows that are spent the one that resets last holds the harness
+            (None, &[(100, 5000), (103, 7000), (99, 9000)], Some(7000)),
+            // a reset of 0 and one that has passed are unknown
+            (Some(0), &[(100, 0), (100, 1000)], None),
+            (Some(999), &[(100, 5000)], Some(5000)),
+            // so is one more than seven days ahead, which no window has: a session may write any number there
+            (Some(605_800), &[(100, 5000)], Some(605_800)),
+            (Some(605_801), &[(100, 5000)], Some(5000)),
+            (Some(u64::MAX), &[(100, u64::MAX)], None),
+            // and such a window does not hide the reset of another
+            (None, &[(100, 5000), (100, u64::MAX)], Some(5000)),
+            (None, &[], None),
+        ] {
+            let state = cut(&[(1000, resets_at, windows)]);
+            // the harness names its reset to the second; with none it is tried again after 900 s
+            let last = known.unwrap_or(1900);
+            for now in [1000, last] {
+                let limit = state.limit("harness", now);
+                assert_eq!(
+                    limit.map(|limit| limit.resets_at),
+                    Some(known),
+                    "at {now} with {resets_at:?} and {windows:?}"
+                );
+                assert_eq!(state.limit("codex", now), None);
+            }
+            assert_eq!(state.limit("harness", last + 1), None);
+            let waiting = state.work("w2").unwrap();
+            assert_eq!(waiting.start_reason(0), StartReason::FirstRun);
+        }
+    }
+
+    #[test]
+    fn of_sessions_cut_one_after_another_the_latest_reset_known_holds() {
+        for (cuts, known, last) in [
+            // three sessions run at once, and not each of them says when the limit passes
+            (
+                [(1000, Some(5000), &[][..]), (1001, None, &[])],
+                Some(5000),
+                5000,
+            ),
+            (
+                [(1000, None, &[]), (1001, Some(1500), &[])],
+                Some(1500),
+                1500,
+            ),
+            // two limits are reached, and the harness is free once both have passed
+            (
+                [(1000, Some(5000), &[]), (1001, Some(3000), &[])],
+                Some(5000),
+                5000,
+            ),
+            ([(1000, None, &[]), (1200, None, &[])], None, 2100),
+            // the first limit was over
+            ([(1000, Some(1500), &[]), (1501, None, &[])], None, 2401),
+        ] {
+            let state = cut(&cuts);
+            let limit = state.limit("harness", last);
+            assert_eq!(limit.map(|limit| limit.resets_at), Some(known), "{cuts:?}");
+            assert_eq!(state.limit("harness", last + 1), None, "{cuts:?}");
+        }
+    }
+
+    #[test]
+    fn a_session_that_ends_for_another_reason_leaves_the_limit_and_the_hold_of_its_harness() {
+        for end in [ended(0, PASSED), unfinished(0, true)] {
+            let events = [
+                filed().remove(0),
+                of_w2(filed().remove(0)),
+                of_w2(started(0, StartReason::FirstRun)),
+                // the session of w1 is cut, and that of w2 runs on
+                limited(Some(5000)),
+                held("harness", "log in"),
+                of_w2(end),
+            ];
+            let records = events.iter().enumerate();
+            let state = State::fold(records.map(|(record, event)| (record as u64, 1000, event)));
+            assert_eq!(state.work("w2").unwrap().sessions().count(), 1);
+            assert!(state.limit("harness", 5000).is_some());
+            assert!(state.held.contains_key("harness"));
+        }
+    }
+
+    #[test]
+    fn a_session_that_ends_after_the_owner_ended_its_work_is_recorded_and_moves_nothing() {
+        let fold = |events: &[Event]| {
+            let records = events.iter().enumerate();
+            State::fold(records.map(|(record, event)| (record as u64, 10 * record as u64, event)))
+        };
+        // the visit has no fresh start left, so the end of its session would stop a work that goes on
+        let mut events = filed();
+        events.push(started(0, StartReason::FirstRun));
+        for _ in 0..FRESH_STARTS {
+            events.extend([unfinished(0, true), started(0, StartReason::FreshStart)]);
+        }
+        events.push(Event::WorkEnded { work: "w1".into() });
+        let before = fold(&events);
+        let used = Usage {
+            tokens: Some(900),
+            limits: vec![LimitWindow {
+                window: "five_hour".into(),
+                used_percent: 100,
+                resets_at: 5000,
+            }],
+            ..Usage::default()
+        };
+        let mut unreadable = unfinished(0, false);
+        if let Event::StepUnfinished { stop, .. } = &mut unreadable {
+            *stop = Some(StopReason::UnreadableQuestion);
+        }
+        for mut end in [
+            unfinished(0, true),
+            unfinished(0, false),
+            unreadable,
+            limited(Some(5000)),
+            caused(Cause::Login),
+        ] {
+            if let Event::StepUnfinished { usage, .. } = &mut end {
+                *usage = Some(used.clone());
+            }
+            let after = fold(&[events.clone(), vec![end]].concat());
+            let work = after.work("w1").unwrap();
+            let session = Session {
+                harness: "harness".into(),
+                class: "standard".into(),
+                reason: StartReason::FreshStart,
+                seconds: 20,
+                ended: 70,
+                usage: used.clone(),
+            };
+            assert_eq!(work.sessions().last(), Some(&session));
+            let mut expected = before.work("w1").unwrap().clone();
+            expected.history.extend(work.history.last().cloned());
+            expected.session = None;
+            assert_eq!(*work, expected);
+            assert_eq!(after.limits, before.limits);
+        }
+    }
+
+    #[test]
+    fn a_cut_session_of_a_checking_step_limits_the_checking_harness_alone() {
+        let mut cut = limited(Some(5000));
+        if let Event::StepUnfinished { step, .. } = &mut cut {
+            *step = 1;
+        }
+        let mut events = filed_with(FLOW, Some("checking"));
+        events.extend([ended(0, PASSED), started(1, StartReason::FirstRun), cut]);
+        let records = events.iter().enumerate();
+        let state = State::fold(records.map(|(record, event)| (record as u64, 1000, event)));
+        assert!(state.limit("checking", 5000).is_some());
+        assert_eq!(state.limit("harness", 5000), None);
+    }
+
+    fn held(harness: &str, reason: &str) -> Event {
+        Event::HarnessHeld {
+            harness: harness.into(),
+            reason: reason.into(),
+        }
+    }
+
+    #[test]
+    fn a_harness_is_held_with_the_reason_of_its_first_hold_until_the_owner_resumes_it() {
+        let after = |events: &[Event]| {
+            let records = events.iter().enumerate();
+            let state = State::fold(records.map(|(record, event)| (record as u64, 0, event)));
+            state.held.into_iter().collect::<Vec<_>>()
+        };
+        let hold = |harness: &str, reason: &str| (harness.to_string(), reason.to_string());
+        let resumed = Event::HarnessResumed {
+            harness: "harness".into(),
+        };
+        let mut events = filed();
+        events.extend([
+            held("harness", "log in"),
+            held("kilo", "no login at a path"),
+        ]);
+        let kilo = hold("kilo", "no login at a path");
+        assert_eq!(after(&events), [hold("harness", "log in"), kilo.clone()]);
+        // neither a second hold nor its configuration added again nor the end of a work on it ends the hold
+        events.extend([
+            held("harness", "log in again"),
+            Event::HarnessAdded {
+                harness: "harness".into(),
+                text: String::new(),
+            },
+            Event::WorkEnded { work: "w1".into() },
+        ]);
+        assert_eq!(after(&events), [hold("harness", "log in"), kilo.clone()]);
+        events.push(resumed);
+        assert_eq!(after(&events), std::slice::from_ref(&kilo));
+        events.push(held("harness", "log in again"));
+        assert_eq!(after(&events), [hold("harness", "log in again"), kilo]);
+    }
+
+    #[test]
+    fn a_session_that_met_no_working_login_starts_again_for_its_reason_and_uses_nothing() {
+        use StartReason::{AfterAnswer, AfterLimit, FirstRun, FreshStart, OwnerCommand, Round};
+        let mut events = filed();
+        events.push(started(0, FirstRun));
+        // one more than a visit has fresh starts
+        for _ in 0..=FRESH_STARTS {
+            events.push(caused(Cause::Login));
+            let work = fold(&events);
+            assert_eq!(work.status, Status::Ready { step: 0 });
+            assert_eq!(work.start_reason(0), FirstRun);
+            assert_eq!(work.unfinished_step(), Some(("Build", 1)));
+            events.push(started(0, FirstRun));
+            let work = fold(&events);
+            assert_eq!((work.fresh_starts, work.rounds_used), (0, 0));
+            assert_eq!(work.visit(0), 1);
+        }
+
+        // a fresh start that met none counts once, however often it starts, and a remark of the owner changes nothing
+        for fresh in 1..=FRESH_STARTS {
+            events.extend([unfinished(0, true), started(0, FreshStart)]);
+            for _ in 0..2 {
+                events.push(caused(Cause::Login));
+                events.push(Event::RemarkSent {
+                    work: "w1".into(),
+                    file: "factory/remarks/1.md".into(),
+                });
+                let work = fold(&events);
+                assert_eq!(work.status, Status::Ready { step: 0 });
+                assert_eq!(work.start_reason(0), FreshStart);
+                events.push(started(0, FreshStart));
+                assert_eq!(fold(&events).fresh_starts, fresh);
+            }
+        }
+        events.push(unfinished(0, true));
+        assert_eq!(
+            fold(&events).status,
+            stopped(0, StopReason::Unfinished),
+            "a visit has its two fresh starts and no third"
+        );
+
+        for reason in [Round, AfterLimit, AfterAnswer, OwnerCommand] {
+            let mut events = filed();
+            events.extend([started(0, reason), caused(Cause::Login)]);
+            assert_eq!(fold(&events).start_reason(0), reason);
+        }
+    }
+
+    #[test]
+    fn a_hold_found_before_a_session_started_leaves_each_work_as_it_was() {
+        let mut events = filed();
+        let before = fold(&events);
+        events.push(held("harness", "log in"));
+        assert_eq!(fold(&events), before);
     }
 
     #[test]
@@ -1659,6 +2643,7 @@ mod tests {
             },
             StopReason::HostingRefused {
                 cause: "the mirror of api was refused".into(),
+                open: Vec::new(),
             },
         ];
         for (events, reason) in [
@@ -1677,11 +2662,12 @@ mod tests {
                     reason: stop.clone(),
                 });
                 assert_eq!(fold(&events).status, stopped(0, stop.clone()));
-                // what the owner sends at the stop does not part it from its retry
+                // neither a remark nor a change of the harness at the stop parts it from its retry
                 events.push(Event::RemarkSent {
                     work: "w1".into(),
                     file: "factory/remarks/9.md".into(),
                 });
+                events.push(harness_changed("kilo"));
                 events.push(Event::WorkRetried {
                     work: "w1".into(),
                     rounds: None,
@@ -1735,12 +2721,13 @@ mod tests {
     #[test]
     fn a_retry_at_a_refusal_by_the_hosting_at_an_operation_runs_it_in_a_new_visit() {
         let mut events = hosted(&[]);
-        events.push(ended(0, Verdict::Passed));
+        events.push(ended(0, PASSED));
         events.push(Event::StepStopped {
             work: "w1".into(),
             step: 1,
             reason: StopReason::HostingRefused {
                 cause: "no right to push".into(),
+                open: Vec::new(),
             },
         });
         events.push(Event::WorkRetried {
@@ -1757,11 +2744,11 @@ mod tests {
     fn a_session_starts_for_a_first_run_a_round_or_a_command_of_the_owner() {
         let mut events = filed();
         assert_eq!(fold(&events).start_reason(0), StartReason::FirstRun);
-        events.push(ended(0, Verdict::Passed));
+        events.push(ended(0, PASSED));
         assert_eq!(fold(&events).start_reason(1), StartReason::FirstRun);
         events.push(ended(1, not_passed()));
         assert_eq!(fold(&events).start_reason(0), StartReason::Round);
-        events.push(ended(0, Verdict::Passed));
+        events.push(ended(0, PASSED));
         assert_eq!(fold(&events).start_reason(1), StartReason::Round);
         events.push(Event::StepStopped {
             work: "w1".into(),
@@ -1816,8 +2803,8 @@ mod tests {
     #[test]
     fn a_consent_not_passed_sends_back_without_using_a_round() {
         let mut events = filed();
-        events.push(ended(0, Verdict::Passed));
-        events.push(ended(1, Verdict::Passed));
+        events.push(ended(0, PASSED));
+        events.push(ended(1, PASSED));
         assert_eq!(fold(&events).status, Status::WaitingConsent { step: 2 });
         events.push(Event::ConsentGiven {
             work: "w1".into(),
@@ -1889,7 +2876,7 @@ mod tests {
             "the history keeps the steps of the earlier flow"
         );
 
-        events.push(ended(0, Verdict::Passed));
+        events.push(ended(0, PASSED));
         events.push(ended(1, not_passed()));
         let work = fold(&events);
         assert_eq!(work.status, Status::Ready { step: 0 });
@@ -1901,6 +2888,29 @@ mod tests {
                 visit: 1
             }
         );
+    }
+
+    #[test]
+    fn a_retry_gives_the_rounds_it_names_also_where_the_new_flow_has_fewer_than_were_used() {
+        let shorter = FLOW.replace("rounds 2", "rounds 1");
+        for given in [4, 1] {
+            let mut events = reviews_not_passed(3);
+            events.extend([flow_changed(&shorter, 1), ended(1, not_passed())]);
+            assert_eq!(fold(&events).status, stopped(1, StopReason::RoundLimit));
+            events.push(Event::WorkRetried {
+                work: "w1".into(),
+                rounds: Some(given),
+            });
+            let mut ways_back = 0;
+            while fold(&events).status == (Status::Ready { step: 0 }) {
+                ways_back += 1;
+                events.extend([ended(0, PASSED), ended(1, not_passed())]);
+            }
+            assert_eq!(ways_back, given);
+            let work = fold(&events);
+            assert_eq!(work.status, stopped(1, StopReason::RoundLimit));
+            assert_eq!((work.rounds_used, work.flow.rounds), (2 + given, 2 + given));
+        }
     }
 
     #[test]
@@ -1973,19 +2983,23 @@ mod tests {
     }
 
     #[test]
-    fn a_project_names_the_forbidden_operations_a_flow_holds() {
+    fn a_project_names_each_forbidden_operation_a_flow_holds_once_in_the_order_of_the_flow() {
         let events = [Event::ProjectSet(ProjectData {
             project: "client".into(),
-            forbidden: vec!["merge".into()],
+            forbidden: vec!["merge".into(), "open-pull-request".into(), "merge".into()],
             ..ProjectData::default()
         })];
         let state = State::fold(events.iter().map(|e| (0, 0, e)));
         let project = &state.projects["client"];
-        let merging =
-            Flow::parse("flow f\nrounds 1\noperation open-pull-request\noperation merge\n")
-                .unwrap();
+        let merging = Flow::parse(
+            "flow f\nrounds 1\noperation open-pull-request\noperation wait-for-checks\noperation merge\n",
+        )
+        .unwrap();
         let waiting = Flow::parse("flow f\nrounds 1\noperation wait-for-merge\n").unwrap();
-        assert_eq!(project.forbidden_in(&merging), [Operation::Merge]);
+        assert_eq!(
+            project.forbidden_in(&merging),
+            [Operation::OpenPullRequest, Operation::Merge]
+        );
         assert!(project.forbidden_in(&waiting).is_empty());
     }
 
@@ -2021,6 +3035,7 @@ mod tests {
             known: true,
             usage: None,
             stop: None,
+            cause: None,
             lost: false,
         };
         let left = |events: &[Event]| {
@@ -2038,7 +3053,7 @@ mod tests {
         assert_eq!(left(&events), build(1), "a fresh start keeps the files");
 
         let mut passed = events.clone();
-        passed.push(ended(0, Verdict::Passed));
+        passed.push(ended(0, PASSED));
         assert_eq!(left(&passed), None);
 
         for _ in 0..2 {
@@ -2047,6 +3062,12 @@ mod tests {
         }
         events.pop();
         assert_eq!(fold(&events).status, stopped(0, StopReason::Unfinished));
+        // the owner moves the work on to the first visit of another step
+        let mut moved = events.clone();
+        moved.push(flow_changed(FLOW, 1));
+        assert_eq!(left(&moved), build(1), "no session of Review started");
+        moved.push(self::started(1, StartReason::FirstRun));
+        assert_eq!(left(&moved), None);
         events.push(Event::WorkRetried {
             work: "w1".into(),
             rounds: None,

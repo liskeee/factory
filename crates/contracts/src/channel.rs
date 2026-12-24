@@ -43,7 +43,8 @@ pub fn executor_control_channel_path() -> Result<PathBuf, String> {
     Ok(runtime_directory()?.join("executor-control.sock"))
 }
 
-// The token of the hosting login that `gh` keeps on this machine, asked at every use and kept nowhere.
+// The token of the hosting login that `gh` keeps on this machine, asked at every use and kept nowhere. The executor
+// starts `gh` itself, under its launch guard, and gives the answer to `login_token`.
 pub fn hosting_token(host: &str) -> Result<String, String> {
     login_token(
         Command::new("gh")
@@ -53,8 +54,10 @@ pub fn hosting_token(host: &str) -> Result<String, String> {
     )
 }
 
-fn login_token(output: io::Result<Output>) -> Result<String, String> {
+// The token in the answer of `gh auth token`.
+pub fn login_token(output: io::Result<Output>) -> Result<String, String> {
     let cause = match output {
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => format!("`gh` gave {error}"),
         Err(error) => format!("`gh` cannot be started: {error}"),
         Ok(output) if !output.status.success() => format!(
             "`gh auth token` said: {}",
@@ -72,7 +75,7 @@ fn login_token(output: io::Result<Output>) -> Result<String, String> {
         }
     };
     Err(format!(
-        "the hosting login of `gh` on this machine does not work: {cause}; log in to `gh` on this machine and answer `retry`"
+        "the hosting login of `gh` on this machine does not work: {cause}"
     ))
 }
 
@@ -120,6 +123,13 @@ fn refuse_another_user(peer: u32, own: u32) -> io::Result<()> {
     }
 }
 
+// Writes a line of the log of a program, which is its standard error. A line that cannot be written, as on a full disk
+// or a closed terminal, is dropped: `eprintln` would panic there and end the thread, and with it the step, the order or
+// the client it serves.
+pub fn log(line: &str) {
+    let _ = writeln!(io::stderr(), "{line}");
+}
+
 pub fn write_message(writer: &mut impl Write, message: &impl Serialize) -> io::Result<()> {
     let mut line = serde_json::to_vec(message)?;
     line.push(b'\n');
@@ -160,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_plain_token_of_gh_is_taken_and_every_failure_says_to_log_in() {
+    fn only_a_plain_token_of_gh_is_taken_and_every_failure_names_the_login() {
         use std::os::unix::process::ExitStatusExt;
         let answered = |code: i32, stdout: &str, stderr: &str| {
             login_token(Ok(Output {
@@ -179,7 +189,7 @@ mod tests {
         for failure in failures {
             let said = failure.unwrap_err();
             assert!(
-                said.ends_with("log in to `gh` on this machine and answer `retry`"),
+                said.starts_with("the hosting login of `gh` on this machine does not work: "),
                 "{said}"
             );
         }
@@ -187,6 +197,13 @@ mod tests {
             answered(1, "", "no oauth token found for github.com")
                 .unwrap_err()
                 .contains("no oauth token found")
+        );
+        // one that ran to its time limit did start
+        let ran = io::Error::new(io::ErrorKind::TimedOut, "no answer within 60 s");
+        let said = login_token(Err(ran)).unwrap_err();
+        assert!(
+            said.ends_with(": `gh` gave no answer within 60 s"),
+            "{said}"
         );
     }
 }

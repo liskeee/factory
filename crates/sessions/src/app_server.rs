@@ -17,12 +17,18 @@ const UNREADABLE_CHARS: usize = 2_000;
 pub(crate) struct AppServer {
     pub thread: Option<String>,
     pub turn: Option<String>,
+    // the last request that was to start a turn or to add to one
+    pub turn_request: Option<u64>,
     pub turns_ended: u32,
     pub question: Option<(Value, Vec<LiveQuestion>)>,
     pub model: Option<String>,
     pub limits: Vec<Limit>,
     // Codex's own sentence of a turn it failed as unauthorized
     pub login_refused: Option<String>,
+    // and of one it failed at a spent limit
+    pub limited: Option<String>,
+    // the sentence of the last turn that ended, where it failed
+    pub failure: Option<String>,
     // `last.inputTokens` of the first usage notification of the main thread
     pub context_at_start: Option<u64>,
     pub responses: BTreeMap<u64, Value>,
@@ -59,6 +65,14 @@ impl AppServer {
                 if let Some(id) = id.as_u64().filter(|id| self.awaited.contains(id)) {
                     self.awaited.retain(|awaited| *awaited != id);
                     self.limits_from(&message["result"]);
+                    // no end follows of a turn that was refused; a turn that runs still tells its own
+                    if self.turn_request == Some(id)
+                        && self.turn.is_none()
+                        && let Some(error) = message.get("error")
+                    {
+                        self.turns_ended += 1;
+                        self.failure = Some(said(error));
+                    }
                     self.responses.insert(id, message.clone());
                 }
                 Ok(None)
@@ -90,8 +104,16 @@ impl AppServer {
                 self.question = None;
                 self.turns_ended += 1;
                 let turn = &params["turn"];
-                if turn["status"] == "failed" && turn["error"]["codexErrorInfo"] == "unauthorized" {
-                    self.login_refused = Some(said(&turn["error"]));
+                self.failure = (turn["status"] == "failed").then(|| said(&turn["error"]));
+                match turn["error"]["codexErrorInfo"].as_str() {
+                    Some("unauthorized") => self.login_refused = self.failure.clone(),
+                    // shortcut: the name was read in the program of 0.170.0 and not seen on the wire; correct it at the
+                    // first real limit
+                    // shortcut: Codex may give it as well for a key with no credit left and for a plan without Codex,
+                    // which no wait mends. Such a work is tried again and again and asks nobody, as one on the
+                    // `provider.quota` of OpenCode is; tell them apart once an account meets one
+                    Some("usageLimitExceeded") => self.limited = self.failure.clone(),
+                    _ => {}
                 }
             }
             "thread/tokenUsage/updated" => {
@@ -151,7 +173,7 @@ impl AppServer {
     }
 }
 
-// The sentence of an error of Codex, bounded: the factory shows it to the owner.
+// The sentence of an error of Codex or of an ACP harness, bounded: the factory shows it to the owner.
 pub(crate) fn said(error: &Value) -> String {
     let sentence = error["message"].as_str().unwrap_or("no reason given");
     sentence.chars().take(SAID_CHARS).collect()
@@ -162,6 +184,8 @@ fn limit(window: &Value) -> Option<Limit> {
     let name = match window["windowDurationMins"].as_u64()? {
         300 => "five_hour",
         10_080 => "seven_day",
+        // shortcut: the program of 0.170.0 speaks of limits of a day, a month and a year too, and once one of them is
+        // spent its reset stays unknown; name its window here once an account is seen to have one
         _ => return None,
     };
     Some(Limit {
@@ -356,19 +380,66 @@ mod tests {
             r#"{"method":"turn/completed","params":{"threadId":"main","turn":{"id":"t1","status":"completed"}}}"#,
         );
         assert_eq!((server.turns_ended, server.turn.clone()), (1, None));
-        take(
-            &mut server,
-            r#"{"method":"turn/completed","params":{"threadId":"main","turn":{"id":"t2","status":"failed","error":{"message":"Too many requests.","codexErrorInfo":"usageLimitExceeded"}}}}"#,
-        );
-        assert_eq!(server.login_refused, None, "only unauthorized is a login");
-        take(
-            &mut server,
-            r#"{"method":"turn/completed","params":{"threadId":"main","turn":{"id":"t3","status":"failed","error":{"message":"Please log out and sign in again.","codexErrorInfo":"unauthorized"}}}}"#,
-        );
-        assert_eq!(
-            server.login_refused.as_deref(),
-            Some("Please log out and sign in again.")
-        );
+    }
+
+    #[test]
+    fn an_error_to_the_request_of_a_turn_ends_it_unless_a_turn_runs() {
+        for (request, running, ended) in [(5, None, 1), (5, Some("t1"), 0), (6, None, 0)] {
+            let mut server = session();
+            server.turn = running.map(str::to_string);
+            server.turn_request = Some(request);
+            server.await_response(5);
+            take(
+                &mut server,
+                r#"{"id":5,"error":{"code":-32600,"message":"thread not found"}}"#,
+            );
+            assert_eq!(server.turns_ended, ended, "{request} {running:?}");
+            let failure = (ended == 1).then_some("thread not found");
+            assert_eq!(server.failure.as_deref(), failure);
+        }
+    }
+
+    #[test]
+    fn a_failed_turn_keeps_its_sentence_and_its_error_names_a_limit_a_login_or_neither() {
+        let end = |thread: &str, turn: Value| {
+            json!({ "method": "turn/completed", "params": { "threadId": thread, "turn": turn } })
+                .to_string()
+        };
+        let said = Some("Said by Codex.".to_string());
+        for (info, limited, login_refused) in [
+            (json!("usageLimitExceeded"), &said, &None),
+            (json!("unauthorized"), &None, &said),
+            (json!("rateLimitExceeded"), &None, &None),
+            (
+                json!({ "httpConnectionFailed": { "httpStatusCode": 429 } }),
+                &None,
+                &None,
+            ),
+            (Value::Null, &None, &None),
+        ] {
+            let mut server = session();
+            let error = json!({ "message": "Said by Codex.", "codexErrorInfo": info });
+            let failed = json!({ "id": "t1", "status": "failed", "error": error });
+            take(&mut server, &end("sub", failed.clone()));
+            assert_eq!(
+                (&server.failure, &server.limited, &server.login_refused),
+                (&None, &None, &None),
+                "{info} of another thread"
+            );
+            take(&mut server, &end("main", failed));
+            assert_eq!(
+                (&server.failure, &server.limited, &server.login_refused),
+                (&said, limited, login_refused),
+                "{info}"
+            );
+            assert_eq!(server.turns_ended, 1);
+            let good = json!({ "id": "t2", "status": "completed", "error": null });
+            take(&mut server, &end("main", good));
+            assert_eq!(
+                server.failure, None,
+                "the sentence is that of the last turn"
+            );
+        }
     }
 
     #[test]

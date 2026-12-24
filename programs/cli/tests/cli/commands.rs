@@ -1,9 +1,10 @@
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::os::unix::ffi::OsStrExt;
 use std::process::{Command, Stdio};
 
-use crate::support::{Factory, file, passed};
+use crate::support::{Factory, file, passed, question};
 
 // the CLI where no engine listens: a command it takes fails with status 1 and changes nothing
 fn without_engine() -> Command {
@@ -19,7 +20,80 @@ fn without_engine() -> Command {
 fn a_bare_invocation_prints_help_without_an_engine() {
     let output = without_engine().output().unwrap();
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("factory pending"));
+    // the text of part 10 without the lines and the words that stages 3 and 4 bring
+    let help = "factory - the native Software Factory
+
+Entry points:
+  factory check                             the readiness of this machine
+  factory pending                           decisions waiting for the owner
+
+  factory project add|repository|forbid|toolchains|host-tools|harness|flow|show ...
+  factory flow add|default|show|list ...    flows of the library and of a project
+  factory skill add|list ...                skills of the library and of a project
+  factory instructions set <project> <repository> <file>
+  factory answers add|list|remove ...       standing answers
+  factory harness add|program|list|show|class|limit|resume ...
+
+  factory work file <project> <request>     file a work
+  factory work list|show|files|read|export ...
+  factory answer <work> <text>              answer a question or decline a flow proposal
+  factory consent <work> pass|fail          end a consent step
+  factory work remark <work> <text>         send a remark to a work
+  factory work retry|back|pass|end <work>   answer a stop, or end a work
+  factory work flow|harness <work> ...
+
+Every command takes --json. The commands that move a work take --wait.
+";
+    assert_eq!(String::from_utf8_lossy(&output.stdout), help);
+}
+
+// What a help text names: each command, with its actions where it is a group, in the order of the text.
+fn named(help: &str) -> BTreeMap<&str, Vec<&str>> {
+    let mut named: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    // the title names no command
+    for line in help.split("factory ").skip(2) {
+        // the words of a command end at its first argument, its description or the end of its line
+        let mut words = line
+            .split([' ', '\n'])
+            .take_while(|word| word.starts_with(|first: char| first.is_ascii_lowercase()));
+        let actions = named.entry(words.next().unwrap()).or_default();
+        actions.extend(words.flat_map(|word| word.split('|')));
+    }
+    named
+}
+
+#[test]
+fn the_cli_knows_each_command_its_help_names_and_a_group_names_the_same_actions() {
+    let help = String::from_utf8(without_engine().output().unwrap().stdout).unwrap();
+    // the line of a usage error, which the help follows
+    let usage = |words: &[&str]| {
+        let written = without_engine().args(words).output().unwrap().stderr;
+        let written = String::from_utf8(written).unwrap();
+        let line = written.strip_suffix(&format!("\n\n{help}"));
+        line.unwrap_or_else(|| panic!("{words:?}: {written}"))
+            .to_string()
+    };
+    let assert_known = |group: &[&str], word: &str| {
+        // an option no command takes makes each of them a usage error, so nothing is sent
+        let said = |word| usage(&[group, &[word, "--surplus"]].concat());
+        let unknown = said("shout");
+        assert!(unknown.contains("shout`"), "{group:?}: {unknown}");
+        assert_ne!(said(word), unknown.replace("shout", word));
+    };
+    for (command, actions) in named(&help) {
+        if actions.is_empty() {
+            assert_known(&[], command);
+            continue;
+        }
+        for action in &actions {
+            assert_known(&[command], action);
+        }
+        let expected = usage(&[command]);
+        let words = expected
+            .split([' ', ',', '`'])
+            .filter(|word| !["", "factory:", "expected", "or"].contains(word));
+        assert_eq!(words.collect::<Vec<_>>(), actions, "{expected}");
+    }
 }
 
 #[test]
@@ -64,6 +138,12 @@ fn a_usage_error_with_json_is_one_failure_on_standard_output() {
         stderr.starts_with("factory: --unfinished does not go with --step\n"),
         "{stderr}"
     );
+    // an unknown action is told whatever options stand beside it
+    let [_, stderr] = factory(&["project", "shout", "--base", "main", "--checking", "codex"]);
+    assert!(
+        stderr.starts_with("factory: unknown action `project shout`\n"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -104,13 +184,41 @@ fn an_option_a_command_does_not_take_and_a_flag_given_twice_are_usage_errors() {
             &["answers", "remove", "1", "--project", "bookshop"],
             "--project",
         ),
+        (
+            &["project", "forbid", "bookshop", "--base", "main"],
+            "--base",
+        ),
+        (
+            &["project", "flow", "bookshop", "fix", "--checking", "codex"],
+            "--checking",
+        ),
+        (
+            &["project", "harness", "bookshop", "codex", "--checking"],
+            "--checking",
+        ),
+        (
+            &[
+                "project",
+                "harness",
+                "bookshop",
+                "codex",
+                "--checking",
+                "kilo",
+                "--checking",
+                "kilo",
+            ],
+            "--checking",
+        ),
         (&["work", "end", "w1", "--wait", "--wait"], "--wait"),
         (&["work", "list", "--all", "--all"], "--all"),
+        (&["work", "harness", "w1", "codex", "--wait"], "--wait"),
         (
             &["work", "files", "w1", "--unfinished", "--unfinished"],
             "--unfinished",
         ),
         (&["--json", "work", "show", "w1", "--json"], "--json"),
+        (&["check", "--wait"], "--wait"),
+        (&["check", "codex"], "codex"),
     ] {
         let output = without_engine().args(line).output().unwrap();
         let written = [output.stdout, output.stderr].concat();
@@ -274,13 +382,24 @@ fn the_works_are_listed_in_the_order_of_filing_and_the_ended_ones_only_with_all(
         json,
         "{\"ok\":{\"reply\":\"works\",\"works\":[{\"work\":\"w3\",\"project\":\"client\",\"flow\":\"one\",\"harness\":\"stand-in\",\"parent\":null,\"status\":{\"state\":\"waiting-answer\",\"step\":\"Build\",\"questions\":[{\"question\":\"Which?\",\"recommendation\":\"this one\"}]}}]}}\n"
     );
-    let unknown = factory.run(&["work", "list", "--project", "clinet"]);
-    assert_eq!(unknown.status, 1);
-    assert!(
-        unknown.stderr.contains("unknown-project"),
-        "{}",
-        unknown.stderr
-    );
+    for line in [
+        &["work", "list", "--project", "clinet"][..],
+        &["pending", "--project", "clinet"],
+        &["answers", "list", "--project", "clinet"],
+        // names no flow and no harness, which the project would give
+        &["work", "file", "clinet", "A request."],
+    ] {
+        let unknown = factory.run(line);
+        assert_eq!(
+            (unknown.status, unknown.stderr.as_str()),
+            (
+                1,
+                "factory: refused (unknown-project): no project `clinet`\n  project: no project `clinet` (unknown-project)\n"
+            ),
+            "{line:?}: {}",
+            unknown.stdout
+        );
+    }
 
     assert_eq!(
         factory.ok(&["work", "read", "w1", "steps/plan.md", "--json"]),
@@ -337,14 +456,261 @@ fn a_refused_filing_names_every_problem_at_once() {
             run.stdout
         );
     }
+    // neither the filing nor its project names a flow and a harness
+    let line = ["work", "file", "bookshop", "A request."];
+    let bare = factory.run(&line).stderr;
+    assert!(bare.contains("(no-flow)\n"), "{bare}");
+    assert!(bare.contains("(no-harness)\n"), "{bare}");
     // the lines of the problems that cannot be written leave the refusal its status
     let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
-    let unwritten = factory
-        .command(&["work", "file", "bookshop", "A request."])
-        .stderr(full)
-        .status()
-        .unwrap();
+    let unwritten = factory.command(&line).stderr(full).status().unwrap();
     assert_eq!(unwritten.code(), Some(1));
+}
+
+// a project, the flow `plain`, which requires nothing, and the flow `required` with this text
+fn set_up_capabilities(factory: &Factory, flow: &str) {
+    factory.write(
+        "plain.flow",
+        "flow plain\nrounds 1\nsession Build class=fast\n",
+    );
+    factory.write("required.flow", flow);
+    factory.ok(&["flow", "add", "plain.flow"]);
+    factory.ok(&["flow", "add", "required.flow"]);
+    factory.ok(&[
+        "project",
+        "add",
+        "bookshop",
+        "--repository",
+        "api=github:owner/api",
+        "--base",
+        "main",
+    ]);
+}
+
+#[test]
+fn a_flow_that_requires_what_its_harness_lacks_is_refused_at_a_filing_and_at_a_change_of_the_flow()
+{
+    let factory = Factory::start("capabilities");
+    set_up_capabilities(
+        &factory,
+        "flow required\nrounds 1\nsession Build class=fast requires=token-usage,live-question\nsession Publish class=fast skill=draft requires=remark,token-usage\noperation open-pull-request\noperation merge\n",
+    );
+    factory.ok(&[
+        "project",
+        "forbid",
+        "bookshop",
+        "merge",
+        "open-pull-request",
+    ]);
+    // the lines of the refusal, one for each problem
+    let problems = |line: &[&str]| {
+        let run = factory.run(line);
+        assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+        run.stderr.split_once('\n').unwrap().1.to_string()
+    };
+    let filing = |flow, harness| {
+        [
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            flow,
+            "--harness",
+            harness,
+            "A request.",
+        ]
+    };
+    let forbidden = "  flow: project `bookshop` forbids `open-pull-request`, which flow `required` holds (operation-forbidden)
+  flow: project `bookshop` forbids `merge`, which flow `required` holds (operation-forbidden)
+";
+    let others = format!(
+        "{forbidden}  flow: step `Publish` names the skill `draft`, which project `bookshop` does not know (unknown-skill)\n"
+    );
+    let lacks = "  flow: step `Build` requires `live-question`, which the harness `stand-in` lacks (capability-missing)
+  flow: step `Build` requires `token-usage`, which the harness `stand-in` lacks (capability-missing)
+  flow: step `Publish` requires `token-usage`, which the harness `stand-in` lacks (capability-missing)
+";
+
+    factory.note("The stand-in harness takes a remark and nothing else the flow requires. The refusal names each step and capability beside every other problem, and nothing runs.");
+    let on_stand_in = filing("required", "stand-in");
+    assert_eq!(
+        problems(&[&on_stand_in[..], &["--earlier", "w9"]].concat()),
+        format!("  earlier: no work `w9` (unknown-work)\n{others}{lacks}")
+    );
+    assert_eq!(factory.ok(&["work", "list", "--all"]), "");
+    assert!(factory.stand_in.seen().is_empty());
+
+    factory.note("A change of the flow of a waiting work is refused the same way, for the steps before the one it would go on at too, and a step the flow does not hold is told beside the rest. The work stays as it was.");
+    factory
+        .stand_in
+        .then("Build", question("Which?", "this one"));
+    let plain = filing("plain", "stand-in");
+    factory.exits(10, &[&plain[..], &["--wait"]].concat());
+    let change = ["work", "flow", "w1", "required", "--at", "Publish"];
+    assert_eq!(problems(&change), format!("{others}{lacks}"));
+    let nowhere = ["work", "flow", "w1", "required", "--at", "Nowhere"];
+    assert_eq!(
+        problems(&nowhere),
+        format!("  at: flow `required` has no step `Nowhere` (unknown-step)\n{others}{lacks}")
+    );
+    assert_eq!(
+        factory.ok(&["work", "list"]),
+        "w1  bookshop  plain  stand-in  waiting for the owner's answer at Build\n"
+    );
+
+    factory.note(
+        "A flow added to the project is checked for forbidden operations alone, and each is told.",
+    );
+    let add = ["flow", "add", "required.flow", "--project", "bookshop"];
+    assert_eq!(problems(&add), forbidden);
+
+    factory.note("The capabilities alone refuse the filing and the change, and a harness that has them takes the work.");
+    factory.ok(&["project", "forbid", "bookshop"]);
+    factory.add_skills(&["draft"]);
+    assert_eq!(problems(&change), lacks);
+    assert_eq!(problems(&on_stand_in), lacks);
+    for step in ["Build", "Publish", "open-pull-request", "merge"] {
+        factory.stand_in.then(step, passed(Vec::new()));
+    }
+    let on_claude_code = filing("required", "claude-code");
+    factory.ok(&[&on_claude_code[..], &["--wait"]].concat());
+    assert!(factory.stand_in.script_is_spent());
+}
+
+#[test]
+fn a_capability_a_checking_step_requires_is_one_of_the_harness_it_runs_on() {
+    let factory = Factory::start("checking-capabilities");
+    set_up_capabilities(
+        &factory,
+        "flow required\nrounds 1\nsession Build class=fast requires=live-question\nsession Review class=strong requires=token-usage back=Build\n",
+    );
+    let filing = |flow| ["work", "file", "bookshop", "A request.", "--flow", flow];
+    let waiting = |flow| [&filing(flow)[..], &["--wait"]].concat();
+    let asks = || {
+        factory
+            .stand_in
+            .then("Build", question("Which?", "this one"))
+    };
+    let walks = || {
+        for step in ["Build", "Review"] {
+            factory.stand_in.then(step, passed(Vec::new()));
+        }
+    };
+    // Review is the one step whose harness lacks what it requires
+    let refused = |line: &[&str], harness: &str| {
+        let run = factory.run(line);
+        assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+        let problem =
+            format!("step `Review` requires `token-usage`, which the harness `{harness}` lacks");
+        assert_eq!(
+            run.stderr,
+            format!(
+                "factory: refused (capability-missing): {problem}\n  flow: {problem} (capability-missing)\n"
+            )
+        );
+    };
+
+    factory.note("The harness of the works lacks the token usage Review requires. With no checking harness the flow is refused, and with one that has it a work walks.");
+    let on_opencode = ["project", "harness", "bookshop", "opencode"];
+    factory.ok(&on_opencode);
+    refused(&filing("required"), "opencode");
+    factory.ok(&[&on_opencode[..], &["--checking", "claude-code"]].concat());
+    asks();
+    factory.exits(10, &waiting("plain"));
+    walks();
+    factory.ok(&waiting("required"));
+
+    factory.note("The checking harness has neither what Build nor what Review requires, and the harness of the works has both: a filing and a change of the flow of a work filed now are refused for Review alone.");
+    let on_claude_code = ["project", "harness", "bookshop", "claude-code"];
+    factory.ok(&[&on_claude_code[..], &["--checking", "stand-in"]].concat());
+    refused(&filing("required"), "stand-in");
+    asks();
+    factory.exits(10, &waiting("plain"));
+    refused(&["work", "flow", "w3", "required"], "stand-in");
+
+    factory.note("The first work was filed while the project named the other checking harness, and keeps it.");
+    walks();
+    factory.ok(&["work", "flow", "w1", "required", "--wait"]);
+    assert!(factory.stand_in.script_is_spent());
+
+    factory.note("Of a harness that does not exist only that is told, and the checking step still has its own.");
+    let run = factory.run(&[&filing("required")[..], &["--harness", "nowhere"]].concat());
+    assert!(
+        run.stderr.ends_with(
+            "
+  harness: no harness `nowhere` (unknown-harness)
+  flow: step `Review` requires `token-usage`, which the harness `stand-in` lacks (capability-missing)
+"
+        ),
+        "{}",
+        run.stderr
+    );
+}
+
+#[test]
+fn a_change_of_the_harness_is_refused_for_what_the_remaining_steps_alone_require() {
+    let factory = Factory::start("harness-capabilities");
+    set_up_capabilities(
+        &factory,
+        "flow required\nrounds 1\nsession Plan class=strong requires=token-usage\nsession Build class=standard requires=live-question\nsession Review class=strong requires=skill-discovery,live-question back=Build\n",
+    );
+    // codex has what Review requires, but the change takes Review off it
+    let naming = ["project", "harness", "bookshop", "claude-code"];
+    factory.ok(&[&naming[..], &["--checking", "codex"]].concat());
+    let stand_in = &factory.stand_in;
+    // the lines of the refusal to put w1 on the harness, one for each problem, and those for what each step lacks there
+    let problems = |harness: &str| {
+        let run = factory.run(&["work", "harness", "w1", harness]);
+        assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+        run.stderr.split_once('\n').unwrap().1.to_string()
+    };
+    let lacks = |harness: &str, lacked: &[(&str, &str)]| -> String {
+        let problem = |(step, capability): &(&str, &str)| {
+            format!(
+                "  flow: step `{step}` requires `{capability}`, which the harness `{harness}` lacks (capability-missing)\n"
+            )
+        };
+        lacked.iter().map(problem).collect()
+    };
+    let plan = ("Plan", "token-usage");
+    let others = [
+        ("Build", "live-question"),
+        ("Review", "live-question"),
+        ("Review", "skill-discovery"),
+    ];
+
+    factory.note("w1 runs on claude-code, its Review on codex, and it asks at Plan. opencode lacks what Plan requires, and the stand-in harness what every step does.");
+    stand_in.then("Plan", question("Which?", "this one"));
+    let filing = [
+        "work",
+        "file",
+        "bookshop",
+        "A request.",
+        "--flow",
+        "required",
+        "--wait",
+    ];
+    factory.exits(10, &filing);
+    assert_eq!(problems("opencode"), lacks("opencode", &[plan]));
+    let every = [&[plan], &others[..]].concat();
+    assert_eq!(problems("stand-in"), lacks("stand-in", &every));
+
+    factory.note("w1 asks at Review, which goes back to Build and not to Plan. The stand-in harness is refused for both, and opencode, which lacks what Plan alone requires, takes the work.");
+    for step in ["Plan", "Build"] {
+        stand_in.then(step, passed(Vec::new()));
+    }
+    stand_in.then("Review", question("Which?", "this one"));
+    let answering = ["answer", "w1", "This one.", "--wait"];
+    factory.exits(10, &answering);
+    assert_eq!(problems("stand-in"), lacks("stand-in", &others));
+    factory.ok(&["work", "harness", "w1", "opencode"]);
+    assert_eq!(
+        factory.ok(&["work", "list"]),
+        "w1  bookshop  required  opencode  waiting for the owner's answer at Review\n"
+    );
+    stand_in.then("Review", passed(Vec::new()));
+    factory.ok(&answering);
+    assert_eq!(stand_in.last_seen("Review").harness, "opencode");
 }
 
 #[test]

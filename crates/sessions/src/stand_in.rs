@@ -7,13 +7,20 @@ use std::time::{Duration, Instant};
 
 use sandbox::{Execution, Grant, Isolated};
 
-use crate::harness::{Capability, HarnessSession, Observation, Usage, ended};
+use crate::harness::{Capability, HarnessSession, Observation, Usage, ended, limited, no_login};
 
 const TURN_ENDED: &str = "turn-ended";
 // a line `tokens <n>` gives the running total of the session; with none its usage is unknown
 const TOKENS: &str = "tokens ";
+// a line `limited <n>` says that the limit is spent, with its reset in seconds since the Unix epoch; `limited` alone
+// names none
+const LIMITED: &str = "limited";
+// a line `no-login <sentence>` says that the login does not work, with what the harness says of it
+const NO_LOGIN: &str = "no-login ";
 const HARNESS: &str = "/factory/harness/stand-in";
 const SCENES: &str = "/factory/scenes";
+const STOPPING: Duration = Duration::from_secs(10);
+const POLL: Duration = Duration::from_millis(20);
 
 pub const STAND_IN_CAPABILITIES: &[Capability] = &[Capability::Remark];
 
@@ -81,8 +88,16 @@ impl HarnessSession for StandInSession {
                     return Ok(Observation::TurnEnded);
                 }
                 Ok(Ok(line)) => {
-                    if let Some(tokens) = line.trim_end().strip_prefix(TOKENS) {
+                    let line = line.trim_end();
+                    if let Some(tokens) = line.strip_prefix(TOKENS) {
                         self.tokens = tokens.parse().ok();
+                    }
+                    if let Some(said) = line.strip_prefix(NO_LOGIN) {
+                        return Err(no_login("the stand-in harness", Some(said)));
+                    }
+                    if let Some(reset) = line.strip_prefix(LIMITED) {
+                        let reason = "the stand-in harness has reached its usage limit";
+                        return Err(limited(reason.into(), reset.trim_start().parse().ok()));
                     }
                 }
                 Ok(Err(error)) => return Err(error),
@@ -103,6 +118,14 @@ impl HarnessSession for StandInSession {
 
     fn stop(&mut self) -> io::Result<Observation> {
         drop(self.stdin.take());
+        let deadline = Instant::now() + STOPPING;
+        while Instant::now() < deadline {
+            if let Some(end) = self.isolated.try_wait()? {
+                return Ok(ended(end));
+            }
+            thread::sleep(POLL);
+        }
+        self.isolated.kill()?;
         Ok(ended(self.isolated.wait()?))
     }
 

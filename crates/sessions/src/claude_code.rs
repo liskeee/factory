@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +13,8 @@ use serde_json::{Value, json};
 
 use crate::beneath::{names_beneath, open_beneath};
 use crate::harness::{
-    Capability, HarnessSession, Observation, OverLimit, Usage, ended, exceeded, over_limit,
+    Capability, HarnessSession, Observation, OverLimit, PROGRESS, Usage, ended, exceeded, limited,
+    no_login, over_limit,
 };
 use crate::transcript::{QUESTION_TOOL, Transcript, limits};
 
@@ -24,11 +26,15 @@ pub const CLAUDE_CODE_CAPABILITIES: &[Capability] = &[
     Capability::LimitState,
     Capability::SkillDiscovery,
 ];
-pub const CLAUDE_CODE_VERSIONS: &[&str] = &["2.1.355"];
+pub const CLAUDE_CODE_VERSIONS: &[&str] = &["2.1.358"];
 
 const PROGRAM: &str = "/factory/harness/claude-code";
 const CONFIGURATION: &str = ".claude";
 pub const CLAUDE_CODE_LOGIN: &str = ".claude/.credentials.json";
+const LOGIN_DIRECTORY: &str = "/factory/login/claude-code";
+// the lock that Claude Code holds in the directory of the login while it renews it, and what it writes of the holder
+const LOCK: &str = ".oauth_refresh.lock";
+const LOCK_RECORD: &str = ".oauth_refresh.lock.owner";
 const SKILLS: &str = "skills";
 const STATUS: &str = "factory-status.json";
 const QUESTION: &str = "factory-question.json";
@@ -41,12 +47,13 @@ const POLL: Duration = Duration::from_millis(200);
 const TYPED: Duration = Duration::from_millis(500);
 const STARTUP: Duration = Duration::from_secs(120);
 const STOPPING: Duration = Duration::from_secs(10);
-// The switches of Claude Code that keep a session from traffic, connectors and marketplaces a step does not need.
-const SWITCHES: [(&str, &str); 4] = [
+// The switches of Claude Code that turn off the traffic, connectors, marketplaces and memory a step does not need.
+const SWITCHES: [(&str, &str); 5] = [
     ("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1"),
     ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
     ("ENABLE_CLAUDEAI_MCP_SERVERS", "false"),
     ("CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL", "1"),
+    ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
 ];
 
 pub struct ClaudeCode {
@@ -57,7 +64,11 @@ pub struct ClaudeCode {
 pub struct ClaudeLaunch<'a> {
     pub first_message: &'a str,
     pub model: &'a str,
+    // none: the default of the harness
+    pub effort: Option<&'a str>,
     pub login: &'a Path,
+    // the same for every session on the login, and for nothing else
+    pub login_directory: &'a Path,
     pub directory: &'a Path,
     pub added: &'a [PathBuf],
     pub home: &'a Path,
@@ -132,10 +143,54 @@ impl Tail {
 const TRANSCRIPT: &str = "the transcript";
 const SUBAGENT: &str = "a subagent transcript";
 const SUBAGENTS: &str = "the subagent transcripts";
+const CALLS: &str = "the record of its model calls";
 const ALL_TRANSCRIPTS: &str = "the transcripts together";
 const STATUS_FILE: &str = "the status file";
 const QUESTION_FILE: &str = "the question file";
 const TERMINAL: &str = "the terminal output";
+
+// how far each file of a session is read
+#[derive(Default)]
+struct Tails {
+    main: Option<Tail>,
+    // by the path of each: two workflows may name an agent alike
+    subagents: BTreeMap<String, Tail>,
+    calls: Tail,
+}
+
+impl Tails {
+    fn held(&self) -> u64 {
+        let others = self.subagents.values().chain([&self.calls]);
+        self.main.iter().chain(others).map(Tail::held).sum()
+    }
+
+    fn check_budget(&self, caps: Caps) -> io::Result<()> {
+        if self.held() > caps.total {
+            return Err(exceeded(ALL_TRANSCRIPTS, caps.total));
+        }
+        Ok(())
+    }
+}
+
+// The transcripts of the agents a session starts by itself, and those of its workflows, in a directory for each run.
+fn read_all_subagents(
+    home: &Path,
+    parts: &[&str],
+    tails: &mut BTreeMap<String, Tail>,
+    caps: Caps,
+    lines: &mut Vec<String>,
+) -> io::Result<()> {
+    read_subagents(home, parts, tails, caps, lines)?;
+    let workflows = [parts, &["workflows"]].concat();
+    for run in names(home, &workflows, caps)? {
+        let agents = [&workflows[..], &[run.as_str()]].concat();
+        match read_subagents(home, &agents, tails, caps, lines) {
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => {}
+            read => read?,
+        }
+    }
+    Ok(())
+}
 
 fn read_subagents(
     home: &Path,
@@ -144,16 +199,13 @@ fn read_subagents(
     caps: Caps,
     lines: &mut Vec<String>,
 ) -> io::Result<()> {
-    let names = match subagent_transcripts(home, parts, caps) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        names => names?,
-    };
-    for name in names {
-        if !tails.contains_key(&name) && tails.len() >= caps.subagents {
+    for name in subagent_transcripts(home, parts, caps)? {
+        let path = format!("{}/{name}", parts.join("/"));
+        if !tails.contains_key(&path) && tails.len() >= caps.subagents {
             return Err(exceeded(SUBAGENTS, caps.subagents as u64));
         }
         let opened = open_beneath(home, parts, &name);
-        let tail = tails.entry(name).or_default();
+        let tail = tails.entry(path).or_default();
         let mut file = match opened {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             opened => opened?,
@@ -167,8 +219,7 @@ fn read_transcripts(
     home: &Path,
     project: &str,
     session_id: &str,
-    main: &mut Option<Tail>,
-    tails: &mut BTreeMap<String, Tail>,
+    tails: &mut Tails,
     transcript: &mut Transcript,
     caps: Caps,
 ) -> io::Result<()> {
@@ -176,46 +227,54 @@ fn read_transcripts(
     let read = match open_beneath(home, &projects, &format!("{session_id}.jsonl")) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         opened => opened.and_then(|mut file| {
-            for line in main
+            for line in tails
+                .main
                 .get_or_insert_with(Tail::default)
                 .lines(&mut file, TRANSCRIPT, caps)?
             {
                 transcript.read_main(&line);
             }
-            check_budget(main.as_ref(), tails, caps)?;
+            tails.check_budget(caps)?;
             let subagents = [CONFIGURATION, "projects", project, session_id, "subagents"];
             let mut lines = Vec::new();
-            let read = read_subagents(home, &subagents, tails, caps, &mut lines);
+            let read = read_all_subagents(home, &subagents, &mut tails.subagents, caps, &mut lines);
             for line in lines {
                 transcript.read_subagent(&line);
             }
-            read
+            read?;
+            let calls = [&subagents[..], &["model-calls"]].concat();
+            match open_beneath(home, &calls, "calls.jsonl.record") {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                opened => {
+                    for line in tails.calls.lines(&mut opened?, CALLS, caps)? {
+                        transcript.read_call(&line);
+                    }
+                }
+            }
+            Ok(())
         }),
     };
-    check_budget(main.as_ref(), tails, caps)?;
+    tails.check_budget(caps)?;
     read
 }
 
-fn check_budget(main: Option<&Tail>, tails: &BTreeMap<String, Tail>, caps: Caps) -> io::Result<()> {
-    let held: u64 = main.map_or(0, Tail::held) + tails.values().map(Tail::held).sum::<u64>();
-    if held > caps.total {
-        return Err(exceeded(ALL_TRANSCRIPTS, caps.total));
-    }
-    Ok(())
-}
-
 fn subagent_transcripts(home: &Path, parts: &[&str], caps: Caps) -> io::Result<Vec<String>> {
-    let listed = caps.subagents * 4;
-    let names = names_beneath(home, parts, listed + 1)?;
-    let too_many = names.len() > listed;
-    let names: Vec<String> = names
-        .into_iter()
-        .filter(|name| name.ends_with(".jsonl"))
-        .collect();
-    if too_many || names.len() > caps.subagents {
+    let mut names = names(home, parts, caps)?;
+    // a workflow keeps a journal beside the transcripts of its agents
+    names.retain(|name| name.ends_with(".jsonl") && name != "journal.jsonl");
+    if names.len() > caps.subagents {
         return Err(exceeded(SUBAGENTS, caps.subagents as u64));
     }
     Ok(names)
+}
+
+fn names(home: &Path, parts: &[&str], caps: Caps) -> io::Result<Vec<String>> {
+    let listed = caps.subagents * 4;
+    match names_beneath(home, parts, listed + 1) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Ok(names) if names.len() > listed => Err(exceeded(SUBAGENTS, caps.subagents as u64)),
+        names => names,
+    }
 }
 
 fn read_capped(file: File, name: &str, limit: u64) -> io::Result<Vec<u8>> {
@@ -237,8 +296,10 @@ pub(crate) fn drain(mut screen: impl Read, mut log: File, limit: u64, over: Arc<
         written += count as u64;
         if written > limit {
             over.store(true, Ordering::SeqCst);
-        } else if log.write_all(&chunk[..count]).is_err() {
-            break;
+        } else {
+            // what the log does not take, as on a full disk, is dropped: a harness whose output nobody reads any more
+            // blocks or ends
+            let _ = log.write_all(&chunk[..count]);
         }
     }
 }
@@ -247,16 +308,20 @@ pub struct ClaudeCodeSession {
     isolated: Isolated,
     terminal: File,
     home: PathBuf,
+    login: PathBuf,
+    // the file that was the login as the session began
+    login_file: Option<(u64, u64)>,
+    login_directory: PathBuf,
     project: String,
     session_id: String,
     transcript: Transcript,
-    main: Option<Tail>,
-    subagents: BTreeMap<String, Tail>,
+    tails: Tails,
     limits: Vec<crate::harness::Limit>,
+    // the effort of the launch, until the status shows the session runs on it
+    effort: Option<String>,
     terminal_over: Arc<AtomicBool>,
     failure: Option<OverLimit>,
     caps: Caps,
-    turns_reported: u32,
     question_reported: Option<String>,
     started: Instant,
     silence: Duration,
@@ -306,6 +371,7 @@ impl ClaudeCodeSession {
             .to_string(),
         )?;
         fs::create_dir_all(launch.private)?;
+        fs::create_dir_all(launch.login_directory)?;
         execution
             .environment
             .extend(SWITCHES.map(|(key, value)| (key.to_string(), value.to_string())));
@@ -315,6 +381,25 @@ impl ClaudeCodeSession {
         execution.grants.push(Grant::writable(
             launch.login,
             inside_home.join(CLAUDE_CODE_LOGIN),
+        ));
+        // Two sessions that renew the one login at once lose it. So all of them share a directory that holds the login
+        // too, and Claude Code takes the lock of a renewal in the directory that this variable names.
+        // shortcut: the variable and the lock are in no documentation, and a Claude Code without them renews in each
+        // session alone; use what Claude Code documents for this once it does
+        // shortcut: the owner's own windows and another instance of the factory keep locks of their own, so a renewal
+        // there can still meet one here; and a window writes the login as a new file, while a session that runs keeps
+        // the old one, so whichever of the two renews second is refused; bind a directory that holds the login alone,
+        // as on Codex, once the owner keeps the login in one
+        execution.environment.push((
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR".into(),
+            LOGIN_DIRECTORY.into(),
+        ));
+        execution
+            .grants
+            .push(Grant::writable(launch.login_directory, LOGIN_DIRECTORY));
+        execution.grants.push(Grant::writable(
+            launch.login,
+            Path::new(LOGIN_DIRECTORY).join(".credentials.json"),
         ));
         if let Some(skills) = launch.skills {
             execution.grants.push(Grant::read_only(
@@ -334,6 +419,10 @@ impl ClaudeCodeSession {
             arguments.push("--add-dir".into());
             arguments.push(added.to_string_lossy().into_owned());
         }
+        if let Some(effort) = launch.effort {
+            arguments.push("--effort".into());
+            arguments.push(effort.into());
+        }
         arguments.push("--".into());
         if launch.first_message.len() > ARGUMENT_BYTES {
             // shortcut: no real session has read its message from this file yet; find another way in if Claude Code is seen to skip or cut it.
@@ -348,6 +437,8 @@ impl ClaudeCodeSession {
         execution.program = PROGRAM.into();
         execution.arguments = arguments;
         execution.directory = launch.directory.to_path_buf();
+        // before the start, so that a login replaced in between counts as replaced
+        let login_file = file_at(launch.login);
         let (isolated, terminal) = sandbox::start_on_terminal(&execution, ROWS, COLUMNS)?;
         let screen = terminal.try_clone()?;
         let log = File::create(launch.private.join("terminal.log"))?;
@@ -358,19 +449,21 @@ impl ClaudeCodeSession {
             isolated,
             terminal,
             home: launch.home.to_path_buf(),
+            login: launch.login.to_path_buf(),
+            login_file,
+            login_directory: launch.login_directory.to_path_buf(),
             project: project
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
                 .collect(),
             session_id,
             transcript: Transcript::default(),
-            main: None,
-            subagents: BTreeMap::new(),
+            tails: Tails::default(),
             limits: Vec::new(),
+            effort: launch.effort.map(str::to_string),
             terminal_over,
             failure: None,
             caps: CAPS,
-            turns_reported: 0,
             question_reported: None,
             started: Instant::now(),
             silence: harness.silence,
@@ -382,13 +475,9 @@ impl ClaudeCodeSession {
         if let Some(failure) = &self.failure {
             return Err(io::Error::other(failure.clone()));
         }
-        let held = |session: &Self| {
-            session.main.as_ref().map_or(0, Tail::held)
-                + session.subagents.values().map(Tail::held).sum::<u64>()
-        };
-        let before = held(self);
+        let before = self.tails.held();
         let read = self.read_files();
-        if held(self) != before {
+        if self.tails.held() != before {
             self.heard = Instant::now();
         }
         if let Err(error) = &read
@@ -399,17 +488,20 @@ impl ClaudeCodeSession {
         read
     }
 
-    fn read_files(&mut self) -> io::Result<()> {
-        let caps = self.caps;
+    fn read_transcripts(&mut self) -> io::Result<()> {
         read_transcripts(
             &self.home,
             &self.project,
             &self.session_id,
-            &mut self.main,
-            &mut self.subagents,
+            &mut self.tails,
             &mut self.transcript,
-            caps,
-        )?;
+            self.caps,
+        )
+    }
+
+    fn read_files(&mut self) -> io::Result<()> {
+        let caps = self.caps;
+        self.read_transcripts()?;
         if self.terminal_over.load(Ordering::SeqCst) {
             return Err(exceeded(TERMINAL, caps.terminal));
         }
@@ -417,6 +509,17 @@ impl ClaudeCodeSession {
             Ok(file) => {
                 let status = read_capped(file, STATUS_FILE, caps.status)?;
                 self.limits = limits(&String::from_utf8_lossy(&status));
+                if let Some(effort) = &self.effort
+                    && let Ok(status) = serde_json::from_slice::<Value>(&status)
+                {
+                    // Claude Code ignores an effort it does not know and lowers one its model lacks, and goes on
+                    if status["effort"]["level"] != effort.as_str() {
+                        return Err(io::Error::other(format!(
+                            "Claude Code did not take the effort {effort}"
+                        )));
+                    }
+                    self.effort = None;
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -437,33 +540,70 @@ impl ClaudeCodeSession {
         self.terminal.write_all(text)?;
         self.terminal.flush()
     }
+
+    // Removes the lock that this session left where it was killed while it renewed the login. Until such a lock is a
+    // minute old, every other session gives up on it.
+    fn remove_lock(&self) -> io::Result<()> {
+        let record = open_beneath(&self.login_directory, &[], LOCK_RECORD)?;
+        let written = record.metadata()?.modified()?;
+        let record = read_capped(record, LOCK_RECORD, self.caps.status)?;
+        let lock = self.login_directory.join(LOCK);
+        // The record names the holder by its process namespace. Ctrl-C takes the lock and leaves the record, so a lock
+        // younger than the record is that of a session that has yet to write its own.
+        let own = format!("pid:[{}]", self.isolated.namespace());
+        if String::from_utf8_lossy(&record).contains(&own)
+            && fs::symlink_metadata(&lock)?.created()? <= written
+        {
+            // the record first, as Claude Code does, so that the next holder keeps its own
+            fs::remove_file(self.login_directory.join(LOCK_RECORD))?;
+            fs::remove_dir(lock)?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for ClaudeCodeSession {
     fn drop(&mut self) {
         let _ = self.isolated.kill();
-        let _ = self.isolated.wait();
+        // a session whose end is not confirmed may still renew the login
+        if self.isolated.wait().is_ok() {
+            let _ = self.remove_lock();
+        }
     }
 }
 
 impl HarnessSession for ClaudeCodeSession {
     fn observe(&mut self) -> io::Result<Observation> {
+        let begun = Instant::now();
+        let mut seen = false;
         loop {
             let end = self.isolated.try_wait()?;
             self.read()?;
             // Claude Code sits at its prompt on a refused login, so the session is ended here
             if let Some(said) = &self.transcript.login_refused {
-                return Err(io::Error::other(format!(
-                    "Claude Code has no working login on this machine: {said}"
-                )));
+                // the session keeps the file it began with, so this says nothing of another that is the login by now
+                let now = file_at(&self.login);
+                if now.is_some() && now != self.login_file {
+                    return Ok(Observation::LoginReplaced);
+                }
+                return Err(no_login("Claude Code", Some(said)));
+            }
+            // its turn ends right behind the entry of a spent limit, so the limit is looked for first
+            if let Some((said, resets_at)) = &self.transcript.limited {
+                let reason = format!("Claude Code has reached its usage limit: {said}");
+                return Err(limited(reason, *resets_at));
             }
             if let Some(end) = end {
                 return Ok(ended(end));
             }
-            if self.transcript.turns_ended > self.turns_reported {
-                self.turns_reported += 1;
+            // an end that an error told waits for one more look: the entry that tells of work still running, and so
+            // takes the end back, stands milliseconds behind the error
+            let turn_ended = self.transcript.turns_ended > self.transcript.turns_reported;
+            if turn_ended && (seen || self.transcript.failure.is_none()) {
+                self.transcript.turns_reported += 1;
                 return Ok(Observation::TurnEnded);
             }
+            seen = turn_ended;
             if let Some((id, question)) = self.transcript.pending_question()
                 && self.question_reported.as_ref() != Some(id)
             {
@@ -471,13 +611,16 @@ impl HarnessSession for ClaudeCodeSession {
                 self.question_reported = Some(id.clone());
                 return Ok(question.map_or_else(Observation::Unreadable, Observation::Question));
             }
-            if self.main.is_none() && self.started.elapsed() > STARTUP {
+            if self.tails.main.is_none() && self.started.elapsed() > STARTUP {
                 return Err(io::Error::other(
                     "Claude Code wrote no transcript within two minutes of its start",
                 ));
             }
             if self.heard.elapsed() > self.silence {
                 return Ok(Observation::Silent);
+            }
+            if begun.elapsed() >= PROGRESS {
+                return Ok(Observation::Working);
             }
             thread::sleep(POLL);
         }
@@ -506,10 +649,16 @@ impl HarnessSession for ClaudeCodeSession {
         self.isolated.killer()
     }
 
+    fn turn_error(&self) -> Option<&str> {
+        self.transcript.failure.as_deref()
+    }
+
     fn usage(&mut self) -> Usage {
         let _ = self.read();
+        // a transcript past its cap, or one that cannot be read, leaves the count short
+        let whole = self.read_transcripts().is_ok() && self.tails.main.is_some();
         Usage {
-            tokens: self.main.as_ref().map(|_| self.transcript.tokens()),
+            tokens: self.transcript.tokens().filter(|_| whole),
             context_at_start: self.transcript.context_at_start,
             model: self.transcript.model.clone(),
             harness_version: self.transcript.version.clone(),
@@ -517,6 +666,12 @@ impl HarnessSession for ClaudeCodeSession {
             limits: self.limits.clone(),
         }
     }
+}
+
+// which file is at the path, by its device and its inode
+fn file_at(path: &Path) -> Option<(u64, u64)> {
+    let file = fs::metadata(path).ok()?;
+    Some((file.dev(), file.ino()))
 }
 
 fn session_id() -> io::Result<String> {
@@ -628,6 +783,14 @@ mod tests {
     }
 
     #[test]
+    fn terminal_output_is_drained_also_where_its_log_takes_none_of_it() {
+        let mut screen = &[b'x'; 100_000][..];
+        let full = File::options().write(true).open("/dev/full").unwrap();
+        drain(&mut screen, full, CAPS.terminal, Arc::default());
+        assert_eq!(screen.len(), 0, "bytes that nobody reads any more");
+    }
+
+    #[test]
     fn more_subagent_transcripts_than_the_cap_end_the_session() {
         let root = scratch("subagents");
         fs::create_dir_all(root.join("subagents")).unwrap();
@@ -648,9 +811,9 @@ mod tests {
 
     #[test]
     fn many_small_transcripts_past_the_session_budget_end_the_session() {
-        let mut tails = BTreeMap::new();
+        let mut tails = Tails::default();
         for name in ["a", "b"] {
-            tails.insert(
+            tails.subagents.insert(
                 name.to_string(),
                 Tail {
                     offset: 25,
@@ -658,12 +821,13 @@ mod tests {
                 },
             );
         }
-        let main = Tail {
-            offset: 5,
-            partial: b"xxxxxx".to_vec(),
-        };
-        assert!(check_budget(None, &tails, SMALL).is_ok());
-        let over = refused(check_budget(Some(&main), &tails, SMALL));
+        tails.main = Some(Tail {
+            offset: 2,
+            partial: b"xxx".to_vec(),
+        });
+        assert!(tails.check_budget(SMALL).is_ok());
+        tails.calls.offset = 6;
+        let over = refused(tails.check_budget(SMALL));
         assert_eq!(over.limit, SMALL.total);
     }
 
@@ -722,19 +886,50 @@ mod tests {
             subagents: 3,
             ..SMALL
         };
-        let mut main = None;
-        let mut tails = BTreeMap::new();
-        let result = read_transcripts(
-            &home,
-            "p",
-            "s",
-            &mut main,
-            &mut tails,
-            &mut Transcript::default(),
-            caps,
-        );
+        let mut tails = Tails::default();
+        let mut transcript = Transcript::default();
+        let result = read_transcripts(&home, "p", "s", &mut tails, &mut transcript, caps);
         assert_eq!(refused(result).limit, caps.total);
-        assert_eq!(tails.len(), 2);
+        assert_eq!(tails.subagents.len(), 2);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn the_agents_of_every_workflow_are_read_under_the_one_cap_of_subagent_transcripts() {
+        let home = scratch("workflows");
+        let project = home.join(".claude/projects/p");
+        let write = |place: &str, content: &str| {
+            let path = project.join(place);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("{content}\n")).unwrap();
+        };
+        let call = |id: &str| {
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"{id}","usage":{{"input_tokens":1}}}}}}"#
+            )
+        };
+        write("s.jsonl", &call("m1"));
+        write("s/subagents/agent-a.jsonl", &call("m2"));
+        write("s/subagents/workflows/wf_1/agent-a.jsonl", &call("m3"));
+        write("s/subagents/workflows/wf_2/agent-a.jsonl", &call("m4"));
+        // none of these is the transcript of an agent
+        write("s/subagents/workflows/wf_1/journal.jsonl", &call("m5"));
+        write("s/subagents/workflows/notes", "");
+        write(
+            "s/subagents/model-calls/calls.jsonl.record",
+            r#"{"attachment":{"source":"compact","came":{"requestId":"r1","usage":{"input_tokens":10}}}}"#,
+        );
+        let caps = Caps {
+            subagents: 3,
+            ..CAPS
+        };
+        let mut tails = Tails::default();
+        let mut transcript = Transcript::default();
+        read_transcripts(&home, "p", "s", &mut tails, &mut transcript, caps).unwrap();
+        assert_eq!(transcript.tokens(), Some(14));
+        write("s/subagents/workflows/wf_2/agent-b.jsonl", &call("m6"));
+        let over = read_transcripts(&home, "p", "s", &mut tails, &mut transcript, caps);
+        assert_eq!(refused(over).limit, 3);
         fs::remove_dir_all(&home).unwrap();
     }
 

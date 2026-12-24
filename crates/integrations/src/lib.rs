@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::io::Write;
+use std::io::{self, Write};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -65,7 +65,7 @@ impl GitHub {
     }
 
     fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Answer, HostingError> {
-        let token = (self.credential)().map_err(HostingError::Refused)?;
+        let token = (self.credential)().map_err(HostingError::Login)?;
         let mut config = format!(
             "url = \"{}\"\nrequest = \"{method}\"\nheader = \"Authorization: Bearer {token}\"\nheader = \"Accept: application/vnd.github+json\"\nheader = \"X-GitHub-Api-Version: 2022-11-28\"\nheader = \"User-Agent: factory\"\n",
             quoted(&format!("{API}{path}"))?
@@ -73,7 +73,7 @@ impl GitHub {
         if let Some(body) = body {
             config.push_str(&format!(
                 "header = \"Content-Type: application/json\"\ndata-raw = \"{}\"\n",
-                quoted(&body.to_string())?
+                quoted_json(&body)?
             ));
         }
         self.requests.set(self.requests.get() + 1);
@@ -90,32 +90,14 @@ impl GitHub {
                 reset,
             });
         }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs());
-        judged(method, path, answer, now)
+        judged(method, path, answer, now())
     }
 
-    fn log_of(&self, slug: &str, job: u64) -> String {
-        let located = self
-            .call(
-                "GET",
-                &format!("/repos/{slug}/actions/jobs/{job}/logs"),
-                None,
-            )
-            .ok()
-            .and_then(|answer| answer.header("location").map(str::to_string));
-        let Some(location) = located else {
-            return "(the log of this job could not be read)".into();
-        };
-        let Ok(location) = quoted(&location) else {
-            return "(the log of this job has an address that was refused)".into();
-        };
-        let config = format!("url = \"{location}\"\n");
-        match curl(&config) {
-            Ok(answer) if answer.status == 200 => tail(&String::from_utf8_lossy(&answer.body)),
-            _ => "(the log of this job could not be downloaded)".into(),
-        }
+    fn log_of(&self, slug: &str, job: u64, last: bool) -> Result<String, HostingError> {
+        let path = format!("/repos/{slug}/actions/jobs/{job}/logs");
+        log_from(&path, last, self.call("GET", &path, None), |location| {
+            curl(&format!("url = \"{location}\"\n"))
+        })
     }
 }
 
@@ -222,7 +204,12 @@ impl Hosting for GitHub {
         }
     }
 
-    fn checks(&self, repository: &HostedRepository, commit: &str) -> Result<Checks, HostingError> {
+    fn checks(
+        &self,
+        repository: &HostedRepository,
+        commit: &str,
+        last: bool,
+    ) -> Result<Checks, HostingError> {
         let slug = checked(repository)?.slug;
         let commit = commit_id(commit)?;
         let mut runs = Vec::new();
@@ -276,7 +263,8 @@ impl Hosting for GitHub {
                 check["output"]["title"].as_str().unwrap_or_default(),
                 check["id"]
                     .as_u64()
-                    .map(|job| self.log_of(&slug, job))
+                    .map(|job| self.log_of(&slug, job, last))
+                    .transpose()?
                     .unwrap_or_default()
             ));
         }
@@ -319,6 +307,41 @@ fn deleted(answer: Result<Answer, HostingError>) -> Result<(), HostingError> {
             Ok(())
         }
         other => other.map(|_| ()),
+    }
+}
+
+// The log of a red job for the report. A refusal leaves a sentence in its place, since the check is red all the same,
+// and so does a failure for a while at the `last` read.
+fn log_from(
+    path: &str,
+    last: bool,
+    located: Result<Answer, HostingError>,
+    download: impl FnOnce(&str) -> Result<Answer, HostingError>,
+) -> Result<String, HostingError> {
+    let left_out = |error: &HostingError| match error {
+        HostingError::Refused(_) | HostingError::Login(_) => true,
+        HostingError::Transient(_) => last,
+        HostingError::Spent { .. } => false,
+    };
+    let location = match located {
+        Err(error) if left_out(&error) => None,
+        answer => answer?.header("location").map(str::to_string),
+    };
+    let Some(location) = location else {
+        return Ok("(the log of this job could not be read)".into());
+    };
+    let Ok(location) = quoted(&location) else {
+        return Ok("(the log of this job has an address that was refused)".into());
+    };
+    // a message names the path, since the address itself is signed
+    match download(&location) {
+        Ok(answer) if answer.status == 200 => Ok(tail(&String::from_utf8_lossy(&answer.body))),
+        // another host keeps the logs and is asked without the login, so a limit there spends no request budget
+        Ok(answer) if !last && matches!(answer.status, 429 | 500..=599) => {
+            Err(transient("GET", path, &answer))
+        }
+        Err(error) if !left_out(&error) => Err(error),
+        _ => Ok("(the log of this job could not be downloaded)".into()),
     }
 }
 
@@ -403,6 +426,8 @@ fn pull_of(pull: &Value) -> Result<PullRequest, HostingError> {
 fn curl(config: &str) -> Result<Answer, HostingError> {
     let mut child = Command::new("curl")
         .args([
+            // no `.curlrc` of the owner changes a request or hides its answer; curl takes this as its first argument alone
+            "--disable",
             "--silent",
             "--show-error",
             "--include",
@@ -465,6 +490,20 @@ fn quoted(text: &str) -> Result<String, HostingError> {
         ));
     }
     Ok(text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+// The JSON of a request body as a config value. `quoted` takes no control character, and serde_json escapes only those
+// below U+0020.
+fn quoted_json(body: &Value) -> Result<String, HostingError> {
+    let escaped: String = body
+        .to_string()
+        .chars()
+        .map(|letter| match letter.is_control() {
+            true => format!("\\u{:04x}", u32::from(letter)),
+            false => letter.into(),
+        })
+        .collect();
+    quoted(&escaped)
 }
 
 struct Checked {
@@ -539,19 +578,32 @@ fn commit_id(commit: &str) -> Result<&str, HostingError> {
     }
 }
 
+// in seconds since the Unix epoch
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
 // The answer of the hosting at `now`, in seconds since the Unix epoch: a spent budget waits until the
 // time a secondary limit gives in `retry-after`, or else the reset of a primary limit with no request left.
+// A limit with no such time, or with a reset that the clock of this machine has passed, waits the minute that
+// GitHub asks for at the least.
+// shortcut: one minute at each such answer, and then every waiting work asks at once, where GitHub asks for waits that
+// grow while a secondary limit goes on; double the minute at each one in a row once a limit outlasts a few of them
 // A redirect is the answer of a repository renamed or moved, so a refusal. Only the log of a job,
 // `/repos/<owner>/<name>/actions/jobs/<job>/logs`, is answered with the address to download it from.
 fn judged(method: &str, path: &str, answer: Answer, now: u64) -> Result<Answer, HostingError> {
+    // no time that is meant is past 32 bits, and a larger one would overflow the wait
     let number = |name: &str| {
         answer
             .header(name)
-            .and_then(|value| value.parse::<u64>().ok())
+            .and_then(|value| value.parse::<u32>().ok())
+            .map(u64::from)
     };
     let spent = match (number("retry-after"), number("x-ratelimit-remaining")) {
         (Some(after), _) => Some(now + after),
-        (None, Some(0)) => number("x-ratelimit-reset"),
+        (None, Some(0)) => number("x-ratelimit-reset").filter(|resets_at| *resets_at >= now),
         _ => None,
     };
     match (answer.status, spent) {
@@ -559,20 +611,28 @@ fn judged(method: &str, path: &str, answer: Answer, now: u64) -> Result<Answer, 
         (300..=399, _) if path.split('/').nth(4) == Some("actions") && path.ends_with("/logs") => {
             Ok(answer)
         }
-        (403 | 429, Some(resets_at)) => {
-            eprintln!(
-                "factory-engine: {method} {path} answered {}: the request budget is spent until {resets_at}",
-                answer.status
+        (403 | 429, spent)
+            if spent.is_some() || message(&answer).to_lowercase().contains("rate limit") =>
+        {
+            // the turns that wait say only that the budget is spent, so this names the request and the limit it met;
+            // `eprintln` would panic where the line cannot be written, and end the turn
+            let _ = writeln!(
+                io::stderr(),
+                "factory-engine: {method} {path} answered {}: {}",
+                answer.status,
+                message(&answer).escape_debug()
             );
-            Err(HostingError::Spent { resets_at })
+            Err(HostingError::Spent {
+                resets_at: spent.unwrap_or(now + 60),
+            })
         }
         (429 | 500..=599, _) => Err(transient(method, path, &answer)),
         // another merge moved the base branch at the same moment
         (405, _) if message(&answer).starts_with("Base branch was modified") => {
             Err(transient(method, path, &answer))
         }
-        (401, _) => Err(HostingError::Refused(format!(
-            "{method} {path} answered 401: {}; log in to `gh` on this machine and answer `retry`",
+        (401, _) => Err(HostingError::Login(format!(
+            "{method} {path} answered 401: {}",
             message(&answer)
         ))),
         _ => Err(HostingError::Refused(format!(
@@ -584,13 +644,11 @@ fn judged(method: &str, path: &str, answer: Answer, now: u64) -> Result<Answer, 
 }
 
 fn transient(method: &str, path: &str, answer: &Answer) -> HostingError {
-    let problem = format!(
+    HostingError::Transient(format!(
         "{method} {path} answered {}: {}",
         answer.status,
         message(answer)
-    );
-    eprintln!("factory-engine: the hosting failed for a while, retrying: {problem}");
-    HostingError::Transient(problem)
+    ))
 }
 
 fn message(answer: &Answer) -> String {
@@ -632,6 +690,8 @@ fn tail(log: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+
     use super::*;
 
     #[test]
@@ -677,23 +737,74 @@ mod tests {
                 Some(HostingError::Spent { resets_at: 4600 })
             );
         }
-        let secondary = [("retry-after", "60"), ("x-ratelimit-remaining", "12")];
+        // a secondary limit comes with requests left, and its message need not name a limit
+        let secondary = [("retry-after", "90"), ("x-ratelimit-remaining", "12")];
+        let secondary = Answer {
+            headers: answer(403, &secondary).headers,
+            ..said(403, "You have triggered an abuse detection mechanism.")
+        };
         assert_eq!(
-            judged_at(403, &secondary).err(),
-            Some(HostingError::Spent { resets_at: 1060 })
+            judged("GET", "/repos/o/r", secondary, 1_000).err(),
+            Some(HostingError::Spent { resets_at: 1090 })
         );
     }
 
     #[test]
-    fn a_limit_with_no_time_is_retried_and_a_plain_403_refused() {
-        assert!(matches!(
-            judged_at(429, &[]),
-            Err(HostingError::Transient(_))
-        ));
-        assert!(matches!(
-            judged_at(403, &[("x-ratelimit-remaining", "12")]),
-            Err(HostingError::Refused(_))
-        ));
+    fn a_spent_budget_waits_until_its_reset_also_when_the_log_is_full() {
+        // the test above once more, in a process that cannot write its standard error
+        let name = "tests::a_spent_budget_waits_until_the_reset_the_hosting_names";
+        let ran = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", name])
+            .stderr(File::options().write(true).open("/dev/full").unwrap())
+            .output()
+            .unwrap();
+        let told = String::from_utf8_lossy(&ran.stdout);
+        assert!(told.contains("test result: ok. 1 passed"), "{told}");
+    }
+
+    #[test]
+    fn a_limit_that_names_no_time_to_come_is_a_spent_budget_for_a_minute() {
+        let secondary = "You have exceeded a secondary rate limit. Please wait a few minutes.";
+        for (status, message) in [(403, secondary), (429, "Rate limit exceeded")] {
+            let answer = judged("GET", "/repos/o/r", said(status, message), 1_000);
+            assert_eq!(answer.err(), Some(HostingError::Spent { resets_at: 1_060 }));
+            // none, one that the clock of this machine has passed, one that is no number, and one past every clock
+            for reset in [
+                None,
+                Some(("x-ratelimit-reset", "999")),
+                Some(("retry-after", "Fri, 01 Jan 2100 00:00:00 GMT")),
+                Some(("retry-after", "18446744073709551615")),
+            ] {
+                let mut headers = vec![("x-ratelimit-remaining", "0")];
+                headers.extend(reset);
+                assert_eq!(
+                    judged_at(status, &headers).err(),
+                    Some(HostingError::Spent { resets_at: 1_060 }),
+                    "{status} {reset:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_401_or_a_403_that_names_no_limit_is_refused_and_such_a_429_tried_again() {
+        // every answer names the requests left and the reset
+        let left = [
+            ("x-ratelimit-remaining", "12"),
+            ("x-ratelimit-reset", "4600"),
+        ];
+        let answered = |status| {
+            let answer = Answer {
+                headers: answer(status, &left).headers,
+                ..said(status, "Resource not accessible by personal access token")
+            };
+            judged("GET", "/repos/o/r", answer, 1_000).err()
+        };
+        // the text alone: the stop of a step adds the advice to log in, which a cleanup cannot give
+        let login = "GET /repos/o/r answered 401: Resource not accessible by personal access token";
+        assert_eq!(answered(401), Some(HostingError::Login(login.into())));
+        assert!(matches!(answered(403), Some(HostingError::Refused(_))));
+        assert!(matches!(answered(429), Some(HostingError::Transient(_))));
     }
 
     #[test]
@@ -754,6 +865,81 @@ mod tests {
     }
 
     #[test]
+    fn a_log_of_a_red_check_is_left_out_for_a_refusal_and_at_the_last_read_for_a_failure() {
+        let path = "/repos/o/r/actions/jobs/1/logs";
+        let signed = "https://logs.example/1?signature=s";
+        let answered =
+            |status, headers: &[(&str, &str)]| judged("GET", path, answer(status, headers), 1_000);
+        let located = || answered(302, &[("location", signed)]);
+        let read_at = |last, located, downloaded| {
+            log_from(path, last, located, |location| {
+                assert_eq!(location, signed);
+                downloaded
+            })
+        };
+        let read = |located, downloaded| read_at(false, located, downloaded);
+        let sentence = |said: &str| Ok(format!("(the log of this job {said})"));
+
+        let log = Answer {
+            body: b"FAIL exists\n".to_vec(),
+            ..answer(200, &[])
+        };
+        assert_eq!(read(located(), Ok(log)), Ok("FAIL exists".into()));
+        assert_eq!(
+            read(answered(410, &[]), Ok(answer(200, &[]))),
+            sentence("could not be read")
+        );
+        // an address that leads on is not followed
+        for status in [302, 403, 404] {
+            assert_eq!(
+                read(located(), Ok(answer(status, &[]))),
+                sentence("could not be downloaded")
+            );
+        }
+        let forged = answered(302, &[("location", "https://logs.example/\u{1b}")]);
+        assert_eq!(
+            read(forged, Ok(answer(200, &[]))),
+            sentence("has an address that was refused")
+        );
+
+        // what passes by itself is asked for again, and no message holds the signed address
+        let failed = |problem: &str| Err(HostingError::Transient(problem.into()));
+        let down = format!("GET {path} answered 503: API rate limit exceeded");
+        assert_eq!(
+            read(answered(503, &[]), Ok(answer(200, &[]))),
+            failed(&down)
+        );
+        assert_eq!(read(located(), Ok(answer(503, &[]))), failed(&down));
+        let cut = "the hosting was not reached: timeout";
+        let unreached = || Err(HostingError::Transient(cut.into()));
+        assert_eq!(read(located(), unreached()), failed(cut));
+        let spent = [
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", "4600"),
+        ];
+        let waits = || Err(HostingError::Spent { resets_at: 4600 });
+        assert_eq!(read(answered(403, &spent), Ok(answer(200, &[]))), waits());
+        // the host of the logs, asked without the login, says nothing of the requests left to it
+        let limited = || Ok(answer(429, &spent));
+        let busy = format!("GET {path} answered 429: API rate limit exceeded");
+        assert_eq!(read(located(), limited()), failed(&busy));
+
+        // nothing asks again after the last read, which only the budget holds up
+        let last = |located, downloaded| read_at(true, located, downloaded);
+        assert_eq!(
+            last(answered(503, &[]), Ok(answer(200, &[]))),
+            sentence("could not be read")
+        );
+        for downloaded in [unreached(), Ok(answer(503, &[])), limited()] {
+            assert_eq!(
+                last(located(), downloaded),
+                sentence("could not be downloaded")
+            );
+        }
+        assert_eq!(last(answered(403, &spent), Ok(answer(200, &[]))), waits());
+    }
+
+    #[test]
     fn the_section_of_a_red_commit_status_holds_its_address_and_its_description() {
         let status = json!({
             "context": "ci/deploy",
@@ -776,6 +962,27 @@ mod tests {
         assert_eq!(pull_of(&merged).unwrap().state, PullState::Merged);
         assert_eq!(pull_of(&closed).unwrap().state, PullState::Closed);
         assert_eq!(pull_of(&conflicting).unwrap().conflicts, Some(true));
+    }
+
+    #[test]
+    fn a_request_body_reaches_the_hosting_with_every_character_it_holds() {
+        let letters = (0..0x180).filter_map(char::from_u32);
+        let text: String = letters
+            .chain(['\u{2028}', '\u{feff}', '\u{1f980}'])
+            .collect();
+        let body = json!({"title": text});
+        let value = quoted_json(&body).unwrap();
+        assert!(!value.contains(char::is_control), "{value:?}");
+        // as curl reads it: a backslash gives the character after it
+        let mut read = String::new();
+        let mut letters = value.chars();
+        while let Some(letter) = letters.next() {
+            read.push(match letter {
+                '\\' => letters.next().unwrap(),
+                other => other,
+            });
+        }
+        assert_eq!(serde_json::from_str::<Value>(&read).unwrap(), body);
     }
 
     #[test]

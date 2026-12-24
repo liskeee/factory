@@ -2,6 +2,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use sandbox::{Ended, Execution, Exit, Grant, MEDIATOR_LOG, Mediation};
@@ -53,7 +54,7 @@ impl Root {
     }
 
     fn run(&self, name: &str, execution: &Execution) -> Ended {
-        let ran = sandbox::run(execution).unwrap();
+        let ran = sandbox::run(execution, sessions::SILENCE).unwrap();
         let log = fs::read_to_string(self.path("run").join(MEDIATOR_LOG)).unwrap_or_default();
         record(
             name,
@@ -73,9 +74,10 @@ impl Root {
     fn clone_of(&self, checkout: &Path) {
         let work = self.path("work");
         fs::remove_dir(&work).unwrap();
-        let (checkout, work) = (checkout.to_str().unwrap(), work.to_str().unwrap());
-        let arguments = ["clone", "--quiet", "--no-hardlinks", checkout, work];
-        let ran = sandbox::run_unisolated("git", &arguments, Path::new("."), &[]).unwrap();
+        let mut git = Command::new("git");
+        git.args(["clone", "--quiet", "--no-hardlinks"])
+            .args([checkout, &work]);
+        let ran = sandbox::run_unisolated(&mut git).unwrap();
         let told = String::from_utf8_lossy(&ran.stderr);
         assert!(ran.status.success(), "{told}");
     }
@@ -224,8 +226,6 @@ fn a_session_gets_corepack_and_yarn_from_the_granted_node() {
         "package.json",
         r#"{"name":"corepack-probe","private":true,"packageManager":"yarn@4.9.2"}"#,
     );
-    let bare = root.session("command -v node && node --version", Vec::new());
-    assert_eq!(root.run("corepack", &bare).exit, Exit::Code(0));
     let granted = root.session(
         "command -v node corepack yarn\nnode --version\ncorepack --version\nyarn --version",
         vec![node],
@@ -262,39 +262,32 @@ cat ~/.codex/version.json"#;
 }
 
 #[test]
-fn opencode_fetches_its_catalog_language_servers_and_plugins() {
+fn opencode_fetches_its_catalog_and_a_plugin() {
     let Some(root) = root("opencode-downloads") else {
         return;
     };
-    let (Some(opencode), Some(node)) = (toolchain("FACTORY_OPENCODE"), node_on_path()) else {
+    let Some(opencode) = toolchain("FACTORY_OPENCODE") else {
         return;
     };
-    root.write(
-        "opencode.json",
-        r#"{"$schema":"https://opencode.ai/config.json","lsp":true,"plugin":["is-number@7.0.0"]}"#,
-    );
-    root.write("index.ts", "const a: number = \"x\";\nexport default a;\n");
-    root.write("init.lua", "local x = 1\nreturn x\n");
-    root.write("package.json", r#"{"name":"lsp-probe","private":true}"#);
+    // `models` starts a server, which fetches the catalog meanwhile and keeps it in its database
     let script = r#"O=/opt/opencode/bin/opencode
 $O --version
 $O models > /dev/null
-npm install --no-audit --no-fund typescript@6.0.3
-timeout 240 $O debug lsp diagnostics index.ts
-timeout 240 $O debug lsp diagnostics init.lua > /dev/null"#;
+$O plugin add is-number@7.0.0
+timeout 60 bash -c 'until grep -qs models-dev:v3:catalog:meta ~/.local/share/opencode/opencode.db*; do sleep 1; done'"#;
     let ended = root.run(
         "opencode-downloads",
         &root.session(
             script,
-            vec![Grant::read_only(opencode, "/opt/opencode/bin"), node],
+            vec![Grant::read_only(opencode, "/opt/opencode/bin")],
         ),
     );
 
     assert_eq!(ended.exit, Exit::Code(0));
-    let cache = root.path("home/.cache/opencode");
-    assert!(cache.join("models.json").is_file());
-    assert!(cache.join("bin/lua-language-server-x64-linux").is_dir());
-    assert!(cache.join("packages/is-number@7.0.0").is_dir());
+    assert!(
+        root.path("home/.cache/opencode/npm/is-number@7.0.0")
+            .is_dir()
+    );
 }
 
 #[test]

@@ -1,39 +1,45 @@
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use contracts::{
     FILE_LIMIT, FOLDER_LIMIT, Failure, FolderFile, LimitWindow, Progress, RepositoryCommit,
-    SessionOrder, SessionReport, SessionStart, SessionUsage, write_message,
+    SessionCause, SessionOrder, SessionReport, SessionStart, SessionUsage, write_message,
 };
 use repositories::{Handed, WorkClone};
-use sandbox::{Execution, Grant, Killer, Mediation, Role, SESSION_HOME};
+use sandbox::{
+    Execution, Exit, Grant, Killer, Mediation, Role, SESSION_HOME, entries, mend_tree, remove_tree,
+};
 use sessions::{
-    Acp, AcpConfiguration, AcpLaunch, AcpSession, Capability, ClassEntry, ClaudeCode,
-    ClaudeCodeSession, ClaudeLaunch, Codex, CodexLaunch, CodexSession, FirstMessage,
-    HarnessSession, LiveQuestion, Observation, REMINDER, SessionRepository, SkillDelivery,
-    StandInHarness, StandInSession, Usage,
+    Acp, AcpConfiguration, AcpLaunch, AcpSession, Capability, ClaudeCode, ClaudeCodeSession,
+    ClaudeLaunch, Codex, CodexLaunch, CodexSession, FirstMessage, HarnessSession, LiveQuestion,
+    Observation, PROGRESS, REMINDER, SessionRepository, SkillDelivery, StandInHarness,
+    StandInSession, Usage,
 };
 
-use crate::Options;
+use crate::{Options, locks, readiness};
 
-pub const UNRESOLVED: &str = "unresolved-execution";
 const SILENT: &str = "the session showed no sign of life for 30 minutes";
+const LOGIN_REPLACED: &str = "the login of the harness on this machine was replaced while the session ran, and the one it began with was refused";
 const STEPS: &str = "steps";
 const FACTORY_FILES: &str = "factory";
 const REQUEST: &str = "factory/request.md";
 const RESULT_LIMIT: u64 = 1_000_000;
-// the running total goes to the engine when it changed, at most once in this time
-const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
+// of a path of steps, in bytes: it also bounds how deep they go, and the store takes any such path; a clone in which Git
+// failed is cut to it too, since Git holds each level open and may as a rule hold no more than 1024 files
+const PATH_LIMIT: usize = 1000;
 const ASKED_QUESTION_CHARS: usize = 100_000;
 const ASKED_RECOMMENDATION_CHARS: usize = 10_000;
+// the end of the log of a harness that a reason quotes, and the last bytes of the file it is read from
+const LOG_END_CHARS: usize = 300;
+const LOG_END_BYTES: u64 = 4096;
 const FOLDER: &str = "/factory/folder";
 const INPUTS: &str = "/factory/inputs";
 const RESULT_DIRECTORY: &str = "/factory/result";
@@ -50,6 +56,8 @@ const CACHES: [(&str, &str); 4] = [
     ("npm_config_cache", "npm"),
     ("CARGO_HOME", "cargo"),
 ];
+// in the state directory: where the sessions of Claude Code renew their one login, one after another
+pub const LOGIN_DIRECTORY: &str = "login/claude-code";
 pub const STAND_IN: &str = "stand-in";
 pub const CLAUDE_CODE: &str = "claude-code";
 pub const CODEX: &str = "codex";
@@ -74,8 +82,8 @@ struct HeldClone {
     clone: WorkClone,
 }
 
-// The engine closes the connection of a session to stop it, as when the owner ends the work; a gone engine does the same.
-// The connection also carries the running total of the session to the engine.
+// The engine closes its writing half of the connection of a session to stop it, as when the owner ends the work, and
+// waits for the report; a gone engine closes both. The connection also carries the running total of the session.
 #[derive(Clone, Default)]
 pub struct EngineWatch {
     held: Arc<Mutex<(bool, Option<Killer>)>>,
@@ -88,15 +96,25 @@ type Sent = (u64, Instant);
 type ToEngine = (UnixStream, Option<Sent>);
 
 impl EngineWatch {
+    // Started with the lock of the work held. A session given up before that is not begun: the cleanup of its work may
+    // be done already, and what the session makes would stay for good.
     pub fn start(connection: &UnixStream) -> io::Result<EngineWatch> {
         let watch = EngineWatch {
             held: Arc::default(),
             progress: Some(Arc::new(Mutex::new((connection.try_clone()?, None)))),
         };
         let mut connection = connection.try_clone()?;
+        // the engine sends nothing after the order, so a read returns only when it closes
+        connection.set_nonblocking(true)?;
+        let read = connection.read(&mut [0]);
+        connection.set_nonblocking(false)?;
+        if !read.is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock) {
+            return Err(io::Error::other(
+                "the engine gave up a session before it began",
+            ));
+        }
         let gone = watch.clone();
         thread::spawn(move || {
-            // the engine sends nothing after the order, so a read returns only when it closes
             let _ = connection.read(&mut [0]);
             let mut held = gone
                 .held
@@ -138,8 +156,9 @@ impl EngineWatch {
     }
 }
 
+// the running total goes to the engine when it changed, at most once in the time of `PROGRESS`
 fn due(last: Option<Sent>, tokens: u64, now: Instant) -> bool {
-    last.is_none_or(|(sent, at)| sent != tokens && now.duration_since(at) >= PROGRESS_INTERVAL)
+    last.is_none_or(|(sent, at)| sent != tokens && now.duration_since(at) >= PROGRESS)
 }
 
 pub fn run(options: &Options, order: &SessionOrder, engine: &EngineWatch) -> SessionReport {
@@ -147,21 +166,29 @@ pub fn run(options: &Options, order: &SessionOrder, engine: &EngineWatch) -> Ses
         Ok(report) => report,
         // a known reason, as when the role is lost during a session, so the step starts fresh
         Err(Failed::NotReady(role, said)) => {
-            eprintln!(
+            contracts::log(&format!(
                 "factory-executor: {} {} visit {}: no session started: {said}",
                 order.work, order.step, order.visit
-            );
+            ));
             SessionReport::Unfinished {
                 reason: format!(
                     "the {role} of the session was not ready, so the session did not start"
                 ),
                 known: true,
+                cause: None,
                 usage: SessionUsage::default(),
             }
         }
+        // its login went missing after the preparation
+        Err(Failed::Cut(reason, cause)) => SessionReport::Unfinished {
+            reason,
+            known: true,
+            cause: Some(cause),
+            usage: SessionUsage::default(),
+        },
         Err(Failed::Unresolved(description)) => SessionReport::Refused {
             failure: Failure {
-                code: UNRESOLVED.into(),
+                code: contracts::UNRESOLVED_EXECUTION.into(),
                 description: format!("work {}: {description}", order.work),
                 retry_safe: false,
                 problems: Vec::new(),
@@ -178,9 +205,12 @@ pub fn run(options: &Options, order: &SessionOrder, engine: &EngineWatch) -> Ses
     }
 }
 
-enum Failed {
+#[derive(Debug)]
+pub enum Failed {
     Unresolved(String),
     NotReady(Role, String),
+    // the harness cut its session, or has no login to start one on
+    Cut(String, SessionCause),
     Other(String),
 }
 
@@ -197,6 +227,18 @@ impl From<&str> for Failed {
 }
 
 fn failed(context: &str, error: io::Error) -> Failed {
+    // the sentence of a cap is the whole reason, also where the harness passed the cap during its start
+    if let Some(over) = sessions::over_limit(&error) {
+        return Failed::Other(over.to_string());
+    }
+    // so is that of a harness that cut its session, also where it did so at its start
+    if let Some(sign) = sessions::cut(&error) {
+        let cause = match sign.cause {
+            sessions::Cause::Limit { resets_at } => SessionCause::Limit { resets_at },
+            sessions::Cause::Login => SessionCause::Login,
+        };
+        return Failed::Cut(contracts::escaped(&sign.reason), cause);
+    }
     let description = contracts::escaped(&format!("{context}: {error}"));
     if let Some(role) = sandbox::not_ready(&error) {
         return Failed::NotReady(role, description);
@@ -207,12 +249,12 @@ fn failed(context: &str, error: io::Error) -> Failed {
     }
 }
 
-enum Harness<'a> {
+// A harness as this machine has it: its program and then its login, or the home that holds the login of an ACP one.
+pub enum Harness<'a> {
     StandIn(&'a Path),
-    ClaudeCode(PathBuf, &'static str, PathBuf),
-    Codex(PathBuf, &'static str, PathBuf),
-    // with no class entry the session runs on the default model of the harness
-    Acp(Box<AcpConfiguration>, PathBuf, Option<ClassEntry>, PathBuf),
+    ClaudeCode(PathBuf, PathBuf),
+    Codex(PathBuf, PathBuf),
+    Acp(Box<AcpConfiguration>, PathBuf, PathBuf),
 }
 
 impl Harness<'_> {
@@ -228,11 +270,10 @@ impl Harness<'_> {
 
 const NO_HOME: &str = "HOME names no home directory to find the login of a harness in";
 
-fn no_model(order: &SessionOrder) -> String {
-    format!(
-        "the harness {} has no model for the class {}",
-        order.harness, order.class
-    )
+// The model of an order for a harness whose adapter starts no session on a default one.
+fn model(order: &SessionOrder) -> Result<&str, String> {
+    let named = order.model.as_deref();
+    named.ok_or_else(|| format!("the order names no model for the harness {}", order.harness))
 }
 
 // Only the default place under HOME: a login kept elsewhere is a named limit of the first version (ticket 43).
@@ -248,53 +289,73 @@ fn installed_login(options: &Options, title: &str, place: &str) -> Result<PathBu
 // the link is bound with the right to write: it must hold the login and its lock alone.
 fn codex_login(home: &Path) -> Result<PathBuf, Failed> {
     let place = home.join(sessions::CODEX_LOGIN);
-    if !place.is_file() {
-        return Err(no_login("Codex", &place));
-    }
+    let missing = || no_login("Codex", &place);
     let own_directory = format!(
         "move the login into a directory that holds nothing else and leave a link to it at {}",
         place.display()
     );
-    if !place.is_symlink() {
-        return Err(format!(
-            "Codex keeps its login in a plain file at {}: {own_directory}",
-            place.display()
-        )
-        .into());
+    let Ok(leads) = fs::read_link(&place) else {
+        return Err(match place.is_file() {
+            true => held(&format!(
+                "Codex keeps its login in a plain file at {} on this machine: {own_directory}",
+                place.display()
+            )),
+            false => missing(),
+        });
+    };
+    let named = place.parent().unwrap_or(home).join(leads);
+    let (Some(directory), Some(file)) = (named.parent(), named.file_name()) else {
+        return Err(missing());
+    };
+    let directory = directory.canonicalize().map_err(|_| missing())?;
+    let login = directory.join(file);
+    // every session on Codex writes there, so a link in it may lead to any directory of the owner
+    if login.is_symlink() {
+        return Err(held(&format!(
+            "a link stands in place of the Codex login at {} on this machine: remove it and log in with Codex itself",
+            login.display()
+        )));
+    }
+    if !login.is_file() {
+        return Err(missing());
     }
     let unreadable = |error: io::Error| format!("{}: {error}", place.display());
-    let login = place.canonicalize().map_err(unreadable)?;
-    let (Some(directory), Some(file)) = (login.parent(), login.file_name()) else {
-        return Err(no_login("Codex", &place));
-    };
     let mut lock = file.to_os_string();
     lock.push(".lock");
-    for entry in fs::read_dir(directory).map_err(unreadable)? {
+    for entry in fs::read_dir(&directory).map_err(unreadable)? {
         let name = entry.map_err(unreadable)?.file_name();
         if name != file && name != lock {
-            return Err(contracts::escaped(&format!(
-                "the Codex login rests in {} beside {}: {own_directory}",
+            return Err(held(&format!(
+                "the Codex login rests in {} beside {} on this machine: {own_directory}",
                 directory.display(),
                 name.to_string_lossy()
-            ))
-            .into());
+            )));
         }
     }
     Ok(login)
 }
 
 fn no_login(title: &str, place: &Path) -> Failed {
-    format!(
+    held(&format!(
         "{title} has no login at {} on this machine: log in with {title} itself",
         place.display()
-    )
-    .into()
+    ))
 }
 
-fn harness<'a>(options: &'a Options, order: &'a SessionOrder) -> Result<Harness<'a>, Failed> {
-    let located =
-        |program: Option<&str>| crate::programs::located(&options.state, &order.harness, program);
-    match order.harness.as_str() {
+// the harness is held with this reason, and no session starts
+fn held(reason: &str) -> Failed {
+    Failed::Cut(contracts::escaped(reason), SessionCause::Login)
+}
+
+// Asked before the start of a session is recorded, so that a work whose harness is not on this machine waits, and again
+// at the order of the session, since what it finds may have gone meanwhile.
+pub fn harness<'a>(
+    options: &'a Options,
+    harness: &str,
+    configuration: Option<&str>,
+) -> Result<Harness<'a>, Failed> {
+    let located = |program: Option<&str>| crate::programs::located(options, harness, program);
+    match harness {
         STAND_IN => {
             Ok(Harness::StandIn(options.harness.as_deref().ok_or(
                 "FACTORY_STAND_IN_HARNESS names no harness program",
@@ -302,19 +363,17 @@ fn harness<'a>(options: &'a Options, order: &'a SessionOrder) -> Result<Harness<
         }
         CLAUDE_CODE => {
             let program = located(None)?;
-            let model = sessions::class_model(&order.class).ok_or_else(|| no_model(order))?;
             let login = installed_login(options, "Claude Code", sessions::CLAUDE_CODE_LOGIN)?;
-            Ok(Harness::ClaudeCode(program, model, login))
+            Ok(Harness::ClaudeCode(program, login))
         }
         CODEX => {
             let release = located(None)?;
-            let model = sessions::codex_model(&order.class).ok_or_else(|| no_model(order))?;
             let login = codex_login(options.owner_home.as_deref().ok_or(NO_HOME)?)?;
-            Ok(Harness::Codex(release, model, login))
+            Ok(Harness::Codex(release, login))
         }
-        "opencode" => acp_harness(sessions::opencode(), located(None)?, options, order),
-        "antigravity" => acp_harness(sessions::antigravity(), located(None)?, options, order),
-        other => match &order.configuration {
+        "opencode" => acp_harness(sessions::opencode(), located(None)?, options),
+        "antigravity" => acp_harness(sessions::antigravity(), located(None)?, options),
+        other => match configuration {
             Some(text) => {
                 let configuration = AcpConfiguration::read(text).map_err(|faults| {
                     let faults: Vec<String> =
@@ -325,7 +384,7 @@ fn harness<'a>(options: &'a Options, order: &'a SessionOrder) -> Result<Harness<
                     ))
                 })?;
                 let release = located(Some(&configuration.program))?;
-                acp_harness(configuration, release, options, order)
+                acp_harness(configuration, release, options)
             }
             None => Err(format!("the executor has no adapter for the harness {other}").into()),
         },
@@ -336,46 +395,39 @@ fn acp_harness<'a>(
     configuration: AcpConfiguration,
     release: PathBuf,
     options: &Options,
-    order: &SessionOrder,
 ) -> Result<Harness<'a>, Failed> {
-    let model = match &configuration.models {
-        None => None,
-        Some(_) => Some(
-            configuration
-                .model(&order.class)
-                .cloned()
-                .ok_or_else(|| no_model(order))?,
-        ),
-    };
     let home = options.owner_home.as_deref().ok_or(NO_HOME)?;
     let missing = |place: &&String| !home.join(place).exists();
     if let Some(place) = configuration.login.iter().find(missing) {
         return Err(no_login(&configuration.title, &home.join(place)));
     }
-    Ok(Harness::Acp(
-        Box::new(configuration),
-        release,
-        model,
-        home.into(),
-    ))
+    Ok(Harness::Acp(Box::new(configuration), release, home.into()))
 }
 
-// The global Git identity of the machine, read before every session and recorded nowhere.
-pub fn identity() -> Option<(String, String)> {
+// The global Git identity of the machine, read before every session and recorded nowhere. The error is that of a Git
+// that told nothing, so that no owner is asked to set an identity that may be there.
+pub fn identity(limit: Duration) -> Result<Option<(String, String)>, String> {
     let read = |key: &str| {
-        let output = Command::new("git")
-            .args(["config", "--global", "--get", key])
-            .output()
-            .ok()?;
-        let value = String::from_utf8(output.stdout).ok()?.trim().to_string();
-        (output.status.success() && !value.is_empty() && !value.contains(char::is_control))
-            .then_some(value)
+        let mut git = Command::new("git");
+        git.args(["config", "--global", "--get", key]);
+        let output = match sandbox::run_unisolated_within(&mut git, limit) {
+            Ok(output) => output,
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                return Err(format!("cannot be read: `git` gave {error}"));
+            }
+            Err(_) => return Err("cannot be read without git".to_string()),
+        };
+        let value = String::from_utf8(output.stdout).unwrap_or_default();
+        let value = value.trim();
+        let plain =
+            output.status.success() && !value.is_empty() && !value.contains(char::is_control);
+        Ok(plain.then(|| value.to_string()))
     };
-    Some((read("user.name")?, read("user.email")?))
+    Ok(read("user.name")?.zip(read("user.email")?))
 }
 
 // Installs with mise, on the host and into a directory of the factory's own, what is not there
-// yet; a failure names the toolchain and its cause.
+// yet, one install at a time; a failure names the toolchain and its cause.
 pub fn toolchains(
     state: &Path,
     list: &[String],
@@ -396,14 +448,19 @@ pub fn toolchains(
             _ => return Err(failed("it is no name@version")),
         };
         let place = data.join("installs").join(name).join(version);
+        // mise makes `bin` before it is done, so a version that another work installs now is waited for
+        let _version = locks::lock(&place);
         if !place.join("bin").is_dir() {
-            let output = Command::new("mise")
-                .args(["install", "--yes", toolchain])
+            // shortcut: an install has no time limit, and one that stalls holds every work that misses a version for
+            // good; give it a time limit once an install is seen to stall
+            let _installs = locks::lock(&data);
+            let mut mise = Command::new("mise");
+            mise.args(["install", "--yes", toolchain])
                 .env("MISE_DATA_DIR", &data)
                 .env("MISE_CACHE_DIR", data.join("cache"))
                 // without its Corepack shims a session has no pnpm and no yarn on a read-only Node
-                .env("MISE_NODE_COREPACK", "1")
-                .output()
+                .env("MISE_NODE_COREPACK", "1");
+            let output = sandbox::run_unisolated(&mut mise)
                 .map_err(|error| failed(&format!("cannot run mise: {error}")))?;
             if output.status.success() && !place.join("bin").is_dir() {
                 return Err(failed("mise installed it with no bin directory"));
@@ -427,8 +484,11 @@ fn run_session(
     if !crate::operation::branch(&order.branch) {
         return Err(format!("refused the branch {}", contracts::escaped(&order.branch)).into());
     }
-    let harness = harness(options, order)?;
-    let identity = identity().ok_or("this machine has no commit identity")?;
+    let harness = harness(options, &order.harness, order.configuration.as_deref())?;
+    readiness::gate().map_err(|error| failed(readiness::NO_EXECUTION, error))?;
+    let identity = identity(readiness::ANSWER)
+        .map_err(|fault| format!("the commit identity {fault}"))?
+        .ok_or("this machine has no commit identity")?;
     let toolchains = toolchains(&options.state, &order.toolchains)
         .map_err(|(toolchain, cause)| format!("the install of {toolchain} failed: {cause}"))?;
     let harness_tools = match &harness {
@@ -438,13 +498,6 @@ fn run_session(
         })?,
         _ => Vec::new(),
     };
-    if !sandbox::available() {
-        return Err(format!(
-            "sessions run only under isolation, and {} is missing",
-            sandbox::BUBBLEWRAP
-        )
-        .into());
-    }
     let root = options.state.join("works").join(name(&order.work)?);
     let layout = Layout {
         folder: root.join("folder"),
@@ -470,24 +523,22 @@ fn run_session(
             &layout.folder,
             order.folder.iter().map(|file| (Path::new(""), file)),
         )?;
-        let steps = layout.folder.join(STEPS);
-        fs::create_dir_all(&steps).map_err(|error| format!("{}: {error}", steps.display()))?;
-    }
-    let factory_files = layout.folder.join(FACTORY_FILES);
-    if !first {
-        // the files of steps stay as the session before left them, and what the owner sent since is here;
-        // `factory/` rests in the root of the work folder, which the session may have left with no write
-        // permission, and is then made once more in a mended folder
-        if fresh_directory(&factory_files).is_err() {
-            make_writable(&layout.folder)
-                .map_err(|error| format!("{}: {error}", layout.folder.display()))?;
-            fresh_directory(&factory_files)?;
-        }
+    } else {
+        // the files of steps stay as the session before left them, what it left beside them goes, and what the owner
+        // sent since is here; a work folder the session left with no write permission is mended for that
+        clear_root(&layout.folder)
+            .or_else(|_| {
+                make_writable(&layout.folder)?;
+                clear_root(&layout.folder)
+            })
+            .map_err(|error| format!("{}: {error}", layout.folder.display()))?;
         let sent = order.folder.iter();
         let sent = sent.filter(|file| file.path.starts_with("factory/"));
         write_files(&layout.folder, sent.map(|file| (Path::new(""), file)))?;
     }
-    for directory in [&factory_files, &layout.cache] {
+    let steps = layout.folder.join(STEPS);
+    let factory_files = layout.folder.join(FACTORY_FILES);
+    for directory in [&steps, &factory_files, &layout.cache] {
         fs::create_dir_all(directory)
             .map_err(|error| format!("{}: {error}", directory.display()))?;
     }
@@ -517,7 +568,7 @@ fn run_session(
                 .map(|file| (Path::new(FOLDER).join(&file.path), factory_kind(&file.path))),
         )
         .collect();
-    let clones = prepare_clones(options, order, &layout, first)?;
+    let clones = prepare_clones(options, order, &layout.repositories, first)?;
     if first {
         fs::write(&prepared, &visit).map_err(|error| format!("{}: {error}", prepared.display()))?;
     }
@@ -565,6 +616,7 @@ fn run_session(
         request: &order.request,
         folder: Path::new(FOLDER),
         inputs: &inputs,
+        note: order.note.as_deref(),
         skill: order.skill.as_deref(),
         skill_delivery,
         repositories: &repositories,
@@ -614,7 +666,7 @@ fn run_session(
                     .map_err(|error| failed("cannot start the stand-in harness", error))?,
             )
         }
-        Harness::ClaudeCode(program, model, login) => {
+        Harness::ClaudeCode(program, login) => {
             let mut added: Vec<PathBuf> = repositories
                 .iter()
                 .map(|repository| repository.path.clone())
@@ -622,8 +674,10 @@ fn run_session(
             added.extend([PathBuf::from(INPUTS), PathBuf::from(RESULT_DIRECTORY)]);
             let launch = ClaudeLaunch {
                 first_message: &message,
-                model,
+                model: model(order)?,
+                effort: order.effort.as_deref(),
                 login: &login,
+                login_directory: &options.state.join(LOGIN_DIRECTORY),
                 directory: Path::new(FOLDER),
                 added: &added,
                 home: &layout.home,
@@ -639,10 +693,11 @@ fn run_session(
                     .map_err(|error| failed("cannot start Claude Code", error))?,
             )
         }
-        Harness::Codex(release, model, login) => {
+        Harness::Codex(release, login) => {
             let launch = CodexLaunch {
                 first_message: &message,
-                model,
+                model: model(order)?,
+                effort: order.effort.as_deref(),
                 login: &login,
                 directory: Path::new(FOLDER),
                 home: &layout.home,
@@ -651,34 +706,44 @@ fn run_session(
             };
             let codex = Codex {
                 release,
+                handshake: sessions::HANDSHAKE,
                 silence: sessions::SILENCE,
             };
-            Box::new(
-                CodexSession::start(&codex, &launch, execution)
-                    .map_err(|error| failed("cannot start Codex", error))?,
-            )
+            let cannot_start = |error| failed("cannot start Codex", error);
+            let mut session =
+                CodexSession::start(&codex, &launch, execution).map_err(cannot_start)?;
+            // before the handshake, which may wait for an answer for a minute
+            engine.session_started(session.killer());
+            if let Err(error) = session.begin(&launch) {
+                return stopped(cannot_start(error), &mut session);
+            }
+            Box::new(session)
         }
-        Harness::Acp(configuration, release, model, home) => {
+        Harness::Acp(configuration, release, home) => {
+            let acp = Acp {
+                configuration: *configuration,
+                release,
+                handshake: sessions::HANDSHAKE,
+                silence: sessions::SILENCE,
+            };
             let launch = AcpLaunch {
                 first_message: &message,
-                model: model.as_ref().map(|entry| entry.model.as_str()),
-                effort: model.as_ref().and_then(|entry| entry.effort.as_deref()),
+                model: order.model.as_deref(),
+                effort: order.effort.as_deref(),
                 owner_home: &home,
                 directory: Path::new(FOLDER),
                 home: &layout.home,
                 private: &layout.login,
                 skills,
             };
-            let acp = Acp {
-                configuration: *configuration,
-                release,
-                silence: sessions::SILENCE,
-            };
-            Box::new(
-                AcpSession::start(&acp, &launch, execution).map_err(|error| {
-                    failed(&format!("cannot start {}", acp.configuration.title), error)
-                })?,
-            )
+            let cannot_start =
+                |error| failed(&format!("cannot start {}", acp.configuration.title), error);
+            let mut session = AcpSession::start(&acp, &launch, execution).map_err(cannot_start)?;
+            engine.session_started(session.killer());
+            if let Err(error) = session.begin(&launch) {
+                return stopped(cannot_start(error), &mut session);
+            }
+            Box::new(session)
         }
     };
     engine.session_started(session.killer());
@@ -690,22 +755,57 @@ fn run_session(
         identity: &identity,
         engine,
     };
-    stopped(supervised.run(), supervised.session)
+    supervised
+        .run()
+        .or_else(|error| stopped(error, supervised.session))
 }
 
-// An error of the session stops it. A stop that cannot confirm its end is then the error to report,
-// since the executor takes no more work after it.
-fn stopped(
-    report: Result<SessionReport, Failed>,
-    session: &mut dyn HarnessSession,
-) -> Result<SessionReport, Failed> {
-    if report.is_err()
-        && let Err(error) = session.stop()
+// The report of a session that an error ended, as where its harness refuses the start: it is stopped, and the step
+// starts fresh or, where the harness cut the session, waits for the harness. A stop that cannot confirm its end is then
+// the error to report, since the executor takes no more work after it.
+fn stopped(error: Failed, session: &mut dyn HarnessSession) -> Result<SessionReport, Failed> {
+    if let Err(error) = session.stop()
         && sandbox::unresolved(&error).is_some()
     {
         return Err(failed("the session", error));
     }
-    report
+    let (reason, cause) = match error {
+        Failed::Other(reason) => (reason, None),
+        Failed::Cut(reason, cause) => (reason, Some(cause)),
+        error => return Err(error),
+    };
+    Ok(SessionReport::Unfinished {
+        reason,
+        known: true,
+        cause,
+        usage: usage(session),
+    })
+}
+
+fn usage(session: &mut dyn HarnessSession) -> SessionUsage {
+    let Usage {
+        tokens,
+        context_at_start,
+        model,
+        harness_version,
+        seconds,
+        limits,
+    } = session.usage();
+    SessionUsage {
+        tokens,
+        context_at_start,
+        model,
+        harness_version,
+        seconds,
+        limits: limits
+            .into_iter()
+            .map(|limit| LimitWindow {
+                window: limit.window,
+                used_percent: limit.used_percent,
+                resets_at: limit.resets_at,
+            })
+            .collect(),
+    }
 }
 
 struct Supervised<'a> {
@@ -724,20 +824,15 @@ impl Supervised<'_> {
         loop {
             let observation = match self.session.observe() {
                 Ok(observation) => observation,
-                Err(error) => {
-                    if let Some(over) = sessions::over_limit(&error) {
-                        let reason = over.to_string();
-                        self.stop()?;
-                        self.log(&format!("ended the session: {reason}"));
-                        return Ok(self.unfinished(reason, true));
-                    }
-                    return Err(failed("the session", error));
-                }
+                Err(error) => match failed("the session", error) {
+                    cut @ Failed::Cut(..) => return self.cut(cut),
+                    error => return Err(error),
+                },
             };
             if let Observation::RoleLost(role) = observation {
                 return Ok(self.lost(role));
             }
-            self.log_running_total(&observation);
+            self.tell_running_total(&observation);
             if let Observation::Question(questions) = &observation {
                 self.log("ended the session: it asked a live question");
                 return self.hand_over(Some(asked(questions)));
@@ -749,12 +844,23 @@ impl Supervised<'_> {
                 // a repeat does not mend it, so the work stops for the owner with no fresh start
                 return Ok(SessionReport::UnreadableQuestion {
                     problem,
-                    usage: self.usage(),
+                    usage: usage(self.session),
                 });
             }
-            if self.layout.result_file.symlink_metadata().is_ok() {
+            // a session may write its result long before it ends its turn
+            if observation != Observation::Working
+                && self.layout.result_file.symlink_metadata().is_ok()
+            {
                 if observation != Observation::TurnEnded {
-                    return self.hand_over(None);
+                    let report = self.hand_over(None)?;
+                    return Ok(match (observation, report) {
+                        // a killed harness may leave half a result: the kill is the reason, not the refusal
+                        (
+                            Observation::Exited(Exit::Signal(signal)),
+                            SessionReport::Unfinished { .. },
+                        ) => self.killed(signal),
+                        (_, report) => report,
+                    });
                 }
                 // checked while the session lives, so that it may put a fault right; the check after its end counts alone
                 let fault = match handed_back(self.layout, &self.order.folder, None) {
@@ -788,30 +894,21 @@ impl Supervised<'_> {
                 }
                 Observation::TurnEnded => {
                     self.stop()?;
-                    return Ok(self.unfinished(
+                    return Ok(self.no_result(
                         "the session ended its turn with no result file after the reminder".into(),
-                        true,
                     ));
                 }
-                Observation::Exited(Some(status)) => {
-                    return Ok(self.unfinished(
-                        format!("the session exited with status {status} and no result file"),
-                        true,
-                    ));
+                Observation::Exited(Exit::Code(status)) => {
+                    return Ok(self.no_result(format!(
+                        "the session exited with status {status} and no result file"
+                    )));
                 }
-                Observation::Exited(None) => {
-                    return Ok(self.unfinished(
-                        "the session ended with no known reason and no result file".into(),
-                        false,
-                    ));
-                }
-                Observation::Silent => {
-                    self.stop()?;
-                    self.log(&format!("ended the session: {SILENT}"));
-                    return Ok(self.unfinished(SILENT.into(), true));
-                }
+                Observation::Exited(Exit::Signal(signal)) => return Ok(self.killed(signal)),
+                Observation::Silent => return self.given_up(SILENT),
+                // the harness is not held: a fresh session begins with the login the machine has now
+                Observation::LoginReplaced => return self.given_up(LOGIN_REPLACED),
                 Observation::RoleLost(role) => return Ok(self.lost(role)),
-                Observation::Question(_) | Observation::Unreadable(_) => {}
+                Observation::Question(_) | Observation::Unreadable(_) | Observation::Working => {}
             }
         }
     }
@@ -832,7 +929,7 @@ impl Supervised<'_> {
                 files,
                 removed,
                 commits,
-                usage: self.usage(),
+                usage: usage(self.session),
             },
             Commits::Refused((_, problem)) => {
                 self.unfinished(format!("the handover was refused: {problem}"), true)
@@ -846,49 +943,27 @@ impl Supervised<'_> {
             .map_err(|error| failed("the session", error))
     }
 
-    fn log_running_total(&mut self, observation: &Observation) {
+    fn tell_running_total(&mut self, observation: &Observation) {
         let event = match observation {
-            Observation::TurnEnded => "a turn ended",
-            Observation::Question(_) => "a live question is open",
+            Observation::TurnEnded => Some("a turn ended"),
+            Observation::Question(_) => Some("a live question is open"),
+            // the engine alone is told, or a long turn would fill the log
+            Observation::Working => None,
             _ => return,
         };
         if let Some(tokens) = self.session.usage().tokens {
-            self.log(&format!("{event}, running total {tokens} tokens"));
+            if let Some(event) = event {
+                self.log(&format!("{event}, running total {tokens} tokens"));
+            }
             self.engine.progress(tokens);
         }
     }
 
     fn log(&self, event: &str) {
-        eprintln!(
+        contracts::log(&format!(
             "factory-executor: {} {} visit {}: {event}",
             self.order.work, self.order.step, self.order.visit
-        );
-    }
-
-    fn usage(&mut self) -> SessionUsage {
-        let Usage {
-            tokens,
-            context_at_start,
-            model,
-            harness_version,
-            seconds,
-            limits,
-        } = self.session.usage();
-        SessionUsage {
-            tokens,
-            context_at_start,
-            model,
-            harness_version,
-            seconds,
-            limits: limits
-                .into_iter()
-                .map(|limit| LimitWindow {
-                    window: limit.window,
-                    used_percent: limit.used_percent,
-                    resets_at: limit.resets_at,
-                })
-                .collect(),
-        }
+        ));
     }
 
     fn lost(&mut self, role: Role) -> SessionReport {
@@ -898,13 +973,79 @@ impl Supervised<'_> {
         )
     }
 
+    // a fresh start does not mend what killed the harness, so the work stops for the owner at once
+    fn killed(&mut self, signal: i32) -> SessionReport {
+        let reason = killed_by(signal, self.session.log_file().as_deref());
+        self.unfinished(reason, false)
+    }
+
+    // A valid result that the session left before its harness cut it stands, as that of a killed harness does.
+    // shortcut: the handover tells neither the limit nor the login, so the next session on the harness starts and is
+    // cut as well; let the handover carry the cause once such a start is seen to cost more than seconds
+    fn cut(&mut self, cut: Failed) -> Result<SessionReport, Failed> {
+        match self.hand_over(None) {
+            handed @ (Ok(SessionReport::HandedOver { .. }) | Err(Failed::Unresolved(_))) => {
+                return handed;
+            }
+            // the harness has cut the session also where the machine fails here
+            Err(Failed::Other(error)) => {
+                self.log(&format!(
+                    "cannot hand over what the cut session left: {error}"
+                ));
+            }
+            _ => {}
+        }
+        // the stop may be what failed, so the session is stopped once more
+        stopped(cut, self.session)
+    }
+
+    fn given_up(&mut self, reason: &str) -> Result<SessionReport, Failed> {
+        self.stop()?;
+        self.log(&format!("ended the session: {reason}"));
+        Ok(self.unfinished(reason.into(), true))
+    }
+
+    // where the last turn ended in an error, the reason ends with what the harness said of it
+    fn no_result(&mut self, mut reason: String) -> SessionReport {
+        if let Some(said) = self.session.turn_error() {
+            reason = format!("{reason}: {}", contracts::escaped(said));
+        }
+        self.unfinished(reason, true)
+    }
+
     fn unfinished(&mut self, reason: String, known: bool) -> SessionReport {
         SessionReport::Unfinished {
             reason,
             known,
-            usage: self.usage(),
+            cause: None,
+            usage: usage(self.session),
         }
     }
+}
+
+// What the owner reads of a harness killed from outside: the name of the signal and the end of the log.
+fn killed_by(signal: i32, log: Option<&Path>) -> String {
+    // shown as `signal: 9 (SIGKILL)`, and with no name as `signal: 40`
+    let shown = ExitStatus::from_raw(signal).to_string();
+    let name = shown.split(['(', ')']).nth(1).unwrap_or(&shown);
+    // a log that cannot be read leaves the name alone and holds up no stop
+    let end = log.and_then(|log| log_end(log).ok()).unwrap_or_default();
+    match end.is_empty() {
+        true => name.into(),
+        false => format!("{name}: {}", contracts::escaped(&end)),
+    }
+}
+
+fn log_end(log: &Path) -> io::Result<String> {
+    let mut file = File::open(log)?;
+    let length = file.metadata()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(LOG_END_BYTES)))?;
+    let mut end = Vec::new();
+    file.read_to_end(&mut end)?;
+    let end = String::from_utf8_lossy(&end);
+    let end = end.trim();
+    let before = end.chars().count().saturating_sub(LOG_END_CHARS);
+    Ok(end.chars().skip(before).collect())
 }
 
 // One question result for one call of the question tool: every question, each with its own recommended option.
@@ -1029,7 +1170,7 @@ fn commits(
 fn prepare_clones(
     options: &Options,
     order: &SessionOrder,
-    layout: &Layout,
+    places: &Path,
     first: bool,
 ) -> Result<Vec<HeldClone>, Failed> {
     let mut clones = Vec::new();
@@ -1038,47 +1179,109 @@ fn prepare_clones(
         let directory = name(&repository.name)?;
         let in_repository =
             |error: io::Error| failed(&format!("repository {}", repository.name), error);
-        let place = layout.repositories.join(directory);
-        // after a question the clone stays as the session left it; one that is gone starts from the recorded commit
-        let left = !order.answered.is_empty() && place.exists();
-        let clone = WorkClone::ensure(&mirror, &place).map_err(in_repository)?;
+        let clone = WorkClone::at(&mirror, &places.join(directory), options.git_limit)
+            .map_err(in_repository)?;
         let start = match (&repository.commit, repository.writable) {
             (Some(commit), true) => commit.clone(),
             _ => repository.start.clone(),
         };
-        if first && !left {
-            let put_back = || {
-                if repository.writable {
-                    clone.put_back(&order.branch, &start)
-                } else {
-                    clone.put_back_read_only(&start)
-                }
+        // the mirror is held for a clone or a fetch and no longer: a checkout runs what a session left in its clone
+        let fetch = || {
+            let _mirror = locks::lock(&mirror);
+            clone.fetch()
+        };
+        let check_out = |clone: &WorkClone| {
+            if repository.writable {
+                clone.put_back(&order.branch, &start)
+            } else {
+                clone.put_back_read_only(&start)
+            }
+        };
+        // after an unfinished step and after a question the clone stays as the session left it
+        let kept = !first || !order.answered.is_empty();
+        let make_anew = || {
+            let draft = {
+                let _mirror = locks::lock(&mirror);
+                clone.draft(&start)?
             };
-            // a directory with no write permission holds Git, and so does the lock of the index that a
-            // killed Git left; Git then runs once more
-            match put_back() {
-                Err(error) if sandbox::unresolved(&error).is_none() => {
-                    let writable = make_writable(clone.path());
-                    remove_index_lock(clone.path());
-                    writable.and_then(|()| put_back())
-                }
-                put => put,
+            check_out(&draft)?;
+            // what a session left in a clone that is to be kept stays, around the new repository
+            let left = fs::read_dir(clone.path()).is_ok_and(|mut left| left.next().is_some());
+            if kept && left {
+                make_writable(clone.path())?;
+                fs::rename(draft.path().join(".git"), clone.path().join(".git"))?;
+                return remove_tree(draft.path());
             }
-            .map_err(in_repository)?;
-        } else if let Err(error) = clone.fetch() {
-            // a kept clone stays as the session left it, also where Git no longer runs in it
-            if sandbox::unresolved(&error).is_some() {
-                return Err(in_repository(error));
-            }
-            eprintln!(
-                "factory-executor: {} {} visit {}: the kept clone of {} did not take the heads of the mirror: {}",
+            // the old one goes only now that the recorded commit, which may be nowhere else, is in the new one
+            fresh_directory(clone.path()).map_err(io::Error::other)?;
+            fs::rename(draft.path(), clone.path())
+                .map_err(|error| io::Error::other(format!("{}: {error}", clone.path().display())))
+        };
+        let log = |said: &str, error: &io::Error| {
+            contracts::log(&format!(
+                "factory-executor: {} {} visit {}: the clone of {} {said}: {}",
                 order.work,
                 order.step,
                 order.visit,
                 repository.name,
                 contracts::escaped(&error.to_string())
-            );
+            ));
+        };
+        let git = clone.path().join(".git");
+        // before each session, since the put back does not meet every lock that a Git killed with its session, or with
+        // the executor, left behind: that of a merge refuses each later merge alone
+        repositories::remove_locks(&git);
+        // a clone with no repository in it is gone, whatever else a session left there
+        let gone = git
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+        if gone {
+            if clone.path().is_dir() {
+                log("gets a new repository", &io::Error::other("it held none"));
+            }
+            make_anew()
+        } else if !kept {
+            let put_back = || {
+                fetch()?;
+                check_out(&clone)
+            };
+            // a directory with no write permission holds Git, and so does one deeper than a path reaches; Git then runs
+            // once more, but not where it ran past its limit, since it would hold the mirror for as long again
+            match put_back() {
+                Err(error)
+                    if sandbox::unresolved(&error).is_none()
+                        && error.kind() != io::ErrorKind::TimedOut =>
+                {
+                    let mended = mend_tree(clone.path(), PATH_LIMIT);
+                    // those in a directory that took no write
+                    repositories::remove_locks(&git);
+                    mended.and_then(|()| put_back())
+                }
+                put => put,
+            }
+            .or_else(|error| {
+                if sandbox::unresolved(&error).is_some() {
+                    return Err(error);
+                }
+                log("is made anew", &error);
+                make_anew().map_err(|reason| match sandbox::unresolved(&reason) {
+                    Some(_) => reason,
+                    None => io::Error::other(format!(
+                        "{error}; the clone stays as it is, since none can be made anew: {reason}"
+                    )),
+                })
+            })
+        } else {
+            // also where Git no longer runs in it
+            fetch().or_else(|error| match sandbox::unresolved(&error) {
+                Some(_) => Err(error),
+                None => {
+                    log("is kept and did not take the heads of the mirror", &error);
+                    Ok(())
+                }
+            })
         }
+        .map_err(in_repository)?;
         clones.push(HeldClone {
             name: repository.name.clone(),
             writable: repository.writable,
@@ -1143,42 +1346,21 @@ fn fresh_directory(directory: &Path) -> Result<(), String> {
     fs::create_dir_all(directory).map_err(|error| format!("{}: {error}", directory.display()))
 }
 
-// A session runs as the user of the executor and may leave a directory that takes no write, as Go
-// leaves its module cache.
-pub fn remove_tree(directory: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(directory) {
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            make_writable(directory)?;
-            fs::remove_dir_all(directory)
+// Removes everything at the root of a work folder but the directory `steps/`; a link in its place goes too.
+fn clear_root(folder: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            fs::remove_file(entry.path())?;
+        } else if entry.file_name() != STEPS {
+            remove_tree(&entry.path())?;
         }
-        removed => removed,
-    }
-}
-
-// Every directory of the tree, for the user alone; a link is neither followed nor changed.
-fn make_writable(path: &Path) -> io::Result<()> {
-    let found = fs::symlink_metadata(path)?;
-    if !found.is_dir() {
-        return Ok(());
-    }
-    let mut permissions = found.permissions();
-    permissions.set_mode(permissions.mode() | 0o700);
-    fs::set_permissions(path, permissions)?;
-    for entry in fs::read_dir(path)? {
-        make_writable(&entry?.path())?;
     }
     Ok(())
 }
 
-// The lock of the index that a Git killed with its session, or with the executor, left behind; no Git
-// of the work runs now. A session may have put a link in place of `.git`, and nothing outside the
-// clone is removed.
-// shortcut: the lock of a reference still refuses the start, remove those too once one is met.
-fn remove_index_lock(clone: &Path) {
-    let git = clone.join(".git");
-    if git.symlink_metadata().is_ok_and(|found| found.is_dir()) {
-        let _ = fs::remove_file(git.join("index.lock"));
-    }
+fn make_writable(path: &Path) -> io::Result<()> {
+    mend_tree(path, usize::MAX)
 }
 
 fn remove_file(path: &Path) -> Result<(), String> {
@@ -1201,14 +1383,13 @@ fn handed_back(
     let (result, written) = match asked {
         Some(result) => (result, false),
         None => (
-            read_regular(&layout.result_file, RESULT_LIMIT)
+            read_regular(&layout.result, "result.json", RESULT_LIMIT)
                 .map_err(|problem| (Fault::BadResult, format!("the result file {problem}")))?,
             true,
         ),
     };
     let folder = &layout.folder;
     let steps = folder.join(STEPS);
-    let mut found = Vec::new();
     for directory in [folder, &steps] {
         match directory.symlink_metadata() {
             Ok(metadata) if metadata.is_dir() => {}
@@ -1216,7 +1397,10 @@ fn handed_back(
             _ => return Err(size(format!("{} is not a directory", directory.display()))),
         }
     }
-    list(&steps, STEPS, &mut found).map_err(size)?;
+    let (found, fault) = files_of_steps(folder).map_err(size)?;
+    if let Some(problem) = fault {
+        return Err(size(problem));
+    }
     if let Some(problem) = written
         .then(|| contracts::result_fault(&result, &found))
         .flatten()
@@ -1236,7 +1420,7 @@ fn handed_back(
     let mut total = 0;
     let mut changed = Vec::new();
     for path in found {
-        let content = read_regular(&folder.join(&path), FILE_LIMIT)
+        let content = read_regular(folder, &path, FILE_LIMIT)
             .map_err(|problem| size(format!("{path} {problem}")))?;
         total += content.len() as u64;
         if total > FOLDER_LIMIT {
@@ -1251,17 +1435,18 @@ fn handed_back(
     Ok((result, changed, removed))
 }
 
-pub fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(flags.bits() as i32)
-        .open(path)
-        .map_err(|error| format!("cannot be opened as a regular file: {error}"))?;
-    let metadata = file.metadata().map_err(|error| error.to_string())?;
-    if !metadata.is_file() {
-        return Err("is not a regular file".into());
-    }
+// A file by its path in a directory that a session writes. The session may still run and put a link in place of any
+// part of the path, so none is followed.
+pub fn read_regular(directory: &Path, path: &str, limit: u64) -> Result<Vec<u8>, String> {
+    let mut parts: Vec<&str> = path.split('/').collect();
+    let name = parts.pop().unwrap_or_default();
+    let file = sessions::open_beneath(directory, &parts, name).map_err(|error| {
+        match error.raw_os_error() {
+            Some(_) => format!("cannot be opened as a regular file: {error}"),
+            // opened, and of another kind
+            None => "is not a regular file".into(),
+        }
+    })?;
     let mut content = Vec::new();
     file.take(limit + 1)
         .read_to_end(&mut content)
@@ -1272,47 +1457,76 @@ pub fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     Ok(content)
 }
 
-fn list(directory: &Path, prefix: &str, found: &mut Vec<String>) -> Result<(), String> {
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("{prefix}: {error}")),
-    };
-    let mut entries: Vec<_> = entries
-        .collect::<Result<_, _>>()
-        .map_err(|error| format!("{prefix}: {error}"))?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let file_name = entry.file_name();
-        let file_name = file_name
-            .to_str()
-            .ok_or_else(|| format!("{prefix} holds a name that is not UTF-8"))?;
-        if file_name.chars().any(char::is_control) {
-            return Err(format!(
-                "{prefix} holds a name with a control character: {}",
-                contracts::escaped(file_name)
-            ));
-        }
-        let path = format!("{prefix}/{file_name}");
-        // the store is a Git repository: it keeps nothing of this name, and its Git would work inside it
-        if file_name.eq_ignore_ascii_case(".git") {
-            return Err(format!(
-                "{path} is named .git, which the work folder cannot keep"
-            ));
-        }
-        let metadata = entry
-            .path()
-            .symlink_metadata()
-            .map_err(|error| format!("{path}: {error}"))?;
-        if metadata.is_dir() {
-            list(&entry.path(), &path, found)?;
-        } else if metadata.is_file() {
+// The files of steps in the order of their names, and the first thing there that the work folder cannot keep. A link, a
+// special file, a name that is not UTF-8 and a path over the limit are no file of it. The session may still run and put
+// a link in place of a directory, so each is opened from the one above it, and it decides how deep the tree is, so the
+// walk does not call itself.
+pub fn files_of_steps(folder: &Path) -> Result<(Vec<String>, Option<String>), String> {
+    let (mut found, mut fault) = (Vec::new(), None);
+    // what is left to look at, the next one last, and whether it is a directory
+    let mut left = vec![(STEPS.to_string(), true)];
+    while let Some((path, directory)) = left.pop() {
+        if !directory {
             found.push(path);
-        } else {
-            return Err(format!("{path} is not a regular file or a directory"));
+            continue;
         }
+        let parts: Vec<&str> = path.split('/').collect();
+        let listed = sessions::directory_beneath(folder, &parts)
+            .and_then(|directory| entries(&directory)?.collect::<io::Result<Vec<_>>>());
+        let mut listed = match listed {
+            Ok(listed) => listed,
+            // it is no directory any more
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(contracts::escaped(&format!("{path}: {error}"))),
+        };
+        listed.sort_by_key(|entry| entry.file_name());
+        let mut refuse = |problem: String| {
+            fault.get_or_insert(problem);
+        };
+        let next = left.len();
+        for entry in listed {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                refuse(format!("{path} holds a name that is not UTF-8"));
+                continue;
+            };
+            if name.chars().any(char::is_control) {
+                refuse(format!(
+                    "{path} holds a name with a control character: {}",
+                    contracts::escaped(name)
+                ));
+            }
+            let path = format!("{path}/{name}");
+            // the store is a Git repository: it keeps nothing of this name, and its Git would work inside it
+            if name.eq_ignore_ascii_case(".git") {
+                refuse(format!(
+                    "{path} is named .git, which the work folder cannot keep"
+                ));
+            }
+            let kind = entry
+                .file_type()
+                .map_err(|error| contracts::escaped(&format!("{path}: {error}")))?;
+            if path.len() > PATH_LIMIT {
+                let start: String = path.chars().take(100).collect();
+                refuse(format!(
+                    "the files of steps hold a path over the limit of {PATH_LIMIT} bytes, which begins with {start}"
+                ));
+            } else if kind.is_dir() || kind.is_file() {
+                left.push((path, kind.is_dir()));
+            } else {
+                refuse(format!("{path} is not a regular file or a directory"));
+            }
+        }
+        left[next..].reverse();
     }
-    Ok(())
+    Ok((found, fault))
 }
 
 fn relative(path: &str) -> Result<&Path, String> {
@@ -1338,14 +1552,390 @@ fn name(word: &str) -> Result<&str, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::mpsc;
+
+    use rustix::fs::{CWD, Mode, OFlags, RenameFlags};
+
     use super::*;
 
-    // a session at its stop, whose end is confirmed or, with a namespace, is not
-    struct Stopping(Option<u64>);
+    #[test]
+    fn an_install_holds_its_version_and_every_other_install_and_no_installed_version() {
+        let Some(state) = std::env::var_os("FACTORY_TEST_INSTALLS").map(PathBuf::from) else {
+            // this test once more, in a process whose `mise` is a script: it makes `bin` first, as mise does, and ends
+            // once it is let go
+            let state = crate::tests::options("installs").state;
+            fs::create_dir_all(state.join("toolchains/installs/node/1.0/bin")).unwrap();
+            let script = r#"#!/bin/sh
+mkdir -p "$MISE_DATA_DIR/installs/${3%@*}/${3#*@}/bin"
+echo "$3" >> ran
+for i in $(seq 500); do [ -e go ] && exit; sleep 0.02; done
+exit 1
+"#;
+            crate::tests::program(&state, "mise", script);
+            let name = "session::tests::an_install_holds_its_version_and_every_other_install_and_no_installed_version";
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .current_dir(&state)
+                .env("FACTORY_TEST_INSTALLS", &state)
+                .env("PATH", format!("{}:/usr/bin:/bin", state.display()))
+                .output()
+                .unwrap();
+            let told = String::from_utf8_lossy(&child.stdout);
+            assert!(told.contains("test result: ok. 1 passed"), "{told}");
+            fs::remove_dir_all(&state).unwrap();
+            return;
+        };
+        let (says, heard) = mpsc::channel();
+        let ask = |list: &[&str]| {
+            let list: Vec<_> = list.iter().map(|toolchain| toolchain.to_string()).collect();
+            let (state, says) = (state.clone(), says.clone());
+            thread::spawn(move || says.send(toolchains(&state, &list)));
+        };
+        let installed = |name: &str| {
+            let place = state.join("toolchains/installs").join(name).join("1.0");
+            (name.to_string(), place)
+        };
+        let soon = || heard.recv_timeout(Duration::from_secs(10)).unwrap();
+        let ran = || fs::read_to_string(state.join("ran")).unwrap_or_default();
+
+        ask(&["rust@1.0"]);
+        let installs = (0..500).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            !ran().is_empty()
+        });
+        assert!(installs, "mise was not asked");
+        ask(&["node@1.0"]);
+        assert_eq!(soon(), Ok(vec![installed("node")]));
+        // the version whose `bin` is there already, and another one behind an installed one
+        ask(&["rust@1.0"]);
+        ask(&["node@1.0", "ripgrep@1.0"]);
+        let early = heard.recv_timeout(Duration::from_millis(500));
+        assert!(early.is_err(), "taken before it was installed: {early:?}");
+        assert_eq!(ran(), "rust@1.0\n", "two installs ran at once");
+        fs::write(state.join("go"), "").unwrap();
+        // each work gets every toolchain of its list, in the order of the list
+        let mut taken = [soon(), soon(), soon()].map(Result::unwrap);
+        taken.sort();
+        assert_eq!(
+            taken.concat(),
+            ["node", "ripgrep", "rust", "rust"].map(installed)
+        );
+        assert_eq!(ran(), "rust@1.0\nripgrep@1.0\n");
+    }
+
+    #[test]
+    fn a_clone_reads_its_mirror_alone_and_its_checkout_holds_no_mirror() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let options = crate::tests::options("clone-lock");
+        let mirror = crate::tests::mirror(&options);
+        let start = repositories::base_head(&mirror, "main", options.git_limit)
+            .unwrap()
+            .unwrap();
+        let order =
+            crate::tests::session_order(serde_json::json!([{"name": "api", "writable": true,
+            "address": "github:owner/api", "start": start, "commit": null}]));
+        let places = options.state.join("works/w1/repositories");
+        let clone = places.join("api");
+        let prepare = || prepare_clones(&options, &order, &places, true).is_ok();
+        thread::scope(|scope| {
+            let let_go = crate::tests::hold_next_git(&mirror);
+            let first = scope.spawn(prepare);
+            let (beside_the_clone, _) = let_go();
+            assert!(first.join().unwrap());
+            assert!(!beside_the_clone, "a mirror was entered during a clone");
+
+            // a session leaves a clone that holds up its next checkout until the test lets it go, and ends by itself
+            // where the test failed before that
+            let git = clone.join(".git");
+            let held = "touch .git/held; for i in $(seq 400); do [ -e .git/go ] && break; sleep 0.05; done; cat";
+            let config = fs::read_to_string(git.join("config")).unwrap();
+            let config = format!("{config}[filter \"held\"]\n\tsmudge = \"{held}\"\n");
+            fs::write(git.join("config"), config).unwrap();
+            fs::write(git.join("info/attributes"), "*.md filter=held\n").unwrap();
+            fs::remove_file(clone.join("notes.md")).unwrap();
+
+            let let_go = crate::tests::hold_next_git(&mirror);
+            let second = scope.spawn(prepare);
+            let (beside_the_fetch, entered) = let_go();
+            let checked_out = (0..500).any(|_| {
+                thread::sleep(Duration::from_millis(20));
+                git.join("held").exists()
+            });
+            let beside_the_checkout = entered.recv_timeout(Duration::from_secs(5)).is_ok();
+            fs::write(git.join("go"), "").unwrap();
+            assert!(second.join().unwrap() && checked_out);
+            assert!(
+                !beside_the_fetch,
+                "another order entered a mirror while a clone fetched from it"
+            );
+            assert!(
+                beside_the_checkout,
+                "the checkout of one work held the mirror"
+            );
+        });
+        fs::remove_dir_all(&options.state).unwrap();
+    }
+
+    #[test]
+    fn a_git_that_waits_for_good_holds_the_mirror_for_one_limit_and_leaves_nothing_that_passes_for_a_clone()
+     {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let options = crate::tests::options("git-limit");
+        let mirror = crate::tests::mirror(&options);
+        let start = repositories::base_head(&mirror, "main", options.git_limit);
+        let start = start.unwrap().unwrap();
+        let order =
+            crate::tests::session_order(serde_json::json!([{"name": "api", "writable": true,
+            "address": "github:owner/api", "start": start, "commit": null}]));
+        let places = options.state.join("works/w1/repositories");
+        let passes = || prepare_clones(&options, &order, &places, true).unwrap();
+        let short = Options {
+            state: options.state.clone(),
+            // a clone is made within it too, on a machine under load
+            git_limit: Duration::from_secs(3),
+            ..crate::tests::options("git-limit-short")
+        };
+        // only the first Git in the repository waits, so a second one after its limit would pass
+        let held = |repository: &Path| {
+            let first = thread::spawn(crate::tests::hold_git(repository));
+            let prepared = prepare_clones(&short, &order, &places, true);
+            drop(first.join().unwrap());
+            prepared
+        };
+
+        let Err(Failed::Other(told)) = held(&mirror) else {
+            panic!("the preparation went past a Git that waits for good");
+        };
+        let ended = "repository api: /usr/bin/git ran for 3 s and was ended by force";
+        assert_eq!(told, ended);
+        let api = places.join("api");
+        assert!(!api.exists(), "a making ended by force passes for a clone");
+        passes();
+        // a session leaves such a configuration in its clone, which is made anew with no second Git in it
+        let left = api.join(".git/left");
+        fs::write(&left, "").unwrap();
+        assert!(held(&api).is_ok());
+        assert!(!left.exists(), "Git ran again where it had waited for good");
+        fs::remove_dir_all(&options.state).unwrap();
+    }
+
+    #[test]
+    fn a_clone_takes_a_branch_below_the_name_of_one_that_is_gone() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let options = crate::tests::options("branch-below");
+        let mirror = crate::tests::mirror(&options);
+        let start = repositories::base_head(&mirror, "main", options.git_limit);
+        let start = start.unwrap().unwrap();
+        let order =
+            crate::tests::session_order(serde_json::json!([{"name": "api", "writable": true,
+            "address": "github:owner/api", "start": start, "commit": null}]));
+        let places = options.state.join("works/w1/repositories");
+        let prepare = || prepare_clones(&options, &order, &places, true).unwrap();
+        let release = mirror.join(".git/refs/heads/release");
+        fs::write(&release, &start).unwrap();
+        prepare();
+        // the hosting has `release/1.0` in place of `release` since
+        fs::remove_file(&release).unwrap();
+        fs::create_dir(&release).unwrap();
+        fs::write(release.join("1.0"), &start).unwrap();
+        // and the end of a session killed a Git that wrote the packed references anew
+        let git = places.join("api/.git");
+        fs::write(git.join("packed-refs.new"), "").unwrap();
+        fs::write(git.join("kept"), "").unwrap();
+        prepare();
+        assert!(git.join("kept").exists(), "the clone was made anew");
+        let taken = fs::read_to_string(git.join("refs/remotes/origin/release/1.0")).unwrap();
+        assert_eq!(taken.trim(), start);
+        fs::remove_dir_all(&options.state).unwrap();
+    }
+
+    #[test]
+    fn a_clone_that_git_fails_in_is_made_anew_with_the_recorded_commit_and_not_before_that_is_found()
+     {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        use crate::tests::shell;
+        let options = crate::tests::options("broken-clone");
+        let mirror = crate::tests::mirror(&options);
+        let start = shell(&mirror, "git rev-parse HEAD").trim().to_string();
+        let mut order =
+            crate::tests::session_order(serde_json::json!([{"name": "api", "writable": true,
+            "address": "github:owner/api", "start": start, "commit": null}]));
+        let work = options.state.join("works/w1");
+        let (api, verification) = (
+            work.join("repositories/api"),
+            work.join("verification/api.git"),
+        );
+        let prepare = |order: &SessionOrder, first| {
+            prepare_clones(&options, order, &work.join("repositories"), first)
+        };
+        let commit = |content: &str| {
+            fs::write(api.join("notes.md"), content).unwrap();
+            shell(
+                &api,
+                "git commit --quiet --all --message built; git rev-parse HEAD",
+            )
+            .trim()
+            .to_string()
+        };
+        // a session commits and hands over, so the verification repository holds a commit that the mirror does not
+        let clones = prepare(&order, true).unwrap();
+        commit("half built\n");
+        let built = commit("built\n");
+        let handed = clones[0].clone.handed_back(&order.branch, &start);
+        assert_eq!(handed.unwrap(), Handed::Descends(built.clone()));
+        order.repositories[0].commit = Some(built.clone());
+        // the base moves on, and each next session merges it
+        shell(
+            &mirror,
+            "for moved in one two; do echo $moved > moved.md; git add moved.md; git commit --quiet --message $moved; done",
+        );
+        let is_put_back = |broken: &str| {
+            let state =
+                "git status --porcelain --branch --ignored; git rev-parse HEAD; cat notes.md";
+            let put_back = format!("## factory/main/w1\n{built}\nbuilt\n");
+            assert_eq!(shell(&api, state), put_back, "{broken}");
+        };
+
+        let left_by_a_session = [
+            "rm -rf .git",
+            "rm -rf .git; git init --quiet",
+            "git config core.bare true",
+            "git config core.worktree /factory/repositories/api",
+            "echo '[core' >> .git/config",
+            "echo '*.md filter=x' > .git/info/attributes; git config filter.x.required true; git config filter.x.smudge false; rm notes.md",
+            "mv .git moved; echo 'gitdir: /factory/repositories/api/moved' > .git",
+            "mv .git ../outside; ln -s ../outside .git",
+            "git checkout --quiet --detach; git worktree add --quiet elsewhere factory/main/w1",
+            // cut at a commit of the work, which the mirror does not hold
+            "git fetch --quiet --depth=1 file://$PWD factory/main/w1; git reflog expire --expire=now --all; git gc --quiet --prune=now",
+        ];
+        let empty = "find . -type f -exec chmod u+w {} + -exec truncate --size 0 {} +";
+        let empty_tree = |commit: &str| {
+            format!(
+                "tree=.git/objects/$(git rev-parse {commit}^{{tree}} | sed 's,^..,&/,'); chmod u+w $tree; : > $tree"
+            )
+        };
+        let left_by_a_loss_of_power = [
+            "cd .git; : > HEAD; : > index".to_string(),
+            ": > .git/refs/heads/factory/main/w1".to_string(),
+            format!("cd .git/objects; {empty}"),
+            // in the history behind the recorded commit, which a checkout does not read
+            empty_tree(&start),
+            // and in that of the base, which the next session merges
+            empty_tree("origin/main~1"),
+        ];
+        for broken in left_by_a_session
+            .map(String::from)
+            .iter()
+            .chain(&left_by_a_loss_of_power)
+        {
+            shell(&api, &format!("echo left > left.txt; {broken}"));
+            // Git syncs the objects of the verification repository alone, so the same loss may empty the rest of it
+            fs::write(verification.join("HEAD"), "").unwrap();
+            let clones =
+                prepare(&order, true).unwrap_or_else(|error| panic!("{broken}: {error:?}"));
+            is_put_back(broken);
+            let merged = shell(
+                &api,
+                "git merge --quiet --no-edit origin/main; git rev-parse HEAD",
+            );
+            let handed = clones[0].clone.handed_back(&order.branch, &start);
+            let whole = Handed::Descends(merged.trim().to_string());
+            assert_eq!(handed.unwrap(), whole, "{broken}");
+            shell(&api, &format!("git reset --quiet --hard {built}"));
+        }
+        let outside = work.join("repositories/outside/HEAD");
+        assert!(outside.exists(), "a link out of the clone was followed");
+
+        // a clone that is to be kept stays as the session left it, also around a new repository where it holds none
+        let answered = SessionOrder {
+            answered: vec!["Email.".into()],
+            ..order.clone()
+        };
+        for (order, first) in [(&order, false), (&answered, true)] {
+            shell(&api, "echo left > left.txt; git config core.bare true");
+            prepare(order, first).unwrap();
+            assert!(api.join("left.txt").exists());
+            shell(&api, "rm -rf .git; chmod a-w .");
+            prepare(order, first).unwrap();
+            let state = "git status --porcelain --branch; git rev-parse HEAD";
+            let kept = format!("## factory/main/w1\n?? left.txt\n{built}\n");
+            assert_eq!(shell(&api, state), kept);
+            // a session can take away all that is in the directory of its clone, and another executor has no directory
+            for gone in ["find . -mindepth 1 -delete", "rm -rf ../api"] {
+                shell(&api, gone);
+                prepare(order, first).unwrap();
+                is_put_back(gone);
+            }
+        }
+
+        // a commit that nothing but the clone holds leaves both where they are
+        let alone = commit("alone\n");
+        order.repositories[0].commit = Some(alone.clone());
+        shell(&api, "git config core.bare true");
+        let Err(Failed::Other(told)) = prepare(&order, true) else {
+            panic!("a clone was taken without its recorded commit");
+        };
+        for part in [
+            "fatal: this operation must be run in a work tree".to_string(),
+            format!(
+                "neither the mirror nor the verification repository gave the recorded commit {alone}"
+            ),
+        ] {
+            assert!(told.contains(&part), "{part} in {told}");
+        }
+        shell(&api, &format!("git cat-file -e {alone}"));
+        shell(&verification, &format!("git cat-file -e {built}"));
+        fs::remove_dir_all(&options.state).unwrap();
+    }
+
+    // a session that its harness cut for the cause, with the errors of its stops in reverse; a stop with none ends it
+    struct Stopping(sessions::Cause, Vec<io::Error>);
+
+    const LIMIT: sessions::Cause = sessions::Cause::Limit {
+        resets_at: Some(1_788_000_000),
+    };
+
+    // each cause for which a harness cuts its session, and the same in the report
+    const SIGNS: [(sessions::Cause, SessionCause); 2] = [
+        (
+            LIMIT,
+            SessionCause::Limit {
+                resets_at: Some(1_788_000_000),
+            },
+        ),
+        (sessions::Cause::Login, SessionCause::Login),
+    ];
+
+    fn unresolved() -> io::Error {
+        io::Error::other(sandbox::Unresolved { namespace: 7 })
+    }
+
+    fn cut_by(cause: sessions::Cause) -> io::Error {
+        io::Error::other(sessions::Cut {
+            reason: "Fake says so\u{1b}".into(),
+            cause,
+        })
+    }
 
     impl HarnessSession for Stopping {
         fn observe(&mut self) -> io::Result<Observation> {
-            unreachable!()
+            Err(cut_by(self.0))
         }
 
         fn remark(&mut self, _: &str) -> io::Result<()> {
@@ -1353,14 +1943,17 @@ mod tests {
         }
 
         fn stop(&mut self) -> io::Result<Observation> {
-            match self.0 {
-                Some(namespace) => Err(io::Error::other(sandbox::Unresolved { namespace })),
-                None => Ok(Observation::Exited(Some(0))),
+            match self.1.pop() {
+                Some(error) => Err(error),
+                None => Ok(Observation::Exited(Exit::Code(0))),
             }
         }
 
         fn usage(&mut self) -> Usage {
-            unreachable!()
+            Usage {
+                tokens: Some(1500),
+                ..Usage::default()
+            }
         }
 
         fn killer(&self) -> Killer {
@@ -1369,54 +1962,339 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_after_an_error_of_the_session_that_cannot_confirm_its_end_is_unresolved() {
-        let error = || Err(Failed::Other("the session: no valid UTF-8".into()));
+    fn an_error_ends_a_session_unfinished_with_its_usage_unless_its_end_is_not_confirmed() {
+        let error = || Failed::Other("the session: no valid UTF-8".into());
         assert!(matches!(
-            stopped(error(), &mut Stopping(Some(7))),
+            stopped(error(), &mut Stopping(LIMIT, vec![])),
+            Ok(SessionReport::Unfinished { reason, known: true, cause: None, usage })
+                if reason == "the session: no valid UTF-8" && usage.tokens == Some(1500)
+        ));
+        assert!(matches!(
+            stopped(error(), &mut Stopping(LIMIT, vec![unresolved()])),
             Err(Failed::Unresolved(description))
                 if description == "the session: unresolved execution: processes of pid namespace 7 are still alive"
         ));
+        let earlier = Failed::Unresolved("the session: unresolved execution".into());
         assert!(matches!(
-            stopped(error(), &mut Stopping(None)),
-            Err(Failed::Other(description)) if description == "the session: no valid UTF-8"
+            stopped(earlier, &mut Stopping(LIMIT, vec![])),
+            Err(Failed::Unresolved(_))
+        ));
+        let not_ready = Failed::NotReady(Role::Mediator, "the network mediator".into());
+        assert!(matches!(
+            stopped(not_ready, &mut Stopping(LIMIT, vec![])),
+            Err(Failed::NotReady(Role::Mediator, _))
         ));
     }
 
     #[test]
-    fn a_tree_with_a_directory_that_takes_no_write_is_removed_and_no_link_out_of_it_is_followed() {
-        let root = std::env::temp_dir().join(format!("remove-tree-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let (tree, outside) = (root.join("tree"), root.join("outside"));
-        fs::create_dir_all(tree.join("locked")).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-        fs::write(tree.join("locked/file"), "left by a session").unwrap();
-        std::os::unix::fs::symlink(&outside, tree.join("locked/link")).unwrap();
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        for directory in [&tree.join("locked"), &outside] {
-            fs::set_permissions(directory, fs::Permissions::from_mode(0o500)).unwrap();
+    fn a_harness_that_cuts_its_start_is_told_by_its_own_reason_and_its_cause_with_the_usage() {
+        for (sign, told) in SIGNS {
+            let error = failed("cannot start Fake", cut_by(sign));
+            assert!(matches!(
+                stopped(error, &mut Stopping(sign, vec![])),
+                Ok(SessionReport::Unfinished { reason, known: true, cause: Some(cause), usage })
+                    if reason == "Fake says so\\u{1b}" && cause == told && usage.tokens == Some(1500)
+            ));
         }
-        remove_tree(&tree).unwrap();
-        assert!(!tree.exists());
-        assert_eq!(mode(&outside), 0o500);
+    }
+
+    #[test]
+    fn a_login_gone_after_the_preparation_ends_the_session_by_its_cause_with_unknown_usage() {
+        let mut options = crate::tests::options("login-gone");
+        let home = options.state.join("home");
+        options.owner_home = Some(home.clone());
+        crate::programs::name(&options, CLAUDE_CODE, "/usr/bin/true").unwrap();
+        let mut order = crate::tests::session_order(serde_json::json!([]));
+        order.harness = CLAUDE_CODE.into();
+        assert_eq!(
+            run(&options, &order, &EngineWatch::default()),
+            SessionReport::Unfinished {
+                reason: format!(
+                    "Claude Code has no login at {} on this machine: log in with Claude Code itself",
+                    home.join(sessions::CLAUDE_CODE_LOGIN).display()
+                ),
+                known: true,
+                cause: Some(SessionCause::Login),
+                usage: SessionUsage::default(),
+            }
+        );
+        fs::remove_dir_all(&options.state).unwrap();
+    }
+
+    // of a session with an empty work folder and no result yet
+    fn layout(root: &Path) -> Layout {
+        let _ = fs::remove_dir_all(root);
+        let at = |place: &str| root.join(place);
+        let layout = Layout {
+            folder: at("folder"),
+            inputs: at("inputs"),
+            result: at("result"),
+            result_file: at("result/result.json"),
+            repositories: at("repositories"),
+            home: at("home"),
+            cache: at("cache"),
+            runtime: at("run"),
+            login: at("login"),
+            skills: at("skills"),
+        };
+        for directory in [&layout.folder, &layout.result] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        layout
+    }
+
+    #[test]
+    fn a_turn_that_goes_on_sends_its_running_total_and_ends_nothing() {
+        // what the session is still to tell, the last first
+        struct Telling(Vec<Observation>);
+
+        impl HarnessSession for Telling {
+            fn observe(&mut self) -> io::Result<Observation> {
+                Ok(self.0.pop().unwrap())
+            }
+
+            fn remark(&mut self, _: &str) -> io::Result<()> {
+                unreachable!()
+            }
+
+            fn stop(&mut self) -> io::Result<Observation> {
+                Ok(Observation::Exited(Exit::Code(0)))
+            }
+
+            // another total each time
+            fn usage(&mut self) -> Usage {
+                Usage {
+                    tokens: Some(self.0.len() as u64),
+                    ..Usage::default()
+                }
+            }
+
+            fn killer(&self) -> Killer {
+                unreachable!()
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("session-works-{}", std::process::id()));
+        let layout = layout(&root);
+        // it writes its result before it has done all its work
+        fs::write(&layout.result_file, r#"{"verdict":"passed"}"#).unwrap();
+        let (engine, connection) = UnixStream::pair().unwrap();
+        let mut session = Telling(vec![Observation::TurnEnded, Observation::Working]);
+        let report = Supervised {
+            session: &mut session,
+            order: &crate::tests::session_order(serde_json::json!([])),
+            layout: &layout,
+            clones: &[],
+            identity: &("test".into(), "test@localhost".into()),
+            engine: &EngineWatch::start(&connection).unwrap(),
+        }
+        .run();
+        assert!(matches!(report, Ok(SessionReport::HandedOver { .. })));
+        assert_eq!(session.0, [], "it was ended in the middle of its turn");
+        let told: Progress = contracts::read_message(&mut io::BufReader::new(engine)).unwrap();
+        assert_eq!(told.tokens, 1, "the total was told only as the turn ended");
         fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
-    fn the_lock_of_an_index_is_removed_only_where_git_is_a_directory_and_no_link() {
-        let root = std::env::temp_dir().join(format!("index-lock-{}", std::process::id()));
+    fn a_session_its_harness_cut_ends_by_its_cause_unless_its_result_can_be_handed_over() {
+        let root = std::env::temp_dir().join(format!("session-cut-{}", std::process::id()));
+        let layout = layout(&root);
+        let at = |place: &str| root.join(place);
+        let api = at("repositories/api");
+        let api = [HeldClone {
+            name: "api".into(),
+            writable: true,
+            start: "0".repeat(40),
+            clone: WorkClone::at(&at("mirror"), &api, sessions::SILENCE).unwrap(),
+        }];
+        // a file in the place where the executor checks the commits of api, so the check itself fails
+        fs::write(at("verification"), "").unwrap();
+        let order = crate::tests::session_order(serde_json::json!([]));
+        let ended = |sign, clones: &[HeldClone], stops| {
+            Supervised {
+                session: &mut Stopping(sign, stops),
+                order: &order,
+                layout: &layout,
+                clones,
+                identity: &("test".into(), "test@localhost".into()),
+                engine: &EngineWatch::default(),
+            }
+            .run()
+        };
+        for (sign, told) in SIGNS {
+            let by_its_cause = |report| {
+                matches!(
+                    report,
+                    Ok(SessionReport::Unfinished { reason, known: true, cause: Some(cause), usage })
+                        if reason == "Fake says so\\u{1b}" && cause == told && usage.tokens == Some(1500)
+                )
+            };
+
+            assert!(by_its_cause(ended(sign, &[], vec![])), "it left no result");
+            fs::write(&layout.result_file, r#"{"verdict":"passed"}"#).unwrap();
+            assert!(matches!(
+                ended(sign, &[], vec![]),
+                Ok(SessionReport::HandedOver { .. })
+            ));
+            assert!(
+                by_its_cause(ended(sign, &api, vec![])),
+                "a check that failed hid {told:?}"
+            );
+            // an end that is not confirmed is told before the cause, also where the first stop failed for another reason
+            let unreadable = io::Error::other("cannot read /proc");
+            for stops in [vec![unresolved()], vec![unresolved(), unreadable]] {
+                assert!(matches!(
+                    ended(sign, &[], stops),
+                    Err(Failed::Unresolved(_))
+                ));
+            }
+            fs::remove_file(&layout.result_file).unwrap();
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_killed_harness_is_told_by_its_signal_and_the_escaped_end_of_its_log() {
+        assert_eq!(killed_by(9, None), "SIGKILL");
+        assert_eq!(
+            killed_by(40, None),
+            "signal: 40",
+            "a signal with no name is told by its number"
+        );
+
+        let log = std::env::temp_dir().join(format!("killed-{}.log", std::process::id()));
+        let _ = fs::remove_file(&log);
+        assert_eq!(
+            killed_by(9, Some(&log)),
+            "SIGKILL",
+            "a log that is gone holds up no stop"
+        );
+        fs::write(&log, "\n").unwrap();
+        assert_eq!(killed_by(15, Some(&log)), "SIGTERM");
+        fs::write(
+            &log,
+            format!("{}\u{1b}[31mout\nof memory\n", "é".repeat(5_000)),
+        )
+        .unwrap();
+        // 18 of the 300 characters are the last words, and the newline that ends the log is none of them
+        assert_eq!(
+            killed_by(9, Some(&log)),
+            format!(
+                "SIGKILL: {}\\u{{1b}}[31mout\\u{{a}}of memory",
+                "é".repeat(282)
+            )
+        );
+        fs::remove_file(&log).unwrap();
+    }
+
+    #[test]
+    fn a_tree_deeper_than_any_path_is_refused_in_steps_and_mended_and_removed_elsewhere() {
+        if std::env::var_os("FACTORY_TEST_DEEP_TREE").is_none() {
+            // this test once more, in a process that may open few files at once
+            let name = "session::tests::a_tree_deeper_than_any_path_is_refused_in_steps_and_mended_and_removed_elsewhere";
+            let child = Command::new("sh")
+                .args(["-c", "ulimit -n 64 && exec \"$0\" --exact \"$1\""])
+                .arg(std::env::current_exe().unwrap())
+                .arg(name)
+                .env("FACTORY_TEST_DEEP_TREE", "")
+                .output()
+                .unwrap();
+            let told = String::from_utf8_lossy(&child.stdout);
+            assert!(told.contains("test result: ok. 1 passed"), "{told}");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("deep-tree-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        let (clone, linked, outside) = (root.join("clone"), root.join("linked"), root.join("out"));
-        for directory in [&clone.join(".git"), &linked, &outside] {
+        let steps = root.join(STEPS);
+        fs::create_dir_all(&steps).unwrap();
+        fs::write(steps.join("plan.md"), "").unwrap();
+        // made by relative names, as a session can, and too deep for the stack of a walk that calls itself
+        let flags = OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let mut last = rustix::fs::open(&steps, flags, Mode::empty()).unwrap();
+        for _ in 0..20_000 {
+            rustix::fs::mkdirat(&last, "d", Mode::RWXU).unwrap();
+            last = rustix::fs::openat(&last, "d", flags, Mode::empty()).unwrap();
+        }
+        rustix::fs::fchmod(&last, Mode::RUSR | Mode::XUSR).unwrap();
+
+        let (found, fault) = files_of_steps(&root).unwrap();
+        assert_eq!(found, ["steps/plan.md"]);
+        let start = format!("steps/{}", "d/".repeat(47));
+        assert_eq!(
+            fault.unwrap(),
+            format!(
+                "the files of steps hold a path over the limit of 1000 bytes, which begins with {start}"
+            )
+        );
+        make_writable(&root).unwrap();
+        let mode = rustix::fs::fstat(&last).unwrap().st_mode;
+        assert!(Mode::from_raw_mode(mode).contains(Mode::RWXU));
+        // held open, it would keep every directory above it in the cache of the kernel, which each removal walks
+        drop(last);
+        remove_tree(&root).unwrap();
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn a_link_put_in_place_of_a_directory_while_steps_are_read_tells_nothing_of_where_it_leads() {
+        let root = std::env::temp_dir().join(format!("swapped-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (folder, outside) = (root.join("folder"), root.join("outside"));
+        let (notes, link) = (folder.join("steps/notes"), folder.join("link"));
+        for (directory, content) in [(&notes, "of the session"), (&outside, "of the owner")] {
             fs::create_dir_all(directory).unwrap();
+            fs::write(directory.join("plan.md"), content).unwrap();
         }
-        std::os::unix::fs::symlink(&outside, linked.join(".git")).unwrap();
-        for directory in [&clone.join(".git"), &outside] {
-            fs::write(directory.join("index.lock"), "").unwrap();
+        fs::write(outside.join("secret.md"), "").unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        thread::scope(|scope| {
+            let looks = scope.spawn(|| {
+                for _ in 0..5_000 {
+                    let told = format!("{:?}", files_of_steps(&folder));
+                    assert!(!told.contains("secret"), "{told}");
+                    let read = read_regular(&folder, "steps/notes/plan.md", 100);
+                    assert_ne!(read.as_deref(), Ok(&b"of the owner"[..]));
+                }
+            });
+            // as a process of the session that still runs
+            while !looks.is_finished() {
+                rustix::fs::renameat_with(CWD, &notes, CWD, &link, RenameFlags::EXCHANGE).unwrap();
+            }
+            looks.join().unwrap();
+        });
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_kept_work_folder_holds_its_files_of_steps_alone_and_no_link_out_of_it_is_followed() {
+        let root = std::env::temp_dir().join(format!("clear-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (folder, outside) = (root.join("folder"), root.join("outside"));
+        let steps = folder.join(STEPS);
+        for directory in [&steps, &folder.join(FACTORY_FILES), &outside] {
+            fs::create_dir_all(directory).unwrap();
+            fs::write(directory.join("kept.md"), "").unwrap();
         }
-        remove_index_lock(&clone);
-        remove_index_lock(&linked);
-        assert!(!clone.join(".git/index.lock").exists());
-        assert!(outside.join("index.lock").exists());
+        fs::write(folder.join("AGENTS.md"), "").unwrap();
+        std::os::unix::fs::symlink(&outside, folder.join("linked")).unwrap();
+        let left = || -> Vec<_> {
+            let entries = fs::read_dir(&folder).unwrap();
+            entries.map(|entry| entry.unwrap().file_name()).collect()
+        };
+        clear_root(&folder).unwrap();
+        assert_eq!(left(), [STEPS]);
+        assert!(steps.join("kept.md").exists());
+
+        fs::remove_dir_all(&steps).unwrap();
+        std::os::unix::fs::symlink(&outside, &steps).unwrap();
+        clear_root(&folder).unwrap();
+        assert!(left().is_empty(), "a link in place of steps/ stayed");
+        assert!(outside.join("kept.md").exists());
+
+        fs::write(&steps, "").unwrap();
+        clear_root(&folder).unwrap();
+        assert!(left().is_empty(), "a file in place of steps/ stayed");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1427,24 +2305,119 @@ mod tests {
         fs::create_dir_all(root.join(".codex")).unwrap();
         fs::create_dir_all(root.join("login")).unwrap();
         let place = root.join(".codex/auth.json");
-        let refused = |home: &Path| match codex_login(home) {
-            Err(Failed::Other(description)) => description,
-            _ => panic!("the login was taken"),
+        let shown = place.display();
+        let held = |home: &Path| match codex_login(home) {
+            Err(Failed::Cut(reason, SessionCause::Login)) => reason,
+            _ => panic!("it holds nothing"),
         };
-        assert!(refused(&root).contains("has no login at"));
+        assert_eq!(
+            held(&root),
+            format!("Codex has no login at {shown} on this machine: log in with Codex itself")
+        );
         fs::write(&place, "{}").unwrap();
-        assert!(refused(&root).starts_with("Codex keeps its login in a plain file at"));
+        let mend = format!(
+            "move the login into a directory that holds nothing else and leave a link to it at {shown}"
+        );
+        assert_eq!(
+            held(&root),
+            format!("Codex keeps its login in a plain file at {shown} on this machine: {mend}")
+        );
         fs::rename(&place, root.join("login/auth.json")).unwrap();
         std::os::unix::fs::symlink(root.join("login/auth.json"), &place).unwrap();
         fs::write(root.join("login/auth.json.lock"), "").unwrap();
-        let login = codex_login(&root).ok().unwrap();
+        let login = codex_login(&root).unwrap();
         assert_eq!(
             login,
             root.join("login").canonicalize().unwrap().join("auth.json")
         );
+        let set_mode = |mode| {
+            let mode = fs::Permissions::from_mode(mode);
+            fs::set_permissions(root.join("login"), mode).unwrap();
+        };
+        set_mode(0o300);
+        let unreadable = codex_login(&root);
+        set_mode(0o700);
+        assert!(
+            matches!(unreadable, Err(Failed::Other(_))),
+            "a login directory that cannot be read holds no harness: {unreadable:?}"
+        );
         fs::write(root.join("login/history\n.jsonl"), "").unwrap();
-        let beside = refused(&root);
-        assert!(beside.contains("beside history\\u{a}.jsonl"), "{beside}");
+        let directory = login.parent().unwrap().display();
+        assert_eq!(
+            held(&root),
+            format!(
+                "the Codex login rests in {directory} beside history\\u{{a}}.jsonl on this machine: {mend}"
+            )
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_link_that_a_session_left_in_place_of_the_codex_login_is_never_followed() {
+        let root = std::env::temp_dir().join(format!("codex-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for directory in [".codex", "login", "ssh"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        let login = root.canonicalize().unwrap().join("login/auth.json");
+        // the owner may name the login from the directory of the link
+        std::os::unix::fs::symlink("../login/auth.json", root.join(".codex/auth.json")).unwrap();
+        fs::write(&login, "{}").unwrap();
+        assert_eq!(codex_login(&root).unwrap(), login);
+
+        // the one file of its directory, as a login is
+        fs::write(root.join("ssh/authorized_keys"), "").unwrap();
+        for leads in ["ssh/authorized_keys", "ssh/gone", "ssh"] {
+            fs::remove_file(&login).unwrap();
+            std::os::unix::fs::symlink(root.join(leads), &login).unwrap();
+            let told = codex_login(&root);
+            let reason = format!(
+                "a link stands in place of the Codex login at {} on this machine: remove it and log in with Codex itself",
+                login.display()
+            );
+            assert!(
+                matches!(&told, Err(Failed::Cut(said, SessionCause::Login)) if *said == reason),
+                "{leads}: {told:?}"
+            );
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn what_the_work_folder_cannot_keep_is_told_and_leaves_the_other_files_of_steps_in_their_order()
+    {
+        let root = std::env::temp_dir().join(format!("steps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // the last path is as long as one may be
+        let long = format!("steps/{}/", ["x"; 4].map(|part| part.repeat(240)).join("/"));
+        let kept = [
+            "steps/a/z.md".to_string(),
+            "steps/b.md".into(),
+            format!("{long}{}", "y".repeat(30)),
+        ];
+        assert_eq!(kept[2].len(), PATH_LIMIT);
+        for path in &kept {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), "").unwrap();
+        }
+        assert_eq!(files_of_steps(&root).unwrap(), (kept.to_vec(), None));
+
+        let over = format!(
+            "the files of steps hold a path over the limit of 1000 bytes, which begins with steps/{}",
+            "x".repeat(94)
+        );
+        let not_utf8 = "steps/a holds a name that is not UTF-8".to_string();
+        for (path, told) in [
+            (OsString::from(format!("{long}{}", "y".repeat(31))), over),
+            (OsStr::from_bytes(b"steps/a/\xff.md").into(), not_utf8),
+        ] {
+            fs::write(root.join(&path), "").unwrap();
+            assert_eq!(files_of_steps(&root).unwrap(), (kept.to_vec(), Some(told)));
+            fs::remove_file(root.join(&path)).unwrap();
+        }
+        std::os::unix::fs::symlink("z.md", root.join("steps/a/link")).unwrap();
+        let told = "steps/a/link is not a regular file or a directory".to_string();
+        assert_eq!(files_of_steps(&root).unwrap(), (kept.to_vec(), Some(told)));
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1452,9 +2425,10 @@ mod tests {
     fn a_name_with_a_newline_and_an_escape_is_refused_and_shown_escaped() {
         let root = std::env::temp_dir().join(format!("listing-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("plan\n\u{1b}[31mforged.md"), "x").unwrap();
-        let problem = list(&root, STEPS, &mut Vec::new()).unwrap_err();
+        fs::create_dir_all(root.join(STEPS)).unwrap();
+        fs::write(root.join("steps/plan\n\u{1b}[31mforged.md"), "x").unwrap();
+        let (_, problem) = files_of_steps(&root).unwrap();
+        let problem = problem.unwrap();
         assert!(!problem.chars().any(char::is_control), "{problem:?}");
         assert!(
             problem.contains("plan\\u{a}\\u{1b}[31mforged.md"),
@@ -1468,7 +2442,7 @@ mod tests {
         let start = Instant::now();
         assert!(due(None, 5, start));
         assert!(!due(Some((5, start)), 7, start + Duration::from_secs(9)));
-        assert!(due(Some((5, start)), 7, start + PROGRESS_INTERVAL));
+        assert!(due(Some((5, start)), 7, start + PROGRESS));
         assert!(!due(Some((7, start)), 7, start + Duration::from_secs(60)));
     }
 
@@ -1515,6 +2489,21 @@ mod tests {
             contracts::result_fault(&asked(&[question("a?", None)]), &[]),
             None
         );
+    }
+
+    #[test]
+    fn the_reason_of_a_session_past_a_cap_is_its_sentence_alone_also_during_its_start() {
+        for context in ["cannot start Fake", "the session"] {
+            let over = io::Error::other(sessions::OverLimit {
+                file: "a line of the harness output".into(),
+                limit: 4_000_000,
+            });
+            assert!(matches!(
+                failed(context, over),
+                Failed::Other(reason)
+                    if reason == "the session wrote a line of the harness output over the limit of 4000000 bytes"
+            ));
+        }
     }
 
     #[test]

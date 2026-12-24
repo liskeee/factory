@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::state::{StartReason, StopReason};
+use crate::state::{Cause, StartReason, StopReason};
 
 // A repository of a work, with the address and the base branch it recorded when it was filed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +31,13 @@ pub struct ProjectData {
     pub default_flow: Option<String>,
 }
 
+// What the sessions of a model class run on: the model exactly as the harness takes it, and an effort where one is set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassEntry {
+    pub model: String,
+    pub effort: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordedCommit {
     pub repository: String,
@@ -43,6 +50,17 @@ pub struct Conflict {
     pub repository: String,
     pub base: String,
     pub commit: String,
+}
+
+// A pull request of a work, as an operation read it on the hosting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedPullRequest {
+    pub repository: String,
+    pub number: u64,
+    pub url: String,
+    // whether its checks are green, where Wait for checks read a result of them
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub green: Option<bool>,
 }
 
 // One window of the limit state of a harness: its share used and its reset time.
@@ -68,8 +86,8 @@ pub struct Usage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "kebab-case")]
 pub enum Verdict {
-    Passed,
-    NotPassed { report: Option<String> },
+    Passed { report: Option<String> },
+    NotPassed { report: String },
     Question { questions: Vec<Asked> },
     FlowProposal { report: String },
 }
@@ -107,6 +125,25 @@ pub enum Event {
         harness: String,
         text: String,
     },
+    // the harness has no working login: no session starts on it until the owner resumes it
+    HarnessHeld {
+        harness: String,
+        reason: String,
+    },
+    HarnessResumed {
+        harness: String,
+    },
+    // the owner's session limit of a harness in place of that of its configuration; `None` withdraws it
+    HarnessLimitSet {
+        harness: String,
+        limit: Option<u32>,
+    },
+    // the owner's entry of the class table of a harness in place of that of its configuration; `None` withdraws it
+    HarnessClassSet {
+        harness: String,
+        class: String,
+        entry: Option<ClassEntry>,
+    },
     // the owner's default flow, which a work of a project with none runs
     DefaultFlowSet {
         flow: String,
@@ -133,6 +170,8 @@ pub enum Event {
         project: String,
         flow: String,
         harness: String,
+        // the checking harness of the project when the work was filed
+        checking_harness: Option<String>,
         earlier: Option<String>,
         repositories: Vec<WorkRepository>,
         // the toolchains of the project when the work was filed
@@ -151,6 +190,9 @@ pub enum Event {
         // an operation that did not pass for a conflict alone, which uses no round
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         conflicts: Vec<Conflict>,
+        // those Open pull request opened or found, and those whose checks Wait for checks read
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pull_requests: Vec<RecordedPullRequest>,
         // the usage the report of the session carried; none for an operation
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
@@ -164,7 +206,7 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         starts: Vec<RecordedCommit>,
     },
-    // a session ended with no valid result; `known` reasons start the step fresh
+    // a session ended with no valid result; `known` reasons start the step fresh, unless the owner ended the work first
     StepUnfinished {
         work: String,
         step: usize,
@@ -173,9 +215,12 @@ pub enum Event {
         // none where the session never reached its report
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
-        // the stop of a session the step cannot start again, in place of `unfinished`
+        // the stop of a session the step cannot start again, in place of `unfinished` and `unknown-end`
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop: Option<StopReason>,
+        // why the harness ended the session, where the work waits for the harness and uses no fresh start
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<Cause>,
         // written by an engine that started again: when the session ended, or whether one ran, it cannot say
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         lost: bool,
@@ -227,6 +272,11 @@ pub enum Event {
         work: String,
         flow: String,
         at: usize,
+    },
+    // the owner put every step of the work on this harness, the checking ones too
+    HarnessChanged {
+        work: String,
+        harness: String,
     },
     ConsentGiven {
         work: String,

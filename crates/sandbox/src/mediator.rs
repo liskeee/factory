@@ -214,9 +214,21 @@ pub fn serve(socket: &Path, parent: &str, refused: Vec<String>) -> io::Result<()
     let listener = UnixListener::bind(socket)?;
     let refused = Arc::new(refused);
     for client in listener.incoming() {
-        let client = client?;
+        let client = match client {
+            Ok(client) => client,
+            // one that may open no more files is told so at once and again, until some of its connections have ended
+            Err(error) => {
+                crate::log(&format!("cannot take a connection: {error}"));
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
         let refused = Arc::clone(&refused);
-        thread::spawn(move || handle(client, &refused));
+        // `thread::spawn` would panic where the system refuses a thread, and end the mediator and the session with it
+        let served = thread::Builder::new().spawn(move || handle(client, &refused));
+        if let Err(error) = served {
+            crate::log(&format!("refused a connection: {error}"));
+        }
     }
     Ok(())
 }
@@ -229,7 +241,7 @@ fn handle(mut client: UnixStream, refused: &[String]) {
         Ok(Some(header)) => header,
         Ok(None) => return,
         Err(error) => {
-            eprintln!("refused a request: {error}");
+            crate::log(&format!("refused a request: {error}"));
             return;
         }
     };
@@ -237,13 +249,15 @@ fn handle(mut client: UnixStream, refused: &[String]) {
     let mut parts = request.split(' ');
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     if method != "CONNECT" {
-        eprintln!("refused {method} {target}: the mediator speaks CONNECT only");
+        crate::log(&format!(
+            "refused {method} {target}: the mediator speaks CONNECT only"
+        ));
         respond(&mut client, "405 Method Not Allowed", PLAIN_HTTP_REFUSAL);
         return;
     }
     match open(target, refused) {
         Ok((upstream, address)) => {
-            eprintln!("allowed CONNECT {target} via {address}");
+            crate::log(&format!("allowed CONNECT {target} via {address}"));
             let established = client
                 .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
                 .and_then(|()| client.set_read_timeout(None));
@@ -252,7 +266,7 @@ fn handle(mut client: UnixStream, refused: &[String]) {
             }
         }
         Err(reason) => {
-            eprintln!("refused CONNECT {target}: {reason}");
+            crate::log(&format!("refused CONNECT {target}: {reason}"));
             respond(&mut client, "403 Forbidden", &format!("{reason}\n"));
         }
     }

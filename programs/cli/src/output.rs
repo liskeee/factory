@@ -96,24 +96,37 @@ fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
         }
         Reply::Content { content } => out.write_all(content)?,
         Reply::Export { files } => writeln!(out, "{} files", files.len())?,
-        Reply::Pending { decisions } => {
-            if decisions.is_empty() {
+        Reply::Pending {
+            decisions,
+            harnesses,
+        } => {
+            if decisions.is_empty() && harnesses.is_empty() {
                 writeln!(out, "nothing waits for the owner")?;
             }
-            for decision in decisions {
-                writeln!(
-                    out,
-                    "{} {}: {}",
-                    decision.project, decision.work, decision.description
-                )?;
-                for command in &decision.commands {
+            let works = decisions.iter().map(|decision| {
+                let waiting = format!("{} {}", decision.project, decision.work);
+                (waiting, &decision.description, &decision.commands)
+            });
+            let held = harnesses.iter().map(|held| {
+                let waiting = format!("harness {}", held.harness);
+                (waiting, &held.description, &held.commands)
+            });
+            for (waiting, description, commands) in works.chain(held) {
+                writeln!(out, "{waiting}: {description}")?;
+                for command in commands {
                     writeln!(out, "    {command}")?;
                 }
             }
         }
-        Reply::Flows { harness, flows, .. } => {
+        Reply::Flows {
+            project,
+            harness,
+            flows,
+        } => {
+            // the cost is counted for one harness and one project, so a harness alone shows none
+            let harness = project.as_ref().and(harness.as_deref());
             for flow in flows {
-                write!(out, "{}", flow_text(flow, harness.as_deref()))?;
+                write!(out, "{}", flow_text(flow, harness))?;
             }
         }
         Reply::Project(view) => write!(out, "{}", project(view))?,
@@ -125,6 +138,16 @@ fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
             "{}",
             program.as_deref().unwrap_or("none named on this machine")
         )?,
+        Reply::Readiness { ready, checks } => {
+            for check in checks {
+                writeln!(
+                    out,
+                    "{:<7}  {}: {}",
+                    check.outcome, check.subject, check.description
+                )?;
+            }
+            writeln!(out, "{}", if *ready { "ready" } else { "not ready" })?;
+        }
     }
     Ok(())
 }
@@ -414,6 +437,25 @@ fn status(status: &StatusView) -> String {
             "waiting for the request budget of the hosting at {step}, resets {}",
             utc(*resets_at)
         ),
+        StatusView::WaitingForPlace { step, harness } => {
+            format!("waiting for a free place on {harness} at {step}")
+        }
+        StatusView::WaitingForLimit {
+            step,
+            harness,
+            resets_at,
+        } => {
+            let mut text = format!("waiting for the limit of {harness} to pass at {step}");
+            if let Some(resets_at) = resets_at {
+                text.push_str(&format!(", resets {}", utc(*resets_at)));
+            }
+            text
+        }
+        StatusView::WaitingForHarness {
+            step,
+            harness,
+            reason,
+        } => format!("waiting for {harness} to be resumed at {step}: {reason}"),
         StatusView::WaitingAnswer { step, questions } => {
             let mut text = format!("waiting for the owner's answer at {step}");
             for (index, asked) in questions.iter().enumerate() {
@@ -498,7 +540,9 @@ fn entry(entry: &EntryView) -> String {
             command,
             step,
             description,
-        } if command == "flow" => format!("owner: changed the flow at {step} {description}"),
+        } if command == "flow" || command == "harness" => {
+            format!("owner: changed the {command} at {step} {description}")
+        }
         EntryView::Command { command, step, .. } => format!("owner: {command} at {step}"),
     }
 }
@@ -580,26 +624,40 @@ fn work(view: &WorkView) -> String {
         outcome.red_checks,
         outcome.merged_without_fix
     ));
+    let published = published(view);
+    text.extend(published.iter().map(|line| format!("{line}\n")));
     for recorded in &view.commits {
         text.push_str(&format!(
             "recorded commit: {} {}\n",
             recorded.repository, recorded.commit
         ));
     }
+    for warning in &view.warnings {
+        text.push_str(&format!("warning: {warning}\n"));
+    }
     text.push_str("history:\n");
     for item in &view.history {
         text.push_str(&format!("  {}\n", entry(item)));
     }
     if let Some(consent) = &view.consent {
-        text.push_str(&consent_text(consent));
-    }
-    for warning in &view.warnings {
-        text.push_str(&format!("warning: {warning}\n"));
+        text.push_str(&consent_text(consent, &published));
     }
     text
 }
 
-fn consent_text(consent: &ConsentView) -> String {
+// the branch of the work and its pull requests, which a consent step shows too
+fn published(view: &WorkView) -> Vec<String> {
+    let branch = view.branch.iter().map(|branch| format!("branch: {branch}"));
+    let pull_requests = view.pull_requests.iter().map(|pull| {
+        format!(
+            "pull request: {} {}, checks {}",
+            pull.repository, pull.url, pull.checks
+        )
+    });
+    branch.chain(pull_requests).collect()
+}
+
+fn consent_text(consent: &ConsentView, published: &[String]) -> String {
     let mut text = format!(
         "consent {} shows:\n  walked since the previous consent:\n",
         consent.step
@@ -623,9 +681,13 @@ fn consent_text(consent: &ConsentView) -> String {
     for item in &consent.rounds_used_by {
         text.push_str(&format!("    {}\n", report(item)));
     }
+    text.extend(published.iter().map(|line| format!("  {line}\n")));
     text.push_str("  files changed since the previous consent:\n");
     for file in &consent.changed_files {
         text.push_str(&format!("    {file}\n"));
+    }
+    for file in &consent.deleted_files {
+        text.push_str(&format!("    {file} deleted\n"));
     }
     text
 }

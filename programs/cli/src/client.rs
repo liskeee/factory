@@ -29,10 +29,12 @@ fn unreachable(code: &str) -> impl Fn(String) -> Failure + '_ {
     }
 }
 
-// The location of a harness program goes to the executor of this machine and never to the engine.
+// The location of a harness program and the readiness check go to the executor of this machine and never to the engine.
 pub fn send(request: Request) -> Result<Reply, Failure> {
     match request {
-        Request::NameHarnessProgram { .. } | Request::ShowHarnessProgram { .. } => {
+        Request::NameHarnessProgram { .. }
+        | Request::ShowHarnessProgram { .. }
+        | Request::CheckReadiness => {
             let unreachable = unreachable("executor-unreachable");
             let channel = contracts::executor_control_channel_path().map_err(&unreachable)?;
             exchange(

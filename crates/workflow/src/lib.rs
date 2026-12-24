@@ -1,8 +1,8 @@
 mod operations;
 
 pub use operations::{
-    Checks, Clock, HostedRepository, Hosting, HostingError, Operations, PULL_REQUESTS_FILE,
-    Publisher, PullRequest, PullState, Waiting,
+    Budget, Checks, HostedRepository, Hosting, HostingError, Operations, PULL_REQUESTS_FILE,
+    Publisher, PullRequest, PullState, Remembered, Waiting,
 };
 
 use std::sync::Arc;
@@ -11,9 +11,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sessions::AcpConfiguration;
 
 use domain::{
-    Command, Conflict, Entry, Event, FACTORY_PART, Flow, Operation, Project, ProjectData,
-    ProjectRepository, REQUEST_FILE, RecordedCommit, STEPS_PART, StartReason, State, Status,
-    StepKind, StopReason, Usage, Verdict, Work, WorkRepository,
+    CLASSES, Cause, ClassEntry, Command, Conflict, Entry, Event, FACTORY_PART, Flow, Operation,
+    Project, ProjectData, ProjectRepository, REQUEST_FILE, RecordedCommit, RecordedPullRequest,
+    STEPS_PART, StartReason, State, Status, Step, StepKind, StopReason, Usage, Verdict, Work,
+    WorkRepository,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +32,28 @@ pub struct StepRepository {
     // the start commit, once the first session of the work started
     pub start: Option<String>,
     pub commit: Option<String>,
+    // the number of the pull request of the work, once an operation recorded it
+    pub pull_request: Option<u64>,
+    // the owner answered the stop at a closed pull request, so the operation opens this one again if it is closed
+    pub reopen: bool,
+}
+
+impl StepRepository {
+    pub fn of(work: &Work, repository: &WorkRepository) -> StepRepository {
+        StepRepository {
+            name: repository.name.clone(),
+            writable: repository.writable,
+            address: repository.address.clone(),
+            base: repository.base.clone(),
+            start: work.starts.get(&repository.name).cloned(),
+            commit: work.commits.get(&repository.name).cloned(),
+            pull_request: work
+                .pull_requests
+                .get(&repository.name)
+                .map(|pull| pull.number),
+            reopen: reopens(work, &repository.name),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,13 +69,14 @@ pub struct StepRequest {
     pub harness: String,
     // the text of the configuration of a harness the owner added
     pub configuration: Option<String>,
+    // what the class of a session step means on the harness; none: the default of the harness
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub step: String,
     pub kind: StepKind,
     pub visit: u32,
     pub start: Start,
     pub start_reason: StartReason,
-    // the owner retried the stop at a closed pull request, so the operation opens it again
-    pub reopen: bool,
     // how long the work has waited at the step since the event in the store that set it there
     pub waited: Duration,
     pub reason: Option<String>,
@@ -78,6 +102,8 @@ pub struct StepOutcome {
     pub commits: Vec<RecordedCommit>,
     // an operation that did not pass for a conflict alone names each one
     pub conflicts: Vec<Conflict>,
+    // those Open pull request opened or found, and those whose checks Wait for checks read
+    pub pull_requests: Vec<RecordedPullRequest>,
     // what the report of a session carried; none for an operation
     pub usage: Option<Usage>,
 }
@@ -89,29 +115,36 @@ pub enum StepEnd {
         reason: String,
         known: bool,
         usage: Option<Usage>,
-        // a session the step cannot start again stops the work with this in place of `unfinished`
+        // a session the step cannot start again stops the work with this in place of `unfinished` and `unknown-end`
         stop: Option<StopReason>,
+        // why the harness ended the session, where the work waits for the harness and uses no fresh start
+        cause: Option<Cause>,
     },
     // an operation met a cause outside the change
     Stopped(StopReason),
-    // the aim of an operation with no time limit does not hold yet: the walker comes back to the step after this long
+    // the aim of an operation does not hold yet, no request is left for it, or the hosting failed for a while at an
+    // operation or before a session: the engine comes back to the step after this long
     NotYet {
         after: Duration,
     },
 }
 
-pub trait Machine: Send {
+// The steps and the cleanups of several works run on the one machine at once, each on a thread of its own.
+pub trait Machine: Send + Sync {
     // a session step calls `started` with the start commits it read, if the request had none,
-    // before it sends the order, and sends nothing if it fails
+    // before it sends the order, and sends nothing if it fails; the session gets the request that
+    // `started` gives back, which holds what the owner added while the step was prepared; an error
+    // before `started` leaves the work to its next try, and one after it ends the session; an end
+    // for the cause `login` before `started` holds the harness and records no session
     fn run_step(
-        &mut self,
+        &self,
         request: StepRequest,
-        started: &mut dyn FnMut(&[RecordedCommit]) -> Result<(), String>,
+        started: &mut dyn FnMut(&[RecordedCommit]) -> Result<StepRequest, String>,
     ) -> Result<StepEnd, String>;
 
     // the built-in cleanup of a work that ended, either way; gives what stayed and why
     fn end_work(
-        &mut self,
+        &self,
         _work: &str,
         _repositories: &[StepRepository],
         _cancelled: bool,
@@ -119,7 +152,8 @@ pub trait Machine: Send {
         Vec::new()
     }
 
-    // stops the running session of a work from another thread; that step then ends with its end dropped
+    // stops the running session of a work the owner ended, from another thread; that step then returns once the session
+    // has ended, and only what the session used is taken of its end
     fn stopper(&self) -> Stopper {
         Arc::new(|_| {})
     }
@@ -128,8 +162,8 @@ pub trait Machine: Send {
         Arc::new(|_| None)
     }
 
-    fn budget(&self) -> Budget {
-        Arc::new(|_| None)
+    fn budget(&self) -> Arc<Budget> {
+        Arc::default()
     }
 
     fn unfinished_files(&self) -> UnfinishedFiles {
@@ -140,8 +174,6 @@ pub trait Machine: Send {
 pub type Stopper = Arc<dyn Fn(&str) + Send + Sync>;
 // the last running total of tokens of the running session of a work, as the machine last heard it
 pub type RunningTotal = Arc<dyn Fn(&str) -> Option<u64> + Send + Sync>;
-// the reset of the spent request budget a work waits out, in seconds since the Unix epoch
-pub type Budget = Arc<dyn Fn(&str) -> Option<u64> + Send + Sync>;
 
 // the files of steps an unfinished step of a work left on the machine, and the content of the one
 // named, if it is there; the outer error is a machine that cannot be reached
@@ -189,6 +221,12 @@ impl Refusal {
     }
 }
 
+impl From<Problem> for Refusal {
+    fn from(problem: Problem) -> Refusal {
+        Refusal::Problems(vec![problem])
+    }
+}
+
 impl From<String> for Refusal {
     fn from(error: String) -> Refusal {
         Refusal::Store(error)
@@ -228,7 +266,11 @@ pub enum ProjectChange {
     Forbidden(Vec<String>),
     Toolchains(Vec<String>),
     HostTools(Vec<String>),
-    Harness(String),
+    // both at once: with no checking harness here the project names none
+    Harness {
+        harness: String,
+        checking: Option<String>,
+    },
     DefaultFlow(Option<String>),
 }
 
@@ -285,6 +327,20 @@ impl<S: Store> Factory<S> {
                 format!("project `{}` exists", data.project),
             ));
         }
+        // The name is a directory of the store, which keeps nothing under a `.git`, in any case of its letters. It is
+        // checked here alone, so that a project which has such a name already still takes every change.
+        if !component(&data.project) || data.project.eq_ignore_ascii_case(".git") {
+            let mut problems = vec![Problem {
+                code: "project-invalid",
+                field: Some("project"),
+                description: format!(
+                    "the project name `{}` is not one plain path component",
+                    data.project.escape_debug()
+                ),
+            }];
+            problems.extend(project_problems(&data));
+            return Err(Refusal::Problems(problems));
+        }
         let message = format!("add project {}", data.project);
         self.set_project(data, &message)
     }
@@ -306,11 +362,18 @@ impl<S: Store> Factory<S> {
             ProjectChange::Forbidden(forbidden) => data.forbidden = forbidden,
             ProjectChange::Toolchains(toolchains) => data.toolchains = toolchains,
             ProjectChange::HostTools(tools) => data.host_tools = tools,
-            ProjectChange::Harness(harness) => {
-                if !known_harness(&state, &harness) {
-                    return Err(unknown_harness(&harness));
+            ProjectChange::Harness { harness, checking } => {
+                let checked_on = checking.iter().map(|name| ("checking_harness", name));
+                let problems: Vec<Problem> = [("harness", &harness)]
+                    .into_iter()
+                    .chain(checked_on)
+                    .filter_map(|(field, name)| known_harness(&state, field, name).err())
+                    .collect();
+                if !problems.is_empty() {
+                    return Err(Refusal::Problems(problems));
                 }
-                data.harness = Some(harness)
+                data.harness = Some(harness);
+                data.checking_harness = checking;
             }
             ProjectChange::DefaultFlow(flow) => data.default_flow = flow,
         }
@@ -330,7 +393,10 @@ impl<S: Store> Factory<S> {
             .map_err(|error| Refusal::one("flow-invalid", "flow", error.to_string()))?;
         if let Some(project) = project {
             let state = self.state()?;
-            forbids(known_project(&state, project)?, &flow, "flow")?;
+            let problems = forbidden_operations(known_project(&state, project)?, &flow);
+            if !problems.is_empty() {
+                return Err(Refusal::Problems(problems));
+            }
         }
         let event = Event::FlowAdded {
             project: project.map(str::to_string),
@@ -368,6 +434,107 @@ impl<S: Store> Factory<S> {
         };
         self.record(&[], &[event], &format!("add harness {name}"))?;
         Ok(name)
+    }
+
+    // Ends the hold on the owner's word: a login that still does not work holds the harness again.
+    pub fn resume_harness(&self, harness: &str) -> Result<(), Refusal> {
+        let state = self.state()?;
+        known_harness(&state, "harness", harness)?;
+        if !state.held.contains_key(harness) {
+            return Err(Refusal::one(
+                "not-held",
+                "harness",
+                format!("the harness `{harness}` is not held"),
+            ));
+        }
+        let event = Event::HarnessResumed {
+            harness: harness.to_string(),
+        };
+        self.record(&[], &[event], &format!("resume harness {harness}"))
+    }
+
+    // The session limit of a harness in place of that of its configuration; `None` returns it to that one.
+    pub fn set_harness_limit(&self, harness: &str, limit: Option<u32>) -> Result<(), Refusal> {
+        let state = self.state()?;
+        known_harness(&state, "harness", harness)?;
+        // what the owner set already is not recorded again
+        if state.session_limits.get(harness) == limit.as_ref() {
+            return Ok(());
+        }
+        let message = match limit {
+            Some(limit) => format!("set the session limit of {harness} to {limit}"),
+            None => format!("return the session limit of {harness} to its default"),
+        };
+        let event = Event::HarnessLimitSet {
+            harness: harness.to_string(),
+            limit,
+        };
+        self.record(&[], &[event], &message)
+    }
+
+    // What a class means on a harness in place of the entry of its configuration; `None` returns it to that one.
+    pub fn set_harness_class(
+        &self,
+        harness: &str,
+        class: &str,
+        entry: Option<ClassEntry>,
+    ) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let known = known_harness(&state, "harness", harness);
+        let mut problems = Vec::from_iter(known.as_ref().err().cloned());
+        let mut problem = |code, field, description| {
+            problems.push(Problem {
+                code,
+                field: Some(field),
+                description,
+            })
+        };
+        if !CLASSES.contains(&class) {
+            problem(
+                "unknown-class",
+                "class",
+                format!("no model class `{class}`"),
+            );
+        }
+        let effort = entry.as_ref().and_then(|entry| entry.effort.as_ref());
+        for (field, text) in [
+            ("model", entry.as_ref().map(|entry| &entry.model)),
+            ("effort", effort),
+        ] {
+            if text.is_some_and(|text| text.trim().is_empty()) {
+                problem(
+                    "empty-text",
+                    field,
+                    format!("the {field} of a class needs a text"),
+                );
+            }
+        }
+        // no effort is recorded that no session gets
+        if effort.is_some() && known.is_ok_and(|known| !known.sets_effort) {
+            problem(
+                "effort-unsupported",
+                "effort",
+                format!("the harness `{harness}` takes no effort"),
+            );
+        }
+        if !problems.is_empty() {
+            return Err(Refusal::Problems(problems));
+        }
+        let of = (harness.to_string(), class.to_string());
+        // what the owner set already is not recorded again
+        if state.class_entries.get(&of) == entry.as_ref() {
+            return Ok(());
+        }
+        let message = match entry {
+            Some(_) => format!("set class {class} of {harness}"),
+            None => format!("return class {class} of {harness} to its default"),
+        };
+        let event = Event::HarnessClassSet {
+            harness: of.0,
+            class: of.1,
+            entry,
+        };
+        self.record(&[], &[event], &message)
     }
 
     pub fn set_default_flow(&self, flow: &str) -> Result<(), Refusal> {
@@ -554,11 +721,15 @@ impl<S: Store> Factory<S> {
             .filter(|harness| !harness.trim().is_empty())
             .or_else(|| project.and_then(|project| project.data.harness.clone()));
         match &harness {
-            None => problem("no-harness", "harness", "a work needs a harness".into()),
-            Some(name) if !known_harness(&state, name) => {
-                problem("unknown-harness", "harness", format!("no harness `{name}`"))
+            None if project.is_some() => {
+                problem("no-harness", "harness", "a work needs a harness".into())
             }
-            Some(_) => {}
+            None => {}
+            Some(name) => {
+                if let Err(unknown) = known_harness(&state, "harness", name) {
+                    problem(unknown.code, "harness", unknown.description)
+                }
+            }
         }
         if filing.request.trim().is_empty() {
             problem("empty-request", "request", "a work needs a request".into());
@@ -625,10 +796,13 @@ impl<S: Store> Factory<S> {
         }
         problems.extend(attachment_problems(&filing.attachments));
         if let (Some(project), Some(flow)) = (project, flow) {
-            if let Err(Refusal::Problems(forbidden)) = forbids(project, &flow.flow, "flow") {
-                problems.extend(forbidden);
-            }
-            problems.extend(unknown_skills(&state, project.name(), &flow.flow));
+            problems.extend(flow_problems(
+                &state,
+                project,
+                &flow.flow,
+                harness.as_deref(),
+                project.data.checking_harness.as_deref(),
+            ));
         }
         let (Some(flow), Some(harness), true) = (flow, harness, problems.is_empty()) else {
             return Err(Refusal::Problems(problems));
@@ -639,6 +813,7 @@ impl<S: Store> Factory<S> {
             project: filing.project,
             flow: flow.text.clone(),
             harness,
+            checking_harness: project.and_then(|project| project.data.checking_harness.clone()),
             earlier: filing.earlier,
             repositories,
             toolchains: project
@@ -851,29 +1026,27 @@ impl<S: Store> Factory<S> {
             ));
         };
         let steps = &defined.flow.steps;
-        let at = match at {
-            Some(name) => steps
-                .iter()
-                .position(|step| step.name == name)
-                .ok_or_else(|| {
-                    Refusal::one(
-                        "unknown-step",
-                        "at",
-                        format!("flow `{flow}` has no step `{name}`"),
-                    )
-                })?,
-            // the step of the same name as the one the work stood at, or else the first
-            None => steps
-                .iter()
-                .position(|step| step.name == work.flow.steps[stood].name)
-                .unwrap_or(0),
-        };
-        // shortcut: of the checks of a filing only the forbidden operations run, since flows name no child works and steps no capabilities yet; the other two come with those slices.
-        forbids(known_project(&state, &work.project)?, &defined.flow, "flow")?;
-        let unknown = unknown_skills(&state, &work.project, &defined.flow);
-        if !unknown.is_empty() {
-            return Err(Refusal::Problems(unknown));
+        let place = |name: &str| steps.iter().position(|step| step.name == name);
+        let mut problems = Vec::new();
+        if let Some(name) = at.filter(|name| place(name).is_none()) {
+            problems.push(Problem {
+                code: "unknown-step",
+                field: Some("at"),
+                description: format!("flow `{flow}` has no step `{name}`"),
+            });
         }
+        problems.extend(flow_problems(
+            &state,
+            known_project(&state, &work.project)?,
+            &defined.flow,
+            Some(&work.harness),
+            work.checking_harness.as_deref(),
+        ));
+        if !problems.is_empty() {
+            return Err(Refusal::Problems(problems));
+        }
+        // without `--at` the step of the same name as the one the work stood at, or else the first
+        let at = place(at.unwrap_or(&work.flow.steps[stood].name)).unwrap_or(0);
         let event = Event::FlowChanged {
             work: work_id.to_string(),
             flow: defined.text.clone(),
@@ -883,6 +1056,44 @@ impl<S: Store> Factory<S> {
             &[],
             &[event],
             &format!("change the flow of {work_id} to {flow}"),
+        )
+    }
+
+    // Puts every step of the work on the harness, the checking ones too. `in_session` says that a thread carries out a
+    // session step of the work, which may have recorded no start yet.
+    pub fn change_harness(
+        &self,
+        work_id: &str,
+        harness: &str,
+        in_session: bool,
+    ) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let work = known_work(&state, work_id)?;
+        let Some(stands) = work.status.step() else {
+            return Err(already_ended(work_id));
+        };
+        // a session is recorded at its end under the harness of its step, so none may be open, with a thread or without
+        if in_session || work.session.is_some() {
+            return Err(Refusal::one(
+                "session-running",
+                "work",
+                format!("a session of work `{work_id}` runs"),
+            ));
+        }
+        known_harness(&state, "harness", harness)?;
+        let remaining = remaining_steps(&work.flow, stands);
+        let problems = missing_capabilities(&state, remaining, harness, None);
+        if !problems.is_empty() {
+            return Err(Refusal::Problems(problems));
+        }
+        let event = Event::HarnessChanged {
+            work: work_id.to_string(),
+            harness: harness.to_string(),
+        };
+        self.record(
+            &[],
+            &[event],
+            &format!("change the harness of {work_id} to {harness}"),
         )
     }
 
@@ -973,15 +1184,25 @@ impl<S: Store> Factory<S> {
         })
     }
 
-    pub fn next_request(&self, skip: &[String]) -> Result<Option<StepRequest>, Refusal> {
-        let state = self.state()?;
-        let ready = state.works.iter().find_map(|work| match work.status {
-            Status::Ready { step } if !skip.contains(&work.id) => Some((work, step)),
-            _ => None,
-        });
-        let Some((work, step)) = ready else {
-            return Ok(None);
-        };
+    // The request of the work whose step starts next at `now`, or that work and why its request cannot be made. `skip`
+    // names the works that start nothing now, and `taken` the harness of each place that is taken.
+    pub fn next_request(
+        &self,
+        state: &State,
+        skip: &[String],
+        taken: &[String],
+        now: u64,
+    ) -> Result<Option<StepRequest>, (String, Refusal)> {
+        next_work(state, skip, taken, now)
+            .map(|(work, step)| {
+                self.request(state, work, step)
+                    .map_err(|refusal| (work.id.clone(), refusal))
+            })
+            .transpose()
+    }
+
+    // The request of the step a work is ready at, with its inputs as the store holds them now.
+    fn request(&self, state: &State, work: &Work, step: usize) -> Result<StepRequest, Refusal> {
         let standing_answers = state
             .standing_answers_for(&work.project)
             .iter()
@@ -1038,27 +1259,22 @@ impl<S: Store> Factory<S> {
                 "The owner sent the work back to this step and remarked:\n{}",
                 self.said(work, file)?
             )),
+            // the remark of a passed consent is a file for the later steps and no reason
             Some(Entry::Consent {
                 step: consent,
-                passed,
+                passed: false,
                 remark: Some(file),
             }) => Some(format!(
-                "The owner {} the consent step {} and remarked:\n{}",
-                if *passed { "passed" } else { "did not pass" },
-                consent,
+                "The owner did not pass the consent step {consent} and remarked:\n{}",
                 self.said(work, file)?
             )),
             Some(Entry::Step(run)) => match &run.verdict {
                 Verdict::NotPassed { report } => Some(format!(
-                    "{}; {}.",
+                    "{}; its report is {report} in the work folder.",
                     if run.step == definition.name {
                         "This step did not pass and the owner runs it again".to_string()
                     } else {
                         format!("The step {} did not pass and sent the work back", run.step)
-                    },
-                    match report {
-                        Some(report) => format!("its report is {report} in the work folder"),
-                        None => "it left no report".into(),
                     }
                 )),
                 _ => None,
@@ -1071,30 +1287,26 @@ impl<S: Store> Factory<S> {
             },
             _ => Start::First,
         };
-        Ok(Some(StepRequest {
+        // an operation runs on no harness, and its request names that of the work
+        let harness = work.harness_at(step).unwrap_or(&work.harness);
+        let entry = match &definition.kind {
+            StepKind::Session { class, .. } => known_harness(state, "harness", harness)
+                .ok()
+                .and_then(|known| known.models?.remove(class)),
+            _ => None,
+        };
+        Ok(StepRequest {
             work: work.id.clone(),
             project: work.project.clone(),
-            harness: work.harness.clone(),
-            configuration: state.harnesses.get(&work.harness).cloned(),
+            harness: harness.into(),
+            configuration: state.harnesses.get(harness).cloned(),
+            model: entry.as_ref().map(|entry| entry.model.clone()),
+            effort: entry.and_then(|entry| entry.effort),
             step: definition.name.clone(),
             kind: definition.kind.clone(),
             visit: work.visit(step),
             start,
             start_reason: work.start_reason(step),
-            reopen: matches!(
-                moves.as_slice(),
-                [
-                    ..,
-                    Entry::Stop {
-                        reason: StopReason::PullRequestClosed { .. },
-                        ..
-                    },
-                    Entry::Command {
-                        command: Command::Retry,
-                        ..
-                    }
-                ]
-            ),
             waited: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1104,14 +1316,7 @@ impl<S: Store> Factory<S> {
             repositories: work
                 .repositories
                 .iter()
-                .map(|repository| StepRepository {
-                    name: repository.name.clone(),
-                    writable: repository.writable,
-                    address: repository.address.clone(),
-                    base: repository.base.clone(),
-                    start: work.starts.get(&repository.name).cloned(),
-                    commit: work.commits.get(&repository.name).cloned(),
-                })
+                .map(|repository| StepRepository::of(work, repository))
                 .collect(),
             toolchains: work.toolchains.clone(),
             host_tools: project.data.host_tools.clone(),
@@ -1120,7 +1325,7 @@ impl<S: Store> Factory<S> {
             instructions,
             earlier,
             skills,
-        }))
+        })
     }
 
     pub fn hand_over(&self, request: &StepRequest, outcome: StepOutcome) -> Result<(), Refusal> {
@@ -1188,8 +1393,11 @@ impl<S: Store> Factory<S> {
             .map(|path| work_path(&request.work, path))
             .collect();
         let verdict = match outcome.verdict {
-            Verdict::NotPassed { report } => Verdict::NotPassed {
+            Verdict::Passed { report } => Verdict::Passed {
                 report: report.map(|path| format!("{part}{path}")),
+            },
+            Verdict::NotPassed { report } => Verdict::NotPassed {
+                report: format!("{part}{report}"),
             },
             Verdict::FlowProposal { report } => Verdict::FlowProposal {
                 report: format!("{part}{report}"),
@@ -1197,7 +1405,7 @@ impl<S: Store> Factory<S> {
             other => other,
         };
         let summary = match &verdict {
-            Verdict::Passed => "passed",
+            Verdict::Passed { .. } => "passed",
             Verdict::NotPassed { .. } => "not passed",
             Verdict::Question { .. } => "asked a question",
             Verdict::FlowProposal { .. } => "proposed a change of the flow",
@@ -1214,6 +1422,7 @@ impl<S: Store> Factory<S> {
             removed,
             commits,
             conflicts: outcome.conflicts,
+            pull_requests: outcome.pull_requests,
             usage: outcome.usage,
         };
         Ok(self.store.record(&files, &stored, &[event], &message)?)
@@ -1237,14 +1446,26 @@ impl<S: Store> Factory<S> {
         self.record(&[], &[event], &message)
     }
 
+    // gives the request of the session that starts at `now`, with its inputs in the state of this moment
     pub fn record_start(
         &self,
         request: &StepRequest,
         starts: &[RecordedCommit],
-    ) -> Result<(), Refusal> {
+        now: u64,
+    ) -> Result<StepRequest, Refusal> {
         let state = self.state()?;
         let work = known_work(&state, &request.work)?;
         let step = running_step(work, request)?;
+        let request = self.request(&state, work, step)?;
+        // another session met the dead login or the limit while this one was prepared
+        if state.held.contains_key(&request.harness) || state.limit(&request.harness, now).is_some()
+        {
+            return Err(Refusal::one(
+                "harness-limited",
+                "harness",
+                format!("the harness `{}` is held or in its limit", request.harness),
+            ));
+        }
         let event = Event::SessionStarted {
             work: request.work.clone(),
             step,
@@ -1260,7 +1481,8 @@ impl<S: Store> Factory<S> {
             "{} {} visit {} session started",
             request.work, request.step, request.visit
         );
-        self.record(&[], &[event], &message)
+        self.record(&[], &[event], &message)?;
+        Ok(request)
     }
 
     pub fn record_unfinished(
@@ -1270,16 +1492,68 @@ impl<S: Store> Factory<S> {
         known: bool,
         usage: Option<Usage>,
         stop: Option<StopReason>,
+        cause: Option<Cause>,
     ) -> Result<(), Refusal> {
         let state = self.state()?;
-        let step = running_step(known_work(&state, &request.work)?, request)?;
-        let event = Event::StepUnfinished {
+        let work = known_work(&state, &request.work)?;
+        let step = running_step(work, request)?;
+        let no_login = cause == Some(Cause::Login);
+        // a session older than the last resume may know only the login the owner replaced since: the next one tells
+        // shortcut: a preparation has no start to compare, so one that found no login before the resume and ends after
+        // it holds the harness anew, until one more resume; let the request say when it was handed out once that is met
+        let outdated = work
+            .session
+            .is_some_and(|session| state.resumed.get(&request.harness) > Some(&session.record));
+        let holds = no_login && !outdated && !state.held.contains_key(&request.harness);
+        let hold = holds.then(|| Event::HarnessHeld {
+            harness: request.harness.clone(),
+            reason: reason.to_string(),
+        });
+        // the login was found not to work before the session started, so none ended
+        if no_login && work.session.is_none() {
+            let message = format!("hold harness {}", request.harness);
+            return hold.map_or(Ok(()), |hold| self.record(&[], &[hold], &message));
+        }
+        let mut events = vec![Event::StepUnfinished {
             work: request.work.clone(),
             step,
             reason: reason.to_string(),
             known,
             usage,
             stop,
+            cause,
+            lost: false,
+        }];
+        events.extend(hold);
+        let message = format!(
+            "{} {} visit {} did not finish",
+            request.work, request.step, request.visit
+        );
+        self.record(&[], &events, &message)
+    }
+
+    // Records the session that was stopped as the owner ended its work, with what it used. Nothing else comes of its
+    // end, neither for the work nor for the harness. A step that ran no session has nothing to record.
+    pub fn record_stopped_session(
+        &self,
+        request: &StepRequest,
+        usage: Option<Usage>,
+    ) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let work = known_work(&state, &request.work)?;
+        let mut steps = work.flow.steps.iter();
+        let ran = steps.position(|step| step.name == request.step);
+        let Some(step) = ran.filter(|_| work.session.is_some()) else {
+            return Ok(());
+        };
+        let event = Event::StepUnfinished {
+            work: request.work.clone(),
+            step,
+            reason: "the owner ended the work".into(),
+            known: true,
+            usage,
+            stop: None,
+            cause: None,
             lost: false,
         };
         let message = format!(
@@ -1289,7 +1563,8 @@ impl<S: Store> Factory<S> {
         self.record(&[], &[event], &message)
     }
 
-    // At its start the engine ends each session whose start has no end: the engine stopped during it.
+    // At its start the engine ends each session whose start has no end: the engine stopped during it. That of a work
+    // the owner ended stays without one.
     pub fn close_lost_sessions(&self) -> Result<(), Refusal> {
         let state = self.state()?;
         let lost: Vec<Event> = state
@@ -1304,6 +1579,7 @@ impl<S: Store> Factory<S> {
                     known: true,
                     usage: None,
                     stop: None,
+                    cause: None,
                     lost: true,
                 })
             })
@@ -1389,7 +1665,8 @@ fn visit<'a>(moves: &'a [&'a Entry], step: &str) -> (Option<&'a Entry>, Vec<&'a 
         rest = finished(earlier);
     }
     answers.reverse();
-    // a stop and the retry that answered it began nothing: the visit began with what stopped
+    // a stop and the retry that answered it began nothing: the visit began with what stopped, and the answers of the
+    // one before stay in the files
     while let [
         earlier @ ..,
         Entry::Stop { .. }
@@ -1397,11 +1674,38 @@ fn visit<'a>(moves: &'a [&'a Entry], step: &str) -> (Option<&'a Entry>, Vec<&'a 
             command: Command::Retry,
             ..
         },
-    ] = rest
+    ]
+    | [earlier @ .., Entry::Step(_), Entry::Answer { .. }] = rest
     {
         rest = finished(earlier);
     }
     (rest.last().copied(), answers)
+}
+
+// Whether the owner answered a stop at a closed pull request and no operation has found that of the repository open
+// since. One that ended its step has, and so has one whose checks gave no result, but an Open pull request that did not
+// pass asked the hosting for nothing. A refusal names those that its operation had found open. The retry of an
+// incomplete merge opens none again.
+fn reopens(work: &Work, repository: &str) -> bool {
+    let known = |entry: &Entry| match entry {
+        Entry::Stop { reason, .. } => match reason {
+            StopReason::PullRequestClosed { .. } => Some(true),
+            StopReason::HostingRefused { open, .. } => {
+                open.iter().any(|name| name == repository).then_some(false)
+            }
+            StopReason::ChecksWithoutResult { .. } | StopReason::MergeIncomplete { .. } => {
+                Some(false)
+            }
+            _ => None,
+        },
+        Entry::Step(run) if run.session.is_none() => {
+            let asked = run.step != Operation::OpenPullRequest.id()
+                || matches!(run.verdict, Verdict::Passed { .. });
+            asked.then_some(false)
+        }
+        _ => None,
+    };
+    work.history.iter().rev().find_map(known).unwrap_or(false)
 }
 
 // The stop the work stands at, if it takes the command.
@@ -1472,10 +1776,7 @@ fn attachment_problems(attached: &[FileEntry]) -> Vec<Problem> {
     for (at, file) in attached.iter().enumerate() {
         let name = &file.path;
         // Git keeps no file named `.git`
-        let plain = !["", ".", "..", ".git"].contains(&name.as_str())
-            && !name.contains('/')
-            && !name.contains(char::is_control);
-        if !plain {
+        if !component(name) || name == ".git" {
             problem(
                 "attachment-invalid",
                 format!("`{}` is no name of an attachment", name.escape_debug()),
@@ -1518,6 +1819,73 @@ fn running_step(work: &Work, request: &StepRequest) -> Result<usize, Refusal> {
     }
 }
 
+// Every fault that refuses a flow at the filing of a work and at a change of its flow.
+// shortcut: the flows its steps name for child works are not checked, since no step names one yet; check them once steps do, in stage 4
+fn flow_problems(
+    state: &State,
+    project: &Project,
+    flow: &Flow,
+    harness: Option<&str>,
+    checking: Option<&str>,
+) -> Vec<Problem> {
+    let mut problems = forbidden_operations(project, flow);
+    problems.extend(unknown_skills(state, project.name(), flow));
+    if let Some(harness) = harness {
+        problems.extend(missing_capabilities(state, &flow.steps, harness, checking));
+    }
+    problems
+}
+
+// Each capability a step requires that the harness it runs on lacks. A checking step runs on the checking harness, where
+// there is one.
+fn missing_capabilities(
+    state: &State,
+    steps: &[Step],
+    harness: &str,
+    checking: Option<&str>,
+) -> Vec<Problem> {
+    let harnesses = harness_descriptions(state);
+    let mut problems = Vec::new();
+    for step in steps {
+        let StepKind::Session { requires, .. } = &step.kind else {
+            continue;
+        };
+        let runs_on = checking.filter(|_| step.is_checking()).unwrap_or(harness);
+        // a harness that does not exist is a problem of its own
+        let Some(known) = harnesses.iter().find(|known| known.name == runs_on) else {
+            continue;
+        };
+        for word in requires {
+            if known.capabilities.iter().all(|has| has.id() != word) {
+                problems.push(Problem {
+                    code: "capability-missing",
+                    field: Some("flow"),
+                    description: format!(
+                        "step `{}` requires `{word}`, which the harness `{runs_on}` lacks",
+                        step.name
+                    ),
+                });
+            }
+        }
+    }
+    problems
+}
+
+// The steps to which the flow can still lead a work that stands at this one: from it on, or from the earliest step a way
+// back of those leads to.
+// shortcut: `factory work back` sends a stopped work to a step before these too, and nothing checks what that step
+// requires of the harness; check it in `back` once the owner decides so
+fn remaining_steps(flow: &Flow, stands: usize) -> &[Step] {
+    let mut first = stands;
+    // a way back names an earlier step, so one look from the last step to the first follows each of them
+    for (at, step) in flow.steps.iter().enumerate().rev() {
+        if at >= first {
+            first = first.min(step.back.unwrap_or(first));
+        }
+    }
+    &flow.steps[first..]
+}
+
 // Each skill a step of the flow delivers that neither the project nor the owner's library holds.
 fn unknown_skills(state: &State, project: &str, flow: &Flow) -> Vec<Problem> {
     let mut problems = Vec::new();
@@ -1538,24 +1906,27 @@ fn unknown_skills(state: &State, project: &str, flow: &Flow) -> Vec<Problem> {
     problems
 }
 
-fn forbids(project: &Project, flow: &Flow, field: &'static str) -> Result<(), Refusal> {
-    match project.forbidden_in(flow).first() {
-        None => Ok(()),
-        Some(operation) => Err(Refusal::one(
-            "operation-forbidden",
-            field,
-            format!(
-                "project `{}` forbids `{}`, which flow `{}` holds",
-                project.name(),
-                operation.id(),
-                flow.name
-            ),
-        )),
-    }
+fn forbidden_operations(project: &Project, flow: &Flow) -> Vec<Problem> {
+    let problem = |operation: &Operation| Problem {
+        code: "operation-forbidden",
+        field: Some("flow"),
+        description: format!(
+            "project `{}` forbids `{}`, which flow `{}` holds",
+            project.name(),
+            operation.id(),
+            flow.name
+        ),
+    };
+    project.forbidden_in(flow).iter().map(problem).collect()
 }
 
 fn count(work: &Work, wanted: impl Fn(&Entry) -> bool) -> usize {
     work.history.iter().filter(|entry| wanted(entry)).count()
+}
+
+// one plain path component with no control character
+fn component(word: &str) -> bool {
+    !["", ".", ".."].contains(&word) && !word.contains('/') && !word.contains(char::is_control)
 }
 
 // Every fault of the data of a project at once, as the engine refuses them.
@@ -1585,7 +1956,16 @@ fn project_problems(data: &ProjectData) -> Vec<Problem> {
         );
     }
     for (at, repository) in data.repositories.iter().enumerate() {
-        if data.repositories[..at]
+        if !component(&repository.name) {
+            problem(
+                "repository-invalid",
+                "repositories",
+                format!(
+                    "the repository name `{}` is not one plain path component",
+                    repository.name.escape_debug()
+                ),
+            );
+        } else if data.repositories[..at]
             .iter()
             .any(|earlier| earlier.name == repository.name)
         {
@@ -1643,12 +2023,7 @@ fn project_problems(data: &ProjectData) -> Vec<Problem> {
         }
     }
     for tool in &data.host_tools {
-        let plain = !tool.is_empty()
-            && tool != "."
-            && tool != ".."
-            && !tool.contains('/')
-            && !tool.contains(char::is_control);
-        if !plain {
+        if !component(tool) {
             problem(
                 "host-tool-invalid",
                 "host_tools",
@@ -1659,17 +2034,122 @@ fn project_problems(data: &ProjectData) -> Vec<Problem> {
     problems
 }
 
-// a harness built into the factory or one the owner added
-pub fn known_harness(state: &State, harness: &str) -> bool {
-    sessions::BUILT_IN.contains(&harness) || state.harnesses.contains_key(harness)
+// The harness that `field` of a request names, with what is in force for it, or the problem of a name that is none.
+pub fn known_harness(
+    state: &State,
+    field: &'static str,
+    harness: &str,
+) -> Result<sessions::Description, Problem> {
+    harness_descriptions(state)
+        .into_iter()
+        .find(|known| known.name == harness)
+        .ok_or_else(|| Problem {
+            code: "unknown-harness",
+            field: Some(field),
+            description: format!("no harness `{harness}`"),
+        })
 }
 
-fn unknown_harness(harness: &str) -> Refusal {
-    Refusal::one(
-        "unknown-harness",
-        "harness",
-        format!("no harness `{harness}`"),
-    )
+// Every harness with what is in force for it, built in first, then those the owner added, in the order of their names.
+pub fn harness_descriptions(state: &State) -> Vec<sessions::Description> {
+    let mut described = sessions::built_in();
+    described.extend(
+        state
+            .harnesses
+            .values()
+            .filter_map(|text| AcpConfiguration::read(text).ok())
+            .map(|configuration| configuration.describe(false)),
+    );
+    for harness in &mut described {
+        if let Some(limit) = state.session_limits.get(&harness.name) {
+            harness.session_limit = *limit;
+        }
+        for ((of, class), entry) in &state.class_entries {
+            if *of == harness.name {
+                let entry = sessions::ClassEntry {
+                    model: entry.model.clone(),
+                    effort: entry.effort.clone(),
+                };
+                let models = harness.models.get_or_insert_default();
+                models.insert(class.clone(), entry);
+            }
+        }
+    }
+    described
+}
+
+// The step a work is due at. A work whose session has no recorded end gets no second one.
+fn due(work: &Work, skip: &[String]) -> Option<usize> {
+    match work.status {
+        Status::Ready { step } if work.session.is_none() && !skip.contains(&work.id) => Some(step),
+        _ => None,
+    }
+}
+
+// The work whose step starts next: of those that are due and wait for nothing, the one that became ready first.
+fn next_work<'a>(
+    state: &'a State,
+    skip: &[String],
+    taken: &[String],
+    now: u64,
+) -> Option<(&'a Work, usize)> {
+    state
+        .works
+        .iter()
+        .filter(|work| waits_for(state, work, skip, taken, now).is_none())
+        .filter_map(|work| Some((work, due(work, skip)?)))
+        .min_by_key(|(work, _)| work.ready_record)
+}
+
+// What a work waits for on the harness of the step it is due at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait<'a> {
+    // the owner is to resume it, for this reason of its hold
+    Harness {
+        harness: &'a str,
+        reason: &'a str,
+    },
+    // `resets_at` in seconds since the Unix epoch, where the harness named it
+    Limit {
+        harness: &'a str,
+        resets_at: Option<u64>,
+    },
+    Place {
+        harness: &'a str,
+    },
+}
+
+// What the work waits for at `now`, in seconds since the Unix epoch, if it is due. A free place goes to the work that
+// became ready first, so the works before it count like the places taken.
+pub fn waits_for<'a>(
+    state: &'a State,
+    work: &'a Work,
+    skip: &[String],
+    taken: &[String],
+    now: u64,
+) -> Option<Wait<'a>> {
+    let harness = work.harness_at(due(work, skip)?)?;
+    // only the owner ends a hold, whatever else passes meanwhile
+    if let Some(reason) = state.held.get(harness) {
+        return Some(Wait::Harness { harness, reason });
+    }
+    // no free place helps while the harness is in its limit
+    if let Some(limit) = state.limit(harness, now) {
+        let resets_at = limit.resets_at;
+        return Some(Wait::Limit { harness, resets_at });
+    }
+    let places = harness_descriptions(state)
+        .iter()
+        .find(|known| known.name == harness)?
+        .session_limit;
+    let taken = taken.iter().filter(|place| *place == harness).count();
+    let before = state
+        .works
+        .iter()
+        .filter(|other| other.ready_record < work.ready_record)
+        .filter(|other| due(other, skip).and_then(|step| other.harness_at(step)) == Some(harness))
+        .count();
+    (taken + before >= places as usize).then_some(Wait::Place { harness })
 }
 
 pub fn known_project<'a>(state: &'a State, project: &str) -> Result<&'a Project, Refusal> {
@@ -1686,4 +2166,409 @@ fn known_work<'a>(state: &'a State, work: &str) -> Result<&'a Work, Refusal> {
     state
         .work(work)
         .ok_or_else(|| Refusal::one("unknown-work", "work", format!("no work `{work}`")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FLOW: &str =
+        "flow checked\nrounds 1\nsession Build class=standard\noperation wait-for-checks\n";
+    // a harness of the owner that runs one session at a time
+    const SOLO: &str = r#"{"name": "solo", "title": "Solo", "program": "solo", "login": [],
+        "session_limit": 1, "versions": ["1.0.0"]}"#;
+
+    fn filed(work: &str, harness: &str) -> Event {
+        Event::WorkFiled {
+            work: work.into(),
+            project: "bookshop".into(),
+            flow: FLOW.into(),
+            harness: harness.into(),
+            checking_harness: None,
+            earlier: None,
+            repositories: Vec::new(),
+            toolchains: Vec::new(),
+        }
+    }
+
+    fn build_ended(work: &str, verdict: Verdict) -> Event {
+        step_ended(work, 0, verdict)
+    }
+
+    fn step_ended(work: &str, step: usize, verdict: Verdict) -> Event {
+        Event::StepEnded {
+            work: work.into(),
+            step,
+            verdict,
+            files: Vec::new(),
+            removed: Vec::new(),
+            commits: Vec::new(),
+            conflicts: Vec::new(),
+            pull_requests: Vec::new(),
+            usage: None,
+        }
+    }
+
+    // the state after these events, each a record of the same second
+    fn state(events: &[Event]) -> State {
+        let solo = Event::HarnessAdded {
+            harness: "solo".into(),
+            text: SOLO.into(),
+        };
+        let records = [&solo].into_iter().chain(events).enumerate();
+        State::fold(records.map(|(record, event)| (record as u64, 0, event)))
+    }
+
+    // the end of a session of the Build of the work, cut by the limit of its harness
+    fn cut(work: &str, resets_at: u64) -> Event {
+        Event::StepUnfinished {
+            work: work.into(),
+            step: 0,
+            reason: "the usage limit is reached".into(),
+            known: true,
+            usage: None,
+            stop: None,
+            cause: Some(Cause::Limit {
+                resets_at: Some(resets_at),
+            }),
+            lost: false,
+        }
+    }
+
+    // what each work waits for, and the work whose step starts next, with these places taken
+    fn decided<'a>(
+        state: &'a State,
+        skip: &[&str],
+        taken: &[&str],
+        now: u64,
+    ) -> (Vec<Option<Wait<'a>>>, Option<&'a str>) {
+        let owned =
+            |words: &[&str]| -> Vec<String> { words.iter().map(|word| word.to_string()).collect() };
+        let (skip, taken) = (owned(skip), owned(taken));
+        let waits = |work| waits_for(state, work, &skip, &taken, now);
+        let next = next_work(state, &skip, &taken, now);
+        (
+            state.works.iter().map(waits).collect(),
+            next.map(|(work, _)| work.id.as_str()),
+        )
+    }
+
+    #[test]
+    fn a_step_that_requires_all_seven_words_is_told_each_capability_its_harness_lacks() {
+        use sessions::Capability::*;
+        let seven = [
+            ModelChoice,
+            LiveQuestion,
+            Remark,
+            TokenUsage,
+            LimitState,
+            EndReason,
+            SkillDiscovery,
+        ];
+        let words = seven.map(|capability| capability.id());
+        assert_eq!(words, domain::CAPABILITIES);
+
+        let state = state(&[]);
+        // the check goes on past a step that is no session step
+        let flow = format!(
+            "flow f\nrounds 1\noperation merge\nsession Build class=fast requires={}\n",
+            words.join(",")
+        );
+        let steps = Flow::parse(&flow).unwrap().steps;
+        let lacked: Vec<_> = harness_descriptions(&state)
+            .iter()
+            .map(|harness| {
+                let problems = missing_capabilities(&state, &steps, &harness.name, None);
+                let word =
+                    |problem: &Problem| problem.description.split('`').nth(3).map(str::to_string);
+                let words: Vec<_> = problems.iter().filter_map(word).collect();
+                format!("{}: {}", harness.name, words.join(" "))
+            })
+            .collect();
+        assert_eq!(
+            lacked,
+            [
+                "claude-code: end-reason",
+                "codex: end-reason",
+                "opencode: end-reason limit-state token-usage",
+                "antigravity: end-reason limit-state token-usage",
+                "stand-in: end-reason limit-state live-question model-choice skill-discovery token-usage",
+                "solo: end-reason limit-state live-question model-choice skill-discovery token-usage",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_remaining_steps_begin_where_a_way_back_of_one_of_them_leads() {
+        let flow = "flow f
+rounds 1
+session Plan class=strong
+session Draft class=fast
+session Build class=standard back=Draft
+consent Approve back=Build
+session Publish class=fast
+operation open-pull-request back=Publish
+";
+        let flow = Flow::parse(flow).unwrap();
+        let first = |stands| remaining_steps(&flow, stands)[0].name.as_str();
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5].map(first),
+            // Approve goes back to Build, and Build to Draft
+            ["Plan", "Draft", "Draft", "Draft", "Publish", "Publish"]
+        );
+        assert_eq!(remaining_steps(&flow, 5).len(), 2);
+    }
+
+    #[test]
+    fn a_step_names_the_classes_of_a_class_table() {
+        assert_eq!(CLASSES, sessions::CLASSES);
+    }
+
+    #[test]
+    fn works_with_no_free_place_wait_and_the_one_that_became_ready_first_starts_first() {
+        let asked = Verdict::Question {
+            questions: Vec::new(),
+        };
+        let state = state(&[
+            filed("w1", "solo"),
+            build_ended("w1", asked),
+            filed("w2", "solo"),
+            Event::QuestionAnswered {
+                work: "w1".into(),
+                file: "factory/answers/1.md".into(),
+            },
+        ]);
+        let solo = Some(Wait::Place { harness: "solo" });
+        assert_eq!(decided(&state, &[], &["solo"], 0), (vec![solo, solo], None));
+        // w1 was filed first and answered last: the one free place goes to w2
+        assert_eq!(decided(&state, &[], &[], 0), (vec![solo, None], Some("w2")));
+        // w2 comes back later, so nothing is before w1
+        assert_eq!(
+            decided(&state, &["w2"], &[], 0),
+            (vec![None, None], Some("w1"))
+        );
+    }
+
+    #[test]
+    fn an_operation_needs_no_place_and_each_harness_has_places_of_its_own() {
+        let passed = Verdict::Passed { report: None };
+        let state = state(&[
+            filed("w1", "solo"),
+            filed("w2", "solo"),
+            build_ended("w2", passed),
+            filed("w3", "codex"),
+        ]);
+        let [solo, codex] = ["solo", "codex"].map(|harness| Some(Wait::Place { harness }));
+        assert_eq!(
+            decided(&state, &[], &["solo", "codex", "codex"], 0),
+            (vec![solo, None, None], Some("w2"))
+        );
+        assert_eq!(
+            decided(&state, &["w2"], &["solo", "codex", "codex"], 0),
+            (vec![solo, None, None], Some("w3"))
+        );
+        assert_eq!(
+            decided(&state, &["w2"], &["solo", "codex", "codex", "codex"], 0),
+            (vec![solo, None, codex], None)
+        );
+    }
+
+    #[test]
+    fn the_session_limit_the_owner_set_holds_in_place_of_that_of_the_configuration() {
+        let set = |limit| Event::HarnessLimitSet {
+            harness: "solo".into(),
+            limit,
+        };
+        let limits = |state: &State| {
+            let mut described = harness_descriptions(state).into_iter();
+            let solo = described.find(|harness| harness.name == "solo").unwrap();
+            (solo.session_limit, solo.session_limit_default)
+        };
+        let solo = Some(Wait::Place { harness: "solo" });
+        let mut events = vec![filed("w1", "solo"), filed("w2", "solo"), set(Some(2))];
+        let raised = state(&events);
+        assert_eq!(limits(&raised), (2, 1));
+        assert_eq!(
+            decided(&raised, &[], &["solo"], 0),
+            (vec![None, solo], Some("w1"))
+        );
+        events.push(set(None));
+        let returned = state(&events);
+        assert_eq!(limits(&returned), (1, 1));
+        assert_eq!(
+            decided(&returned, &[], &["solo"], 0),
+            (vec![solo, solo], None)
+        );
+    }
+
+    #[test]
+    fn a_limited_harness_holds_every_session_on_it_and_nothing_else() {
+        let passed = Verdict::Passed { report: None };
+        let state = state(&[
+            filed("w1", "solo"),
+            filed("w2", "solo"),
+            filed("w3", "codex"),
+            filed("w4", "solo"),
+            build_ended("w4", passed),
+            cut("w1", 100),
+        ]);
+        let limit = Some(Wait::Limit {
+            harness: "solo",
+            resets_at: Some(100),
+        });
+        // a free place helps neither w1 nor w2, and a place that is taken is not what they wait for
+        for taken in [&[][..], &["solo"]] {
+            assert_eq!(
+                decided(&state, &[], taken, 100),
+                (vec![limit, limit, None, None], Some("w3"))
+            );
+            // the session of w2 runs on, and so does that of w3
+            assert_eq!(
+                decided(&state, &["w2", "w3"], taken, 100),
+                (vec![limit, None, None, None], Some("w4"))
+            );
+            assert_eq!(decided(&state, &["w3", "w4"], taken, 100).1, None);
+        }
+        // the limit has passed: the one place goes to the work that became ready first
+        let place = Some(Wait::Place { harness: "solo" });
+        assert_eq!(
+            decided(&state, &["w3", "w4"], &[], 101),
+            (vec![None, place, None, None], Some("w1"))
+        );
+    }
+
+    #[test]
+    fn a_held_harness_holds_every_session_on_it_ahead_of_its_limit_and_of_a_place() {
+        let passed = Verdict::Passed { report: None };
+        let harness = || "solo".to_string();
+        let mut events = vec![
+            filed("w1", "solo"),
+            filed("w2", "solo"),
+            filed("w3", "codex"),
+            filed("w4", "solo"),
+            build_ended("w4", passed),
+            cut("w1", 100),
+            Event::HarnessHeld {
+                harness: harness(),
+                reason: "log in".into(),
+            },
+        ];
+        let held = state(&events);
+        let hold = Some(Wait::Harness {
+            harness: "solo",
+            reason: "log in",
+        });
+        for taken in [&[][..], &["solo"]] {
+            // within the limit of solo, once it has passed, and however long after: no hold passes by itself
+            for now in [100, 101, u64::MAX] {
+                assert_eq!(
+                    decided(&held, &[], taken, now),
+                    (vec![hold, hold, None, None], Some("w3"))
+                );
+                assert_eq!(decided(&held, &["w3"], taken, now).1, Some("w4"));
+                assert_eq!(decided(&held, &["w3", "w4"], taken, now).1, None);
+            }
+        }
+        // the owner resumes solo within its limit, which holds on
+        events.push(Event::HarnessResumed { harness: harness() });
+        let limit = Some(Wait::Limit {
+            harness: "solo",
+            resets_at: Some(100),
+        });
+        assert_eq!(
+            decided(&state(&events), &[], &[], 100),
+            (vec![limit, limit, None, None], Some("w3"))
+        );
+    }
+
+    #[test]
+    fn the_answer_at_a_closed_pull_request_opens_it_again_until_an_operation_is_past_it() {
+        const HOSTED: &str = "flow hosted
+rounds 3
+session Build class=standard
+operation open-pull-request back=Build
+operation wait-for-checks back=Build
+operation merge back=Build
+";
+        let [work, cause] = ["w1", "no"].map(|text| move || text.to_string());
+        // what the word says happens at the step the work stands at
+        let events = |word: &str, step: usize| {
+            let stopped = |reason| Event::StepStopped {
+                work: work(),
+                step,
+                reason,
+            };
+            let ended = |verdict| {
+                let session = Event::SessionStarted {
+                    work: work(),
+                    step,
+                    reason: StartReason::FirstRun,
+                    starts: Vec::new(),
+                };
+                let sessions = (step == 0).then_some(session).into_iter();
+                sessions.chain([step_ended("w1", step, verdict)]).collect()
+            };
+            match word {
+                "passed" => ended(Verdict::Passed { report: None }),
+                "not-passed" => ended(Verdict::NotPassed {
+                    report: "factory/report.md".into(),
+                }),
+                "closed" => vec![stopped(StopReason::PullRequestClosed {
+                    repository: "api".into(),
+                })],
+                "refused" | "refused-api" | "refused-web" => {
+                    let open = word.strip_prefix("refused-").map(str::to_string);
+                    vec![stopped(StopReason::HostingRefused {
+                        cause: cause(),
+                        open: open.into_iter().collect(),
+                    })]
+                }
+                "no-result" => vec![stopped(StopReason::ChecksWithoutResult { cause: cause() })],
+                "incomplete" => vec![stopped(StopReason::MergeIncomplete {
+                    repository: "web".into(),
+                    cause: cause(),
+                })],
+                "retry" => vec![Event::WorkRetried {
+                    work: work(),
+                    rounds: None,
+                }],
+                _ => vec![Event::WorkSentBack {
+                    work: work(),
+                    to: 0,
+                    remark: "factory/remarks/1.md".into(),
+                }],
+            }
+        };
+        for (story, reopened) in [
+            ("closed retry", true),
+            ("closed retry refused retry", true),
+            ("closed retry refused retry refused retry", true),
+            ("closed back passed", true),
+            // Open pull request found no description, so it has asked the hosting for nothing
+            ("closed back passed not-passed passed", true),
+            ("closed back passed passed", false),
+            ("closed retry not-passed passed", false),
+            ("closed retry no-result retry", false),
+            ("closed retry passed refused retry", false),
+            // refused only after the operation had found the pull request of api open, or that of web alone
+            ("closed retry refused-api retry", false),
+            ("closed retry refused-api retry refused retry", false),
+            ("closed retry refused-web retry", true),
+            ("closed retry refused-api retry closed retry", true),
+            // Merge finds it closed
+            ("passed closed retry incomplete retry", false),
+        ] {
+            let mut filing = filed("w1", "codex");
+            if let Event::WorkFiled { flow, .. } = &mut filing {
+                *flow = HOSTED.into();
+            }
+            let mut told = vec![filing];
+            // Build and Open pull request pass first
+            for word in ["passed", "passed"].into_iter().chain(story.split(' ')) {
+                let step = state(&told).works[0].status.step().unwrap();
+                told.extend(events(word, step));
+            }
+            assert_eq!(reopens(&state(&told).works[0], "api"), reopened, "{story}");
+        }
+    }
 }

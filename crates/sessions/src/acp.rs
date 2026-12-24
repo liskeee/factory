@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -7,26 +7,26 @@ use std::time::{Duration, Instant};
 use sandbox::{Execution, Grant, SESSION_HOME};
 use serde_json::{Value, json};
 
-use crate::app_server::{ECHOED_ID_BYTES, REFUSAL, live_question, unreadable_question};
+use crate::app_server::{ECHOED_ID_BYTES, REFUSAL, live_question, said, unreadable_question};
 use crate::configuration::AcpConfiguration;
-use crate::harness::{Capability, HarnessSession, LiveQuestion, Observation, Usage, ended};
+use crate::harness::{
+    Capability, HarnessSession, LiveQuestion, Observation, Usage, ended, limited, no_login,
+};
 use crate::json_lines::{CAPS, JsonLines};
 
 const PROTOCOL_VERSION: u64 = 1;
 const HARNESS: &str = "/factory/harness";
 const POLL: Duration = Duration::from_millis(200);
-const HANDSHAKE: Duration = Duration::from_secs(60);
 const STOPPING: Duration = Duration::from_secs(10);
 const DRAINING: Duration = Duration::from_secs(2);
 const ID_BYTES: usize = 128;
 const LOGIN_REQUIRED: i64 = -32000;
-const LOGIN_REQUIRED_SAID: &str =
-    "says a login is required: log in with the harness itself on this machine";
 const BETWEEN_TURNS: &str = "the harness takes a remark only between turns";
 
 pub struct Acp {
     pub configuration: AcpConfiguration,
     pub release: PathBuf,
+    pub handshake: Duration,
     pub silence: Duration,
 }
 
@@ -47,7 +47,12 @@ struct Agent {
     session: Option<String>,
     prompt: Option<u64>,
     turns_ended: u32,
-    login_refused: bool,
+    login_refused: Option<String>,
+    // the names of the errors that say the limit is spent, and the sentence of the one that came
+    limit_errors: Vec<String>,
+    limited: Option<String>,
+    // the sentence of the last turn that ended, where it ended in an error
+    failure: Option<String>,
     tokens: Option<u64>,
     question_tool: Option<String>,
     question_call: Option<String>,
@@ -75,7 +80,14 @@ impl Agent {
                     if self.prompt == Some(id) {
                         self.prompt = None;
                         self.turns_ended += 1;
-                        self.login_refused |= message["error"]["code"] == LOGIN_REQUIRED;
+                        self.failure = message.get("error").map(said);
+                        if message["error"]["code"] == LOGIN_REQUIRED {
+                            self.login_refused = self.failure.clone();
+                        }
+                        let named = &message["error"]["data"]["errorName"];
+                        if self.limit_errors.iter().any(|error| named == error) {
+                            self.limited = self.failure.clone();
+                        }
                         let total = message["result"]["usage"]["totalTokens"].as_u64();
                         self.tokens = self
                             .tokens
@@ -101,7 +113,8 @@ impl Agent {
                 json!({ "jsonrpc": "2.0", "id": id, "result": { "outcome": allowed(params) } }),
             );
         }
-        Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": REFUSAL } }))
+        // the code of an unknown method: an agent may end its prompt in this error, which is no sign of a login
+        Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": REFUSAL } }))
     }
 
     fn update(&mut self, update: &Value) {
@@ -189,12 +202,14 @@ pub struct AcpSession {
     lines: JsonLines,
     agent: Agent,
     title: String,
+    // once the harness has taken it
     model: Option<String>,
     version: Option<String>,
     next_id: u64,
     turns_reported: u32,
     question_reported: Option<String>,
     started: Instant,
+    handshake: Duration,
     silence: Duration,
 }
 
@@ -242,11 +257,12 @@ impl AcpSession {
         execution.program = release.join(&configuration.program);
         execution.arguments = configuration.arguments.clone();
         execution.directory = launch.directory.to_path_buf();
-        let log = File::create(launch.private.join(format!("{}.log", configuration.name)))?;
-        let session = AcpSession {
+        let log = launch.private.join(format!("{}.log", configuration.name));
+        Ok(AcpSession {
             lines: JsonLines::start(&execution, log, CAPS)?,
             agent: Agent {
                 question_tool: configuration.question_tool.clone(),
+                limit_errors: configuration.limit_errors.clone(),
                 tokens: configuration
                     .capabilities()
                     .contains(&Capability::TokenUsage)
@@ -254,24 +270,25 @@ impl AcpSession {
                 ..Agent::default()
             },
             title: configuration.title.clone(),
-            model: launch.model.map(|model| {
-                [Some(model), launch.effort]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            }),
+            model: None,
             version: None,
             next_id: 0,
             turns_reported: 0,
             question_reported: None,
             started: Instant::now(),
+            handshake: harness.handshake,
             silence: harness.silence,
-        };
-        session.begin(launch)
+        })
     }
 
-    fn begin(mut self, launch: &AcpLaunch) -> io::Result<AcpSession> {
+    // The handshake, up to the first message. The caller has the session before it, so the session can be ended while
+    // it waits for an answer, and one that fails here is still ended and confirmed.
+    pub fn begin(&mut self, launch: &AcpLaunch) -> io::Result<()> {
+        self.handshake(launch)
+            .or_else(|error| self.lines.failed_start(error))
+    }
+
+    fn handshake(&mut self, launch: &AcpLaunch) -> io::Result<()> {
         let initialize = self.request(
             "initialize",
             json!({
@@ -324,8 +341,14 @@ impl AcpSession {
                 )));
             }
         }
-        self.prompt(launch.first_message)?;
-        Ok(self)
+        self.model = launch.model.map(|model| {
+            [Some(model), launch.effort]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+        self.prompt(launch.first_message)
     }
 
     fn said(&self, what: &str) -> io::Error {
@@ -346,22 +369,27 @@ impl AcpSession {
     }
 
     fn answer(&mut self, id: u64, label: &str) -> io::Result<Value> {
-        let deadline = Instant::now() + HANDSHAKE;
+        let deadline = Instant::now() + self.handshake;
         loop {
             if let Some(response) = self.agent.responses.remove(&id) {
-                if response["error"]["code"] == LOGIN_REQUIRED {
-                    return Err(self.said(LOGIN_REQUIRED_SAID));
+                let Some(error) = response.get("error") else {
+                    return Ok(response);
+                };
+                if error["code"] == LOGIN_REQUIRED {
+                    return Err(no_login(&self.title, Some(&said(error))));
                 }
-                if response.get("error").is_some() {
-                    return Err(self.said(&format!("refused {label}")));
-                }
-                return Ok(response);
+                return Err(self.said(&format!("refused {label}: {}", said(error))));
             }
             if Instant::now() > deadline {
                 return Err(self.said(&format!("did not answer {label} in time")));
             }
             if let Some(end) = self.lines.isolated.try_wait()? {
-                return Err(self.said(&format!("ended before it answered {label}: {:?}", end.exit)));
+                // the answer may still stand behind other output
+                self.pump_until_closed()?;
+                if self.agent.responses.contains_key(&id) {
+                    continue;
+                }
+                return Err(self.said(&format!("ended before it answered {label}: {}", end.exit)));
             }
             self.pump(POLL)?;
         }
@@ -421,8 +449,8 @@ impl HarnessSession for AcpSession {
     fn observe(&mut self) -> io::Result<Observation> {
         loop {
             self.lines.check()?;
-            if self.agent.login_refused {
-                return Err(self.said(LOGIN_REQUIRED_SAID));
+            if let Some(said) = &self.agent.login_refused {
+                return Err(no_login(&self.title, Some(said)));
             }
             if let Some(problem) = self.agent.unreadable.take() {
                 return Ok(Observation::Unreadable(problem));
@@ -435,12 +463,20 @@ impl HarnessSession for AcpSession {
                 self.question_reported = Some(call.clone());
                 return Ok(Observation::Question(question));
             }
+            if let Some(said) = &self.agent.limited {
+                let reason = format!("{} has reached its usage limit: {said}", self.title);
+                return Err(limited(reason, None));
+            }
             if self.agent.turns_ended > self.turns_reported {
                 self.turns_reported += 1;
                 return Ok(Observation::TurnEnded);
             }
             if let Some(end) = self.lines.isolated.try_wait()? {
                 self.pump_until_closed()?;
+                // the answer that names the limit or the login may have stood behind other output
+                if self.agent.limited.is_some() || self.agent.login_refused.is_some() {
+                    continue;
+                }
                 return Ok(ended(end));
             }
             if self.lines.quiet() > self.silence {
@@ -479,6 +515,14 @@ impl HarnessSession for AcpSession {
         self.lines.isolated.killer()
     }
 
+    fn log_file(&mut self) -> Option<PathBuf> {
+        self.lines.log_file()
+    }
+
+    fn turn_error(&self) -> Option<&str> {
+        self.agent.failure.as_deref()
+    }
+
     fn usage(&mut self) -> Usage {
         let _ = self.pump_available();
         let started = self.agent.session.is_some();
@@ -490,7 +534,7 @@ impl HarnessSession for AcpSession {
                 .filter(|_| started && self.agent.prompt.is_none()),
             // ACP reports no usage per model call, whatever `usage_update` carries (ticket 59)
             context_at_start: None,
-            model: self.model.clone().filter(|_| started),
+            model: self.model.clone(),
             harness_version: self.version.clone(),
             seconds: self.started.elapsed().as_secs(),
             limits: Vec::new(),
@@ -545,16 +589,64 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":6,"result":{"stopReason":"end_turn","usage":{"totalTokens":5}}}"#,
         );
         assert_eq!((agent.turns_ended, agent.tokens), (3, None));
-        assert!(!agent.login_refused);
+        assert_eq!(agent.login_refused, None);
         agent.awaited.push(7);
         agent.prompt = Some(7);
         take(
             &mut agent,
             r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32000,"message":"Authentication required: provider authentication required","data":{}}}"#,
         );
-        assert!(agent.login_refused);
+        assert_eq!(
+            agent.login_refused.as_deref(),
+            Some("Authentication required: provider authentication required")
+        );
         take(&mut agent, r#"{"jsonrpc":"2.0","id":9,"result":{}}"#);
         assert!(agent.responses.is_empty());
+    }
+
+    #[test]
+    fn a_prompt_that_ends_in_an_error_keeps_its_sentence_and_a_named_error_alone_is_the_limit() {
+        let quota = r#"{"code":-32603,"message":"Internal error: spent","data":{"service":"session","errorName":"provider.quota"}}"#;
+        let spent = Some("Internal error: spent".to_string());
+        for (error, limited) in [
+            (quota.to_string(), spent.clone()),
+            (quota.replace("quota", "quota.day"), None),
+            (quota.replace("quota", "Quota"), None),
+            (quota.replace(r#""provider.quota""#, "7"), None),
+            (
+                r#"{"code":-32603,"message":"Internal error: spent"}"#.into(),
+                None,
+            ),
+        ] {
+            let mut agent = Agent {
+                limit_errors: vec!["provider.quota".into()],
+                prompt: Some(4),
+                awaited: vec![4, 5],
+                ..agent()
+            };
+            let answer = format!(r#"{{"jsonrpc":"2.0","id":4,"error":{error}}}"#);
+            take(&mut agent, &answer);
+            assert_eq!(
+                (agent.turns_ended, &agent.failure, &agent.limited),
+                (1, &spent, &limited),
+                "{error}"
+            );
+            agent.prompt = Some(5);
+            take(
+                &mut agent,
+                r#"{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}"#,
+            );
+            assert_eq!(agent.failure, None, "the sentence is that of the last turn");
+        }
+        let mut agent = Agent {
+            prompt: Some(4),
+            awaited: vec![4],
+            ..agent()
+        };
+        let long = quota.replace("Internal error: spent", &"\u{e9}".repeat(301));
+        take(&mut agent, &format!(r#"{{"id":4,"error":{long}}}"#));
+        assert_eq!(agent.failure, Some("\u{e9}".repeat(300)));
+        assert_eq!(agent.limited, None, "the configuration names no error");
     }
 
     #[test]
@@ -580,7 +672,10 @@ mod tests {
             r#"{"jsonrpc":"2.0","id":"t","method":"terminal/create","params":{}}"#,
         )
         .unwrap();
-        assert_eq!(reply["error"]["message"], REFUSAL);
+        assert_eq!(
+            reply["error"],
+            json!({ "code": -32601, "message": REFUSAL })
+        );
         let long = format!(
             r#"{{"jsonrpc":"2.0","id":"{}","method":"fs/read_text_file"}}"#,
             "i".repeat(65)

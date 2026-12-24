@@ -14,12 +14,13 @@ mod transcript;
 
 pub use acp::{Acp, AcpLaunch, AcpSession};
 pub use antigravity::antigravity;
+pub use beneath::{directory_beneath, open_beneath};
 pub use claude_code::{
     CLAUDE_CODE_CAPABILITIES, CLAUDE_CODE_LOGIN, CLAUDE_CODE_VERSIONS, ClaudeCode,
-    ClaudeCodeSession, ClaudeLaunch, class_model,
+    ClaudeCodeSession, ClaudeLaunch,
 };
 pub use codex::{
-    CODEX_CAPABILITIES, CODEX_LOGIN, CODEX_VERSIONS, Codex, CodexLaunch, CodexSession, codex_model,
+    CODEX_CAPABILITIES, CODEX_LOGIN, CODEX_VERSIONS, Codex, CodexLaunch, CodexSession,
 };
 pub use configuration::{
     AcpConfiguration, BUILT_IN, CLASSES, ClassEntry, Description, Fault, SESSION_LIMIT, built_in,
@@ -27,8 +28,8 @@ pub use configuration::{
 };
 pub use first_message::{FirstMessage, REMINDER, SessionRepository, SkillDelivery};
 pub use harness::{
-    Capability, HarnessSession, Limit, LiveQuestion, Observation, OverLimit, SILENCE, Usage,
-    over_limit,
+    Capability, Cause, Cut, HANDSHAKE, HarnessSession, Limit, LiveQuestion, Observation, OverLimit,
+    PROGRESS, SILENCE, Usage, cut, over_limit, plain_version,
 };
 pub use opencode::opencode;
 pub use stand_in::{STAND_IN_CAPABILITIES, StandInHarness, StandInSession};

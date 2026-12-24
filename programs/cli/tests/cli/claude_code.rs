@@ -219,3 +219,25 @@ fn a_remark_of_the_owner_is_in_the_first_message() {
     };
     throwaway::a_remark_of_the_owner_is_in_the_first_message(&factory, HARNESS);
 }
+
+#[test]
+fn a_session_hands_over_on_the_effort_the_owner_set() {
+    let Some(factory) = start("claude-effort") else {
+        return;
+    };
+    let model = "claude-haiku-5-5";
+    throwaway::a_session_hands_over_on_the_effort_the_owner_set(&factory, HARNESS, model);
+    let status = "state/factory/works/w1/session/home/.claude/factory-status.json";
+    let status = fs::read_to_string(factory.path(status)).unwrap();
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    factory.attach("effort of the status", &status["effort"].to_string());
+    assert_eq!(status["effort"]["level"], "low");
+}
+
+#[test]
+fn the_check_tells_the_version_of_the_installed_program() {
+    let Some(factory) = start("claude-check") else {
+        return;
+    };
+    throwaway::the_check_tells_the_version_of_the_installed_program(&factory, HARNESS);
+}

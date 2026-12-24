@@ -1,20 +1,33 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::io;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use contracts::{
     ExportedFile, Failure, FieldProblem, Reply, Request, Response, SentFile, SkillView,
-    StandingAnswerView,
+    StandingAnswerView, StatusView,
 };
-use domain::{ProjectData, ProjectRepository, Status};
+use domain::{ClassEntry, ProjectData, ProjectRepository, State, Status, StepKind, Work};
 use workflow::{
     Budget, ChosenRepository, Factory, FileEntry, Filing, Keep, Problem, ProjectChange, Refusal,
-    RunningTotal, StepEnd, StepRepository, StepRequest, Stopper,
+    RunningTotal, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper,
 };
 
 use crate::store::GitStore;
 use crate::views;
 
-// What the walker does next: a step of a work, or the built-in cleanup of a work that ended.
+// how long the engine waits where it could not read its state, or the system refused a thread for a task
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+// how long a work whose step failed with no session started, or whose cleanup the store refused to record, waits at
+// most for the next try: doubled at each failure in a row
+const FIRST_WAIT: Duration = Duration::from_secs(1);
+const LONGEST_WAIT: Duration = Duration::from_secs(30);
+// how long the engine waits at most before it reads the clock again while a harness is limited: the limit passes at a time
+// of that clock, which runs on while the machine sleeps
+const READ_CLOCK: Duration = Duration::from_secs(60);
+
+// What a thread of the engine carries out: a step of a work, or the built-in cleanup of a work that ended.
 pub enum Task {
     Step(Box<StepRequest>),
     CleanUp {
@@ -25,50 +38,82 @@ pub enum Task {
 }
 
 pub struct Core {
+    // the name of the instance in the branch of every work
+    instance: String,
     factory: Factory<GitStore>,
-    waiting: BTreeMap<String, String>,
-    // works whose operation with no time limit comes back to its step at this time; kept in memory
+    // works whose step failed with no session started, and those of `unrecorded`: why, which the status of a work that
+    // has not ended shows until the next try is due, and the longest wait before that one
+    waiting: BTreeMap<String, (String, Duration)>,
+    // when a work comes back to its step, for its next try or the next poll of an operation, or to the record of its
+    // cleanup; kept in memory
     later: BTreeMap<String, Instant>,
-    // cleanups that ran and could not be recorded; tried again when the engine starts again
-    unrecorded: BTreeSet<String>,
+    // when to look for a task again after a look that failed, or whether the limit of a harness has passed
+    look_again: Option<Instant>,
+    // what each cleanup left that ran and whose record the store refused: the record alone is tried again, and the
+    // cleanup runs once more only where the engine starts again before that
+    unrecorded: BTreeMap<String, Vec<String>>,
+    // works whose step or cleanup a thread carries out: a work has one task at a time. A session step has a place on
+    // the harness kept with it until its thread returns, also where the owner ended the work meanwhile
+    // shortcut: an engine that starts again counts the places from zero, while the executor may still be ending the
+    // sessions of the engine before it; count those the executor says it runs once a harness is seen past its limit
+    // shortcut: a step that is being prepared when the owner lowers the session limit keeps its place and starts its
+    // session over the new limit; refuse that start, as on a harness in its limit, once an owner meets it
+    in_flight: BTreeMap<String, Option<String>>,
+    // those of them whose start was refused, as their harness was held or in its limit
+    limited: BTreeSet<String>,
     stop_session: Stopper,
     running_total: RunningTotal,
-    budget: Budget,
+    budget: Arc<Budget>,
 }
 
 impl Core {
     pub fn new(
+        instance: String,
         store: workspace::Store,
         stop_session: Stopper,
         running_total: RunningTotal,
-        budget: Budget,
-    ) -> Core {
+        budget: Arc<Budget>,
+    ) -> io::Result<Core> {
         let factory = Factory::new(GitStore(store));
-        if let Err(refusal) = factory.close_lost_sessions() {
-            eprintln!(
-                "factory-engine: cannot end the sessions lost with the engine: {}",
+        // a work whose session has no recorded end gets no step, so an engine that cannot record it does not start
+        factory.close_lost_sessions().map_err(|refusal| {
+            io::Error::other(format!(
+                "cannot end the sessions lost with the engine: {}",
                 failure(refusal).description
-            );
-        }
-        Core {
+            ))
+        })?;
+        Ok(Core {
+            instance,
             factory,
             waiting: BTreeMap::new(),
             later: BTreeMap::new(),
-            unrecorded: BTreeSet::new(),
+            look_again: None,
+            unrecorded: BTreeMap::new(),
+            in_flight: BTreeMap::new(),
+            limited: BTreeSet::new(),
             stop_session,
             running_total,
             budget,
-        }
+        })
     }
 
     pub fn record_start(
-        &self,
+        &mut self,
         request: &StepRequest,
         starts: &[domain::RecordedCommit],
-    ) -> Result<(), String> {
-        self.factory
-            .record_start(request, starts)
-            .map_err(|refusal| failure(refusal).description)
+    ) -> Result<StepRequest, String> {
+        let request = self
+            .factory
+            .record_start(request, starts, now())
+            .map_err(|refusal| {
+                let failure = failure(refusal);
+                if failure.code == "harness-limited" {
+                    self.limited.insert(request.work.clone());
+                }
+                failure.description
+            })?;
+        self.waiting.remove(&request.work);
+        Ok(request)
     }
 
     pub fn handle(&mut self, request: Request) -> Response {
@@ -78,12 +123,33 @@ impl Core {
         }
     }
 
+    // The next task that can start now, with its work marked as in flight until `finish`, `cleaned` or `hand_back`.
     pub fn next_task(&mut self) -> Option<Task> {
-        if let Ok(state) = self.factory.state()
-            && let Some(work) = state
-                .owed_cleanups()
-                .find(|work| !self.unrecorded.contains(&work.id))
+        let (clock, now) = (now(), Instant::now());
+        // the works whose orders failed are tried again together once the wait of one is over, so that a free place
+        // goes to the one that became ready first and not to the one with the shortest wait
+        let over = |(work, at): (&String, &Instant)| *at <= now && self.waiting.contains_key(work);
+        if self.later.iter().any(over) {
+            self.later
+                .retain(|work, _| !self.waiting.contains_key(work));
+        }
+        // on every look, one that returns a cleanup too: a time that has passed would keep the engine from waiting
+        self.later.retain(|_, at| *at > now);
+        let due: Vec<_> = self
+            .unrecorded
+            .extract_if(.., |work, _| !self.later.contains_key(work))
+            .collect();
+        for (work, left) in due {
+            self.cleaned(&work, left);
+        }
+        // read after these records, or it would owe their cleanups still
+        let state = self.factory.state();
+        if let Ok(state) = &state
+            && let Some(work) = state.owed_cleanups().find(|work| {
+                !self.unrecorded.contains_key(&work.id) && !self.in_flight.contains_key(&work.id)
+            })
         {
+            self.in_flight.insert(work.id.clone(), None);
             return Some(Task::CleanUp {
                 work: work.id.clone(),
                 cancelled: work.status == Status::Ended { by_owner: true },
@@ -95,86 +161,201 @@ impl Core {
                         work.visits
                             .contains_key(domain::Operation::OpenPullRequest.id())
                     })
-                    .map(|repository| StepRepository {
-                        name: repository.name.clone(),
-                        writable: repository.writable,
-                        address: repository.address.clone(),
-                        base: repository.base.clone(),
-                        start: work.starts.get(&repository.name).cloned(),
-                        commit: work.commits.get(&repository.name).cloned(),
-                    })
+                    .map(|repository| StepRepository::of(work, repository))
                     .collect(),
             });
         }
-        let now = Instant::now();
-        self.later.retain(|_, at| *at > now);
-        let skip: Vec<String> = self
-            .waiting
-            .keys()
-            .chain(self.later.keys())
-            .cloned()
-            .collect();
-        match self.factory.next_request(&skip) {
-            Ok(request) => request.map(|request| Task::Step(Box::new(request))),
+        let state = match state {
+            Ok(state) => state,
             Err(refusal) => {
-                eprintln!(
+                contracts::log(&format!(
                     "factory-engine: cannot prepare a step: {}",
                     failure(refusal).description
-                );
-                None
+                ));
+                self.look_again = Some(now + LOOK_AGAIN);
+                return None;
+            }
+        };
+        self.look_again = state
+            .limits
+            .values()
+            .map(|limit| limit.over_at)
+            .filter(|at| *at > clock)
+            .min()
+            .map(|at| now + READ_CLOCK.min(Duration::from_secs(at - clock)));
+        loop {
+            let next = self
+                .factory
+                .next_request(&state, &self.skip(), &self.taken(), clock);
+            match next {
+                Ok(request) => {
+                    return request.map(|request| {
+                        let session = matches!(request.kind, StepKind::Session { .. });
+                        let place = session.then(|| request.harness.clone());
+                        self.in_flight.insert(request.work.clone(), place);
+                        Task::Step(Box::new(request))
+                    });
+                }
+                // a step that cannot be prepared holds its own work alone
+                Err((work, refusal)) => self.try_later(&work, failure(refusal).description),
             }
         }
     }
 
-    // when the walker has a step again with no command of the owner
+    // takes back the task of a work that got no thread
+    pub fn hand_back(&mut self, work: &str) {
+        self.in_flight.remove(work);
+        self.look_again = Some(Instant::now() + LOOK_AGAIN);
+    }
+
+    // when to look for a task again with no command of the owner and no end of a task
     pub fn next_wake(&self) -> Option<Instant> {
-        self.later.values().min().copied()
+        self.later.values().copied().chain(self.look_again).min()
     }
 
     pub fn finish(&mut self, request: &StepRequest, end: Result<StepEnd, String>) {
-        // the session of a work the owner ended was stopped, and its end is dropped
-        if self.has_ended(&request.work) {
+        self.in_flight.remove(&request.work);
+        // a start refused for the hold or the limit is no order that failed, also where that is over since: the
+        // executor took the order, so the wait for it starts over
+        if self.limited.remove(&request.work) {
+            self.waiting.remove(&request.work);
             return;
         }
-        let handed = end.and_then(|end| {
-            match end {
-                StepEnd::Handed(outcome) => self.factory.hand_over(request, outcome),
-                StepEnd::Unfinished {
-                    reason,
-                    known,
-                    usage,
-                    stop,
-                } => self
-                    .factory
-                    .record_unfinished(request, &reason, known, usage, stop),
-                StepEnd::Stopped(reason) => self.factory.stop_step(request, reason),
-                StepEnd::NotYet { after } => {
-                    self.later
-                        .insert(request.work.clone(), Instant::now() + after);
-                    Ok(())
-                }
+        // the session of a work the owner ended was stopped: what it used is recorded, and the rest of its end dropped
+        if self.work_is(&request.work, |work| work.status.is_ended()) {
+            let usage = match end {
+                Ok(
+                    StepEnd::Handed(StepOutcome { usage, .. }) | StepEnd::Unfinished { usage, .. },
+                ) => usage,
+                _ => None,
+            };
+            let record = || self.factory.record_stopped_session(request, usage.clone());
+            // once more, as every end of a session
+            if let Err(refusal) = record().or_else(|_| record()) {
+                contracts::log(&format!(
+                    "factory-engine: cannot record the end of the session of {}: {}",
+                    request.work,
+                    failure(refusal).description
+                ));
             }
-            .map_err(|refusal| failure(refusal).description)
-        });
-        if let Err(reason) = handed {
-            self.waiting.insert(request.work.clone(), reason);
+            return;
         }
+        let open = |core: &Core| core.work_is(&request.work, |work| work.session.is_some());
+        let unfinished = |reason, usage| StepEnd::Unfinished {
+            reason,
+            known: true,
+            usage,
+            stop: None,
+            cause: None,
+        };
+        let end = match end {
+            // no session stands behind a start whose step failed: it did not finish, and the step starts fresh
+            Err(reason) if open(self) => Ok(unfinished(reason, None)),
+            end => end,
+        };
+        let mut recorded = self.record_end(request, end.clone());
+        // once more as it is: a store may refuse for a moment, and the end may hold a result or stop the work
+        if recorded.is_err() && open(self) {
+            recorded = self.record_end(request, end.clone());
+        }
+        // a handover that is refused again is one the engine cannot take
+        if let (Err(reason), Ok(StepEnd::Handed(StepOutcome { usage, .. }))) = (&recorded, end)
+            && open(self)
+        {
+            recorded = self.record_end(request, Ok(unfinished(reason.clone(), usage)));
+        }
+        match recorded {
+            Ok(()) => {
+                self.waiting.remove(&request.work);
+            }
+            // shortcut: a work whose start still has no end, as the store refused every record of it, gets no second
+            // start and waits until the engine starts again; record the end at its next try once a store meets it
+            Err(reason) => self.try_later(&request.work, reason),
+        }
+    }
+
+    fn record_end(
+        &mut self,
+        request: &StepRequest,
+        end: Result<StepEnd, String>,
+    ) -> Result<(), String> {
+        match end? {
+            StepEnd::Handed(outcome) => self.factory.hand_over(request, outcome),
+            StepEnd::Unfinished {
+                reason,
+                known,
+                usage,
+                stop,
+                cause,
+            } => self
+                .factory
+                .record_unfinished(request, &reason, known, usage, stop, cause),
+            StepEnd::Stopped(reason) => self.factory.stop_step(request, reason),
+            // shortcut: this clock stands still while the machine sleeps, so a work that waits for the request budget
+            // comes back late by that sleep; read the time again as for the limit of a harness once an owner meets it
+            StepEnd::NotYet { after } => {
+                self.later
+                    .insert(request.work.clone(), Instant::now() + after);
+                Ok(())
+            }
+        }
+        .map_err(|refusal| failure(refusal).description)
+    }
+
+    // The status of the work shows the reason until the next try is due, and each try that fails doubles the wait.
+    fn try_later(&mut self, work: &str, reason: String) {
+        let wait = self
+            .waiting
+            .get(work)
+            .map_or(FIRST_WAIT, |(_, last)| LONGEST_WAIT.min(*last * 2));
+        self.waiting.insert(work.to_string(), (reason, wait));
+        self.later.insert(work.to_string(), Instant::now() + wait);
+    }
+
+    // the works that start nothing now, as their task is in flight or they come back later
+    fn skip(&self) -> Vec<String> {
+        let skip = self.later.keys().chain(self.in_flight.keys());
+        skip.cloned().collect()
+    }
+
+    // the harness of each place that is taken
+    fn taken(&self) -> Vec<String> {
+        self.in_flight.values().flatten().cloned().collect()
+    }
+
+    fn status(&self, state: &State, work: &Work) -> StatusView {
+        // the reason is over once the next try is due, and a session with no recorded end gets no next try
+        let holds = self.later.contains_key(&work.id) || work.session.is_some();
+        let waiting = self.waiting.get(&work.id).filter(|_| holds);
+        views::status_view(
+            work,
+            waiting.map(|(reason, _)| reason.as_str()),
+            self.budget.spent(now()),
+            workflow::waits_for(state, work, &self.skip(), &self.taken(), now()),
+        )
     }
 
     pub fn cleaned(&mut self, work: &str, left: Vec<String>) {
-        if let Err(refusal) = self.factory.record_cleanup(work, left) {
-            eprintln!(
-                "factory-engine: cannot record the cleanup of {work}: {}",
-                failure(refusal).description
-            );
-            self.unrecorded.insert(work.to_string());
+        self.in_flight.remove(work);
+        match self.factory.record_cleanup(work, left.clone()) {
+            Ok(()) => {
+                self.waiting.remove(work);
+            }
+            Err(refusal) => {
+                let reason = failure(refusal).description;
+                contracts::log(&format!(
+                    "factory-engine: cannot record the cleanup of {work}: {reason}"
+                ));
+                self.unrecorded.insert(work.to_string(), left);
+                self.try_later(work, reason);
+            }
         }
     }
 
-    fn has_ended(&self, work: &str) -> bool {
+    fn work_is(&self, work: &str, holds: impl Fn(&Work) -> bool) -> bool {
         self.factory
             .state()
-            .is_ok_and(|state| state.work(work).is_some_and(|work| work.status.is_ended()))
+            .is_ok_and(|state| state.work(work).is_some_and(holds))
     }
 
     // the step and the visit whose files rest on the executor, if any
@@ -221,9 +402,18 @@ impl Core {
                 project,
                 host_tools,
             } => change(factory, &project, ProjectChange::HostTools(host_tools))?,
-            Request::SetHarness { project, harness } => {
-                change(factory, &project, ProjectChange::Harness(harness))?
-            }
+            Request::SetHarness {
+                project,
+                harness,
+                checking_harness,
+            } => change(
+                factory,
+                &project,
+                ProjectChange::Harness {
+                    harness,
+                    checking: checking_harness,
+                },
+            )?,
             Request::SetDefaultFlow { project, flow } => {
                 change(factory, &project, ProjectChange::DefaultFlow(flow))?
             }
@@ -300,21 +490,28 @@ impl Core {
             Request::AddStandingAnswer { project, text } => Reply::StandingAnswerAdded {
                 id: factory.add_standing_answer(project.as_deref(), &text)?,
             },
-            Request::ListStandingAnswers { project } => Reply::StandingAnswers {
-                answers: factory
-                    .state()?
-                    .standing_answers
-                    .into_iter()
-                    .filter(|answer| {
-                        project.is_none() || answer.project.is_none() || answer.project == project
-                    })
-                    .map(|answer| StandingAnswerView {
-                        id: answer.id,
-                        project: answer.project,
-                        text: answer.text,
-                    })
-                    .collect(),
-            },
+            Request::ListStandingAnswers { project } => {
+                let state = factory.state()?;
+                if let Some(project) = &project {
+                    workflow::known_project(&state, project)?;
+                }
+                Reply::StandingAnswers {
+                    answers: state
+                        .standing_answers
+                        .into_iter()
+                        .filter(|answer| {
+                            project.is_none()
+                                || answer.project.is_none()
+                                || answer.project == project
+                        })
+                        .map(|answer| StandingAnswerView {
+                            id: answer.id,
+                            project: answer.project,
+                            text: answer.text,
+                        })
+                        .collect(),
+                }
+            }
             Request::RemoveStandingAnswer { id } => {
                 factory.remove_standing_answer(id)?;
                 Reply::Done
@@ -353,11 +550,11 @@ impl Core {
                 let tokens = (self.running_total)(&work.id);
                 Reply::Work(Box::new(views::work_view(
                     work,
-                    &self.waiting,
-                    (self.budget)(&work.id),
+                    workflow::work_branch(&self.instance, &work.id),
+                    self.status(&state, work),
                     tokens,
                     now(),
-                    &views::harness_descriptions(&state),
+                    &workflow::harness_descriptions(&state),
                 )))
             }
             Request::ListWorks { project, all } => {
@@ -371,7 +568,7 @@ impl Core {
                         .iter()
                         .filter(|work| all || !work.status.is_ended())
                         .filter(|work| project.as_ref().is_none_or(|name| *name == work.project))
-                        .map(|work| views::work_line(work, &self.waiting, (self.budget)(&work.id)))
+                        .map(|work| views::work_line(work, self.status(&state, work)))
                         .collect(),
                 }
             }
@@ -458,29 +655,50 @@ impl Core {
             Request::End { work } => {
                 factory.end(&work)?;
                 (self.stop_session)(&work);
+                self.waiting.remove(&work);
+                self.later.remove(&work);
                 Reply::Done
             }
             Request::ChangeFlow { work, flow, at } => {
                 factory.change_flow(&work, &flow, at.as_deref())?;
                 Reply::Done
             }
-            Request::Pending { project } => Reply::Pending {
-                decisions: factory
-                    .state()?
-                    .works
-                    .iter()
-                    .filter(|work| {
-                        project
-                            .as_ref()
-                            .is_none_or(|project| &work.project == project)
-                    })
-                    .filter_map(views::pending)
-                    .collect(),
-            },
+            Request::ChangeHarness { work, harness } => {
+                let in_session = matches!(self.in_flight.get(&work), Some(Some(_)));
+                factory.change_harness(&work, &harness, in_session)?;
+                // the next try is due at once, but not where the hosting is what keeps the work waiting
+                if self.waiting.remove(&work).is_some() {
+                    self.later.remove(&work);
+                }
+                Reply::Done
+            }
+            Request::Pending { project } => {
+                let state = factory.state()?;
+                if let Some(project) = &project {
+                    workflow::known_project(&state, project)?;
+                }
+                Reply::Pending {
+                    decisions: state
+                        .works
+                        .iter()
+                        .filter(|work| {
+                            project
+                                .as_ref()
+                                .is_none_or(|project| &work.project == project)
+                        })
+                        .filter_map(views::pending)
+                        .collect(),
+                    // a hold belongs to no project, so the filter leaves none out
+                    harnesses: views::held_harnesses(&state),
+                }
+            }
             Request::ListFlows { project, harness } => {
                 let state = factory.state()?;
                 if let Some(project) = &project {
                     workflow::known_project(&state, project)?;
+                }
+                if let Some(harness) = &harness {
+                    workflow::known_harness(&state, "harness", harness)?;
                 }
                 // the cost is counted for the harness named, or else the active harness of the project
                 let harness = harness.or_else(|| {
@@ -502,38 +720,57 @@ impl Core {
             Request::ListHarnesses => {
                 let state = factory.state()?;
                 Reply::Harnesses {
-                    harnesses: views::harness_descriptions(&state)
+                    harnesses: workflow::harness_descriptions(&state)
                         .iter()
-                        .map(|harness| views::harness_view(&state, harness))
+                        .map(|harness| views::harness_view(&state, harness, &self.taken()))
                         .collect(),
                 }
             }
             Request::ShowHarness { harness } => {
                 let state = factory.state()?;
-                let described = views::harness_descriptions(&state);
-                let Some(described) = described.iter().find(|known| known.name == harness) else {
-                    return Err(Refusal::Problems(vec![workflow::Problem {
-                        code: "unknown-harness",
-                        field: Some("harness"),
-                        description: format!("no harness `{harness}`"),
-                    }]));
-                };
-                Reply::Harness(Box::new(views::harness_view(&state, described)))
+                let described = workflow::known_harness(&state, "harness", &harness)?;
+                Reply::Harness(Box::new(views::harness_view(
+                    &state,
+                    &described,
+                    &self.taken(),
+                )))
             }
-            Request::NameHarnessProgram { .. } | Request::ShowHarnessProgram { .. } => {
+            Request::ResumeHarness { harness } => {
+                factory.resume_harness(&harness)?;
+                Reply::Done
+            }
+            Request::SetHarnessLimit { harness, limit } => {
+                factory.set_harness_limit(&harness, limit.map(NonZeroU32::get))?;
+                Reply::Done
+            }
+            Request::SetHarnessClass {
+                harness,
+                class,
+                entry,
+            } => {
+                let entry = entry.map(|entry| ClassEntry {
+                    model: entry.model,
+                    effort: entry.effort,
+                });
+                factory.set_harness_class(&harness, &class, entry)?;
+                Reply::Done
+            }
+            Request::NameHarnessProgram { .. }
+            | Request::ShowHarnessProgram { .. }
+            | Request::CheckReadiness => {
                 return Err(Refusal::Problems(vec![workflow::Problem {
                     code: "wrong-channel",
                     field: None,
                     description:
-                        "the location of a harness program belongs to the executor of its machine"
-                            .into(),
+                        "the programs and the readiness of a machine belong to its executor".into(),
                 }]));
             }
         })
     }
 }
 
-fn now() -> u64 {
+// in seconds since the Unix epoch
+pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
@@ -570,9 +807,10 @@ pub fn failure(refusal: Refusal) -> Failure {
                 })
                 .collect(),
         },
+        // an error of Git takes several lines and is told in one, also as the recorded reason of a session
         Refusal::Store(error) => Failure {
             code: "store-failed".into(),
-            description: error,
+            description: contracts::escaped(&error),
             retry_safe: false,
             problems: Vec::new(),
         },
@@ -604,4 +842,1150 @@ fn change(
 ) -> Result<Reply, Refusal> {
     factory.change_project(project, change)?;
     Ok(Reply::Done)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, File};
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use contracts::{EntryView, WorkView};
+    use domain::{Cause, RecordedPullRequest, StopReason, Usage, Verdict};
+    use workflow::Start;
+
+    use super::*;
+
+    fn filing() -> Request {
+        filing_on("stand-in")
+    }
+
+    fn filing_on(harness: &str) -> Request {
+        Request::FileWork {
+            project: "bookshop".into(),
+            flow: Some("quick".into()),
+            harness: Some(harness.into()),
+            earlier: None,
+            repositories: Vec::new(),
+            request: "Add price alerts.".into(),
+            attachments: Vec::new(),
+        }
+    }
+
+    // the core of an engine that starts on the store at the root
+    fn started(root: &Path) -> io::Result<Core> {
+        let store = workspace::Store::open(root).unwrap();
+        let total = Arc::new(|_: &str| None);
+        Core::new(
+            "main".into(),
+            store,
+            Arc::new(|_| {}),
+            total,
+            Arc::default(),
+        )
+    }
+
+    // the core of an engine on a store of its own, which holds the work w1 at the first step of its flow
+    fn core_with_w1(name: &str) -> (PathBuf, Core) {
+        let root =
+            std::env::temp_dir().join(format!("factory-engine-{name}-{}", std::process::id()));
+        let mut core = started(&root).unwrap();
+        for request in [
+            Request::AddProject {
+                project: "bookshop".into(),
+                repositories: vec![contracts::RepositorySetting {
+                    name: "api".into(),
+                    address: "github:owner/api".into(),
+                    base: "main".into(),
+                }],
+                forbidden: Vec::new(),
+            },
+            Request::AddFlow {
+                project: None,
+                text: "flow quick\nrounds 1\nsession Build class=standard\noperation wait-for-checks\n"
+                    .into(),
+            },
+            filing(),
+        ] {
+            let response = core.handle(request);
+            assert!(matches!(response, Response::Ok(_)), "{response:?}");
+        }
+        (root, core)
+    }
+
+    // the step the engine takes at this look, if any
+    fn step(core: &mut Core) -> Option<Box<StepRequest>> {
+        match core.next_task() {
+            Some(Task::Step(request)) => Some(request),
+            Some(Task::CleanUp { work, .. }) => panic!("the cleanup of {work} came first"),
+            None => None,
+        }
+    }
+
+    fn w1(core: &mut Core) -> WorkView {
+        view(core, "w1")
+    }
+
+    fn view(core: &mut Core, work: &str) -> WorkView {
+        match core.handle(Request::ShowWork { work: work.into() }) {
+            Response::Ok(Reply::Work(view)) => *view,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // why w1 waits for an executor, if it does
+    fn waits(core: &mut Core) -> Option<String> {
+        match w1(core).status {
+            StatusView::WaitingForExecutor { reason, .. } => Some(reason),
+            _ => None,
+        }
+    }
+
+    // the places taken on the stand-in harness, which has three
+    fn taken(core: &mut Core) -> u32 {
+        let harness = "stand-in".to_string();
+        match core.handle(Request::ShowHarness { harness }) {
+            Response::Ok(Reply::Harness(view)) => view.sessions_running,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // a time no test reaches, however slow its machine is
+    fn in_an_hour() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
+    }
+
+    // the end of a step that passed and left nothing
+    fn passed() -> StepEnd {
+        StepEnd::Handed(StepOutcome {
+            verdict: Verdict::Passed { report: None },
+            files: Vec::new(),
+            removed: Vec::new(),
+            commits: Vec::new(),
+            conflicts: Vec::new(),
+            pull_requests: Vec::new(),
+            usage: None,
+        })
+    }
+
+    // the end of a session that its harness ended for the cause
+    fn caused(reason: &str, cause: Cause) -> StepEnd {
+        StepEnd::Unfinished {
+            reason: reason.into(),
+            known: true,
+            usage: None,
+            stop: None,
+            cause: Some(cause),
+        }
+    }
+
+    // that of one the limit of its harness cut; a reset that a test waits out takes 5 seconds, as it must still be
+    // ahead when the end is recorded, also on a machine under load
+    fn cut(resets_at: Option<u64>) -> StepEnd {
+        caused("the usage limit is reached", Cause::Limit { resets_at })
+    }
+
+    // What Git runs around the commit of each record from now on. A shell writes it: had this process written it,
+    // one that another test starts meanwhile would hold it open, and Git could not run it.
+    fn hook(root: &Path, name: &str, script: &str) {
+        let write = r##"mkdir -p .git/hooks && cd .git/hooks &&
+            printf '#!/bin/sh\n%s\n' "$2" > "$1" && chmod +x "$1""##;
+        let mut shell = std::process::Command::new("sh");
+        shell.args(["-c", write, "sh", name, script]);
+        assert!(shell.current_dir(root).status().unwrap().success());
+    }
+
+    // the store at the root refuses this many records from now on
+    fn refuse_records(root: &Path, times: u32) {
+        fs::write(root.join(".git/refusals"), times.to_string()).unwrap();
+        let script = "left=$(cat .git/refusals)
+[ $left = 0 ] && exit 0
+echo $((left - 1)) > .git/refusals
+echo 'refused for a moment' >&2
+exit 1";
+        hook(root, "pre-commit", script);
+    }
+
+    #[test]
+    fn a_task_that_got_no_thread_is_handed_out_again() {
+        let (root, mut core) = core_with_w1("no-thread");
+        assert!(step(&mut core).is_some());
+        assert!(step(&mut core).is_none(), "the step of w1 is in flight");
+        assert_eq!(core.next_wake(), None);
+
+        core.hand_back("w1");
+        assert!(
+            core.next_wake().is_some(),
+            "the engine looks again by itself"
+        );
+        let request = step(&mut core).expect("the step of w1 is in flight still");
+        assert_eq!(core.next_wake(), None);
+
+        // the next poll of w1 is due, and the cleanup of w2, which the owner ended, gets no thread
+        let after = Duration::ZERO;
+        core.finish(&request, Ok(StepEnd::NotYet { after }));
+        core.handle(filing());
+        core.handle(Request::End { work: "w2".into() });
+        assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
+        let refused = Instant::now();
+        core.hand_back("w2");
+        assert!(
+            core.next_wake() >= Some(refused + LOOK_AGAIN),
+            "the engine looks again after a while, not at once"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_cleanup_of_a_work_gets_the_pull_request_the_work_recorded() {
+        let (root, mut core) = core_with_w1("cleanup-pull-request");
+        core.handle(Request::End { work: "w1".into() });
+        assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
+        core.handle(Request::AddFlow {
+            project: None,
+            text:
+                "flow quick\nrounds 1\nsession Build class=standard\noperation open-pull-request\n"
+                    .into(),
+        });
+        core.handle(filing());
+        let request = step(&mut core).expect("the Build of w2 is due");
+        core.record_start(&request, &[]).unwrap();
+        core.finish(&request, Ok(passed()));
+
+        let request = step(&mut core).expect("open-pull-request is due");
+        let mut opened = passed();
+        if let StepEnd::Handed(outcome) = &mut opened {
+            outcome.pull_requests.push(RecordedPullRequest {
+                repository: "api".into(),
+                number: 7,
+                url: "https://hosting/pull/7".into(),
+                green: None,
+            });
+        }
+        core.finish(&request, Ok(opened));
+        let Some(Task::CleanUp { repositories, .. }) = core.next_task() else {
+            panic!("w2 walked its flow to the end");
+        };
+        assert_eq!(repositories[0].pull_request, Some(7));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_work_whose_order_fails_is_tried_again_after_waits_that_double_up_to_30_seconds() {
+        let (root, mut core) = core_with_w1("waits");
+        // the seconds until the next try of the step, which fails now with no session started
+        let fails = |core: &mut Core, reason: &str| {
+            let request = step(core).expect("the step of w1 is due");
+            assert_eq!(waits(core), None, "a try that runs is no wait");
+            let failed = Instant::now();
+            core.finish(&request, Err(reason.into()));
+            assert!(
+                step(core).is_none(),
+                "the step of w1 is tried again at once"
+            );
+            assert_eq!(waits(core).as_deref(), Some(reason));
+            let next = core.next_wake().expect("w1 is tried again by itself");
+            (next - failed).as_secs()
+        };
+        for seconds in [1, 2, 4, 8, 16, 30, 30] {
+            let reason = format!("no executor, {seconds} s before the next try");
+            assert_eq!(fails(&mut core, &reason), seconds);
+            // the wait is over
+            core.later.clear();
+        }
+
+        // a session that starts forgets the wait, and a session that fails starts fresh at once
+        let request = step(&mut core).unwrap();
+        core.record_start(&request, &[]).unwrap();
+        assert_eq!(waits(&mut core), None);
+        core.finish(&request, Err("the session was lost".into()));
+        assert_eq!(fails(&mut core, "no executor"), 1);
+        core.later.clear();
+
+        // so does a turn that is not over yet, and nothing limits how many come in a row
+        let after = Duration::from_secs(3600);
+        for _ in 0..20 {
+            let request = step(&mut core).unwrap();
+            core.finish(&request, Ok(StepEnd::NotYet { after }));
+            assert_eq!(waits(&mut core), None);
+            core.later.clear();
+        }
+        assert_eq!(fails(&mut core, "no executor"), 1);
+
+        // and the end of the work
+        core.handle(Request::End { work: "w1".into() });
+        assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
+        assert!(step(&mut core).is_none());
+        assert_eq!(core.next_wake(), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn each_work_that_waits_for_an_executor_holds_no_other_and_has_a_wait_of_its_own() {
+        let (root, mut core) = core_with_w1("own-waits");
+        core.handle(filing());
+        // the seconds until the next try of the work, whose step is due and fails now with no session started
+        let fails = |core: &mut Core, work: &str| {
+            core.later.remove(work);
+            let request = step(core).expect("a step is due");
+            assert_eq!(request.work, work);
+            let failed = Instant::now();
+            core.finish(&request, Err("no executor".into()));
+            (core.later[work] - failed).as_secs()
+        };
+        let waited = ["w1", "w2", "w1", "w1", "w2"].map(|work| fails(&mut core, work));
+        assert_eq!(waited, [1, 1, 2, 4, 2]);
+
+        // the wait of w2 is over before that of w1: its session starts, and then a turn of it passes
+        let wait_of_w1 = |core: &Core| {
+            (
+                core.waiting.get("w1").cloned(),
+                core.later.get("w1").copied(),
+            )
+        };
+        let kept = wait_of_w1(&core);
+        core.later.remove("w2");
+        let request = step(&mut core).expect("the step of w2 is due");
+        core.record_start(&request, &[]).unwrap();
+        assert_eq!(wait_of_w1(&core), kept);
+        let after = Duration::from_secs(3600);
+        core.finish(&request, Ok(StepEnd::NotYet { after }));
+        assert_eq!(wait_of_w1(&core), kept);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_session_step_holds_a_place_from_its_hand_out_until_its_thread_returns() {
+        let (root, mut core) = core_with_w1("places");
+        for _ in 0..5 {
+            core.handle(filing());
+        }
+        let waits_for_place = |core: &mut Core, work: &str| {
+            let status = view(core, work).status;
+            matches!(status, StatusView::WaitingForPlace { harness, .. } if harness == "stand-in")
+        };
+        let next = |core: &mut Core| step(core).map(|request| request.work.clone());
+
+        // no start is recorded yet
+        let [first, second, third] = [(); 3].map(|()| step(&mut core).unwrap());
+        assert_eq!(next(&mut core), None);
+        assert_eq!(taken(&mut core), 3);
+        assert!(!waits_for_place(&mut core, "w1"));
+        assert!(waits_for_place(&mut core, "w4"));
+
+        // the owner ends w1, whose session takes a while to end; its cleanup takes no place
+        core.handle(Request::End { work: "w1".into() });
+        assert_eq!(next(&mut core), None);
+        core.finish(&first, Err("the session was stopped".into()));
+        assert_eq!(taken(&mut core), 2);
+        assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
+        assert_eq!(next(&mut core).as_deref(), Some("w4"));
+
+        // the session of w2 passes, and its operation needs no place and takes none
+        core.record_start(&second, &[]).unwrap();
+        core.finish(&second, Ok(passed()));
+        assert_eq!(next(&mut core).as_deref(), Some("w5"));
+        assert_eq!(next(&mut core).as_deref(), Some("w2"));
+        assert_eq!(taken(&mut core), 3);
+
+        // the turn of w3 ends before a session starts, and its next one waits for a place again
+        let after = Duration::from_secs(3600);
+        core.finish(&third, Ok(StepEnd::NotYet { after }));
+        assert_eq!(next(&mut core).as_deref(), Some("w6"));
+        assert!(!waits_for_place(&mut core, "w3"));
+        core.later.clear();
+        assert!(waits_for_place(&mut core, "w3"));
+
+        // the step of w6 gets no thread, and its place goes to the work that became ready first
+        core.hand_back("w6");
+        assert_eq!(taken(&mut core), 2);
+        assert_eq!(next(&mut core).as_deref(), Some("w3"));
+        assert_eq!(next(&mut core), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_session_step_whose_turn_ends_before_its_session_has_no_place_until_it_is_taken_again() {
+        let (root, mut core) = core_with_w1("place-back");
+        let request = step(&mut core).unwrap();
+        assert_eq!(taken(&mut core), 1);
+
+        // the refresh of a mirror failed for a while
+        let after = Duration::from_secs(3600);
+        core.finish(&request, Ok(StepEnd::NotYet { after }));
+        assert!(step(&mut core).is_none());
+        assert_eq!(taken(&mut core), 0);
+        let shown = w1(&mut core);
+        let step_of_w1 = "Build".to_string();
+        assert_eq!(shown.status, StatusView::Running { step: step_of_w1 });
+        assert!(shown.history.is_empty(), "{:?}", shown.history);
+
+        core.later.clear();
+        assert_eq!(step(&mut core).unwrap().visit, request.visit);
+        assert_eq!(taken(&mut core), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_engine_looks_again_by_itself_once_a_limit_passes_also_where_it_started_again() {
+        // when the engine that knows of the limit looks again by itself, and when one that starts after it does
+        let looks = |name: &str, resets_at: Option<u64>| {
+            let (root, mut core) = core_with_w1(name);
+            let request = step(&mut core).unwrap();
+            core.record_start(&request, &[]).unwrap();
+            core.finish(&request, Ok(cut(resets_at)));
+            let mut looks = Vec::new();
+            for _ in 0..2 {
+                assert!(step(&mut core).is_none(), "a step starts within the limit");
+                assert_eq!(
+                    w1(&mut core).status,
+                    StatusView::WaitingForLimit {
+                        step: "Build".into(),
+                        harness: "stand-in".into(),
+                        resets_at
+                    }
+                );
+                let wake = core
+                    .next_wake()
+                    .expect("w1 waits for a command of the owner");
+                looks.push(wake.saturating_duration_since(Instant::now()));
+                drop(core);
+                core = started(&root).unwrap();
+            }
+            fs::remove_dir_all(root).unwrap();
+            looks
+        };
+        let seconds = |from, to| Duration::from_secs(from)..=Duration::from_secs(to);
+        for wake in looks("limit-near", Some(now() + 40)) {
+            assert!(seconds(20, 41).contains(&wake), "{wake:?}");
+        }
+        // it reads the clock of the machine again each minute, which a sleeping machine does not hold up
+        for (name, resets_at) in [("limit-far", Some(now() + 18_000)), ("limit-unknown", None)] {
+            for wake in looks(name, resets_at) {
+                assert!(seconds(40, 60).contains(&wake), "{name}: {wake:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn two_harnesses_have_a_limit_each_and_the_engine_looks_again_as_each_passes() {
+        let (root, mut core) = core_with_w1("two-limits");
+        core.handle(filing_on("codex"));
+        let [first, second] = [(); 2].map(|()| step(&mut core).unwrap());
+        core.record_start(&first, &[]).unwrap();
+        core.record_start(&second, &[]).unwrap();
+        let late = now() + 18_000;
+        core.finish(&first, Ok(cut(Some(late))));
+        let soon = now() + 5;
+        core.finish(&second, Ok(cut(Some(soon))));
+        assert!(step(&mut core).is_none(), "a step starts within its limit");
+        for (work, harness, resets_at) in [("w1", "stand-in", late), ("w2", "codex", soon)] {
+            assert_eq!(
+                view(&mut core, work).status,
+                StatusView::WaitingForLimit {
+                    step: "Build".into(),
+                    harness: harness.into(),
+                    resets_at: Some(resets_at)
+                }
+            );
+        }
+        let wake = core
+            .next_wake()
+            .expect("both works wait for a command of the owner");
+        let wake = wake.saturating_duration_since(Instant::now());
+        assert!(wake < Duration::from_secs(10), "{wake:?}");
+
+        // the limit of codex passes, and that of the stand-in harness is still ahead
+        while now() <= soon {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let request = step(&mut core).expect("the Build of w2 is due");
+        assert_eq!(request.work, "w2");
+        assert!(step(&mut core).is_none(), "w1 starts within its limit");
+        assert!(
+            core.next_wake().is_some(),
+            "w1 waits for a command of the owner"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_step_prepared_as_its_harness_becomes_limited_starts_no_session_and_waits_for_the_limit() {
+        let (root, mut core) = core_with_w1("limit-prepared");
+        core.handle(filing());
+        core.handle(filing());
+        let [first, second, third] = [(); 3].map(|()| step(&mut core).unwrap());
+        core.record_start(&third, &[]).unwrap();
+        core.finish(&third, Ok(passed()));
+        core.record_start(&first, &[]).unwrap();
+        core.finish(&first, Ok(cut(Some(now() + 3600))));
+
+        // the step of w2 was handed out before the limit was known, and is prepared now
+        let refused = core.record_start(&second, &[]).unwrap_err();
+        assert_eq!(refused, "the harness `stand-in` is held or in its limit");
+        core.finish(&second, Err(refused));
+        let w2 = view(&mut core, "w2");
+        assert!(
+            matches!(w2.status, StatusView::WaitingForLimit { .. }),
+            "{:?}",
+            w2.status
+        );
+        assert!(w2.history.is_empty(), "{:?}", w2.history);
+
+        // the operation of w3 goes on, and waits for an executor where none takes its order
+        let request = step(&mut core).expect("wait-for-checks of w3 is due");
+        assert_eq!(request.work, "w3");
+        core.finish(&request, Err("no executor".into()));
+        let status = view(&mut core, "w3").status;
+        assert!(
+            matches!(status, StatusView::WaitingForExecutor { .. }),
+            "{status:?}"
+        );
+        assert!(step(&mut core).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_start_refused_for_a_limit_that_passes_before_its_thread_returns_waits_for_nothing() {
+        let (root, mut core) = core_with_w1("limit-passed-since");
+        core.handle(filing());
+        let [first, second] = [(); 2].map(|()| step(&mut core).unwrap());
+        // an order of w2 finds no executor, and the next one is prepared
+        core.finish(&second, Err("no executor".into()));
+        core.later.clear();
+        let second = step(&mut core).unwrap();
+        core.record_start(&first, &[]).unwrap();
+        let resets_at = now() + 5;
+        core.finish(&first, Ok(cut(Some(resets_at))));
+        let refused = core.record_start(&second, &[]).unwrap_err();
+        while now() <= resets_at {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        core.finish(&second, Err(refused));
+        assert_eq!(
+            view(&mut core, "w2").status,
+            StatusView::Running {
+                step: "Build".into()
+            }
+        );
+        let [again, second] = [(); 2].map(|()| step(&mut core).expect("w1 and w2 are due"));
+        assert_eq!([&again.work, &second.work], ["w1", "w2"]);
+
+        // the next start of w2 is refused by the store, and that is an order that failed, the first in a row
+        refuse_records(&root, 1);
+        let refused = core.record_start(&second, &[]).unwrap_err();
+        core.finish(&second, Err(refused));
+        let status = view(&mut core, "w2").status;
+        assert!(
+            matches!(&status, StatusView::WaitingForExecutor { reason, .. } if reason.contains("refused for a moment")),
+            "{status:?}"
+        );
+        assert_eq!(core.waiting["w2"].1, FIRST_WAIT);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // the status of a work whose Build waits for the owner to resume the stand-in harness
+    fn held(reason: &str) -> StatusView {
+        StatusView::WaitingForHarness {
+            step: "Build".into(),
+            harness: "stand-in".into(),
+            reason: reason.into(),
+        }
+    }
+
+    fn resume(core: &mut Core) {
+        let harness = "stand-in".to_string();
+        let resumed = core.handle(Request::ResumeHarness { harness });
+        assert_eq!(resumed, Response::Ok(Reply::Done));
+    }
+
+    #[test]
+    fn a_step_prepared_as_its_harness_becomes_held_starts_no_session_until_the_owner_resumes_it() {
+        let (root, mut core) = core_with_w1("hold-prepared");
+        core.handle(filing());
+        let [first, second] = [(); 2].map(|()| step(&mut core).unwrap());
+        core.record_start(&first, &[]).unwrap();
+        core.finish(&first, Ok(caused("log in", Cause::Login)));
+
+        // the step of w2 was handed out before the hold, and is prepared now
+        let refused = core.record_start(&second, &[]).unwrap_err();
+        assert_eq!(refused, "the harness `stand-in` is held or in its limit");
+        core.finish(&second, Err(refused));
+        assert!(view(&mut core, "w2").history.is_empty());
+
+        // nothing is tried by itself, also where the engine starts again
+        for _ in 0..2 {
+            assert!(step(&mut core).is_none(), "a step starts on a held harness");
+            assert_eq!(core.next_wake(), None);
+            for work in ["w1", "w2"] {
+                assert_eq!(view(&mut core, work).status, held("log in"));
+            }
+            drop(core);
+            core = started(&root).unwrap();
+        }
+        resume(&mut core);
+        let started = [(); 2].map(|()| step(&mut core).expect("w1 and w2 are due"));
+        assert_eq!(started.map(|request| request.work), ["w1", "w2"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_harness_is_held_once_and_again_where_its_login_still_does_not_work_after_the_resume() {
+        let (root, mut core) = core_with_w1("hold-again");
+        core.handle(filing());
+        core.handle(filing());
+        let records = || {
+            let log = fs::read_to_string(root.join("events.jsonl")).unwrap();
+            log.lines().count()
+        };
+        let [first, second, third] = [(); 3].map(|()| step(&mut core).unwrap());
+        core.record_start(&first, &[]).unwrap();
+        core.record_start(&second, &[]).unwrap();
+        let before = records();
+        core.finish(&first, Ok(caused("log in", Cause::Login)));
+        assert_eq!(records(), before + 1, "the end and the hold are one record");
+
+        // the session of w2 ends on the same login, and w3 finds it before its session starts
+        core.finish(&second, Ok(caused("log in, says w2", Cause::Login)));
+        core.finish(&third, Ok(caused("log in, says w3", Cause::Login)));
+        assert_eq!(records(), before + 2, "w3 has nothing to record");
+        for (work, entries) in [("w1", 1), ("w2", 1), ("w3", 0)] {
+            let view = view(&mut core, work);
+            assert_eq!(view.status, held("log in"));
+            assert_eq!(view.history.len(), entries, "{:?}", view.history);
+        }
+
+        // the owner resumes the harness and logged in to nothing
+        resume(&mut core);
+        let request = step(&mut core).expect("the Build of w1 is due");
+        core.finish(&request, Ok(caused("log in at last", Cause::Login)));
+        assert_eq!(w1(&mut core).status, held("log in at last"));
+        assert_eq!(w1(&mut core).history.len(), 1, "no session started");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_session_older_than_the_last_resume_of_its_harness_holds_nothing_with_a_dead_login() {
+        let (root, mut core) = core_with_w1("hold-older");
+        core.handle(filing());
+        // the Review of w3, a work on the stand-in harness too, runs on codex
+        core.handle(Request::SetHarness {
+            project: "bookshop".into(),
+            harness: "stand-in".into(),
+            checking_harness: Some("codex".into()),
+        });
+        core.handle(Request::AddFlow {
+            project: None,
+            text: "flow quick\nrounds 1\nsession Build class=standard\nsession Review class=strong back=Build\n"
+                .into(),
+        });
+        core.handle(filing());
+        let [mut first, mut second, build] = [(); 3].map(|()| step(&mut core).unwrap());
+        core.record_start(&build, &[]).unwrap();
+        core.finish(&build, Ok(passed()));
+        let review = step(&mut core).expect("the Review of w3 is due");
+        core.record_start(&review, &[]).unwrap();
+        for said in ["log in", "log in again"] {
+            core.record_start(&first, &[]).unwrap();
+            core.record_start(&second, &[]).unwrap();
+            // no resume came since both sessions began, so the login that of w1 meets is the one of now
+            core.finish(&first, Ok(caused(said, Cause::Login)));
+            assert_eq!(w1(&mut core).status, held(said));
+            resume(&mut core);
+
+            // that of w2 knows the login of before alone, so its step starts again at once
+            core.finish(&second, Ok(caused(said, Cause::Login)));
+            [first, second] = [(); 2].map(|()| step(&mut core).expect("w1 and w2 are due"));
+            assert_eq!([&first.work, &second.work], ["w1", "w2"]);
+        }
+
+        // the Review of w3 is the oldest session of all, and the owner resumed no codex. The harness of its work was resumed
+        // since and is held once more, which says nothing of the login of codex
+        core.finish(&first, Ok(caused("log in once more", Cause::Login)));
+        core.finish(&review, Ok(caused("log in to codex", Cause::Login)));
+        let status = view(&mut core, "w3").status;
+        assert!(
+            matches!(&status, StatusView::WaitingForHarness { harness, .. } if harness == "codex"),
+            "{status:?}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // the answer to the owner who puts w1 on the harness
+    fn change_harness(core: &mut Core, harness: &str) -> Response {
+        core.handle(Request::ChangeHarness {
+            work: "w1".into(),
+            harness: harness.into(),
+        })
+    }
+
+    #[test]
+    fn the_harness_of_a_work_changes_only_where_no_session_of_it_is_prepared_or_open() {
+        let (root, mut core) = core_with_w1("change-harness");
+        let changed = Response::Ok(Reply::Done);
+        let refused = |core: &mut Core, state: &str| match change_harness(core, "codex") {
+            Response::Refused(failure) => {
+                assert_eq!(failure.code, "session-running", "{state}");
+                assert_eq!(failure.description, "a session of work `w1` runs");
+            }
+            taken => panic!("{state}: {taken:?}"),
+        };
+        let request = step(&mut core).unwrap();
+        refused(&mut core, "the machine prepares the session");
+        core.record_start(&request, &[]).unwrap();
+        refused(&mut core, "the session runs");
+        // the store refuses each record of the end, so the start stays open with no thread behind it
+        refuse_records(&root, 2);
+        core.finish(&request, Err("the session was lost".into()));
+        refused(&mut core, "the end of the session is not recorded");
+
+        // an engine that starts again ends that session on the harness it ran on
+        drop(core);
+        let mut core = started(&root).unwrap();
+        assert_eq!(change_harness(&mut core, "codex"), changed);
+        let request = step(&mut core).expect("the Build of w1 is due");
+        assert_eq!(request.harness, "codex");
+        core.record_start(&request, &[]).unwrap();
+        core.finish(&request, Ok(passed()));
+        let state = core.factory.state().unwrap();
+        let sessions = state.work("w1").unwrap().sessions();
+        let ran_on: Vec<_> = sessions.map(|session| &session.harness).collect();
+        assert_eq!(ran_on, ["stand-in", "codex"]);
+
+        // an operation runs on no harness, so the change waits for no thread of one
+        let request = step(&mut core).expect("wait-for-checks is due");
+        assert_eq!(change_harness(&mut core, "claude-code"), changed);
+        core.finish(&request, Ok(passed()));
+        assert_eq!(w1(&mut core).harness, "claude-code");
+        assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_change_of_the_harness_ends_the_wait_after_a_failed_order_and_keeps_the_pause_of_the_hosting()
+     {
+        let (root, mut core) = core_with_w1("change-harness-waits");
+        // the engine tried the stand-in harness twice, and its next try is an hour away
+        for next_try in [Instant::now(), in_an_hour()] {
+            let request = step(&mut core).unwrap();
+            core.finish(&request, Err("no program".into()));
+            core.later.insert("w1".into(), next_try);
+        }
+        assert!(step(&mut core).is_none());
+        change_harness(&mut core, "codex");
+        assert_eq!(waits(&mut core), None);
+        let request = step(&mut core).expect("w1 waits for its next try");
+        assert_eq!(request.harness, "codex");
+        core.finish(&request, Err("no login".into()));
+        assert_eq!(core.waiting["w1"].1, FIRST_WAIT, "the waits start over");
+
+        // the refresh of a mirror failed for a while, which no harness has to do with
+        change_harness(&mut core, "claude-code");
+        let request = step(&mut core).unwrap();
+        let after = Duration::from_secs(3600);
+        core.finish(&request, Ok(StepEnd::NotYet { after }));
+        let next_try = core.later["w1"];
+        change_harness(&mut core, "codex");
+        assert!(step(&mut core).is_none());
+        assert_eq!(core.next_wake(), Some(next_try));
+        core.later.clear();
+        let request = step(&mut core).expect("the Build of w1 is due");
+        assert_eq!(request.harness, "codex");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_engine_looks_again_by_itself_after_a_state_it_cannot_read() {
+        let (root, mut core) = core_with_w1("unreadable-state");
+        // the log cannot be read while a link to itself stands in its place
+        let (log, kept) = (root.join("events.jsonl"), root.join("kept"));
+        fs::rename(&log, &kept).unwrap();
+        symlink("events.jsonl", &log).unwrap();
+        assert!(step(&mut core).is_none());
+        assert!(
+            core.next_wake().is_some(),
+            "every work stands still until a command of the owner"
+        );
+        fs::rename(&kept, &log).unwrap();
+        assert!(step(&mut core).is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_engine_looks_again_by_itself_also_when_the_log_is_full() {
+        // the test above once more, in a process that cannot write its standard error
+        let name = "core::tests::the_engine_looks_again_by_itself_after_a_state_it_cannot_read";
+        let ran = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", name])
+            .stderr(File::options().write(true).open("/dev/full").unwrap())
+            .output()
+            .unwrap();
+        let told = String::from_utf8_lossy(&ran.stdout);
+        assert!(told.contains("test result: ok. 1 passed"), "{told}");
+    }
+
+    #[test]
+    fn a_spent_request_budget_is_what_a_work_waits_for_at_an_operation_alone() {
+        let (root, mut core) = core_with_w1("budget");
+        let resets_at = now() + 3600;
+        core.budget.spend(resets_at);
+        // neither the session nor its order asks the hosting for anything
+        let build = step(&mut core).unwrap();
+        let running = StatusView::Running {
+            step: "Build".into(),
+        };
+        assert_eq!(w1(&mut core).status, running);
+        core.finish(&build, Err("no executor".into()));
+        assert_eq!(waits(&mut core).as_deref(), Some("no executor"));
+
+        core.later.clear();
+        let build = step(&mut core).unwrap();
+        core.record_start(&build, &[]).unwrap();
+        core.finish(&build, Ok(passed()));
+        let spent = StatusView::WaitingForBudget {
+            step: "wait-for-checks".into(),
+            resets_at,
+        };
+        assert_eq!(w1(&mut core).status, spent);
+        // a try that another reason ended waits for the reset too
+        let poll = step(&mut core).unwrap();
+        core.finish(&poll, Err("no executor".into()));
+        assert_eq!(w1(&mut core).status, spent);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_work_whose_order_failed_shows_why_until_its_next_try_is_due() {
+        let (root, mut core) = core_with_w1("no-place");
+        let request = step(&mut core).unwrap();
+        core.finish(&request, Err("no executor".into()));
+        core.later.insert("w1".into(), in_an_hour());
+        let others = [(); 3].map(|()| {
+            core.handle(filing());
+            step(&mut core).unwrap()
+        });
+        assert_eq!(waits(&mut core).as_deref(), Some("no executor"));
+
+        // the next try of w1 is due, and three other works have the places
+        core.later.clear();
+        assert!(step(&mut core).is_none());
+        let status = w1(&mut core).status;
+        assert!(
+            matches!(status, StatusView::WaitingForPlace { .. }),
+            "{status:?}"
+        );
+
+        // one of them gives its place back, and the next try of w1 takes it
+        let running = StatusView::Running {
+            step: "Build".into(),
+        };
+        let after = Duration::from_secs(3600);
+        core.finish(&others[0], Ok(StepEnd::NotYet { after }));
+        assert_eq!(w1(&mut core).status, running, "before the hand-out");
+        let request = step(&mut core).expect("the step of w1 is due");
+        assert_eq!(request.work, "w1");
+        assert_eq!(w1(&mut core).status, running, "before the start");
+
+        // that try fails too, once the limit of the harness has cut the session of another work
+        core.record_start(&others[1], &[]).unwrap();
+        core.finish(&others[1], Ok(cut(Some(now() + 3600))));
+        core.finish(&request, Err("no executor".into()));
+        assert_eq!(waits(&mut core).as_deref(), Some("no executor"));
+        core.later.clear();
+        let status = w1(&mut core).status;
+        assert!(
+            matches!(status, StatusView::WaitingForLimit { .. }),
+            "{status:?}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn works_whose_orders_failed_are_tried_again_together_in_the_order_in_which_they_became_ready()
+    {
+        let (root, mut core) = core_with_w1("together");
+        for _ in 0..4 {
+            core.handle(filing());
+        }
+        for work in ["w1", "w2", "w3", "w4"] {
+            let request = step(&mut core).unwrap();
+            assert_eq!(request.work, work);
+            core.finish(&request, Err("no executor".into()));
+            core.later.insert(work.into(), in_an_hour());
+        }
+        let request = step(&mut core).unwrap();
+        let after = Duration::from_secs(3600);
+        core.finish(&request, Ok(StepEnd::NotYet { after }));
+
+        // the executor is back, and the wait of w4, which became ready last, is over first
+        core.later.insert("w4".into(), Instant::now());
+        let mut started = Vec::new();
+        while let Some(request) = step(&mut core) {
+            started.push(request.work.clone());
+        }
+        assert_eq!(started, ["w1", "w2", "w3"]);
+        // the turn of w5 did not fail, and it comes back at its own time
+        assert_eq!(core.later.keys().collect::<Vec<_>>(), ["w5"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_session_whose_end_the_store_refuses_gets_no_second_start_over_it() {
+        let (root, mut core) = core_with_w1("refused-end");
+        let request = step(&mut core).unwrap();
+        core.record_start(&request, &[]).unwrap();
+        // the store takes no record while a lock that another Git left stands
+        let lock = root.join(".git/index.lock");
+        std::fs::write(&lock, "").unwrap();
+        core.finish(&request, Err("the session was lost".into()));
+        std::fs::remove_file(&lock).unwrap();
+
+        let reason = waits(&mut core).expect("w1 waits for an executor");
+        assert!(reason.contains("index.lock"), "{reason}");
+        core.later.clear();
+        assert!(step(&mut core).is_none(), "w1 was started again");
+        assert_eq!(core.next_wake(), None);
+        assert_eq!(waits(&mut core), Some(reason), "w1 gets no next try");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_end_the_store_refuses_for_a_moment_is_recorded_as_it_is() {
+        let killed = |stop| StepEnd::Unfinished {
+            reason: "killed by SIGKILL".into(),
+            known: false,
+            usage: None,
+            stop,
+            cause: None,
+        };
+        // the status of w1 and the start it gets next, once the store refused this many records of the end
+        let after = |name: &str, end: Result<StepEnd, String>, refusals: u32| {
+            let (root, mut core) = core_with_w1(&format!("moment-{name}-{refusals}"));
+            let request = step(&mut core).unwrap();
+            core.record_start(&request, &[]).unwrap();
+            refuse_records(&root, refusals);
+            core.finish(&request, end);
+            let next = match core.next_task() {
+                Some(Task::Step(request)) => Some(request.start),
+                _ => None,
+            };
+            let status = w1(&mut core).status;
+            fs::remove_dir_all(root).unwrap();
+            (status, next)
+        };
+        for (name, end) in [
+            ("passed", Ok(passed())),
+            ("failed", Err("the order was refused".into())),
+            ("killed", Ok(killed(None))),
+            ("question", Ok(killed(Some(StopReason::UnreadableQuestion)))),
+        ] {
+            assert_eq!(after(name, end.clone(), 1), after(name, end, 0), "{name}");
+        }
+
+        // a handover it refuses again is one it cannot take, and an end that stops the work never starts it fresh
+        let (_, next) = after("passed", Ok(passed()), 2);
+        assert!(
+            matches!(&next, Some(Start::Fresh { interrupted }) if interrupted.contains("refused for a moment")),
+            "{next:?}"
+        );
+        assert_eq!(after("killed", Ok(killed(None)), 2).1, None);
+    }
+
+    #[test]
+    fn a_cleanup_the_store_refuses_to_record_is_recorded_later_and_does_not_run_again() {
+        let (root, mut core) = core_with_w1("refused-cleanup");
+        core.handle(Request::End { work: "w1".into() });
+        assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
+        let left = ["the branch factory/main/w1 of api stayed: refused".to_string()];
+        refuse_records(&root, 2);
+        core.cleaned("w1", left.to_vec());
+        for _ in 0..2 {
+            assert!(core.next_task().is_none(), "the cleanup of w1 runs again");
+            assert_eq!(w1(&mut core).cleanup_left, [""; 0]);
+            assert!(core.next_wake().is_some(), "nothing records it later");
+            // the wait is over
+            core.later.clear();
+        }
+        assert!(core.next_task().is_none(), "the cleanup of w1 runs again");
+        let shown = w1(&mut core);
+        assert!(
+            matches!(shown.status, StatusView::Ended { cleaned: true, .. }),
+            "{:?}",
+            shown.status
+        );
+        assert_eq!(shown.cleanup_left, left);
+        assert_eq!(core.next_wake(), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_session_the_owner_ended_with_its_work_is_recorded_with_its_usage_and_nothing_comes_of_it()
+    {
+        let used = || {
+            Some(Usage {
+                tokens: Some(66_946),
+                ..Usage::default()
+            })
+        };
+        let mut handed = passed();
+        if let StepEnd::Handed(outcome) = &mut handed {
+            outcome.usage = used();
+        }
+        let killed = StepEnd::Unfinished {
+            reason: "SIGKILL".into(),
+            known: false,
+            usage: used(),
+            stop: None,
+            cause: None,
+        };
+        // the end the machine gives, and how many records the store refuses then
+        for (name, end, refusals, tokens) in [
+            ("handed", Ok(handed), 0, Some(66_946)),
+            ("killed", Ok(killed), 1, Some(66_946)),
+            ("cut", Ok(cut(Some(now() + 3600))), 0, None),
+            ("login", Ok(caused("log in", Cause::Login)), 0, None),
+            ("lost", Err("the session was lost".into()), 0, None),
+        ] {
+            let (root, mut core) = core_with_w1(&format!("ended-{name}"));
+            let request = step(&mut core).unwrap();
+            core.record_start(&request, &[]).unwrap();
+            core.handle(Request::End { work: "w1".into() });
+            refuse_records(&root, refusals);
+            core.finish(&request, end);
+            let shown = w1(&mut core);
+            let [_, EntryView::Unfinished { session, .. }] = &shown.history[..] else {
+                panic!("{name}: {:?}", shown.history);
+            };
+            assert_eq!(session.as_ref().unwrap().tokens, tokens, "{name}");
+            assert!(
+                matches!(shown.status, StatusView::Ended { .. }),
+                "{name}: {:?}",
+                shown.status
+            );
+
+            // the harness is neither held nor limited, and no other step of w1 runs
+            assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
+            core.handle(filing());
+            let next = step(&mut core).expect("the Build of w2 is due");
+            assert_eq!(next.work, "w2", "{name}");
+            drop(core);
+            assert_eq!(w1(&mut started(&root).unwrap()), shown, "{name}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_work_the_owner_ends_gets_no_record_of_a_session_that_did_not_run_or_has_not_ended() {
+        let (root, mut core) = core_with_w1("ended-no-session");
+        core.handle(filing());
+        core.handle(filing());
+        let [prepared, second, running] = [(); 3].map(|()| step(&mut core).unwrap());
+        core.record_start(&second, &[]).unwrap();
+        core.finish(&second, Ok(passed()));
+        let poll = step(&mut core).expect("wait-for-checks of w2 is due");
+        core.record_start(&running, &[]).unwrap();
+        for work in ["w1", "w2", "w3"] {
+            core.handle(Request::End { work: work.into() });
+        }
+        assert!(
+            core.next_task().is_none(),
+            "a cleanup starts beside a step of its work"
+        );
+        let shown = ["w1", "w2", "w3"].map(|work| view(&mut core, work));
+
+        // the start of w1 is refused, the operation of w2 had no session, and the engine goes before that of w3 ends
+        let refused = core.record_start(&prepared, &[]).unwrap_err();
+        core.finish(&prepared, Err(refused));
+        core.finish(&poll, Ok(passed()));
+        drop(core);
+        let mut core = started(&root).unwrap();
+        for before in shown {
+            assert_eq!(view(&mut core, &before.work), before);
+            assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_operation_whose_end_the_store_refuses_waits_and_is_no_session_that_did_not_finish() {
+        let (root, mut core) = core_with_w1("refused-operation");
+        let request = step(&mut core).unwrap();
+        core.record_start(&request, &[]).unwrap();
+        core.finish(&request, Ok(passed()));
+        let request = step(&mut core).expect("wait-for-checks is due");
+        refuse_records(&root, 1);
+        core.finish(&request, Ok(passed()));
+        let history = w1(&mut core).history;
+        assert_eq!(history.len(), 1, "more than Build ended: {history:?}");
+        let reason = waits(&mut core).expect("w1 waits for the next try");
+        assert!(reason.contains("refused for a moment"), "{reason}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_end_git_records_before_it_is_killed_is_recorded_once_and_leaves_no_wait() {
+        let (root, mut core) = core_with_w1("killed-git");
+        let request = step(&mut core).unwrap();
+        core.record_start(&request, &[]).unwrap();
+        // Git is killed as it has made the commit
+        hook(&root, "post-commit", "rm \"$0\"; kill -KILL $PPID");
+        core.finish(&request, Err("the session was lost".into()));
+        assert!(!root.join(".git/hooks/post-commit").exists());
+        let history = w1(&mut core).history;
+        assert_eq!(history.len(), 1, "one start and more ends: {history:?}");
+        assert_eq!(waits(&mut core), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_engine_that_cannot_end_the_sessions_lost_with_it_does_not_start() {
+        let (root, mut core) = core_with_w1("lost-session");
+        let request = step(&mut core).unwrap();
+        core.record_start(&request, &[]).unwrap();
+        drop(core);
+        // the store opens and takes no record, as on a disk that is nearly full
+        refuse_records(&root, 100);
+        let refused = started(&root).map(drop).unwrap_err().to_string();
+        assert!(
+            refused.starts_with("cannot end the sessions lost with the engine: "),
+            "{refused}"
+        );
+
+        refuse_records(&root, 0);
+        let mut core = started(&root).unwrap();
+        let request = step(&mut core).expect("w1 goes on");
+        let interrupted = "the engine stopped during the session".to_string();
+        assert_eq!(request.start, Start::Fresh { interrupted });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_project_added_under_a_name_that_is_refused_now_still_takes_a_change() {
+        let (root, core) = core_with_w1("old-name");
+        let state = core.factory.state().unwrap();
+        drop(core);
+        let mut data = state.projects["bookshop"].data.clone();
+        data.project = "book/shop".into();
+        let store = workspace::Store::open(&root).unwrap();
+        let added = [domain::Event::ProjectSet(data)];
+        store.record(&[], &[], &added, "add project").unwrap();
+        drop(store);
+
+        let changed = started(&root).unwrap().handle(Request::SetForbidden {
+            project: "book/shop".into(),
+            forbidden: vec!["merge".into()],
+        });
+        assert_eq!(changed, Response::Ok(Reply::Done));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_error_of_the_store_is_told_in_one_line() {
+        let error = "git add failed: error: invalid path 'git~1'\nfatal: adding files failed";
+        assert_eq!(
+            failure(Refusal::Store(error.into())).description,
+            "git add failed: error: invalid path 'git~1'\\u{a}fatal: adding files failed"
+        );
+    }
 }

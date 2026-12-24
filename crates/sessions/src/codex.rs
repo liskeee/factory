@@ -1,4 +1,4 @@
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -7,7 +7,9 @@ use sandbox::{Execution, Grant, SESSION_HOME};
 use serde_json::{Value, json};
 
 use crate::app_server::{AppServer, said};
-use crate::harness::{Capability, HarnessSession, Observation, Usage, ended};
+use crate::harness::{
+    Capability, HarnessSession, Observation, PROGRESS, Usage, ended, limited, no_login,
+};
 use crate::json_lines::{CAPS, JsonLines};
 use crate::transcript::plain;
 
@@ -28,7 +30,6 @@ const CONFIGURATION: &str = ".codex";
 pub const CODEX_LOGIN: &str = ".codex/auth.json";
 // Codex renews its login by a rename, which a file bound alone refuses: the directory is bound.
 const LOGIN_DIRECTORY: &str = "/factory/login/codex";
-const NO_LOGIN: &str = "Codex has no working login on this machine";
 const LOG: &str = "app-server.log";
 const CONFIG: &str = "check_for_update_on_startup = false
 
@@ -46,19 +47,21 @@ tool_suggest = false
 memories = false
 ";
 const POLL: Duration = Duration::from_millis(200);
-const HANDSHAKE: Duration = Duration::from_secs(60);
 const STOPPING: Duration = Duration::from_secs(10);
 const DRAINING: Duration = Duration::from_secs(2);
 const THREADS: usize = 256;
 
 pub struct Codex {
     pub release: PathBuf,
+    pub handshake: Duration,
     pub silence: Duration,
 }
 
 pub struct CodexLaunch<'a> {
     pub first_message: &'a str,
     pub model: &'a str,
+    // none: the default of the harness
+    pub effort: Option<&'a str>,
     pub login: &'a Path,
     pub directory: &'a Path,
     pub home: &'a Path,
@@ -83,6 +86,7 @@ pub struct CodexSession {
     question_reported: Option<Value>,
     version: Option<String>,
     started: Instant,
+    handshake: Duration,
     silence: Duration,
 }
 
@@ -119,21 +123,26 @@ impl CodexSession {
         execution.program = PROGRAM.into();
         execution.arguments = vec!["app-server".into()];
         execution.directory = launch.directory.to_path_buf();
-        let log = File::create(launch.private.join(LOG))?;
-        let session = CodexSession {
-            lines: JsonLines::start(&execution, log, CAPS)?,
+        Ok(CodexSession {
+            lines: JsonLines::start(&execution, launch.private.join(LOG), CAPS)?,
             server: AppServer::new(THREADS),
             next_id: 0,
             turns_reported: 0,
             question_reported: None,
             version: None,
             started: Instant::now(),
+            handshake: harness.handshake,
             silence: harness.silence,
-        };
-        session.begin(launch)
+        })
     }
 
-    fn begin(mut self, launch: &CodexLaunch) -> io::Result<CodexSession> {
+    // The handshake, up to the first message, after the caller has the session, as in the ACP adapter.
+    pub fn begin(&mut self, launch: &CodexLaunch) -> io::Result<()> {
+        self.handshake(launch)
+            .or_else(|error| self.lines.failed_start(error))
+    }
+
+    fn handshake(&mut self, launch: &CodexLaunch) -> io::Result<()> {
         let initialize = self.request(
             "initialize",
             json!({
@@ -145,8 +154,13 @@ impl CodexSession {
         self.version = harness_version(&initialize);
         self.lines.send(&json!({ "method": "initialized" }))?;
         let account = self.request("account/read", json!({ "refreshToken": false }))?;
-        if self.answer(account, "to read its account")?["result"]["account"].is_null() {
-            return Err(io::Error::other(NO_LOGIN));
+        let label = "to read its account";
+        let account = self.response(account, label)?;
+        // shortcut: every error is the sign by part 4, so one for another cause, such as a network that is down, holds
+        // Codex too; tell them apart once the sentence or the code of such an error is seen
+        if account["result"]["account"].is_null() {
+            let said = account.get("error").map(|error| refused(label, error));
+            return Err(no_login("Codex", said.as_deref()));
         }
         let thread = self.request(
             "thread/start",
@@ -155,10 +169,36 @@ impl CodexSession {
                 "approvalPolicy": "never",
                 "sandbox": "danger-full-access",
                 "model": launch.model,
+                "config": launch.effort.map(|effort| json!({ "model_reasoning_effort": effort })),
             }),
         )?;
         let thread = self.answer(thread, "the thread")?;
         let thread = &thread["result"];
+        if let Some(effort) = launch.effort {
+            let not_taken = format!("Codex did not take the effort {effort}");
+            // Codex 0.170.0 turns an `ultra` that the model lacks into its default and reads any other word back as
+            // given, which then runs as another or fails the turn: the list tells what the model takes in both
+            let models = json!({ "includeHidden": true, "limit": 100 });
+            let models = self.request("model/list", models)?;
+            let models = self.answer(models, "the list of its models")?;
+            // shortcut: an effort on a model that this one page of 100 does not name goes on as given, and nobody is
+            // told where Codex runs it as another; read the next pages too once a model in use is missing here
+            if let Some(efforts) = efforts(&models, launch.model)
+                && !efforts.contains(&effort)
+            {
+                let takes = match efforts.is_empty() {
+                    true => "no effort".into(),
+                    false => efforts.join(", "),
+                };
+                let model = launch.model;
+                return Err(io::Error::other(format!(
+                    "{not_taken}: {model} takes {takes}"
+                )));
+            }
+            if thread["reasoningEffort"] != effort {
+                return Err(io::Error::other(not_taken));
+            }
+        }
         self.server.thread = Some(
             thread["thread"]["id"]
                 .as_str()
@@ -170,8 +210,7 @@ impl CodexSession {
             .filter(|model| plain(model))
             .map(str::to_string);
         self.request("account/rateLimits/read", Value::Null)?;
-        self.turn(launch.first_message)?;
-        Ok(self)
+        self.turn(launch.first_message)
     }
 
     fn request(&mut self, method: &str, params: Value) -> io::Result<u64> {
@@ -187,15 +226,18 @@ impl CodexSession {
     }
 
     fn answer(&mut self, id: u64, label: &str) -> io::Result<Value> {
-        let deadline = Instant::now() + HANDSHAKE;
+        let response = self.response(id, label)?;
+        match response.get("error") {
+            Some(error) => Err(io::Error::other(refused(label, error))),
+            None => Ok(response),
+        }
+    }
+
+    // also one that is an error
+    fn response(&mut self, id: u64, label: &str) -> io::Result<Value> {
+        let deadline = Instant::now() + self.handshake;
         loop {
             if let Some(response) = self.server.responses.remove(&id) {
-                if let Some(error) = response.get("error") {
-                    return Err(io::Error::other(format!(
-                        "Codex refused {label}: {}",
-                        said(error)
-                    )));
-                }
                 return Ok(response);
             }
             if Instant::now() > deadline {
@@ -204,8 +246,13 @@ impl CodexSession {
                 )));
             }
             if let Some(end) = self.lines.isolated.try_wait()? {
+                // the answer may still stand behind other output
+                self.pump_until_closed()?;
+                if self.server.responses.contains_key(&id) {
+                    continue;
+                }
                 return Err(io::Error::other(format!(
-                    "Codex ended before it answered {label}: {:?}",
+                    "Codex ended before it answered {label}: {}",
                     end.exit
                 )));
             }
@@ -216,14 +263,15 @@ impl CodexSession {
     fn turn(&mut self, text: &str) -> io::Result<()> {
         let thread = self.server.thread.clone();
         let input = json!([{ "type": "text", "text": text, "text_elements": [] }]);
-        match self.server.turn.clone() {
+        let request = match self.server.turn.clone() {
             Some(turn) => self.request(
                 "turn/steer",
                 json!({ "threadId": thread, "input": input, "expectedTurnId": turn }),
             ),
             None => self.request("turn/start", json!({ "threadId": thread, "input": input })),
-        }
-        .map(drop)
+        }?;
+        self.server.turn_request = Some(request);
+        Ok(())
     }
 
     fn take(&mut self, message: Option<Value>) -> io::Result<bool> {
@@ -268,10 +316,16 @@ impl CodexSession {
 
 impl HarnessSession for CodexSession {
     fn observe(&mut self) -> io::Result<Observation> {
+        let begun = Instant::now();
         loop {
             self.lines.check()?;
             if let Some(said) = &self.server.login_refused {
-                return Err(io::Error::other(format!("{NO_LOGIN}: {said}")));
+                return Err(no_login("Codex", Some(said)));
+            }
+            // the error names no reset: that of a spent window the adapter knows travels with the usage of the report
+            if let Some(said) = &self.server.limited {
+                let reason = format!("Codex has reached its usage limit: {said}");
+                return Err(limited(reason, None));
             }
             if self.server.turns_ended > self.turns_reported {
                 self.turns_reported += 1;
@@ -286,10 +340,17 @@ impl HarnessSession for CodexSession {
             }
             if let Some(end) = self.lines.isolated.try_wait()? {
                 self.pump_until_closed()?;
+                // the turn that names the limit or the login may have stood behind other output
+                if self.server.limited.is_some() || self.server.login_refused.is_some() {
+                    continue;
+                }
                 return Ok(ended(end));
             }
             if self.lines.quiet() > self.silence {
                 return Ok(Observation::Silent);
+            }
+            if begun.elapsed() >= PROGRESS {
+                return Ok(Observation::Working);
             }
             self.pump(POLL)?;
         }
@@ -322,10 +383,20 @@ impl HarnessSession for CodexSession {
         self.lines.isolated.killer()
     }
 
+    fn log_file(&mut self) -> Option<PathBuf> {
+        self.lines.log_file()
+    }
+
+    fn turn_error(&self) -> Option<&str> {
+        self.server.failure.as_deref()
+    }
+
     fn usage(&mut self) -> Usage {
         let _ = self.pump_available();
+        // a reader that failed takes no further update of the tokens, which leaves the sum short
+        let whole = self.server.thread.is_some() && self.lines.check().is_ok();
         Usage {
-            tokens: self.server.thread.as_ref().map(|_| self.server.tokens()),
+            tokens: whole.then(|| self.server.tokens()),
             context_at_start: self.server.context_at_start,
             model: self.server.model.clone(),
             harness_version: self.version.clone(),
@@ -333,6 +404,19 @@ impl HarnessSession for CodexSession {
             limits: self.server.limits.clone(),
         }
     }
+}
+
+// The efforts the answer to `model/list` names for the model; `None` where it does not name the model.
+fn efforts<'a>(models: &'a Value, model: &str) -> Option<Vec<&'a str>> {
+    let mut listed = models["result"]["data"].as_array()?.iter();
+    let listed = listed.find(|listed| listed["model"] == model)?;
+    let efforts = listed["supportedReasoningEfforts"].as_array()?.iter();
+    let efforts = efforts.filter_map(|option| option["reasoningEffort"].as_str());
+    Some(efforts.filter(|effort| plain(effort)).collect())
+}
+
+fn refused(label: &str, error: &Value) -> String {
+    format!("Codex refused {label}: {}", said(error))
 }
 
 // Codex names itself in `userAgent` as `<client>/<version> (<platform>)`.

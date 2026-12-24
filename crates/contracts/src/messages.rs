@@ -1,7 +1,9 @@
+use std::num::NonZeroU32;
+
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 13;
-pub const PROTOCOL_MAX: u32 = 13;
+pub const PROTOCOL_MIN: u32 = 22;
+pub const PROTOCOL_MAX: u32 = 22;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +62,14 @@ pub struct RepositorySetting {
     pub base: String,
 }
 
+// The model of a class exactly as the harness takes it; with no effort the harness runs it on its default.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassEntry {
+    pub model: String,
+    pub effort: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Keep {
@@ -95,6 +105,7 @@ pub enum Request {
     SetHarness {
         project: String,
         harness: String,
+        checking_harness: Option<String>,
     },
     SetDefaultFlow {
         project: String,
@@ -217,6 +228,10 @@ pub enum Request {
         flow: String,
         at: Option<String>,
     },
+    ChangeHarness {
+        work: String,
+        harness: String,
+    },
     Pending {
         project: Option<String>,
     },
@@ -231,7 +246,22 @@ pub enum Request {
     ShowHarness {
         harness: String,
     },
-    // the two requests of the executor's control channel, which the engine refuses
+    // ends the hold of the harness, whose login the owner made work again
+    ResumeHarness {
+        harness: String,
+    },
+    // with no `limit` the owner withdraws the one set before
+    SetHarnessLimit {
+        harness: String,
+        limit: Option<NonZeroU32>,
+    },
+    // with no `entry` the owner withdraws the one set before
+    SetHarnessClass {
+        harness: String,
+        class: String,
+        entry: Option<ClassEntry>,
+    },
+    // the three requests of the executor's control channel, which the engine refuses
     NameHarnessProgram {
         harness: String,
         path: String,
@@ -239,6 +269,7 @@ pub enum Request {
     ShowHarnessProgram {
         harness: String,
     },
+    CheckReadiness,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,6 +352,7 @@ pub enum Reply {
     },
     Pending {
         decisions: Vec<PendingDecision>,
+        harnesses: Vec<HeldHarness>,
     },
     Flows {
         project: Option<String>,
@@ -338,6 +370,18 @@ pub enum Reply {
     HarnessProgram {
         program: Option<String>,
     },
+    Readiness {
+        ready: bool,
+        checks: Vec<ReadinessCheck>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadinessCheck {
+    pub subject: String,
+    // `ok`, `warning` or `failed`
+    pub outcome: String,
+    pub description: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -479,6 +523,9 @@ pub struct WorkView {
     pub session: Option<RunningSessionView>,
     pub usage: UsageView,
     pub outcome: OutcomeView,
+    // none for a work that writes to no repository
+    pub branch: Option<String>,
+    pub pull_requests: Vec<PullRequestView>,
     // such as a harness of another version than the adapter or the configuration was run against
     pub warnings: Vec<String>,
 }
@@ -541,6 +588,22 @@ pub enum StatusView {
         step: String,
         resets_at: u64,
     },
+    WaitingForPlace {
+        step: String,
+        harness: String,
+    },
+    // `resets_at` in seconds since the Unix epoch, `None` where the harness did not say when its limit passes
+    WaitingForLimit {
+        step: String,
+        harness: String,
+        resets_at: Option<u64>,
+    },
+    // `reason` is that of the hold, which the owner ends
+    WaitingForHarness {
+        step: String,
+        harness: String,
+        reason: String,
+    },
     WaitingAnswer {
         step: String,
         questions: Vec<Asked>,
@@ -571,6 +634,14 @@ pub enum StatusView {
 pub struct RepositoryCommit {
     pub repository: String,
     pub commit: String,
+}
+
+// `checks` is `green`, `red` or `unknown`, on the recorded commit of the repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestView {
+    pub repository: String,
+    pub url: String,
+    pub checks: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -624,6 +695,7 @@ pub struct ConsentView {
     pub round_limit: u32,
     pub rounds_used_by: Vec<ReportView>,
     pub changed_files: Vec<String>,
+    pub deleted_files: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -661,6 +733,14 @@ pub struct PendingDecision {
     pub commands: Vec<String>,
 }
 
+// A harness that waits for the owner, beside the works and whatever their project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldHarness {
+    pub harness: String,
+    pub description: String,
+    pub commands: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,5 +758,58 @@ mod tests {
         assert!(serde_json::from_str::<Request>(unknown_command).is_err());
         let unknown_field = r#"{"command":"show-work","work":"w1","force":true}"#;
         assert!(serde_json::from_str::<Request>(unknown_field).is_err());
+    }
+
+    #[test]
+    fn a_session_limit_is_a_whole_number_from_1() {
+        let read = |limit: &str| {
+            let request =
+                format!(r#"{{"command":"set-harness-limit","harness":"codex","limit":{limit}}}"#);
+            serde_json::from_str::<Request>(&request).is_ok()
+        };
+        assert_eq!(
+            ["1", "null", "0", "1.5"].map(read),
+            [true, true, false, false]
+        );
+    }
+
+    #[test]
+    fn an_entry_of_a_class_table_is_a_model_with_an_effort_or_with_none() {
+        let read = |entry: &str| {
+            let request = format!(
+                r#"{{"command":"set-harness-class","harness":"codex","class":"fast","entry":{entry}}}"#
+            );
+            serde_json::from_str::<Request>(&request).is_ok()
+        };
+        assert_eq!(
+            [
+                r#"{"model":"gpt-6-luna","effort":"high"}"#,
+                r#"{"model":"gpt-6-luna","effort":null}"#,
+                "null",
+                r#"{"effort":"high"}"#,
+                r#"{"model":"gpt-6-luna","overridden":true}"#,
+            ]
+            .map(read),
+            [true, true, true, false, false]
+        );
+    }
+
+    #[test]
+    fn the_readiness_check_has_the_form_of_part_10() {
+        let request = r#"{"command":"check-readiness"}"#;
+        let request: Request = serde_json::from_str(request).unwrap();
+        assert_eq!(request, Request::CheckReadiness);
+        let reply = Response::Ok(Reply::Readiness {
+            ready: false,
+            checks: vec![ReadinessCheck {
+                subject: "gh".into(),
+                outcome: "failed".into(),
+                description: "not logged in on this machine".into(),
+            }],
+        });
+        assert_eq!(
+            serde_json::to_string(&reply).unwrap(),
+            r#"{"ok":{"reply":"readiness","ready":false,"checks":[{"subject":"gh","outcome":"failed","description":"not logged in on this machine"}]}}"#
+        );
     }
 }

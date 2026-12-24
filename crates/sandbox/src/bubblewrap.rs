@@ -1,28 +1,28 @@
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rustix::fs::OFlags;
 use rustix::io::FdFlags;
 use rustix::pipe::PipeFlags;
-use rustix::process::{Pid, PidfdFlags, Signal};
+use rustix::process::{Pid, PidfdFlags, Signal, WaitId, WaitIdOptions};
 use rustix::pty::OpenptFlags;
 use rustix::termios::Winsize;
 
 use crate::environment::{self, SESSION_HOME};
 use crate::{
     BUBBLEWRAP, Ended, Execution, Exit, MEDIATOR_LOG, MEDIATOR_SOCKET, Mediation, NotReady,
-    ROLES_PROGRAM, Role, Unresolved,
+    ROLES_PROGRAM, Role, Unresolved, filter, unresolved,
 };
 
 const SYSTEM_READ_ONLY: [&str; 4] = [
@@ -39,7 +39,12 @@ const SYSTEM_LINKS: [(&str, &str); 4] = [
 ];
 const READY_ATTEMPTS: u32 = 250;
 const CONFIRM_ATTEMPTS: u32 = 250;
+const REAP_ATTEMPTS: u32 = 50;
 const POLL: Duration = Duration::from_millis(20);
+// the time that bubblewrap has to report a session it started
+const REPORT: Duration = Duration::from_secs(60);
+// the most that each output of an execution may hold where it is read whole, as for the error output of a harness
+const OUTPUT_LIMIT: usize = 50_000_000;
 
 static SPAWNING: Mutex<()> = Mutex::new(());
 
@@ -55,11 +60,24 @@ pub fn available() -> bool {
 
 // kills the execution from any thread; an execution that already ended is left as it is
 #[derive(Clone)]
-pub struct Killer(Arc<OwnedFd>);
+pub struct Killer(Arc<[OwnedFd; 2]>);
 
 impl Killer {
+    // Every process of the namespace ends with its init, and bubblewrap outside ends by itself once it reaped the init.
+    // Where a process cannot go away it would wait for good, so it is ended too after a second, and the confirmation of
+    // the end tells.
     pub fn kill(&self) -> io::Result<()> {
-        signal(&self.0)
+        let [init, bubblewrap] = &*self.0;
+        signal(init)?;
+        let ended = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        for _ in 0..REAP_ATTEMPTS {
+            let bubblewrap = WaitId::PidFd(bubblewrap.as_fd());
+            if !matches!(rustix::process::waitid(bubblewrap, ended), Ok(None)) {
+                return Ok(());
+            }
+            thread::sleep(POLL);
+        }
+        signal(bubblewrap)
     }
 }
 
@@ -71,14 +89,16 @@ pub struct Ran {
 
 pub struct Isolated {
     child: Child,
-    init: Arc<OwnedFd>,
+    // its pidfd of the init also keeps the kernel from giving the number of the namespace to another execution
+    killer: Killer,
     namespace: u64,
     watcher: Option<Watcher>,
-    ended: Option<Ended>,
+    // an end that could not be confirmed is known too, so nobody waits for it a second time
+    ended: Option<Result<Ended, Unresolved>>,
 }
 
 pub fn start(execution: &Execution) -> io::Result<Isolated> {
-    launch(execution, |command| {
+    launch(execution, REPORT, |command| {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -87,7 +107,7 @@ pub fn start(execution: &Execution) -> io::Result<Isolated> {
 }
 
 pub fn start_piped(execution: &Execution) -> io::Result<Isolated> {
-    launch(execution, |command| {
+    launch(execution, REPORT, |command| {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -127,41 +147,76 @@ pub fn start_on_terminal(
         session_end.try_clone()?,
         session_end,
     );
-    let isolated = launch(execution, |command| {
+    let isolated = launch(execution, REPORT, |command| {
         command.stdin(input).stdout(output).stderr(errors);
     })?;
     Ok((isolated, fs::File::from(terminal)))
 }
 
-pub fn run(execution: &Execution) -> io::Result<Ran> {
-    let mut isolated = launch(execution, |command| {
+// Runs an execution to its end. One that runs past the limit is ended by force, and so is one that writes more than an
+// output may hold: an error of the kind `TimedOut` and one of the kind `Other`, unless that end cannot be confirmed.
+pub fn run(execution: &Execution, limit: Duration) -> io::Result<Ran> {
+    let mut isolated = launch(execution, limit, |command| {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
     })?;
-    let mut stderr = isolated
-        .child
-        .stderr
-        .take()
+    let stdout = isolated
+        .take_stdout()
+        .ok_or_else(|| io::Error::other("the execution has no output"))?;
+    let stderr = isolated
+        .take_stderr()
         .ok_or_else(|| io::Error::other("the execution has no error output"))?;
-    let errors = thread::spawn(move || {
-        let mut content = Vec::new();
-        stderr.read_to_end(&mut content).map(|_| content)
+    let killer = isolated.killer();
+    let errors = thread::spawn(move || read_output(stderr, &killer));
+    let (says, heard) = mpsc::channel();
+    let killer = isolated.killer();
+    thread::spawn(move || {
+        let output = read_output(stdout, &killer);
+        says.send((output, errors.join()))
     });
-    let mut stdout = Vec::new();
-    if let Some(mut output) = isolated.take_stdout() {
-        output.read_to_end(&mut stdout)?;
-    }
-    let stderr = errors
-        .join()
-        .map_err(|_| io::Error::other("the error output reader failed"))??;
+    // this thread launched the execution, which dies with it, so it is the one that waits; both outputs end with
+    // bubblewrap and not before
+    let Ok((stdout, stderr)) = heard.recv_timeout(limit) else {
+        isolated.kill()?;
+        isolated.wait()?;
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "{} ran for {} s and was ended by force",
+                execution.program.display(),
+                limit.as_secs()
+            ),
+        ));
+    };
+    let stderr = stderr.map_err(|_| io::Error::other("the error output reader failed"))??;
     let ended = isolated.wait()?;
-    Ok(Ran {
+    let ran = Ran {
         ended,
-        stdout,
+        stdout: stdout?,
         stderr,
-    })
+    };
+    if ran.stdout.len().max(ran.stderr.len()) > OUTPUT_LIMIT {
+        return Err(io::Error::other(format!(
+            "{} wrote an output over the limit of {OUTPUT_LIMIT} bytes and was ended by force",
+            execution.program.display()
+        )));
+    }
+    Ok(ran)
+}
+
+// Reads an output to its end, or to the first byte over the limit, where it ends the execution and so the other output
+// too: what a session left in its clone may write with no end, and the memory it fills is that of every session.
+fn read_output(output: impl Read, killer: &Killer) -> io::Result<Vec<u8>> {
+    let mut content = Vec::new();
+    let read = output
+        .take(OUTPUT_LIMIT as u64 + 1)
+        .read_to_end(&mut content)?;
+    if read > OUTPUT_LIMIT {
+        killer.kill()?;
+    }
+    Ok(content)
 }
 
 impl Isolated {
@@ -186,11 +241,11 @@ impl Isolated {
     }
 
     pub fn kill(&self) -> io::Result<()> {
-        signal(&self.init)
+        self.killer.kill()
     }
 
     pub fn killer(&self) -> Killer {
-        Killer(Arc::clone(&self.init))
+        self.killer.clone()
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<Ended>> {
@@ -202,17 +257,20 @@ impl Isolated {
 
     pub fn wait(&mut self) -> io::Result<Ended> {
         if let Some(ended) = self.ended {
-            return Ok(ended);
+            return ended.map_err(io::Error::other);
         }
         let status = self.child.wait()?;
         let confirmed = confirm_ended(self.namespace);
         let lost = self.watcher.as_mut().is_some_and(Watcher::stop);
-        confirmed?;
+        if let Err(error) = confirmed {
+            self.ended = unresolved(&error).map(Err);
+            return Err(error);
+        }
         let ended = Ended {
             exit: exit_of(status),
             lost: lost.then_some(Role::Mediator),
         };
-        self.ended = Some(ended);
+        self.ended = Some(Ok(ended));
         Ok(ended)
     }
 }
@@ -226,7 +284,11 @@ impl Drop for Isolated {
     }
 }
 
-fn launch(execution: &Execution, stdio: impl FnOnce(&mut Command)) -> io::Result<Isolated> {
+fn launch(
+    execution: &Execution,
+    limit: Duration,
+    stdio: impl FnOnce(&mut Command),
+) -> io::Result<Isolated> {
     let mediator = execution
         .mediation
         .as_ref()
@@ -236,6 +298,7 @@ fn launch(execution: &Execution, stdio: impl FnOnce(&mut Command)) -> io::Result
     let (unblock, block_end) = (block.1, block.0);
     let mut child = {
         let _spawning = spawning();
+        close_on_exec()?;
         let mut inherited = Vec::new();
         let arguments = arguments(execution, &info.1, &block_end, &mut inherited)?;
         let mut command = Command::new(BUBBLEWRAP);
@@ -247,21 +310,27 @@ fn launch(execution: &Execution, stdio: impl FnOnce(&mut Command)) -> io::Result
         drop(info.1);
         spawned?
     };
-    let started = read_info(info.0).and_then(|reported| {
+    let (says, heard) = mpsc::channel();
+    thread::spawn(move || says.send(read_info(info.0)));
+    let reported = heard.recv_timeout(limit).unwrap_or_else(|_| {
+        let told = format!("bubblewrap started nothing within {} s", limit.as_secs());
+        Err(io::Error::other(told))
+    });
+    let started = reported.and_then(|reported| {
         let Some((pid, namespace)) = reported else {
             return Err(io::Error::other("bubblewrap did not start the execution"));
         };
-        let init = Arc::new(pidfd(pid)?);
+        let killer = Killer(Arc::new([pidfd(pid)?, pidfd(child.id() as i32)?]));
         let watcher = mediator
-            .map(|mediator| mediator.watch(Arc::clone(&init)))
+            .map(|mediator| mediator.watch(killer.clone()))
             .transpose()?;
         fs::File::from(unblock).write_all(b"1")?;
-        Ok((init, namespace, watcher))
+        Ok((killer, namespace, watcher))
     });
     match started {
-        Ok((init, namespace, watcher)) => Ok(Isolated {
+        Ok((killer, namespace, watcher)) => Ok(Isolated {
             child,
-            init,
+            killer,
             namespace,
             watcher,
             ended: None,
@@ -269,7 +338,16 @@ fn launch(execution: &Execution, stdio: impl FnOnce(&mut Command)) -> io::Result
         Err(error) => {
             let _ = child.kill();
             let status = child.wait()?;
-            Err(io::Error::other(format!("{error} ({status})")))
+            // what bubblewrap wrote names the cause; only what is there is read, since a process of the execution that
+            // has not ended yet may hold the pipe open
+            let mut told = Vec::new();
+            if let Some(mut stderr) = child.stderr.take()
+                && rustix::io::ioctl_fionbio(&stderr, true).is_ok()
+            {
+                let _ = stderr.read_to_end(&mut told);
+            }
+            let told = format!("{error} ({status}): {}", String::from_utf8_lossy(&told));
+            Err(io::Error::other(told.trim_end_matches([':', ' ', '\n'])))
         }
     }
 }
@@ -280,14 +358,25 @@ fn pipe() -> io::Result<((OwnedFd, OwnedFd), (OwnedFd, OwnedFd))> {
     Ok((info, block))
 }
 
+// Marks every descriptor of the process but the first three, so that no program inherits it. The factory opens its own
+// ones so, but it may have been started with others, by `flock` or by a shell that left one open. Bubblewrap would hand
+// them on, and from one of a directory a program walks the whole machine.
+fn close_on_exec() -> io::Result<()> {
+    // SAFETY: the call touches no memory, and it closes nothing before a program is started
+    match unsafe { libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as i32) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 fn inherited(fd: &OwnedFd) -> io::Result<String> {
     rustix::io::fcntl_setfd(fd, FdFlags::empty())?;
     Ok(fd.as_raw_fd().to_string())
 }
 
-fn data(content: &str, inherited_fds: &mut Vec<OwnedFd>) -> io::Result<String> {
+fn data(content: impl AsRef<[u8]>, inherited_fds: &mut Vec<OwnedFd>) -> io::Result<String> {
     let (reader, writer) = rustix::pipe::pipe_with(PipeFlags::CLOEXEC)?;
-    fs::File::from(writer).write_all(content.as_bytes())?;
+    fs::File::from(writer).write_all(content.as_ref())?;
     let number = inherited(&reader)?;
     inherited_fds.push(reader);
     Ok(number)
@@ -314,6 +403,8 @@ fn arguments(
         &inherited(info)?,
         "--block-fd",
         &inherited(block)?,
+        "--seccomp",
+        &data(filter::system_calls(), inherited_fds)?,
     ]);
     push(&["--ro-bind", "/usr", "/usr"]);
     for (target, link) in SYSTEM_LINKS {
@@ -405,6 +496,8 @@ fn arguments(
     };
     arguments.extend(["--chdir".into(), directory.as_os_str().to_os_string()]);
     arguments.push("--".into());
+    // shortcut: only this entry sees an executor that ends during a launch. An execution without a mediator then runs
+    // on to its own end, with no network and no login; give it a watch too once one is seen to do harm.
     if execution.mediation.is_some() {
         arguments.extend([ROLES_PROGRAM, "--role", "session-entry"].map(OsString::from));
     }
@@ -445,12 +538,12 @@ fn number(text: &str, key: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-fn pidfd(pid: i32) -> io::Result<OwnedFd> {
+pub(crate) fn pidfd(pid: i32) -> io::Result<OwnedFd> {
     let pid = Pid::from_raw(pid).ok_or_else(|| io::Error::other("bubblewrap reported pid 0"))?;
     Ok(rustix::process::pidfd_open(pid, PidfdFlags::empty())?)
 }
 
-fn signal(pidfd: &OwnedFd) -> io::Result<()> {
+pub(crate) fn signal(pidfd: &OwnedFd) -> io::Result<()> {
     match rustix::process::pidfd_send_signal(pidfd, Signal::KILL) {
         Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
         Err(error) => Err(error.into()),
@@ -554,7 +647,7 @@ impl MediatorProcess {
         ))
     }
 
-    fn watch(mut self, init: Arc<OwnedFd>) -> io::Result<Watcher> {
+    fn watch(mut self, killer: Killer) -> io::Result<Watcher> {
         let pidfd = self.pidfd.try_clone()?;
         let Some(mut child) = self.child.take() else {
             return Err(io::Error::other("the network mediator has no process"));
@@ -567,7 +660,7 @@ impl MediatorProcess {
             if ended_by_executor.load(Ordering::SeqCst) {
                 return false;
             }
-            let _ = signal(&init);
+            let _ = killer.kill();
             true
         });
         Ok(Watcher {
@@ -609,5 +702,23 @@ impl Watcher {
 impl Drop for Watcher {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_kill_of_the_program_and_a_kill_of_the_sandbox_itself_both_read_as_the_signal() {
+        // a raw status holds a signal in its low bits and an exit status in the byte above them
+        let exit = |raw| exit_of(ExitStatus::from_raw(raw));
+        assert_eq!(
+            exit(137 << 8),
+            Exit::Signal(9),
+            "the entry of the session passes the kill of its program on as 128 + 9"
+        );
+        assert_eq!(exit(9), Exit::Signal(9), "the sandbox itself was killed");
+        assert_eq!(exit(4 << 8), Exit::Code(4));
     }
 }

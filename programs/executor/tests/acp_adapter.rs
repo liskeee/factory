@@ -2,10 +2,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use sandbox::{Execution, Grant, Mediation};
+use sandbox::{Execution, Exit, Grant, Mediation};
 use serde_json::{Value, json};
 use sessions::{
-    Acp, AcpConfiguration, AcpLaunch, AcpSession, HarnessSession, LiveQuestion, Observation,
+    Acp, AcpConfiguration, AcpLaunch, AcpSession, Cause, Cut, HarnessSession, LiveQuestion,
+    Observation,
 };
 
 const ROLES: &str = env!("CARGO_BIN_EXE_factory-executor");
@@ -25,6 +26,7 @@ fn fake_agent() -> AcpConfiguration {
             "models": {"strong": {"model": "x/sol"}, "standard": {"model": "x/terra"}, "fast": {"model": "x/luna"}},
             "refused": ["refresh.invalid"],
             "question_tool": "question",
+            "limit_errors": ["provider.quota"],
             "token_usage": true,
             "versions": ["0.4.2"]}"#,
     )
@@ -82,13 +84,14 @@ fn root(name: &str) -> Option<Root> {
 }
 
 fn start(root: &Root, model: Option<&str>, effort: Option<&str>) -> std::io::Result<AcpSession> {
-    start_silent_after(root, model, effort, sessions::SILENCE)
+    start_within(root, model, effort, sessions::HANDSHAKE, sessions::SILENCE)
 }
 
-fn start_silent_after(
+fn start_within(
     root: &Root,
     model: Option<&str>,
     effort: Option<&str>,
+    handshake: Duration,
     silence: Duration,
 ) -> std::io::Result<AcpSession> {
     let home = root.path("home");
@@ -115,15 +118,18 @@ fn start_silent_after(
         }),
         ..Execution::default()
     };
-    AcpSession::start(
+    let mut session = AcpSession::start(
         &Acp {
             configuration: fake_agent(),
             release: root.path("release"),
+            handshake,
             silence,
         },
         &launch,
         execution,
-    )
+    )?;
+    session.begin(&launch)?;
+    Ok(session)
 }
 
 #[test]
@@ -169,7 +175,7 @@ fn a_session_on_an_acp_agent_takes_its_model_ends_turns_asks_and_stops() {
         "inside a turn the sum of the turns that ended is no total of the session"
     );
     assert!(session.remark("Another remark.").is_err());
-    assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
 
     assert_eq!(
         root.methods(),
@@ -235,7 +241,113 @@ fn a_call_of_the_question_tool_in_another_shape_is_reported_and_not_waited_out()
                 .into()
         )
     );
-    assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
+}
+
+#[test]
+fn an_error_the_configuration_names_cuts_the_session_by_its_limit_and_any_other_ends_the_turn() {
+    let Some(root) = root("limit") else {
+        return;
+    };
+    let mut session = start(&root, Some("x/luna"), None).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    assert_eq!(session.turn_error(), None);
+    session.remark("Fail with provider.internal").unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    let said = "Internal error: The usage limit has been reached\u{1b}";
+    assert_eq!(session.turn_error(), Some(said));
+    session.stop().unwrap();
+
+    let mut session = start(&root, Some("x/luna"), None).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    session.remark("Fail with provider.quota").unwrap();
+    assert_eq!(
+        sessions::cut(&session.observe().unwrap_err()),
+        Some(&Cut {
+            reason: format!("Fake has reached its usage limit: {said}"),
+            cause: Cause::Limit { resets_at: None },
+        })
+    );
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
+}
+
+#[test]
+fn a_limit_or_a_login_an_agent_names_right_before_it_exits_is_read() {
+    for (named, cause) in [
+        ("provider.quota", Cause::Limit { resets_at: None }),
+        ("auth_required", Cause::Login),
+    ] {
+        let Some(root) = root("named-exit") else {
+            return;
+        };
+        let mut session = start(&root, Some("x/luna"), None).unwrap();
+        assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+        session
+            .remark(&format!("Fail with {named} and exit."))
+            .unwrap();
+        // the adapter looks at the session only after its end: the agent told it, and its log is whole once it is gone
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while root.lines("ended").is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!root.lines("ended").is_empty(), "the agent runs on");
+        session.log_file().unwrap();
+        let cut = session.observe().unwrap_err();
+        let sign = sessions::cut(&cut).map(|sign| sign.cause);
+        assert_eq!(sign, Some(cause), "{cut}");
+    }
+}
+
+#[test]
+fn a_required_login_cuts_a_start_or_a_session_and_no_other_error_of_a_start_does() {
+    let Some(root) = root("login") else {
+        return;
+    };
+    let sign = Cut {
+        reason: "Fake has no working login on this machine: Authentication required; log in with Fake itself".into(),
+        cause: Cause::Login,
+    };
+    let mut session = start(&root, None, None).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    session.remark("Fail with auth_required").unwrap();
+    assert_eq!(sessions::cut(&session.observe().unwrap_err()), Some(&sign));
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
+
+    let refused_with = |code: i32, message: &str| {
+        let error = json!({ "code": code, "message": message });
+        fs::write(root.path("release/session-error.json"), error.to_string()).unwrap();
+        start(&root, None, None).err().unwrap()
+    };
+    let refused = refused_with(-32000, "Authentication required");
+    assert_eq!(sessions::cut(&refused), Some(&sign));
+    // the code with which OpenCode answers where it has no login at all
+    let said = "No models are available. ".repeat(13);
+    let refused = refused_with(-32603, &said);
+    assert_eq!(sessions::cut(&refused), None);
+    assert_eq!(
+        refused.to_string(),
+        format!("Fake refused the session: {}", &said[..300])
+    );
+}
+
+#[test]
+fn a_login_an_agent_refuses_at_its_start_is_read_also_where_it_is_killed_right_after() {
+    let Some(root) = root("login-killed") else {
+        return;
+    };
+    // the refusal stands behind other output, so the agent is gone before the adapter reads it
+    let script = r#"#!/bin/sh
+read -r request
+echo '{"id":1,"result":{"protocolVersion":1}}'
+read -r request
+yes '{}' | head -n 2000
+echo '{"id":2,"error":{"code":-32000,"message":"Authentication required"}}'
+kill -KILL $$
+"#;
+    fs::write(root.path("release/agent"), script).unwrap();
+    let refused = start(&root, None, None).err().expect("the kill is told");
+    let sign = sessions::cut(&refused).map(|sign| sign.cause);
+    assert_eq!(sign, Some(Cause::Login), "{refused}");
 }
 
 // the processor time this thread has used, in ticks of 10 ms
@@ -262,7 +374,7 @@ fn the_stop_of_a_session_past_a_cap_waits_for_its_end_and_does_not_spin() {
     assert!(sessions::over_limit(&over).is_some(), "{over}");
     // the agent lives on for a second, which the stop waits out
     let (ticks, began) = (processor_ticks(), Instant::now());
-    assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
     let (ticks, waited) = (processor_ticks() - ticks, began.elapsed());
     assert!(
         ticks * 40 < waited.as_millis() as u64,
@@ -281,14 +393,29 @@ fn a_model_the_agent_does_not_take_ends_the_start_before_any_prompt() {
 }
 
 #[test]
+fn an_acp_agent_that_does_not_answer_its_start_in_time_ends_the_start() {
+    let Some(root) = root("no-answer") else {
+        return;
+    };
+    fs::write(root.path("release/agent"), "#!/bin/sh\nexec sleep 20\n").unwrap();
+    let handshake = Duration::from_secs(1);
+    let late = start_within(&root, None, None, handshake, sessions::SILENCE).err();
+    assert_eq!(
+        late.unwrap().to_string(),
+        "Fake did not answer the start in time"
+    );
+}
+
+#[test]
 fn an_acp_agent_that_sends_nothing_for_the_silence_limit_is_silent() {
     let Some(root) = root("silent") else {
         return;
     };
-    let mut session =
-        start_silent_after(&root, Some("x/luna"), None, Duration::from_secs(1)).unwrap();
+    let silence = Duration::from_secs(1);
+    let model = Some("x/luna");
+    let mut session = start_within(&root, model, None, sessions::HANDSHAKE, silence).unwrap();
     assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
     // the fake waits for the next prompt and sends nothing meanwhile
     assert_eq!(session.observe().unwrap(), Observation::Silent);
-    assert_eq!(session.stop().unwrap(), Observation::Exited(Some(0)));
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
 }

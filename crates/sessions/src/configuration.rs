@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use crate::harness::Capability;
 
@@ -59,6 +60,9 @@ pub struct AcpConfiguration {
     // naming the tool is the only declaration of the capability live question
     #[serde(default)]
     pub question_tool: Option<String>,
+    // the names, in `data.errorName` of a failed prompt, of the errors that say the limit of the harness is spent
+    #[serde(default)]
+    pub limit_errors: Vec<String>,
     #[serde(default)]
     pub token_usage: bool,
     pub versions: Vec<String>,
@@ -86,7 +90,17 @@ pub struct Fault {
 impl AcpConfiguration {
     // Reads and checks a configuration; its name is not checked against the built-in harnesses.
     pub fn read(text: &str) -> Result<AcpConfiguration, Vec<Fault>> {
-        let configuration: AcpConfiguration = serde_json::from_str(text).map_err(|error| {
+        // serde reads a form out of a list of its fields too, and a form with a flattened field out of an object alone
+        #[derive(Deserialize)]
+        #[serde(expecting = "a map")]
+        struct Objects {
+            #[serde(rename = "models")]
+            _models: Option<BTreeMap<String, Map<String, Value>>>,
+            #[serde(flatten)]
+            _fields: Map<String, Value>,
+        }
+        let read = serde_json::from_str::<Objects>(text).and_then(|_| serde_json::from_str(text));
+        let configuration: AcpConfiguration = read.map_err(|error| {
             vec![Fault {
                 field: "text",
                 description: error.to_string(),
@@ -171,6 +185,12 @@ impl AcpConfiguration {
         for tool in self.tools.iter().filter(|tool| !name_at_version(tool)) {
             fault("tools", format!("`{tool}` is no name@version"));
         }
+        if self.limit_errors.iter().any(String::is_empty) {
+            fault(
+                "limit_errors",
+                "an error that says the limit is spent has an empty name".into(),
+            );
+        }
         if self.session_limit == 0 {
             fault(
                 "session_limit",
@@ -184,10 +204,6 @@ impl AcpConfiguration {
             );
         }
         faults
-    }
-
-    pub fn model(&self, class: &str) -> Option<&ClassEntry> {
-        self.models.as_ref()?.get(class)
     }
 
     // The capabilities follow from the fields; a remark between turns comes from the generic adapter.
@@ -205,7 +221,8 @@ impl AcpConfiguration {
     }
 }
 
-// What the engine knows of a harness: what its views show and what a session's version is checked against.
+// What the engine knows of a harness: what its views show, and what a session's version and the capabilities a step
+// requires are checked against.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Description {
     pub name: String,
@@ -215,8 +232,30 @@ pub struct Description {
     pub configured: bool,
     // none: the sessions run on the default model of the harness
     pub models: Option<BTreeMap<String, ClassEntry>>,
+    // whether its adapter hands the effort of a class entry to it
+    pub sets_effort: bool,
+    // the limit in force, and that of the configuration, which the owner may override
     pub session_limit: u32,
+    pub session_limit_default: u32,
     pub versions: Vec<String>,
+    pub capabilities: Vec<Capability>,
+}
+
+impl Description {
+    // the warning for an installed version the adapter or the configuration was not run against
+    pub fn another_version(&self, installed: &str) -> Option<String> {
+        if self.versions.is_empty() || self.versions.iter().any(|version| version == installed) {
+            return None;
+        }
+        let by = match self.configured {
+            true => "the configuration",
+            false => "the adapter",
+        };
+        Some(format!(
+            "{installed} is installed and {by} was run against {}",
+            self.versions.join(", ")
+        ))
+    }
 }
 
 impl AcpConfiguration {
@@ -227,48 +266,64 @@ impl AcpConfiguration {
             built_in,
             configured: true,
             models: self.models.clone(),
+            sets_effort: true,
             session_limit: self.session_limit,
+            session_limit_default: self.session_limit,
             versions: self.versions.clone(),
+            capabilities: self.capabilities(),
         }
     }
 }
 
 // The harnesses built into the factory, in the order of `BUILT_IN`.
 pub fn built_in() -> Vec<Description> {
-    let adapter =
-        |name: &str, title: &str, model: fn(&str) -> Option<&'static str>, versions: &[&str]| {
-            Description {
-                name: name.into(),
-                title: title.into(),
-                built_in: true,
-                configured: false,
-                models: Some(
-                    CLASSES
-                        .iter()
-                        .filter_map(|class| {
-                            let model = model(class)?.to_string();
-                            Some((
-                                class.to_string(),
-                                ClassEntry {
-                                    model,
-                                    effort: None,
-                                },
-                            ))
-                        })
-                        .collect(),
-                ),
-                session_limit: SESSION_LIMIT,
-                versions: versions.iter().map(|version| version.to_string()).collect(),
-            }
-        };
+    let adapter = |name: &str,
+                   title: &str,
+                   model: fn(&str) -> Option<&'static str>,
+                   versions: &[&str],
+                   capabilities: &[Capability]| {
+        Description {
+            name: name.into(),
+            title: title.into(),
+            built_in: true,
+            configured: false,
+            models: Some(
+                CLASSES
+                    .iter()
+                    .filter_map(|class| {
+                        let model = model(class)?.to_string();
+                        Some((
+                            class.to_string(),
+                            ClassEntry {
+                                model,
+                                effort: None,
+                            },
+                        ))
+                    })
+                    .collect(),
+            ),
+            sets_effort: true,
+            session_limit: SESSION_LIMIT,
+            session_limit_default: SESSION_LIMIT,
+            versions: versions.iter().map(|version| version.to_string()).collect(),
+            capabilities: capabilities.to_vec(),
+        }
+    };
     vec![
         adapter(
             "claude-code",
             "Claude Code",
-            crate::class_model,
+            crate::claude_code::class_model,
             crate::CLAUDE_CODE_VERSIONS,
+            crate::CLAUDE_CODE_CAPABILITIES,
         ),
-        adapter("codex", "Codex", crate::codex_model, crate::CODEX_VERSIONS),
+        adapter(
+            "codex",
+            "Codex",
+            crate::codex::codex_model,
+            crate::CODEX_VERSIONS,
+            crate::CODEX_CAPABILITIES,
+        ),
         crate::opencode().describe(true),
         crate::antigravity().describe(true),
         Description {
@@ -277,8 +332,11 @@ pub fn built_in() -> Vec<Description> {
             built_in: true,
             configured: false,
             models: None,
+            sets_effort: false,
             session_limit: SESSION_LIMIT,
+            session_limit_default: SESSION_LIMIT,
             versions: Vec::new(),
+            capabilities: crate::STAND_IN_CAPABILITIES.to_vec(),
         },
     ]
 }
@@ -352,6 +410,28 @@ mod tests {
     }
 
     #[test]
+    fn a_text_or_a_class_written_as_a_list_of_its_fields_is_no_configuration() {
+        let models = |strong: &str| {
+            with(&format!(
+                r#""models": {{"strong": {strong}, "standard": {{"model": "b"}}, "fast": {{"model": "c"}}}}"#
+            ))
+        };
+        assert!(AcpConfiguration::read(&models(r#"{"model": "a"}"#)).is_ok());
+        // every field in the order of the form
+        let whole = r#"["kilo", "Kilo", "kilo", [], {}, [".local/share/kilo"], {}, [], null, null, 3, [], [], [], null, [], false, ["1.0.0"]]"#;
+        for text in [&models(r#"["a"]"#), &models(r#"["a", "low"]"#), whole] {
+            let faults = faults(text);
+            assert_eq!((faults.len(), faults[0].0), (1, "text"), "{faults:?}");
+            assert!(
+                faults[0]
+                    .1
+                    .starts_with("invalid type: sequence, expected a map at line 1 column "),
+                "{faults:?}"
+            );
+        }
+    }
+
+    #[test]
     fn every_fault_of_the_form_is_named_at_once() {
         let text = r#"{"name": "Kilo", "title": "Kilo", "program": "kilo",
             "login": ["/etc/kilo", ".ssh", ".kilo/settings.json/../x", ".kilo"],
@@ -376,6 +456,22 @@ mod tests {
                 ("session_limit", "the session limit is a whole number from 1".into()),
                 ("versions", "a configuration names the versions it was run against".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn the_errors_of_a_spent_limit_are_named_and_declare_no_capability() {
+        let plain = AcpConfiguration::read(ADDED).unwrap();
+        assert!(plain.limit_errors.is_empty());
+        let named = AcpConfiguration::read(&with(r#""limit_errors": ["provider.quota"]"#)).unwrap();
+        assert_eq!(named.limit_errors, ["provider.quota"]);
+        assert_eq!(named.capabilities(), plain.capabilities());
+        assert_eq!(
+            faults(&with(r#""limit_errors": ["", "provider.quota", ""]"#)),
+            [(
+                "limit_errors",
+                "an error that says the limit is spent has an empty name".to_string()
+            )]
         );
     }
 
@@ -414,24 +510,67 @@ mod tests {
     }
 
     #[test]
+    fn the_adapter_of_every_harness_but_the_stand_in_sets_an_effort() {
+        let without: Vec<String> = built_in()
+            .into_iter()
+            .filter(|harness| !harness.sets_effort)
+            .map(|harness| harness.name)
+            .collect();
+        assert_eq!(without, ["stand-in"]);
+        let added = AcpConfiguration::read(ADDED).unwrap();
+        assert!(added.describe(false).sets_effort);
+    }
+
+    #[test]
+    fn the_class_table_of_antigravity_alone_sets_an_effort() {
+        let with: Vec<String> = built_in()
+            .into_iter()
+            .filter(|harness| {
+                let mut entries = harness.models.iter().flatten();
+                entries.any(|(_, entry)| entry.effort.is_some())
+            })
+            .map(|harness| harness.name)
+            .collect();
+        assert_eq!(with, ["antigravity"]);
+    }
+
+    #[test]
+    fn a_version_that_is_not_named_is_told_beside_those_that_are() {
+        let mut harness = built_in().remove(0);
+        harness.versions = vec!["1.0.0".into(), "1.1.0".into()];
+        assert_eq!(harness.another_version("1.1.0"), None);
+        let told = |by| {
+            Some(format!(
+                "1.1.0-rc.1 is installed and {by} was run against 1.0.0, 1.1.0"
+            ))
+        };
+        assert_eq!(harness.another_version("1.1.0-rc.1"), told("the adapter"));
+        harness.configured = true;
+        assert_eq!(
+            harness.another_version("1.1.0-rc.1"),
+            told("the configuration")
+        );
+        // the stand-in harness names none
+        harness.versions.clear();
+        assert_eq!(harness.another_version("1.1.0"), None);
+    }
+
+    #[test]
     fn the_capabilities_follow_from_the_fields() {
-        let text = with(
-            r#""models": {"strong": {"model": "a"}, "standard": {"model": "b", "effort": "low"}, "fast": {"model": "c"}},
-            "question_tool": "ask", "token_usage": true, "skills": ".kilo/skills""#,
-        );
-        let configuration = AcpConfiguration::read(&text).unwrap();
+        use Capability::*;
+        let models = r#""models": {"strong": {"model": "a"}, "standard": {"model": "b", "effort": "low"}, "fast": {"model": "c"}}"#;
+        let read = |field| AcpConfiguration::read(&with(field)).unwrap();
+        for (field, capabilities) in [
+            (models, [ModelChoice, Remark]),
+            (r#""question_tool": "ask""#, [LiveQuestion, Remark]),
+            (r#""token_usage": true"#, [Remark, TokenUsage]),
+            (r#""skills": ".kilo/skills""#, [Remark, SkillDiscovery]),
+        ] {
+            // the description of an added harness is what the engine checks a flow against
+            assert_eq!(read(field).describe(false).capabilities, capabilities);
+        }
         assert_eq!(
-            configuration.capabilities(),
-            [
-                Capability::ModelChoice,
-                Capability::LiveQuestion,
-                Capability::Remark,
-                Capability::TokenUsage,
-                Capability::SkillDiscovery,
-            ]
-        );
-        assert_eq!(
-            configuration.model("standard").unwrap().effort.as_deref(),
+            read(models).models.unwrap()["standard"].effort.as_deref(),
             Some("low")
         );
     }

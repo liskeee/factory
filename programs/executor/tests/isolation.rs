@@ -1,13 +1,17 @@
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use repositories::{Fetched, Push, Pushed};
+use rustix::process::{Pid, Resource, Rlimit, getrlimit, prlimit};
 use sandbox::{Ended, Execution, Exit, Grant, MEDIATOR_LOG, Mediation, Role, SESSION_HOME};
+use sessions::SILENCE;
 
 const ROLES: &str = env!("CARGO_BIN_EXE_factory-executor");
 const PUBLIC_PROBE: &str = "registry.npmjs.org:443";
@@ -77,6 +81,30 @@ fn session(root: &Root, script: &str) -> Execution {
     }
 }
 
+// the roles of the executor, with a script in the place of its session entry
+fn roles(root: &Root, entry: &str) -> PathBuf {
+    let script = format!(
+        "#!/bin/sh\n[ \"$2\" = session-entry ] || exec '{ROLES}' \"$@\"\nshift 2\n{entry}\n"
+    );
+    fs::write(root.path("script"), script).unwrap();
+    // `install` writes the program, so no other test of this process holds it open while it is started
+    let mut install = Command::new("install");
+    install.args(["-m", "755", "script", "roles"]);
+    assert!(install.current_dir(&root.0).status().unwrap().success());
+    root.path("roles")
+}
+
+// makes or refreshes the mirror api.git, whose hosting is inside the execution
+fn make(root: &Root, roles: &Path, remote: &str) -> Fetched {
+    let mediation = Mediation {
+        roles: roles.into(),
+        runtime: root.path("run"),
+        refused: Vec::new(),
+    };
+    let token = || Ok("token".into());
+    repositories::mirror(&root.path("api.git"), remote, token, mediation, SILENCE).unwrap()
+}
+
 fn record(name: &str, command: &str, output: &str) {
     if let Some(directory) = std::env::var_os("FACTORY_TRANSCRIPT") {
         let mut file = OpenOptions::new()
@@ -89,7 +117,7 @@ fn record(name: &str, command: &str, output: &str) {
 }
 
 fn run(name: &str, root: &Root, execution: &Execution) -> (Ended, String) {
-    let ran = sandbox::run(execution).unwrap();
+    let ran = sandbox::run(execution, SILENCE).unwrap();
     let output = format!(
         "{}{}",
         String::from_utf8_lossy(&ran.stdout),
@@ -163,6 +191,19 @@ fn read(path: &Path) -> String {
 }
 
 #[test]
+fn a_descriptor_that_the_executor_was_started_with_stays_outside_a_session() {
+    let Some(root) = root("descriptors") else {
+        return;
+    };
+    // as `flock <directory> factory-executor` hands its own on
+    let held = fs::File::open(&root.0).unwrap();
+    rustix::io::fcntl_setfd(&held, rustix::io::FdFlags::empty()).unwrap();
+    let (_, output) = run("descriptors", &root, &session(&root, "ls /proc/self/fd"));
+    // with the fourth `ls` reads the directory
+    assert_eq!(output, "0\n1\n2\n3\n");
+}
+
+#[test]
 fn a_session_environment_holds_only_the_fixed_set_and_no_privilege() {
     let Some(root) = root("environment") else {
         return;
@@ -206,7 +247,7 @@ fn a_session_environment_holds_only_the_fixed_set_and_no_privilege() {
     execution
         .environment
         .push(("GIT_AUTHOR_NAME".into(), "other".into()));
-    assert!(sandbox::run(&execution).is_err());
+    assert!(sandbox::run(&execution, SILENCE).is_err());
 
     let (_, output) = run(
         "environment",
@@ -329,6 +370,28 @@ for attempt in $(seq 50); do curl -fsS http://127.0.0.1:8123/page.txt 2>/dev/nul
 }
 
 #[test]
+fn git_a_loopback_connection_and_a_sandbox_of_its_own_work_in_a_session() {
+    let Some(root) = root("works-inside") else {
+        return;
+    };
+    // the entry of the session listens at this port, and Codex starts its own sandbox much like this one
+    let script = r#"set -e
+git init --quiet repository
+git -C repository -c user.name=a -c user.email=a@b commit --quiet --allow-empty --message committed
+git -C repository log --format=%s
+exec 3<>/dev/tcp/127.0.0.1/8124
+echo connected
+bwrap --unshare-all --ro-bind / / --dev /dev --proc /proc git -C repository log --format='%s, read in a sandbox'"#;
+    let (ended, output) = run("works-inside", &root, &session(&root, script));
+
+    assert_eq!(ended.exit, Exit::Code(0), "{output}");
+    assert_eq!(
+        output,
+        "committed\nconnected\ncommitted, read in a sandbox\n"
+    );
+}
+
+#[test]
 fn a_process_left_in_the_background_is_dead_before_the_session_is_read_back() {
     let Some(root) = root("background") else {
         return;
@@ -400,6 +463,57 @@ echo out; echo err >&2";
 }
 
 #[test]
+fn a_forced_end_is_confirmed_also_where_nothing_reaps_the_orphans_of_the_machine() {
+    if std::env::var_os("FACTORY_TEST_ORPHANS").is_none() {
+        // this test once more, in a process that takes the orphans of its executions and reaps none
+        let name = "a_forced_end_is_confirmed_also_where_nothing_reaps_the_orphans_of_the_machine";
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("FACTORY_TEST_ORPHANS", "")
+            .output()
+            .unwrap();
+        let told = String::from_utf8_lossy(&child.stdout);
+        assert!(told.contains("test result: ok. 1 passed"), "{told}");
+        return;
+    }
+    let Some(root) = root("orphans") else {
+        return;
+    };
+    rustix::process::set_child_subreaper(Some(rustix::process::getpid())).unwrap();
+    let mut isolated = sandbox::start(&session(&root, "sleep 60")).unwrap();
+    isolated.kill().unwrap();
+    assert_eq!(isolated.wait().unwrap().exit, Exit::Signal(9));
+}
+
+#[test]
+fn a_session_that_just_started_ends_with_the_program_that_started_it() {
+    if let Some(place) = std::env::var_os("FACTORY_TEST_ENDS") {
+        // the program that starts the session, which ends before bubblewrap has bound the sandbox to it
+        let root = Root(place.into());
+        let script = "sleep 2; touch /factory/work/outlived";
+        let _isolated = sandbox::start(&session(&root, script)).unwrap();
+        thread::sleep(Duration::from_millis(1));
+        std::process::exit(10);
+    }
+    let Some(root) = root("just-started") else {
+        return;
+    };
+    let name = "a_session_that_just_started_ends_with_the_program_that_started_it";
+    // with no pipe, which a session that runs on would hold open
+    let program = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env("FACTORY_TEST_ENDS", &root.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(program.code(), Some(10));
+    thread::sleep(Duration::from_secs(3));
+    assert!(!root.path("work/outlived").exists(), "it ran to its end");
+}
+
+#[test]
 fn losing_the_mediator_ends_the_session() {
     let Some(root) = root("mediator-lost") else {
         return;
@@ -468,6 +582,95 @@ fn a_session_cannot_start_when_a_grant_is_missing() {
 }
 
 #[test]
+fn an_empty_execution_ends_with_its_program_and_one_bubblewrap_gives_up_tells_why() {
+    let Some(_root) = root("empty") else {
+        return;
+    };
+    // what the readiness check starts: no grant, no home and no mediator
+    let mut execution = Execution {
+        program: "/usr/bin/true".into(),
+        ..Execution::default()
+    };
+    let ran = sandbox::run(&execution, SILENCE).unwrap();
+    let told = String::from_utf8_lossy(&ran.stderr);
+    assert_eq!(ran.ended.exit, Exit::Code(0), "{told}");
+
+    // a name bubblewrap cannot set, at which it ends before it makes a namespace
+    execution.environment.push(("A=B".into(), String::new()));
+    let error = sandbox::run(&execution, SILENCE).err().unwrap().to_string();
+    assert!(
+        error.starts_with(
+            "bubblewrap did not start the execution (exit status: 1): bwrap: setenv failed"
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_execution_that_runs_past_its_limit_is_ended_by_force_with_all_its_processes() {
+    let Some(root) = root("limit") else {
+        return;
+    };
+    // no process of it holds an output, and one is no child of the program
+    let script = "readlink /proc/self/ns/pid > /factory/work/namespace
+exec > /dev/null 2>&1
+setsid --fork sleep 600
+sleep 600";
+    let execution = Execution {
+        mediation: None,
+        ..session(&root, script)
+    };
+    let ran = sandbox::run(&execution, Duration::from_secs(1));
+    let error = ran.err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    assert_eq!(
+        error.to_string(),
+        "/usr/bin/bash ran for 1 s and was ended by force"
+    );
+    let namespace = fs::read_to_string(root.path("work/namespace")).unwrap();
+    let namespace = namespace.trim().trim_matches(|c: char| !c.is_ascii_digit());
+    assert!(!alive(namespace.parse().unwrap()), "a process runs on");
+}
+
+#[test]
+fn an_execution_that_writes_past_the_cap_of_an_output_is_ended_by_force() {
+    let Some(root) = root("output-cap") else {
+        return;
+    };
+    let writes = |bytes: u32, then: &str| {
+        let script = format!("head --bytes={bytes} /dev/zero {then}");
+        let execution = Execution {
+            mediation: None,
+            ..session(&root, &script)
+        };
+        sandbox::run(&execution, Duration::from_secs(20))
+    };
+    for output in ["", ">&2"] {
+        let ran = writes(50_000_000, output).unwrap();
+        assert_eq!(ran.ended.exit, Exit::Code(0));
+        assert_eq!(ran.stdout.len() + ran.stderr.len(), 50_000_000);
+
+        let ran = writes(50_000_001, &format!("{output}; sleep 600"));
+        assert_eq!(
+            ran.err().unwrap().to_string(),
+            "/usr/bin/bash wrote an output over the limit of 50000000 bytes and was ended by force"
+        );
+    }
+}
+
+#[test]
+fn a_session_whose_program_is_missing_ends_with_127_also_where_nobody_reads_why() {
+    let Some(root) = root("missing-program") else {
+        return;
+    };
+    let mut execution = session(&root, "");
+    execution.program = "/nowhere".into();
+    let mut isolated = sandbox::start_piped(&execution).unwrap();
+    drop(isolated.take_stderr());
+    assert_eq!(isolated.wait().unwrap().exit, Exit::Code(127));
+}
+
+#[test]
 fn a_host_the_session_refuses_is_refused_by_the_mediator_before_any_lookup() {
     let Some(root) = root("refused-host") else {
         return;
@@ -489,4 +692,322 @@ fn a_host_the_session_refuses_is_refused_by_the_mediator_before_any_lookup() {
         ),
         "{log}"
     );
+}
+
+#[test]
+fn a_mediator_that_cannot_write_its_log_answers_the_session() {
+    let Some(root) = root("mediator-full-log") else {
+        return;
+    };
+    fs::create_dir(root.path("run")).unwrap();
+    symlink("/dev/full", root.path("run").join(MEDIATOR_LOG)).unwrap();
+    let ask = "curl -sS https://refresh.invalid/; curl -sS http://refresh.invalid/";
+    let mut execution = session(&root, ask);
+    execution.mediation.as_mut().unwrap().refused = vec!["refresh.invalid".into()];
+    let ran = sandbox::run(&execution, SILENCE).unwrap();
+    let output = String::from_utf8_lossy(&[ran.stdout, ran.stderr].concat()).into_owned();
+    assert!(output.contains("403"), "{output}");
+    assert!(output.contains("speaks HTTP CONNECT only"), "{output}");
+}
+
+#[test]
+fn a_connection_that_gets_no_thread_is_lost_alone_in_the_mediator_and_in_the_relay() {
+    let Some(root) = root("no-thread") else {
+        return;
+    };
+    // it runs each line of its input and then asks for an address that the mediator refuses with 405; of a connection
+    // that is closed with no answer `curl` says 000
+    let script = r#"while read -r line; do
+    eval "$line"
+    curl -s -o /dev/null -w '%{http_code}\n' http://refresh.invalid/
+done"#;
+    let mut isolated = sandbox::start(&session(&root, script)).unwrap();
+    let mut input = isolated.take_stdin().unwrap();
+    let mut output = BufReader::new(isolated.take_stdout().unwrap());
+    let mut answer_after = |line: &str| {
+        let _ = writeln!(input, "{line}");
+        let mut answer = String::new();
+        output.read_line(&mut answer).unwrap();
+        answer
+    };
+    let mediator = Pid::from_raw(isolated.mediator_id().unwrap() as i32);
+    let own = getrlimit(Resource::Nproc);
+    // the system gives the mediator one more thread only while its user has fewer than `current`
+    let mut answer_within = |current| {
+        prlimit(mediator, Resource::Nproc, Rlimit { current, ..own }).unwrap();
+        answer_after(":")
+    };
+    assert_eq!(answer_within(own.current), "405\n");
+    assert_eq!(answer_within(Some(1)), "000\n");
+    assert_eq!(answer_within(own.current), "405\n");
+    // the relay is the parent of the program of the session
+    let limit = "prlimit --pid $PPID --nproc=1:";
+    assert_eq!(answer_after(limit), "000\n");
+    let lift = "prlimit --pid $PPID --nproc=$(ulimit -Su):";
+    assert_eq!(answer_after(lift), "405\n");
+
+    drop(input);
+    let ended = isolated.wait().unwrap();
+    assert_eq!((ended.exit, ended.lost), (Exit::Code(0), None));
+}
+
+#[test]
+fn a_mediator_that_may_open_no_more_files_takes_the_next_connection_once_it_may() {
+    let Some(root) = root("no-file") else {
+        return;
+    };
+    let script = r#"while read -r line; do
+    curl -s -o /dev/null -w '%{http_code}\n' http://refresh.invalid/
+done"#;
+    let mut isolated = sandbox::start(&session(&root, script)).unwrap();
+    let mut input = isolated.take_stdin().unwrap();
+    let mut output = BufReader::new(isolated.take_stdout().unwrap());
+    let mut answer = || {
+        let _ = writeln!(input);
+        let mut answer = String::new();
+        output.read_line(&mut answer).unwrap();
+        answer
+    };
+    assert_eq!(answer(), "405\n");
+    let mediator = Pid::from_raw(isolated.mediator_id().unwrap() as i32);
+    let own = getrlimit(Resource::Nofile);
+    // its three streams and its socket: the connection it waits for already has its number, and no other gets one
+    let current = Some(4);
+    prlimit(mediator, Resource::Nofile, Rlimit { current, ..own }).unwrap();
+    assert_eq!(answer(), "405\n");
+    thread::sleep(Duration::from_millis(500));
+    prlimit(mediator, Resource::Nofile, own).unwrap();
+    assert_eq!(answer(), "405\n");
+
+    drop(input);
+    let ended = isolated.wait().unwrap();
+    assert_eq!((ended.exit, ended.lost), (Exit::Code(0), None));
+    let refusals = root.mediator_log().matches("Too many open files").count();
+    assert!((1..20).contains(&refusals), "{refusals} lines");
+}
+
+#[test]
+fn a_mirror_and_a_push_reach_the_hosting_through_the_mediator_alone_and_tell_a_refusal() {
+    let Some(root) = root("hosting-git") else {
+        return;
+    };
+    let git = |arguments: &[&str]| {
+        let mut git = Command::new("git");
+        git.args(arguments).current_dir(root.path("work")).envs([
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_AUTHOR_NAME", "test"),
+            ("GIT_AUTHOR_EMAIL", "test@localhost"),
+            ("GIT_COMMITTER_NAME", "test"),
+            ("GIT_COMMITTER_EMAIL", "test@localhost"),
+        ]);
+        let ran = sandbox::run_unisolated(&mut git).unwrap();
+        let told = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "{told}");
+        String::from_utf8(ran.stdout).unwrap().trim().to_string()
+    };
+    // the mediator refuses the host before any lookup, so nothing leaves the machine
+    let remote = "https://git.invalid/owner/api.git";
+    let mediation = || Mediation {
+        roles: ROLES.into(),
+        runtime: root.path("run"),
+        refused: vec!["git.invalid".into()],
+    };
+    let refresh = |mirror: &str| {
+        let token = || Ok("token".to_string());
+        repositories::mirror(&root.path(mirror), remote, token, mediation(), SILENCE).unwrap()
+    };
+    let refused = || {
+        let log = root.mediator_log();
+        log.matches("refused CONNECT git.invalid:443").count()
+    };
+
+    let making = refresh("new.git");
+    assert!(matches!(making, Fetched::Failed(_)), "{making:?}");
+    assert_eq!(refused(), 1);
+    let left = fs::read_dir(root.path("new.git")).unwrap().count();
+    assert_eq!(left, 0, "a making that failed left a mirror behind");
+
+    // a repository that is a mirror with a remote, and holds the commit to push
+    git(&["init", "--quiet", "--bare"]);
+    let tree = git(&["hash-object", "-w", "-t", "tree", "/dev/null"]);
+    let commit = git(&["commit-tree", &tree, "-m", "base"]);
+    git(&["remote", "add", "--mirror=fetch", "origin", remote]);
+    let refreshed = refresh("work");
+    assert!(matches!(refreshed, Fetched::Failed(_)), "{refreshed:?}");
+    assert_eq!(refused(), 2);
+
+    let push = Push {
+        verification: &root.path("work"),
+        commit: &commit,
+        remote,
+        branch: "factory/main/w1",
+        token: "token",
+        mediation: mediation(),
+        limit: SILENCE,
+    };
+    let pushed = push.run().unwrap();
+    assert!(matches!(pushed, Pushed::Failed(_)), "{pushed:?}");
+    assert_eq!(refused(), 3);
+
+    // a repository that a loss of power left with nothing in a file that Git does not sync holds the commit too
+    let emptied = root.path("emptied.git");
+    git(&["init", "--quiet", "--bare", "../emptied.git"]);
+    git(&[
+        "push",
+        "--quiet",
+        "../emptied.git",
+        &format!("{commit}:refs/heads/handed"),
+    ]);
+    fs::write(emptied.join("HEAD"), "").unwrap();
+    let from_emptied = Push {
+        verification: &emptied,
+        mediation: mediation(),
+        ..push
+    };
+    let pushed = from_emptied.run().unwrap();
+    assert!(matches!(pushed, Pushed::Failed(_)), "{pushed:?}");
+    assert_eq!(refused(), 4);
+
+    // a refusal is no failure for a while: in this repository as the remote the branch holds a commit of somebody else,
+    // and Git repeats the name of a remote that is not there, here what the hosting says of a repository that is gone
+    let theirs = git(&["commit-tree", &tree, "-m", "theirs"]);
+    git(&["update-ref", "refs/heads/factory/main/w1", &theirs]);
+    let gone = "/factory/Repository not found";
+    for remote in ["/factory/verification", gone] {
+        let push = Push {
+            remote,
+            mediation: mediation(),
+            ..push
+        };
+        let pushed = push.run().unwrap();
+        assert!(matches!(pushed, Pushed::Rejected(_)), "{pushed:?}");
+    }
+    git(&["remote", "set-url", "origin", gone]);
+    let refreshed = refresh("work");
+    assert!(matches!(refreshed, Fetched::Rejected(_)), "{refreshed:?}");
+
+    // a hosting that never answers, in the place of the ssh of the execution
+    let silent = "ssh://git.invalid/owner/api.git";
+    let roles = roles(&root, "GIT_SSH_COMMAND='sleep 600;' exec \"$@\"");
+    let mediation = || Mediation {
+        roles: roles.clone(),
+        ..mediation()
+    };
+    let limit = Duration::from_secs(1);
+    let push = Push {
+        remote: silent,
+        mediation: mediation(),
+        limit,
+        ..push
+    };
+    git(&["remote", "set-url", "origin", silent]);
+    let token = || Ok("token".to_string());
+    let refreshed = repositories::mirror(&root.path("work"), silent, token, mediation(), limit);
+    for error in [push.run().unwrap_err(), refreshed.unwrap_err()] {
+        assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    }
+}
+
+#[test]
+fn a_mirror_is_made_whole_or_not_at_all_and_a_refresh_brings_what_changed_since() {
+    let Some(root) = root("making") else {
+        return;
+    };
+    // a hosting inside the execution; its ssh kills the Git that asks it for the branches, when the configuration names
+    // the hosting and no branch yet. Once a mirror is there, the hosting has moved its base and deleted its branch
+    // `gone`
+    let roles = roles(
+        &root,
+        r#"git init --quiet --initial-branch=main /tmp/api
+commit='git -C /tmp/api -c user.name=test -c user.email=test@localhost commit --quiet --allow-empty -m'
+$commit base
+if [ -e HEAD ]; then $commit moved; else git -C /tmp/api branch gone; fi
+GIT_SSH_COMMAND='kill -KILL $PPID;' exec "$@""#,
+    );
+    let mirror = root.path("api.git");
+    let make = |remote: &str| make(&root, &roles, remote);
+
+    let killed = make("ssh://git.invalid/owner/api.git");
+    assert!(matches!(killed, Fetched::Failed(_)), "{killed:?}");
+    let left = fs::read_dir(&mirror).unwrap().count();
+    assert_eq!(left, 0, "a making ended by force passes for a mirror");
+    let heads =
+        || ["main", "gone"].map(|of| repositories::base_head(&mirror, of, SILENCE).unwrap());
+    assert_eq!(make("/tmp/api"), Fetched::Done);
+    let [made, gone] = heads();
+    assert!(made.is_some() && gone == made);
+
+    // what a refresh ended by force leaves holds no later one, and is no reason to make the mirror anew
+    let unfinished = "objects/pack/tmp_pack_left";
+    for left in [
+        "refs/heads/main.lock",
+        "HEAD.lock",
+        "packed-refs.lock",
+        "packed-refs.new",
+        unfinished,
+    ] {
+        fs::write(mirror.join(left), "").unwrap();
+    }
+    assert_eq!(make("/tmp/api"), Fetched::Done);
+    let [moved, gone] = heads();
+    assert!(
+        moved.is_some() && moved != made,
+        "a refresh brought nothing"
+    );
+    assert_eq!(gone, None, "a refresh left a branch that is deleted");
+    let kept = mirror.join(unfinished).exists();
+    assert!(kept, "a whole mirror was made anew");
+}
+
+#[test]
+fn a_mirror_that_a_loss_of_power_emptied_is_made_anew_at_the_next_refresh() {
+    let Some(root) = root("emptied") else {
+        return;
+    };
+    // a hosting that has one more commit once a mirror is there, and a branch named like a file that Git left unfinished
+    let roles = roles(
+        &root,
+        r#"git init --quiet --initial-branch=main /tmp/api
+cd /tmp/api
+for content in base $([ ! -e "$OLDPWD/HEAD" ] || date +%N); do
+    echo "$content" > notes.md
+    git add notes.md
+    git -c user.name=test -c user.email=test@localhost commit --quiet -m "$content"
+done
+git branch tmp_fix
+cd "$OLDPWD"
+exec "$@""#,
+    );
+    let refresh = || make(&root, &roles, "/tmp/api");
+    let shell = |command: &str| {
+        let mut shell = Command::new("sh");
+        shell
+            .args(["-ec", command])
+            .current_dir(root.path("api.git"))
+            .envs([
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ]);
+        let ran = sandbox::run_unisolated(&mut shell).unwrap();
+        let told = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "{command}: {told}");
+    };
+    assert_eq!(refresh(), Fetched::Done);
+    for emptied in [
+        "HEAD",
+        "config",
+        "refs/heads/main",
+        "refs/heads/tmp_fix",
+        // a refresh does not notice that one of these is empty
+        "objects/$(git rev-parse main:notes.md | sed 's,^..,&/,')",
+        "objects/$(git rev-parse main^{tree} | sed 's,^..,&/,')",
+        "$(find objects -type f)",
+    ] {
+        // Git syncs neither the reference nor the objects of a commit that a refresh brings
+        assert_eq!(refresh(), Fetched::Done);
+        shell(&format!("chmod u+w {emptied}; truncate --size 0 {emptied}"));
+        assert_eq!(refresh(), Fetched::Done, "{emptied}");
+        shell("git fsck; git config --get remote.origin.url");
+    }
 }

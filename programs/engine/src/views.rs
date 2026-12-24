@@ -2,14 +2,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use contracts::{
     ClassView, ConsentView, ContextSpread, CostView, EntryView, FileView, FlowView, HarnessView,
-    LimitWindow, LimitsView, OutcomeView, PendingDecision, ProjectRepositoryView, ProjectView,
-    ReportView, RepositoryChoice, RepositoryCommit, RunningSessionView, SessionView, Spread,
-    StatusView, TokensSpread, UsageView, WorkLine, WorkView,
+    HeldHarness, LimitWindow, LimitsView, OutcomeView, PendingDecision, ProjectRepositoryView,
+    ProjectView, PullRequestView, ReportView, RepositoryChoice, RepositoryCommit,
+    RunningSessionView, SessionView, Spread, StatusView, TokensSpread, UsageView, WorkLine,
+    WorkView,
 };
 use domain::{
-    Asked, Command, Cost, Entry, Origin, Project, Session, StartReason, State, Status, StepKind,
-    StopReason, Verdict, Work,
+    Asked, CLASSES, Command, Cost, Entry, Origin, Project, Session, StartReason, State, Status,
+    StepKind, StopReason, Verdict, Work,
 };
+use workflow::Wait;
 
 pub fn project_view(project: &Project) -> ProjectView {
     let data = &project.data;
@@ -35,7 +37,7 @@ pub fn project_view(project: &Project) -> ProjectView {
 }
 
 // one line of the list of works
-pub fn work_line(work: &Work, waiting: &BTreeMap<String, String>, budget: Option<u64>) -> WorkLine {
+pub fn work_line(work: &Work, status: StatusView) -> WorkLine {
     WorkLine {
         work: work.id.clone(),
         project: work.project.clone(),
@@ -43,23 +45,47 @@ pub fn work_line(work: &Work, waiting: &BTreeMap<String, String>, budget: Option
         harness: work.harness.clone(),
         // shortcut: no child works yet; they come with stage 4
         parent: None,
-        status: status_view(work, waiting, budget),
+        status,
     }
 }
 
-fn status_view(work: &Work, waiting: &BTreeMap<String, String>, budget: Option<u64>) -> StatusView {
+// `waiting` is why the work waits for an executor, `budget` the reset of the spent request budget of the hosting, and
+// `wait` what the work waits for on the harness of its step
+pub fn status_view(
+    work: &Work,
+    waiting: Option<&str>,
+    budget: Option<u64>,
+    wait: Option<Wait>,
+) -> StatusView {
     let name = |step: usize| work.flow.steps[step].name.clone();
+    // Git alone goes to the hosting for a session, and it spends no request
+    let operates = |step: usize| matches!(work.flow.steps[step].kind, StepKind::Operation(_));
     match &work.status {
-        Status::Ready { step } => match (waiting.get(&work.id), budget) {
-            (Some(reason), _) => StatusView::WaitingForExecutor {
-                step: name(*step),
-                reason: reason.clone(),
-            },
-            (None, Some(resets_at)) => StatusView::WaitingForBudget {
+        Status::Ready { step } => match (waiting, budget.filter(|_| operates(*step)), wait) {
+            // whatever ended the try before, the next one waits for the reset
+            (_, Some(resets_at), _) => StatusView::WaitingForBudget {
                 step: name(*step),
                 resets_at,
             },
-            (None, None) => StatusView::Running { step: name(*step) },
+            (_, None, Some(Wait::Harness { harness, reason })) => StatusView::WaitingForHarness {
+                step: name(*step),
+                harness: harness.into(),
+                reason: reason.into(),
+            },
+            (_, None, Some(Wait::Limit { harness, resets_at })) => StatusView::WaitingForLimit {
+                step: name(*step),
+                harness: harness.into(),
+                resets_at,
+            },
+            (_, None, Some(Wait::Place { harness })) => StatusView::WaitingForPlace {
+                step: name(*step),
+                harness: harness.into(),
+            },
+            (Some(reason), None, None) => StatusView::WaitingForExecutor {
+                step: name(*step),
+                reason: reason.into(),
+            },
+            (None, None, None) => StatusView::Running { step: name(*step) },
         },
         Status::WaitingAnswer { step, questions } => StatusView::WaitingAnswer {
             step: name(*step),
@@ -92,8 +118,8 @@ fn status_view(work: &Work, waiting: &BTreeMap<String, String>, budget: Option<u
 // `tokens` is the running total of the running session, `now` the engine's time in seconds
 pub fn work_view(
     work: &Work,
-    waiting: &BTreeMap<String, String>,
-    budget: Option<u64>,
+    branch: String,
+    status: StatusView,
     tokens: Option<u64>,
     now: u64,
     harnesses: &[sessions::Description],
@@ -117,7 +143,7 @@ pub fn work_view(
                 base: Some(repository.base.clone()),
             })
             .collect(),
-        status: status_view(work, waiting, budget),
+        status,
         rounds_used: work.rounds_used,
         round_limit: work.flow.rounds,
         commits: work
@@ -157,42 +183,51 @@ pub fn work_view(
                 merged_without_fix: outcome.merged_without_fix,
             }
         },
+        branch: work
+            .repositories
+            .iter()
+            .any(|repository| repository.writable)
+            .then_some(branch),
+        pull_requests: work
+            .pull_requests
+            .values()
+            .map(|pull| PullRequestView {
+                repository: pull.repository.clone(),
+                url: pull.url.clone(),
+                checks: match pull.green {
+                    Some(true) => "green",
+                    Some(false) => "red",
+                    None => "unknown",
+                }
+                .into(),
+            })
+            .collect(),
         warnings: harnesses
             .iter()
-            .find(|harness| harness.name == work.harness)
-            .and_then(|harness| {
+            .filter_map(|harness| {
                 let installed = work
                     .sessions()
-                    .filter_map(|s| s.usage.harness_version.as_deref())
+                    .filter(|session| session.harness == harness.name)
+                    .filter_map(|session| session.usage.harness_version.as_deref())
                     .last()?;
                 another_version(harness, installed)
             })
-            .into_iter()
             .collect(),
     }
 }
 
-// Every harness, built in first, then those the owner added, in the order of their names.
-pub fn harness_descriptions(state: &State) -> Vec<sessions::Description> {
-    let mut described = sessions::built_in();
-    described.extend(
-        state
-            .harnesses
-            .values()
-            .filter_map(|text| sessions::AcpConfiguration::read(text).ok())
-            .map(|configuration| configuration.describe(false)),
-    );
-    described
-}
-
-pub fn harness_view(state: &State, harness: &sessions::Description) -> HarnessView {
-    let works = || {
-        state
-            .works
-            .iter()
-            .filter(|work| work.harness == harness.name)
-    };
-    let mut sessions: Vec<&Session> = works().flat_map(|work| work.sessions()).collect();
+// `taken` names the harness of each place that is taken
+pub fn harness_view(
+    state: &State,
+    harness: &sessions::Description,
+    taken: &[String],
+) -> HarnessView {
+    let mut sessions: Vec<&Session> = state
+        .works
+        .iter()
+        .flat_map(|work| work.sessions())
+        .filter(|session| session.harness == harness.name)
+        .collect();
     sessions.sort_by_key(|session| session.ended);
     let installed = sessions
         .iter()
@@ -214,25 +249,27 @@ pub fn harness_view(state: &State, harness: &sessions::Description) -> HarnessVi
                 })
                 .collect(),
         });
+    let hold = state.held.get(&harness.name);
     HarnessView {
         harness: harness.name.clone(),
         built_in: harness.built_in,
-        // shortcut: no harness is held until a login that does not work holds one
-        state: "ready".into(),
-        reason: None,
+        state: if hold.is_some() { "held" } else { "ready" }.into(),
+        reason: hold.cloned(),
         program: None,
         session_limit: harness.session_limit,
-        session_limit_default: harness.session_limit,
-        sessions_running: works().filter(|work| work.session.is_some()).count() as u32,
-        classes: harness
-            .models
+        session_limit_default: harness.session_limit_default,
+        sessions_running: taken.iter().filter(|place| **place == harness.name).count() as u32,
+        classes: CLASSES
             .iter()
-            .flatten()
-            .map(|(class, entry)| ClassView {
-                class: class.clone(),
-                model: entry.model.clone(),
-                effort: entry.effort.clone(),
-                overridden: false,
+            .filter_map(|class| {
+                let entry = harness.models.as_ref()?.get(*class)?;
+                let of = (harness.name.clone(), class.to_string());
+                Some(ClassView {
+                    class: class.to_string(),
+                    model: entry.model.clone(),
+                    effort: entry.effort.clone(),
+                    overridden: state.class_entries.contains_key(&of),
+                })
             })
             .collect(),
         versions_run_against: harness.versions.clone(),
@@ -246,32 +283,22 @@ pub fn harness_view(state: &State, harness: &sessions::Description) -> HarnessVi
     }
 }
 
-// the warning for an installed version the adapter or the configuration was not run against
 fn another_version(harness: &sessions::Description, installed: &str) -> Option<String> {
-    if harness.versions.is_empty() || harness.versions.iter().any(|version| version == installed) {
-        return None;
-    }
-    let by = match harness.configured {
-        true => "the configuration",
-        false => "the adapter",
-    };
-    Some(format!(
-        "{} {installed} is installed and {by} was run against {}",
-        harness.name,
-        harness.versions.join(", ")
-    ))
+    let warning = harness.another_version(installed)?;
+    Some(format!("{} {warning}", harness.name))
 }
 
 fn running_session(work: &Work, tokens: Option<u64>, now: u64) -> Option<RunningSessionView> {
     let running = work.session?;
-    let step = work.flow.steps.get(work.status.step()?)?;
+    let at = work.status.step()?;
+    let step = work.flow.steps.get(at)?;
     let StepKind::Session { class, .. } = &step.kind else {
         return None;
     };
     Some(RunningSessionView {
         step: step.name.clone(),
         visit: work.visits.get(&step.name).copied().unwrap_or(0),
-        harness: work.harness.clone(),
+        harness: work.harness_at(at)?.to_string(),
         class: class.clone(),
         reason: reason_id(running.reason),
         seconds: now.saturating_sub(running.at),
@@ -373,7 +400,7 @@ fn stop_reason(work: &Work, reason: &StopReason) -> String {
         StopReason::PullRequestClosed { repository } => {
             format!("the pull request of {repository} was closed without a merge")
         }
-        StopReason::HostingRefused { cause } => format!("the hosting refused: {cause}"),
+        StopReason::HostingRefused { cause, .. } => format!("the hosting refused: {cause}"),
         StopReason::MergeIncomplete { repository, cause } => {
             format!("the merge stopped after {repository}: {cause}")
         }
@@ -390,14 +417,21 @@ fn stop_reason(work: &Work, reason: &StopReason) -> String {
             .map(|(fresh_starts, reason)| unfinished(fresh_starts, reason))
             .unwrap_or_else(|| "the step did not finish".into()),
         // the entry of the session names the tool and shows the input that came
-        StopReason::UnreadableQuestion => match last_unfinished(work) {
-            Some((_, problem)) => format!("{UNREADABLE}: {problem}"),
-            None => UNREADABLE.into(),
-        },
+        StopReason::UnreadableQuestion => with_cause(work, UNREADABLE),
+        // the entry of the session names the signal and quotes the end of the log, where the harness has one
+        StopReason::UnknownEnd => with_cause(work, UNKNOWN_END),
     }
 }
 
 const UNREADABLE: &str = "the harness asked a question the adapter cannot read";
+const UNKNOWN_END: &str = "the session ended with no known reason";
+
+fn with_cause(work: &Work, sentence: &str) -> String {
+    match last_unfinished(work) {
+        Some((_, cause)) => format!("{sentence}: {cause}"),
+        None => sentence.into(),
+    }
+}
 
 fn last_unfinished(work: &Work) -> Option<(u32, &str)> {
     work.history.iter().rev().find_map(|entry| match entry {
@@ -416,7 +450,7 @@ fn unfinished(fresh_starts: u32, reason: &str) -> String {
 
 fn verdict_name(verdict: &Verdict) -> &'static str {
     match verdict {
-        Verdict::Passed => "passed",
+        Verdict::Passed { .. } => "passed",
         Verdict::NotPassed { .. } => "not passed",
         Verdict::Question { .. } => "question",
         Verdict::FlowProposal { .. } => "flow proposal",
@@ -425,8 +459,8 @@ fn verdict_name(verdict: &Verdict) -> &'static str {
 
 fn report_of(verdict: &Verdict) -> Option<String> {
     match verdict {
-        Verdict::NotPassed { report } => report.clone(),
-        Verdict::FlowProposal { report } => Some(report.clone()),
+        Verdict::Passed { report } => report.clone(),
+        Verdict::NotPassed { report } | Verdict::FlowProposal { report } => Some(report.clone()),
         _ => None,
     }
 }
@@ -479,6 +513,7 @@ fn entry_view(work: &Work, entry: &Entry) -> EntryView {
             reason: match reason {
                 StopReason::Unfinished => "the step did not finish".into(),
                 StopReason::UnreadableQuestion => UNREADABLE.into(),
+                StopReason::UnknownEnd => UNKNOWN_END.into(),
                 other => stop_reason(work, other),
             },
         },
@@ -498,28 +533,25 @@ fn consent_view(work: &Work, consent: usize) -> ConsentView {
     let steps = &work.flow.steps;
     // a step of an earlier flow of the work that the flow does not hold reads as none
     let position = |name: &str| steps.iter().position(|step| step.name == name);
+    // of the whole history: the last round of a step may lie before the previous consent
+    let last_reports = steps
+        .iter()
+        .filter(|step| step.is_checking() || matches!(step.kind, StepKind::Operation(_)))
+        .filter_map(|step| work.last_run_of(&step.name, None))
+        .map(|run| ReportView {
+            step: run.step.clone(),
+            visit: run.visit,
+            report: report_of(&run.verdict),
+        })
+        .collect();
     let walked = work.since_last_consent();
-    let mut last_reports: BTreeMap<usize, ReportView> = BTreeMap::new();
-    let mut changed_files = BTreeSet::new();
+    let mut touched = BTreeSet::new();
     for entry in walked {
         match entry {
-            Entry::Step(run) => {
-                changed_files.extend(run.files.iter().cloned());
-                if let Some(index) = position(&run.step)
-                    && (steps[index].is_checking()
-                        || matches!(steps[index].kind, StepKind::Operation(_)))
-                {
-                    let report = ReportView {
-                        step: run.step.clone(),
-                        visit: run.visit,
-                        report: report_of(&run.verdict),
-                    };
-                    last_reports.insert(index, report);
-                }
-            }
+            Entry::Step(run) => touched.extend(run.files.iter().chain(&run.removed).cloned()),
             Entry::Answer { file } | Entry::Remark { file, .. } => {
-                changed_files.insert(file.clone());
-                changed_files.extend(work.attachments.get(file).into_iter().flatten().cloned());
+                touched.insert(file.clone());
+                touched.extend(work.attachments.get(file).into_iter().flatten().cloned());
             }
             Entry::Consent { .. }
             | Entry::Unfinished { .. }
@@ -527,6 +559,10 @@ fn consent_view(work: &Work, consent: usize) -> ConsentView {
             | Entry::Command { .. } => {}
         }
     }
+    let files = work.files();
+    let (changed_files, deleted_files) = touched
+        .into_iter()
+        .partition(|file| files.contains_key(file));
     let history = work.moves();
     let rounds_used_by = history
         .iter()
@@ -558,12 +594,13 @@ fn consent_view(work: &Work, consent: usize) -> ConsentView {
     ConsentView {
         step: steps[consent].name.clone(),
         walked: walked.iter().map(|entry| entry_view(work, entry)).collect(),
-        last_reports: last_reports.into_values().collect(),
+        last_reports,
         checking_step_before: steps[..consent].iter().any(|step| step.is_checking()),
         rounds_used: work.rounds_used,
         round_limit: work.flow.rounds,
         rounds_used_by,
-        changed_files: changed_files.into_iter().collect(),
+        changed_files,
+        deleted_files,
     }
 }
 
@@ -601,7 +638,7 @@ pub fn pending(work: &Work) -> Option<PendingDecision> {
                     .enumerate()
                     .map(|(index, asked)| format!("{}. {}", index + 1, recommended(asked)))
                     .collect::<Vec<_>>()
-                    .join(" "),
+                    .join("; "),
             };
             (
                 format!("{} asks: {asked}", name(*step)),
@@ -650,4 +687,15 @@ pub fn pending(work: &Work) -> Option<PendingDecision> {
         description,
         commands,
     })
+}
+
+// each held harness in the order of the names
+pub fn held_harnesses(state: &State) -> Vec<HeldHarness> {
+    let held = state.held.iter();
+    held.map(|(harness, reason)| HeldHarness {
+        harness: harness.clone(),
+        description: format!("held: {reason}"),
+        commands: vec![format!("factory harness resume {harness}")],
+    })
+    .collect()
 }

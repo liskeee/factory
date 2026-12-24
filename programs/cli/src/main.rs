@@ -5,13 +5,14 @@ mod output;
 
 use std::fs;
 use std::io::{self, Write};
+use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use contracts::{
-    Failure, Keep, Reply, RepositoryChoice, RepositorySetting, Request, Response, SentFile,
-    StatusView,
+    ClassEntry, Failure, Keep, Reply, RepositoryChoice, RepositorySetting, Request, Response,
+    SentFile, StatusView,
 };
 
 use arguments::Arguments;
@@ -20,35 +21,25 @@ use interrupt::Interrupt;
 const HELP: &str = "factory - the native Software Factory
 
 Entry points:
-  factory project add <project> --repository <name>=github:<owner>/<repository> --base <branch>... [--forbid <operation>]...
-  factory project repository <project> <name>=github:<owner>/<repository> --base <branch>
-  factory project forbid|toolchains|host-tools <project> [<word>]...
-  factory project harness <project> <harness>
-  factory project flow <project> [<flow>]
-  factory project show <project>
-  factory harness add <file>
-  factory harness program <harness> <path>  the program of a harness on this machine
-  factory harness list|show [<harness>]
-  factory flow add <file> [--project <project>]
-  factory flow default <flow>
-  factory flow show <flow> [--project <project>]
-  factory flow list [--project <project>] [--harness <harness>]
-  factory skill add <directory> [--project <project>]
-  factory skill list [--project <project>]
+  factory check                             the readiness of this machine
+  factory pending                           decisions waiting for the owner
+
+  factory project add|repository|forbid|toolchains|host-tools|harness|flow|show ...
+  factory flow add|default|show|list ...    flows of the library and of a project
+  factory skill add|list ...                skills of the library and of a project
   factory instructions set <project> <repository> <file>
-  factory answers add|list|remove ...      standing answers
-  factory work file <project> [--flow <flow>] [--harness <harness>] <request>
-  factory work list [--project <project>] [--all]
-  factory work show|files|read|export <work> ...
-  factory pending                          decisions waiting for the owner
-  factory answer <work> <text>             answer a question or decline a flow proposal
-  factory consent <work> pass|fail         end a consent step
-  factory work remark <work> <text>        send a remark to a work
-  factory work retry|back|pass|end <work>  answer a stop, or end a work
-  factory work flow <work> <flow>          change the flow of a waiting work
+  factory answers add|list|remove ...       standing answers
+  factory harness add|program|list|show|class|limit|resume ...
+
+  factory work file <project> <request>     file a work
+  factory work list|show|files|read|export ...
+  factory answer <work> <text>              answer a question or decline a flow proposal
+  factory consent <work> pass|fail          end a consent step
+  factory work remark <work> <text>         send a remark to a work
+  factory work retry|back|pass|end <work>   answer a stop, or end a work
+  factory work flow|harness <work> ...
 
 Every command takes --json. The commands that move a work take --wait.
-A request, an answer and a remark take --attach <file>, once for each file.
 ";
 
 enum Plan {
@@ -123,7 +114,7 @@ fn main() -> ExitCode {
                     problems: Vec::new(),
                 }));
             } else {
-                let _ = writeln!(io::stderr(), "factory: {usage}\n\n{HELP}");
+                let _ = write!(io::stderr(), "factory: {usage}\n\n{HELP}");
             }
             ExitCode::from(2)
         }
@@ -197,7 +188,7 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
             }
         }
         "harness" => {
-            let action = arguments.word("add, program, list or show")?;
+            let action = arguments.word("add, program, list, show, class, limit or resume")?;
             match action.as_str() {
                 "program" => {
                     let harness = arguments.word("a harness")?;
@@ -220,6 +211,51 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
                     },
                     String::new(),
                 ),
+                "class" => {
+                    let default = arguments.flag("--default");
+                    let effort = arguments.option("--effort");
+                    if default && effort.is_some() {
+                        return Err("--effort does not go with --default".into());
+                    }
+                    let harness = arguments.word("a harness")?;
+                    let class = arguments.word("a class")?;
+                    let (entry, done) = if default {
+                        let done = format!("returned class {class} of {harness} to its default");
+                        (None, done)
+                    } else {
+                        let model = arguments.word("a model or --default")?;
+                        let done = format!("set class {class} of {harness}");
+                        (Some(ClassEntry { model, effort }), done)
+                    };
+                    let request = Request::SetHarnessClass {
+                        harness,
+                        class,
+                        entry,
+                    };
+                    send(request, done)
+                }
+                "limit" => {
+                    let default = arguments.flag("--default");
+                    let harness = arguments.word("a harness")?;
+                    let (limit, done) = if default {
+                        let done =
+                            format!("returned the session limit of {harness} to its default");
+                        (None, done)
+                    } else {
+                        let limit: NonZeroU32 = arguments
+                            .word("a number of sessions or --default")?
+                            .parse()
+                            .map_err(|_| "the session limit is a whole number from 1")?;
+                        let done = format!("set the session limit of {harness} to {limit}");
+                        (Some(limit), done)
+                    };
+                    send(Request::SetHarnessLimit { harness, limit }, done)
+                }
+                "resume" => {
+                    let harness = arguments.word("a harness")?;
+                    let done = format!("resumed {harness}");
+                    send(Request::ResumeHarness { harness }, done)
+                }
                 other => return Err(format!("unknown action `harness {other}`").into()),
             }
         }
@@ -291,6 +327,7 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
             }
         }
         "work" => work_plan(arguments)?,
+        "check" => send(Request::CheckReadiness, String::new()),
         "pending" => {
             let project = arguments.option("--project");
             send(Request::Pending { project }, String::new())
@@ -388,69 +425,85 @@ fn project_plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
             done,
         ));
     }
-    let base = arguments.option("--base");
-    if base.is_some() && action != "repository" {
-        return Err("--base goes with project add and project repository".into());
-    }
-    let project = arguments.word("a project")?;
     let (request, done) = match action.as_str() {
         "repository" => {
+            let base = arguments.option("--base");
+            let project = arguments.word("a project")?;
             let word = arguments.word("<name>=github:<owner>/<repository>")?;
             let repository =
                 repository_setting(&word, base.ok_or("project repository needs --base")?)?;
             let done = format!("set repository {} of {project}", repository.name);
             (
                 Request::SetRepository {
-                    project: project.clone(),
+                    project,
                     repository,
                 },
                 done,
             )
         }
-        "forbid" => (
-            Request::SetForbidden {
-                project: project.clone(),
-                forbidden: arguments.words(),
-            },
-            format!("set the forbidden operations of {project}"),
-        ),
-        "toolchains" => (
-            Request::SetToolchains {
-                project: project.clone(),
-                toolchains: arguments.words(),
-            },
-            format!("set the toolchains of {project}"),
-        ),
-        "host-tools" => (
-            Request::SetHostTools {
-                project: project.clone(),
-                host_tools: arguments.words(),
-            },
-            format!("set the host tools of {project}"),
-        ),
-        "harness" => (
-            Request::SetHarness {
-                project: project.clone(),
-                harness: arguments.word("a harness")?,
-            },
-            format!("set the harness of {project}"),
-        ),
-        "flow" => (
-            Request::SetDefaultFlow {
-                project: project.clone(),
-                flow: arguments.word("a flow").ok(),
-            },
-            format!("set the default flow of {project}"),
-        ),
-        "show" => (Request::ShowProject { project }, String::new()),
-        other => return Err(format!("unknown command `project {other}`").into()),
+        "forbid" => {
+            let project = arguments.word("a project")?;
+            let forbidden = arguments.words();
+            let done = format!("set the forbidden operations of {project}");
+            (Request::SetForbidden { project, forbidden }, done)
+        }
+        "toolchains" => {
+            let project = arguments.word("a project")?;
+            let toolchains = arguments.words();
+            let done = format!("set the toolchains of {project}");
+            (
+                Request::SetToolchains {
+                    project,
+                    toolchains,
+                },
+                done,
+            )
+        }
+        "host-tools" => {
+            let project = arguments.word("a project")?;
+            let host_tools = arguments.words();
+            let done = format!("set the host tools of {project}");
+            (
+                Request::SetHostTools {
+                    project,
+                    host_tools,
+                },
+                done,
+            )
+        }
+        "harness" => {
+            let checking_harness = arguments.option("--checking");
+            let project = arguments.word("a project")?;
+            let harness = arguments.word("a harness")?;
+            let done = format!("set the harness of {project}");
+            (
+                Request::SetHarness {
+                    project,
+                    harness,
+                    checking_harness,
+                },
+                done,
+            )
+        }
+        "flow" => {
+            let project = arguments.word("a project")?;
+            let flow = arguments.word("a flow").ok();
+            let done = format!("set the default flow of {project}");
+            (Request::SetDefaultFlow { project, flow }, done)
+        }
+        "show" => {
+            let project = arguments.word("a project")?;
+            (Request::ShowProject { project }, String::new())
+        }
+        other => return Err(format!("unknown action `project {other}`").into()),
     };
     Ok(send(request, done))
 }
 
 fn work_plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
-    let action = arguments
-        .word("file, list, show, files, read, export, remark, retry, back, pass, end or flow")?;
+    let action = arguments.word(
+        "file, list, show, files, read, export, remark, retry, back, pass, end, flow or harness",
+    )?;
     Ok(match action.as_str() {
         "file" => {
             let wait = arguments.flag("--wait");
@@ -617,6 +670,12 @@ fn work_plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
                 wait_for: wait.then(|| work.clone()),
                 request: Request::ChangeFlow { work, flow, at },
             }
+        }
+        "harness" => {
+            let work = arguments.word("a work")?;
+            let harness = arguments.word("a harness")?;
+            let done = format!("changed the harness of {work} to {harness}");
+            send(Request::ChangeHarness { work, harness }, done)
         }
         "export" => Plan::Export {
             work: arguments.word("a work")?,
@@ -796,12 +855,15 @@ fn wait(work: &str, ending: bool, interrupt: &Interrupt, json: bool) -> Result<E
 
 fn exit_status(status: &StatusView, ending: bool) -> Option<u8> {
     Some(match status {
-        StatusView::Running { .. } | StatusView::WaitingForBudget { .. } => return None,
+        StatusView::Running { .. }
+        | StatusView::WaitingForBudget { .. }
+        | StatusView::WaitingForPlace { .. }
+        | StatusView::WaitingForLimit { .. } => return None,
         StatusView::WaitingAnswer { .. }
         | StatusView::WaitingConsent { .. }
         | StatusView::WaitingProposal { .. } => 10,
         StatusView::Stopped { .. } => 11,
-        StatusView::WaitingForExecutor { .. } => 12,
+        StatusView::WaitingForExecutor { .. } | StatusView::WaitingForHarness { .. } => 12,
         StatusView::Ended { cleaned: false, .. } if ending => return None,
         StatusView::Ended { outcome, .. } if outcome == "cancelled" && !ending => 13,
         StatusView::Ended { .. } => 0,

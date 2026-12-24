@@ -1,5 +1,8 @@
 use std::fs;
 
+use crate::executor::show_until;
+use crate::hold::{cut, no_login, seconds_ahead};
+use crate::session_limit::SOLO;
 use crate::support::{Factory, file, not_passed, passed, question};
 
 const QUICK_FLOW: &str = "flow quick
@@ -24,6 +27,10 @@ fn set_up(factory: &Factory) {
 }
 
 fn file_quick(request: &str) -> [&str; 9] {
+    file_quick_on("stand-in", request)
+}
+
+fn file_quick_on<'a>(harness: &'a str, request: &'a str) -> [&'a str; 9] {
     [
         "work",
         "file",
@@ -31,7 +38,7 @@ fn file_quick(request: &str) -> [&str; 9] {
         "--flow",
         "quick",
         "--harness",
-        "stand-in",
+        harness,
         "--wait",
         request,
     ]
@@ -104,6 +111,96 @@ fn a_waiting_command_returns_with_the_status_of_the_state_the_work_reaches() {
     factory.exits(10, &file_quick("Add a wish list."));
     let walked = factory.exits(0, &["consent", "--wait", "w3", "pass"]);
     assert!(walked.contains("status: ended\n"), "{walked}");
+
+    factory.note("A harness held for its login gives 12, and at once to a work filed on it later.");
+    stand_in.of("w4").then_end("Build", no_login());
+    for (work, request) in [("w4", "Add a gift card."), ("w5", "Add a newsletter.")] {
+        let held = factory.exits(12, &file_quick(request));
+        assert!(held.starts_with(&format!("filed {work}\n")), "{held}");
+        assert!(
+            held.contains("status: waiting for stand-in to be resumed at Build: "),
+            "{held}"
+        );
+    }
+}
+
+#[test]
+fn a_waiting_command_waits_on_in_silence_while_its_work_waits_for_a_free_place() {
+    let factory = Factory::start("wait-place");
+    set_up(&factory);
+    factory.write("solo.json", SOLO);
+    factory.ok(&["harness", "add", "solo.json"]);
+    let stand_in = &factory.stand_in;
+    let (first, second) = (stand_in.of("w1"), stand_in.of("w2"));
+    first.then("Build", passed(Vec::new()));
+    second.then(
+        "Build",
+        not_passed("build.md", vec![file("build.md", "It does not build.\n")]),
+    );
+    first.hold();
+
+    factory.note("Two commands wait for works on solo, which runs one session at a time.");
+    let mut running = factory.begin(&file_quick_on("solo", "Add price alerts."));
+    assert_eq!(running.accepted(), "filed w1\n");
+    first.wait_running("Build");
+    let mut waiting = factory.begin(&file_quick_on("solo", "Add stock alerts."));
+    assert_eq!(waiting.accepted(), "filed w2\n");
+    let shown = factory.ok(&["work", "show", "w2"]);
+    assert!(
+        shown.contains("status: waiting for a free place on solo at Build\n"),
+        "{shown}"
+    );
+
+    factory
+        .note("The session of w1 ends, and each command returns with the status of its own work.");
+    first.release();
+    let run = running.finish(&factory);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    let run = waiting.finish(&factory);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.starts_with("filed w2\nwork w2 ")
+            && run.stdout.matches("status: ").count() == 1
+            && run.stdout.contains("status: stopped at Build: ")
+            && run.stderr.is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
+}
+
+#[test]
+fn a_waiting_command_waits_on_in_silence_until_the_limit_of_its_harness_passes() {
+    let factory = Factory::start("wait-limit");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    stand_in.hold();
+    let mut waiting = factory.begin(&file_quick("Add price alerts."));
+    assert_eq!(waiting.accepted(), "filed w1\n");
+    stand_in.wait_running("Build");
+
+    factory.note("The limit of the harness cuts the session of w1 and passes 5 seconds later. The command returns once the session after it has ended.");
+    stand_in
+        .then_end("Build", cut(Some(seconds_ahead(5))))
+        .then("Build", passed(Vec::new()));
+    stand_in.release();
+    show_until(
+        &factory,
+        "status: waiting for the limit of stand-in to pass at Build, resets ",
+    );
+    let run = waiting.finish(&factory);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.starts_with("filed w1\nwork w1 ")
+            && run.stdout.matches("status: ").count() == 1
+            && run
+                .stdout
+                .contains("status: waiting for the owner's consent at Approve\n")
+            && run.stderr.is_empty(),
+        "{}{}",
+        run.stdout,
+        run.stderr
+    );
 }
 
 #[test]
@@ -181,10 +278,14 @@ fn ending_a_running_work_stops_its_session_and_end_wait_returns_after_the_cleanu
         ),
         "{shown}"
     );
+    // the session ended without a report of its usage
+    let shown = factory.ok(&["work", "show", "w1"]);
     assert!(
-        !factory
-            .ok(&["work", "show", "w1"])
-            .contains("did not finish"),
-        "the end of the stopped session is dropped"
+        shown.contains("tokens: at least 0 (1 session unknown), repeated sessions 0\n")
+            && shown.contains(
+                "\nhistory:\n  owner: end at Build\n  Build visit 1: a session did not finish: the owner ended the work; session standard, first, "
+            )
+            && shown.ends_with(" s, tokens unknown\n"),
+        "{shown}"
     );
 }

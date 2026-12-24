@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +33,20 @@ impl Operation {
     }
 }
 
+// The model classes a session step names one of, in the order in which the owner reads them.
+pub const CLASSES: [&str; 3] = ["strong", "standard", "fast"];
+
+// The words by which a step names the capabilities it requires of a harness.
+pub const CAPABILITIES: [&str; 7] = [
+    "model-choice",
+    "live-question",
+    "remark",
+    "token-usage",
+    "limit-state",
+    "end-reason",
+    "skill-discovery",
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StepKind {
     Session {
@@ -39,6 +54,10 @@ pub enum StepKind {
         skill: Option<String>,
         // the further skills delivered beside the skill of the step
         skills: Vec<String>,
+        // the capabilities the harness of the step must have, each by its word of `CAPABILITIES`
+        requires: BTreeSet<String>,
+        // what the flow tells the session of this step, on one line
+        note: Option<String>,
     },
     Operation(Operation),
     Consent,
@@ -125,6 +144,20 @@ impl Flow {
                     let step = parse_step(keyword, &words, &steps).map_err(fail)?;
                     steps.push(step);
                 }
+                "note" => match steps.last_mut() {
+                    _ if words.is_empty() => return Err(fail("a note needs a text".into())),
+                    Some(Step {
+                        name: step,
+                        kind: StepKind::Session { note, .. },
+                        ..
+                    }) => {
+                        if note.is_some() {
+                            return Err(fail(format!("step `{step}` has two notes")));
+                        }
+                        *note = Some(words.join(" "));
+                    }
+                    _ => return Err(fail("a note follows a session step".into())),
+                },
                 other => return Err(fail(format!("unknown keyword `{other}`"))),
             }
         }
@@ -155,19 +188,33 @@ fn parse_step(keyword: &str, words: &[&str], earlier: &[Step]) -> Result<Step, S
     let mut class = None;
     let mut skill = None;
     let mut skills = Vec::new();
+    let mut requires = BTreeSet::new();
     let mut back = None;
     for setting in settings {
         let Some((key, value)) = setting.split_once('=') else {
             return Err(format!("expected key=value, found `{setting}`"));
         };
         match key {
-            "class" if keyword == "session" => class = Some(value.to_string()),
-            "skill" if keyword == "session" => skill = Some(value.to_string()),
-            "skills" if keyword == "session" => {
-                if value.split(',').any(str::is_empty) {
-                    return Err(format!("`{setting}` holds an empty name"));
+            "class" if keyword == "session" => {
+                if !CLASSES.contains(&value) {
+                    return Err(format!("`{setting}` names no model class"));
                 }
+                class = Some(value.to_string());
+            }
+            "skill" if keyword == "session" => skill = Some(value.to_string()),
+            "skills" | "requires"
+                if keyword == "session" && value.split(',').any(str::is_empty) =>
+            {
+                return Err(format!("`{setting}` holds an empty name"));
+            }
+            "skills" if keyword == "session" => {
                 skills = value.split(',').map(str::to_string).collect();
+            }
+            "requires" if keyword == "session" => {
+                if let Some(word) = value.split(',').find(|word| !CAPABILITIES.contains(word)) {
+                    return Err(format!("`{setting}` names no harness capability: {word}"));
+                }
+                requires = value.split(',').map(str::to_string).collect();
             }
             "back" => {
                 let target = earlier
@@ -190,6 +237,8 @@ fn parse_step(keyword: &str, words: &[&str], earlier: &[Step]) -> Result<Step, S
                 class: class.ok_or_else(|| format!("session step `{name}` needs a class"))?,
                 skill,
                 skills,
+                requires,
+                note: None,
             }
         }
         "operation" => StepKind::Operation(
@@ -248,6 +297,20 @@ mod tests {
     }
 
     #[test]
+    fn the_class_of_a_session_step_is_strong_standard_or_fast() {
+        let parse = |class| Flow::parse(&format!("flow f\nrounds 1\nsession A class={class}\n"));
+        for class in ["strong", "standard", "fast"] {
+            assert!(parse(class).is_ok(), "{class}");
+        }
+        for word in ["foo", "Fast", "", "strong,fast"] {
+            assert_eq!(
+                parse(word).unwrap_err().to_string(),
+                format!("line 3: `class={word}` names no model class")
+            );
+        }
+    }
+
+    #[test]
     fn a_step_lists_further_skills_beside_its_own() {
         let flow = Flow::parse(
             "flow f\nrounds 1\nsession Build class=standard skill=build skills=executing-plans,test-driven-development\n",
@@ -265,6 +328,98 @@ mod tests {
             alone.message,
             "session step `A` lists skills and names no skill"
         );
+    }
+
+    #[test]
+    fn a_session_step_requires_capabilities_by_their_seven_words() {
+        let flow = Flow::parse(
+            "flow f\nrounds 1\nsession A class=fast requires=model-choice,live-question,remark,token-usage,limit-state,end-reason,skill-discovery\nsession B class=fast requires=end-reason requires=remark,live-question,remark\nsession C class=fast\n",
+        )
+        .unwrap();
+        let requires = |step: usize| match &flow.steps[step].kind {
+            StepKind::Session { requires, .. } => requires.iter().map(String::as_str).collect(),
+            _ => Vec::new(),
+        };
+        assert_eq!(requires(0).len(), 7);
+        // the last setting of a key holds, and a word named twice is one requirement
+        assert_eq!(requires(1), ["live-question", "remark"]);
+        assert!(requires(2).is_empty());
+    }
+
+    #[test]
+    fn refuses_a_word_that_names_no_capability_an_empty_name_and_a_requirement_of_another_step() {
+        for (step, refusal) in [
+            (
+                "session B class=fast requires=telepathy",
+                "line 4: `requires=telepathy` names no harness capability: telepathy",
+            ),
+            (
+                "session B class=fast requires=remark,transcript",
+                "line 4: `requires=remark,transcript` names no harness capability: transcript",
+            ),
+            (
+                "session B class=fast requires=remark,",
+                "line 4: `requires=remark,` holds an empty name",
+            ),
+            (
+                "session B class=fast requires=",
+                "line 4: `requires=` holds an empty name",
+            ),
+            (
+                "operation merge requires=remark",
+                "line 4: a operation step takes no `requires`",
+            ),
+            (
+                "consent B back=A requires=remark",
+                "line 4: a consent step takes no `requires`",
+            ),
+        ] {
+            let text = format!("flow f\nrounds 1\nsession A class=fast\n{step}\n");
+            assert_eq!(Flow::parse(&text).unwrap_err().to_string(), refusal);
+        }
+    }
+
+    #[test]
+    fn a_note_belongs_to_the_session_step_above_it() {
+        let flow = Flow::parse(
+            "flow f\nsession Plan class=strong skill=plan\nrounds 1\n\n  note Keep  the\tplan to class=one page. \nsession Build class=standard\n",
+        )
+        .unwrap();
+        let note = |step: usize| match &flow.steps[step].kind {
+            StepKind::Session { note, .. } => note.as_deref(),
+            _ => None,
+        };
+        assert_eq!(note(0), Some("Keep the plan to class=one page."));
+        assert_eq!(note(1), None);
+    }
+
+    #[test]
+    fn refuses_a_note_with_no_text_with_no_session_step_above_it_and_a_second_one() {
+        for (lines, refusal) in [
+            (
+                "session A class=fast\nnote \n",
+                "line 4: a note needs a text",
+            ),
+            (
+                "note Be brief.\nsession A class=fast\n",
+                "line 3: a note follows a session step",
+            ),
+            (
+                "session A class=fast\noperation merge\nnote Be brief.\n",
+                "line 5: a note follows a session step",
+            ),
+            (
+                "session A class=fast\nconsent Approve back=A\nnote Be brief.\n",
+                "line 5: a note follows a session step",
+            ),
+            (
+                "session A class=fast\nnote Be brief.\nnote Be brief.\n",
+                "line 5: step `A` has two notes",
+            ),
+        ] {
+            let refused = Flow::parse(&format!("flow f\nrounds 1\n{lines}")).unwrap_err();
+            assert_eq!(refused.to_string(), refusal);
+        }
     }
 
     #[test]

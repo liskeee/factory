@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 import json
 import os
+import signal
 import sys
 
 FOLDER = "/factory/folder"
@@ -53,15 +54,51 @@ for line in sys.stdin:
             os.rename(staged, real)
             send({"id": ident, "result": {"account": {"type": "chatgpt", "email": "fake", "planType": "plus"}, "requiresOpenaiAuth": True}})
     elif method == "thread/start":
-        send({"id": ident, "result": {"thread": {"id": "main"}, "model": "gpt-6-luna"}})
+        effort = (message["params"]["config"] or {}).get("model_reasoning_effort")
+        # as Codex 0.170.0: an `ultra` the model lacks becomes its default, and any other word is read back as given
+        lacks = effort == "ultra" and message["params"]["model"] == "gpt-6-luna"
+        taken = None if effort in ("dropped", "dropped-unlisted") else "medium" if lacks else effort
+        send({"id": ident, "result": {"thread": {"id": "main"}, "model": "gpt-6-luna", "reasoningEffort": taken}})
+    elif method == "model/list":
+        models = {"gpt-6.2-sol": ["low", "ultra"], "gpt-6-luna": ["low", "medium", "high"]}
+        if effort == "unsupported":
+            models["gpt-6-luna"] = []
+        elif effort == "dropped":
+            models["gpt-6-luna"].append(effort)
+        elif effort in ("unlisted", "dropped-unlisted"):
+            del models["gpt-6-luna"]
+        send({"id": ident, "result": {"data": [{"id": model, "model": model, "supportedReasoningEfforts": [{"reasoningEffort": word, "description": ""} for word in efforts]} for model, efforts in models.items()], "nextCursor": None}})
     elif method == "account/rateLimits/read":
         send({"id": ident, "result": {"rateLimits": {"primary": {"usedPercent": 7, "windowDurationMins": 300, "resetsAt": 1795000000}, "secondary": {"usedPercent": 31, "windowDurationMins": 10080, "resetsAt": 1795600000}}}})
+    elif method == "turn/start" and message["params"]["input"][0]["text"] == "Be killed.":
+        sys.stderr.write("out of memory")
+        sys.stderr.flush()
+        os.kill(os.getpid(), signal.SIGKILL)
+    elif method == "turn/start" and message["params"]["input"][0]["text"] == "Be refused.":
+        send({"id": ident, "error": {"code": -32600, "message": "thread not found"}})
     elif method == "turn/start":
         turns += 1
         turn = "turn-%d" % turns
         send({"id": ident, "result": {"turn": {"id": turn}}})
         send({"method": "turn/started", "params": {"threadId": "main", "turn": {"id": turn}}})
-        if REFUSED == "turn":
+        text = message["params"]["input"][0]["text"]
+        if "Work on." in text:
+            # no end of the turn follows
+            usage("main", 700)
+        elif "Write too much." in text:
+            usage("main", 700)
+            send("x" * 4_000_001)
+        elif "Fail with " in text:
+            # the turn ends in the error of that name, with a spent window and one that is not and resets later; the
+            # spent one resets at the time after `until`, where that follows the name
+            words = text.split("Fail with ")[1].split()
+            resets = int(words[2]) if words[1:2] == ["until"] else 4102444800
+            error = {"message": "You've hit your usage limit.", "codexErrorInfo": words[0], "additionalDetails": None}
+            send({"method": "account/rateLimits/updated", "params": {"rateLimits": {"primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": resets}, "secondary": {"usedPercent": 99, "windowDurationMins": 10080, "resetsAt": resets + 86400}}}})
+            send({"method": "turn/completed", "params": {"threadId": "main", "turn": {"id": turn, "status": "failed", "error": error}}})
+            if "and exit" in text:
+                break
+        elif REFUSED == "turn":
             error = {"message": SENTENCE, "codexErrorInfo": "unauthorized", "additionalDetails": None}
             send({"method": "error", "params": {"error": error, "willRetry": False, "threadId": "main", "turnId": turn}})
             send({"method": "turn/completed", "params": {"threadId": "main", "turn": {"id": turn, "status": "failed", "error": error}}})

@@ -1,17 +1,22 @@
-use std::fs;
 use std::io;
 use std::path::Path;
+use std::process::{Command, Output};
+use std::time::Duration;
 
 use contracts::{
     EndOrder, EndReport, FOLDER_LIMIT, Failure, FolderFile, MachineStop, PrepareOrder,
-    PrepareReport, PushOrder, PushReport, RepositoryCommit, UnfinishedOrder, UnfinishedReport,
+    PrepareReport, PushOrder, PushReport, RepositoryCommit, UNRESOLVED_EXECUTION, UnfinishedOrder,
+    UnfinishedReport,
 };
 use repositories::{Fetched, Push, Pushed};
 use sandbox::Mediation;
 
-use crate::{Options, session};
+use crate::session::{self, Failed};
+use crate::{Options, locks, readiness};
 
 pub const HOST: &str = "github.com";
+// what the owner does at a stop for a login that does not work
+const LOG_IN: &str = "; log in to `gh` on this machine and answer `retry`";
 
 // The mirror of `github:<owner>/<repository>` on this machine, and its address on the hosting.
 pub fn mirror_of(state: &Path, address: &str) -> Result<(std::path::PathBuf, String), String> {
@@ -30,11 +35,45 @@ pub fn mirror_of(state: &Path, address: &str) -> Result<(std::path::PathBuf, Str
     ))
 }
 
-// The checks of the machine before a session of the work, then the refresh of its mirrors.
+// The token of the login of `gh` on this machine, asked at every use and kept nowhere.
+fn hosting_token() -> Result<String, String> {
+    contracts::login_token(gh_auth_token(readiness::ANSWER)).map_err(|refusal| refusal + LOG_IN)
+}
+
+// The question alone, which the readiness check asks too and whose answer it words itself.
+pub fn gh_auth_token(limit: Duration) -> io::Result<Output> {
+    let arguments = ["auth", "token", "--hostname", HOST];
+    sandbox::run_unisolated_within(Command::new("gh").args(arguments), limit)
+}
+
+// The checks of the harness and of the machine before a session of the work, then the refresh of its mirrors.
 pub fn prepare(options: &Options, order: &PrepareOrder) -> PrepareReport {
+    match session::harness(options, &order.harness, order.configuration.as_deref()) {
+        Ok(_) => {}
+        Err(Failed::Cut(reason, _)) => return PrepareReport::Held { reason },
+        Err(
+            Failed::Other(missing) | Failed::NotReady(_, missing) | Failed::Unresolved(missing),
+        ) => {
+            return PrepareReport::Refused {
+                failure: refusal(missing),
+            };
+        }
+    }
+    if let Err(error) = readiness::gate() {
+        let error = failed(&order.work, readiness::NO_EXECUTION.into(), &error);
+        return PrepareReport::Refused {
+            failure: failure(error),
+        };
+    }
     let stopped = |stop| PrepareReport::Stopped { stop };
-    if crate::session::identity().is_none() {
-        return stopped(MachineStop::NoCommitIdentity);
+    match session::identity(readiness::ANSWER) {
+        Ok(Some(_)) => {}
+        Ok(None) => return stopped(MachineStop::NoCommitIdentity),
+        Err(fault) => {
+            return PrepareReport::Refused {
+                failure: refusal(format!("the commit identity {fault}")),
+            };
+        }
     }
     // a tool of the host is a program in /usr/bin, which every session sees
     if let Some(tool) = order
@@ -52,11 +91,8 @@ pub fn prepare(options: &Options, order: &PrepareOrder) -> PrepareReport {
     match heads(options, order) {
         Ok(Ok(heads)) => PrepareReport::Prepared { heads },
         Ok(Err(report)) => report,
-        Err((code, description)) => PrepareReport::Refused {
-            failure: Failure {
-                code: code.into(),
-                ..refusal(description)
-            },
+        Err(error) => PrepareReport::Refused {
+            failure: failure(error),
         },
     }
 }
@@ -72,25 +108,33 @@ fn heads(options: &Options, order: &PrepareOrder) -> Result<Heads, (&'static str
     let mut heads = Vec::new();
     for repository in &order.repositories {
         let (mirror, remote) = mirror_of(&options.state, &repository.address).map_err(other)?;
-        if !branch(&repository.base) {
+        if let Some(base) = &repository.base
+            && !branch(base)
+        {
             return Err(other(format!(
                 "refused the base {}",
-                contracts::escaped(&repository.base)
+                contracts::escaped(base)
             )));
         }
+        // no other order is in the mirror until its head is read, and this one is in one mirror at a time
+        let _mirror = locks::lock(&mirror);
         let fetched = repositories::mirror(
             &mirror,
             &remote,
-            || contracts::hosting_token(HOST),
+            hosting_token,
             Mediation {
                 roles: options.roles.clone(),
                 runtime: work.join("session").join("run"),
                 refused: Vec::new(),
             },
+            options.git_limit,
         )
-        .map_err(|error| {
-            let context = format!("cannot refresh the mirror of {}", repository.name);
-            failed(&order.work, context, &error)
+        .or_else(|error| match may_pass_later(&error) {
+            true => Ok(Fetched::Failed(error.to_string())),
+            false => {
+                let context = format!("cannot refresh the mirror of {}", repository.name);
+                Err(failed(&order.work, context, &error))
+            }
         })?;
         let stop = |cause: String| PrepareReport::Stopped {
             stop: MachineStop::HostingRefused {
@@ -112,15 +156,18 @@ fn heads(options: &Options, order: &PrepareOrder) -> Result<Heads, (&'static str
                 }));
             }
         }
-        match repositories::base_head(&mirror, &repository.base) {
+        let Some(base) = &repository.base else {
+            continue;
+        };
+        match repositories::base_head(&mirror, base, options.git_limit) {
             Ok(Some(commit)) => heads.push(RepositoryCommit {
                 repository: repository.name.clone(),
                 commit,
             }),
             Ok(None) => {
                 return Ok(Err(stop(format!(
-                    "the repository {} has no branch {}",
-                    repository.name, repository.base
+                    "the repository {} has no branch {base}",
+                    repository.name
                 ))));
             }
             Err(error) => {
@@ -141,11 +188,8 @@ pub fn push(options: &Options, order: &PushOrder) -> PushReport {
         Ok(Pushed::Failed(reason)) => PushReport::Failed {
             reason: contracts::escaped(&reason),
         },
-        Err((code, description)) => PushReport::Refused {
-            failure: Failure {
-                code: code.into(),
-                ..refusal(description)
-            },
+        Err(error) => PushReport::Refused {
+            failure: failure(error),
         },
     }
 }
@@ -158,7 +202,7 @@ fn pushed(options: &Options, order: &PushOrder) -> Result<Pushed, (&'static str,
         .join(single(&order.work).map_err(other)?);
     let verification =
         repositories::verification(&work, component(&order.repository).map_err(other)?);
-    if !verification.join("HEAD").exists() {
+    if !verification.exists() {
         return Ok(Pushed::Rejected(format!(
             "no commit of {} was handed over on this machine",
             order.repository
@@ -171,7 +215,9 @@ fn pushed(options: &Options, order: &PushOrder) -> Result<Pushed, (&'static str,
             contracts::escaped(&order.branch)
         )));
     }
-    let token = match contracts::hosting_token(HOST) {
+    readiness::gate()
+        .map_err(|error| failed(&order.work, readiness::NO_EXECUTION.into(), &error))?;
+    let token = match hosting_token() {
         Ok(token) => token,
         Err(refusal) => return Ok(Pushed::Rejected(refusal)),
     };
@@ -187,23 +233,27 @@ fn pushed(options: &Options, order: &PushOrder) -> Result<Pushed, (&'static str,
             runtime: work.join("operation").join("run"),
             refused: Vec::new(),
         },
+        limit: options.git_limit,
     }
     .run()
-    .map_err(|error| {
-        let context = format!("cannot push {}", order.repository);
-        failed(&order.work, context, &error)
+    .or_else(|error| match may_pass_later(&error) {
+        true => Ok(Pushed::Failed(error.to_string())),
+        false => {
+            let context = format!("cannot push {}", order.repository);
+            Err(failed(&order.work, context, &error))
+        }
     })?;
-    eprintln!(
+    contracts::log(&format!(
         "factory-executor: {} pushed {} to {} on {}: {:?}",
         order.work, order.commit, order.branch, order.slug, outcome
-    );
+    ));
     Ok(outcome)
 }
 
 pub fn end(options: &Options, order: &EndOrder) -> EndReport {
     let removed = single(&order.work).and_then(|work| {
         let directory = options.state.join("works").join(work);
-        match session::remove_tree(&directory) {
+        match sandbox::remove_tree(&directory) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(format!("cannot remove {}: {error}", directory.display())),
@@ -211,10 +261,10 @@ pub fn end(options: &Options, order: &EndOrder) -> EndReport {
     });
     match removed {
         Ok(()) => {
-            eprintln!(
+            contracts::log(&format!(
                 "factory-executor: {} ended, its clones and session files are removed",
                 order.work
-            );
+            ));
             EndReport::Removed
         }
         Err(description) => EndReport::Refused {
@@ -223,25 +273,20 @@ pub fn end(options: &Options, order: &EndOrder) -> EndReport {
     }
 }
 
-// The files of steps in the copy of the work folder. A link, a special file and a name that is not
-// UTF-8 are left out, since the step may be unfinished for exactly such a file.
+// The files of steps in the copy of the work folder, without what the work folder cannot keep, since the step may be
+// unfinished for exactly that.
 pub fn unfinished(options: &Options, order: &UnfinishedOrder) -> UnfinishedReport {
     let read = single(&order.work).and_then(|work| {
         let folder = options.state.join("works").join(work).join("folder");
-        let mut files = Vec::new();
-        let steps = folder.join("steps");
-        // a session may have put a link in place of the directory itself
-        if steps.symlink_metadata().is_ok_and(|found| found.is_dir()) {
-            regular_files(&steps, "steps", &mut files)
-                .map_err(|error| format!("the files of {work}: {error}"))?;
-        }
+        let (files, _) = session::files_of_steps(&folder)
+            .map_err(|error| format!("the files of {work}: {error}"))?;
         let asked = match &order.path {
             Some(path) => files
                 .iter()
                 .find(|file| contracts::escaped(file) == *path)
                 .map(|file| {
                     // over the limit of a handover, so the file that broke it can be read
-                    session::read_regular(&folder.join(file), FOLDER_LIMIT)
+                    session::read_regular(&folder, file, FOLDER_LIMIT)
                         .map(|content| FolderFile {
                             path: path.clone(),
                             content,
@@ -261,32 +306,10 @@ pub fn unfinished(options: &Options, order: &UnfinishedOrder) -> UnfinishedRepor
     })
 }
 
-fn regular_files(directory: &Path, prefix: &str, found: &mut Vec<String>) -> io::Result<()> {
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let mut entries = entries.collect::<io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let kind = entry.file_type()?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let path = format!("{prefix}/{name}");
-        if kind.is_dir() {
-            regular_files(&entry.path(), &path, found)?;
-        } else if kind.is_file() {
-            found.push(path);
-        }
-    }
-    Ok(())
-}
-
 // git's answer to a token the hosting refused, with what the owner does about it
 fn login_said(cause: String) -> String {
     match cause.contains("Authentication failed") {
-        true => format!("{cause}; log in to `gh` on this machine and answer `retry`"),
+        true => cause + LOG_IN,
         false => cause,
     }
 }
@@ -300,12 +323,29 @@ fn refusal(description: String) -> Failure {
     }
 }
 
-// The refusal for an error of an isolated Git. An end that could not be confirmed is told by its
-// type alone and names the work.
+// The refusal of an order with the code and the description that `failed` gives.
+fn failure((code, description): (&str, String)) -> Failure {
+    Failure {
+        code: code.into(),
+        ..refusal(description)
+    }
+}
+
+// Whether a later refresh or push may pass where this one failed with the error: the Git behind a mediator that was not
+// ready never ran, and one past its limit was ended by force, so the hosting has refused nothing.
+// shortcut: a mediator that can never be ready, as with a socket path over 107 bytes, and a repository whose mirror is
+// never made within the limit are ordered again for good, and the work shows no more than `running`; count such a
+// failure as an unfinished step once the owner decides so
+fn may_pass_later(error: &io::Error) -> bool {
+    sandbox::not_ready(error).is_some() || error.kind() == io::ErrorKind::TimedOut
+}
+
+// The refusal for an error of the gate or of an isolated Git. An end that could not be confirmed is told by its type
+// alone and names the work.
 fn failed(work: &str, context: String, error: &io::Error) -> (&'static str, String) {
     match sandbox::unresolved(error) {
         Some(_) => (
-            session::UNRESOLVED,
+            UNRESOLVED_EXECUTION,
             format!("work {work}: {context}: {error}"),
         ),
         None => ("executor-failed", format!("{context}: {error}")),
@@ -356,10 +396,174 @@ pub fn branch(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-    use std::time::Duration;
+    use std::fs;
+    use std::thread;
+
+    use contracts::RepositoryToPrepare;
 
     use super::*;
+
+    #[test]
+    fn a_work_holds_a_mirror_while_its_git_is_in_it_and_no_mirror_while_it_waits_for_another() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let options = crate::tests::options("mirror-lock");
+        let api = crate::tests::mirror(&options);
+        let head = repositories::base_head(&api, "main", options.git_limit)
+            .unwrap()
+            .unwrap();
+        let web = api.with_file_name("web.git");
+        std::os::unix::fs::symlink(&api, &web).unwrap();
+        let repository = |name: &str| RepositoryToPrepare {
+            name: name.into(),
+            address: format!("github:owner/{name}"),
+            base: Some("main".into()),
+        };
+        let order = PrepareOrder {
+            work: "w1".into(),
+            harness: session::STAND_IN.into(),
+            configuration: None,
+            repositories: vec![repository("api"), repository("web")],
+            toolchains: Vec::new(),
+            host_tools: Vec::new(),
+        };
+        let let_go = crate::tests::hold_next_git(&api);
+        let in_web = locks::lock(&web);
+        thread::scope(|scope| {
+            let prepared = scope.spawn(|| heads(&options, &order).unwrap().unwrap());
+            let (beside_git, entered) = let_go();
+            let left = entered.recv_timeout(Duration::from_secs(5)).is_ok();
+            drop(in_web);
+            let heads = prepared.join().unwrap();
+            assert!(heads.len() == 2 && heads.iter().all(|of| of.commit == head));
+            assert!(!beside_git, "another order entered a mirror beside its Git");
+            assert!(left, "a work that waits for a mirror held another");
+        });
+        fs::remove_dir_all(&options.state).unwrap();
+    }
+
+    #[test]
+    fn a_branch_that_is_gone_refuses_a_preparation_only_where_the_order_names_it_as_a_base() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let options = crate::tests::options("base-gone");
+        crate::tests::mirror(&options);
+        let heads = |base: Option<&str>| {
+            let order = PrepareOrder {
+                work: "w1".into(),
+                harness: session::STAND_IN.into(),
+                configuration: None,
+                repositories: vec![RepositoryToPrepare {
+                    name: "api".into(),
+                    address: "github:owner/api".into(),
+                    base: base.map(String::from),
+                }],
+                toolchains: Vec::new(),
+                host_tools: Vec::new(),
+            };
+            heads(&options, &order).unwrap()
+        };
+        assert_eq!(heads(None), Ok(Vec::new()));
+        let stop = MachineStop::HostingRefused {
+            cause: "the repository api has no branch gone".into(),
+        };
+        assert_eq!(heads(Some("gone")), Err(PrepareReport::Stopped { stop }));
+        fs::remove_dir_all(&options.state).unwrap();
+    }
+
+    #[test]
+    fn a_missing_program_is_refused_and_a_missing_login_held_before_the_machine_is_asked() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        if std::env::var_os("GIT_CONFIG_GLOBAL").is_none_or(|config| config != "/dev/null") {
+            // this test once more, on a machine with no commit identity
+            let name = "operation::tests::a_missing_program_is_refused_and_a_missing_login_held_before_the_machine_is_asked";
+            let ran = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .unwrap();
+            let told = String::from_utf8_lossy(&ran.stdout);
+            assert!(told.contains("test result: ok. 1 passed"), "{told}");
+            return;
+        }
+        let mut options = crate::tests::options("harness-missing");
+        let home = options.state.join("home");
+        let login = home.join(sessions::CLAUDE_CODE_LOGIN);
+        let order = PrepareOrder {
+            work: "w1".into(),
+            harness: session::CLAUDE_CODE.into(),
+            configuration: None,
+            repositories: Vec::new(),
+            toolchains: Vec::new(),
+            host_tools: Vec::new(),
+        };
+        let refused = |options: &Options, order: &PrepareOrder| match prepare(options, order) {
+            PrepareReport::Refused { failure } => failure.description,
+            report => panic!("{report:?}"),
+        };
+        assert_eq!(
+            refused(&options, &order),
+            "no location of the program of claude-code is named on this machine: name it with `factory harness program claude-code <path>`"
+        );
+        crate::programs::name(&options, &order.harness, "/usr/bin/true").unwrap();
+        let no_home = "HOME names no home directory to find the login of a harness in";
+        assert_eq!(
+            refused(&options, &order),
+            no_home,
+            "an executor with no home says nothing of the login"
+        );
+        options.owner_home = Some(home.clone());
+        let no_login = |title: &str, login: &Path| PrepareReport::Held {
+            reason: format!(
+                "{title} has no login at {} on this machine: log in with {title} itself",
+                login.display()
+            ),
+        };
+        assert_eq!(prepare(&options, &order), no_login("Claude Code", &login));
+        fs::create_dir_all(login.parent().unwrap()).unwrap();
+        fs::write(&login, "{}").unwrap();
+        let stop = MachineStop::NoCommitIdentity;
+        assert_eq!(prepare(&options, &order), PrepareReport::Stopped { stop });
+
+        // the login places of an ACP harness and of Codex are looked for by checks of their own
+        let release = options.state.join("release");
+        fs::create_dir(&release).unwrap();
+        for (harness, title, login) in [
+            ("opencode", "OpenCode", ".local/share/opencode"),
+            (session::CODEX, "Codex", sessions::CODEX_LOGIN),
+        ] {
+            fs::write(release.join(harness), "").unwrap();
+            crate::programs::name(&options, harness, release.to_str().unwrap()).unwrap();
+            let harness = harness.into();
+            let order = PrepareOrder {
+                harness,
+                ..order.clone()
+            };
+            options.owner_home = None;
+            assert_eq!(refused(&options, &order), no_home, "{title}");
+            options.owner_home = Some(home.clone());
+            let held = no_login(title, &home.join(login));
+            assert_eq!(prepare(&options, &order), held);
+        }
+        let unreadable = PrepareOrder {
+            harness: "fake".into(),
+            configuration: Some("{".into()),
+            ..order
+        };
+        let told = refused(&options, &unreadable);
+        assert!(
+            told.starts_with("the configuration of the harness fake is refused: "),
+            "{told}"
+        );
+        fs::remove_dir_all(&options.state).unwrap();
+    }
 
     #[test]
     fn only_plain_addresses_and_branch_names_reach_git() {
@@ -378,7 +582,7 @@ mod tests {
         assert_eq!(
             failed("w1", "cannot read the base of api".into(), &typed),
             (
-                session::UNRESOLVED,
+                UNRESOLVED_EXECUTION,
                 "work w1: cannot read the base of api: unresolved execution: processes of pid namespace 7 are still alive"
                     .into()
             )
@@ -395,18 +599,114 @@ mod tests {
     }
 
     #[test]
-    fn a_push_takes_a_repository_named_by_one_plain_path_component() {
-        let options = Options {
-            channel: PathBuf::new(),
-            control: PathBuf::new(),
-            // nothing was handed over here, so a push ends before it asks the hosting anything
-            state: std::env::temp_dir().join(format!("push-names-{}", std::process::id())),
-            harness: None,
-            scenes: None,
-            stand_in_silence: Duration::ZERO,
-            owner_home: None,
-            roles: PathBuf::new(),
+    fn a_mediator_that_is_not_ready_at_a_refresh_or_a_push_is_a_failure_for_a_while() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let mut options = crate::tests::options("not-ready");
+        fs::create_dir_all(&options.state).unwrap();
+        let Some(bin) = std::env::var_os("FACTORY_TEST_NOT_READY") else {
+            // this test once more, in a process whose `gh` is a program of the test
+            crate::tests::program(&options.state, "gh", "#!/bin/sh\necho token\n");
+            let name = "operation::tests::a_mediator_that_is_not_ready_at_a_refresh_or_a_push_is_a_failure_for_a_while";
+            let ran = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("FACTORY_TEST_NOT_READY", &options.state)
+                .env("PATH", format!("{}:/usr/bin:/bin", options.state.display()))
+                .output()
+                .unwrap();
+            let told = String::from_utf8_lossy(&ran.stdout);
+            assert!(told.contains("test result: ok. 1 passed"), "{told}");
+            return fs::remove_dir_all(&options.state).unwrap();
         };
+        // it ends before it takes a connection, so no Git reaches the hosting
+        options.roles = "/usr/bin/false".into();
+        let reason = "the network mediator ended before it was ready: exit status: 1";
+        let refresh = PrepareOrder {
+            work: "w1".into(),
+            harness: session::STAND_IN.into(),
+            configuration: None,
+            repositories: vec![RepositoryToPrepare {
+                name: "web".into(),
+                address: "github:owner/web".into(),
+                // as once the start commit is recorded, when the mirror is refreshed all the same
+                base: None,
+            }],
+            toolchains: Vec::new(),
+            host_tools: Vec::new(),
+        };
+        let failed = PrepareReport::Failed {
+            reason: format!("web: {reason}"),
+        };
+        assert_eq!(heads(&options, &refresh), Ok(Err(failed)));
+
+        let api = crate::tests::mirror(&options);
+        let verification = options.state.join("works/w1/verification");
+        fs::create_dir_all(&verification).unwrap();
+        std::os::unix::fs::symlink(api.join(".git"), verification.join("api.git")).unwrap();
+        let handed = PushOrder {
+            work: "w1".into(),
+            repository: "api".into(),
+            commit: repositories::base_head(&api, "main", options.git_limit)
+                .unwrap()
+                .unwrap(),
+            slug: "owner/api".into(),
+            branch: "factory/main/w1".into(),
+        };
+        let failed = PushReport::Failed {
+            reason: reason.into(),
+        };
+        assert_eq!(push(&options, &handed), failed);
+
+        // one that cannot be started at all is a fault of this machine, and the work shows it
+        options.roles = options.state.join("gone");
+        let gone = "cannot refresh the mirror of web: No such file or directory (os error 2)";
+        assert_eq!(
+            heads(&options, &refresh),
+            Err(("executor-failed", gone.into()))
+        );
+        assert!(matches!(
+            push(&options, &handed),
+            PushReport::Refused { .. }
+        ));
+
+        // a push of a commit that is not here and one with no login are refused, since neither passes by itself
+        let refused = |options: &Options, order: &PushOrder| {
+            let pushed = push(options, order);
+            assert!(matches!(pushed, PushReport::Rejected { .. }), "{pushed:?}");
+        };
+        let unknown = PushOrder {
+            commit: "1".repeat(40),
+            ..handed.clone()
+        };
+        refused(&options, &unknown);
+
+        // a Git that waits for good, here at a configuration that is a pipe, is ended by force and has told nothing
+        let _ = crate::tests::hold_git(&api);
+        options.git_limit = Duration::from_secs(1);
+        let ended = "/usr/bin/git ran for 1 s and was ended by force";
+        let mut refresh = refresh;
+        refresh.repositories[0].name = "api".into();
+        refresh.repositories[0].address = "github:owner/api".into();
+        let failed = PrepareReport::Failed {
+            reason: format!("api: {ended}"),
+        };
+        assert_eq!(heads(&options, &refresh), Ok(Err(failed)));
+        let failed = PushReport::Failed {
+            reason: ended.into(),
+        };
+        assert_eq!(push(&options, &handed), failed);
+
+        crate::tests::program(Path::new(&bin), "gh", "#!/bin/sh\nexit 1\n");
+        refused(&options, &handed);
+        fs::remove_dir_all(&options.state).unwrap();
+    }
+
+    #[test]
+    fn a_push_takes_a_repository_named_by_one_plain_path_component() {
+        // nothing was handed over here, so a push ends before it asks the hosting anything
+        let options = crate::tests::options("push-names");
         let pushed = |repository: &str| {
             push(
                 &options,

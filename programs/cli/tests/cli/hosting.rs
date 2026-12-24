@@ -318,15 +318,24 @@ git commit --quiet --message 'remove FAIL'
     logs(factory);
     assert_eq!(filed.status, 0, "{}{}", filed.stdout, filed.stderr);
     assert!(show.contains("ended"), "{show}");
+    let published = format!(
+        "\nbranch: {}\npull request: tiny https://github.com/",
+        run.sandbox.branch()
+    );
+    assert!(
+        show.contains(&published) && show.contains(", checks green\n"),
+        "{show}"
+    );
     let checks = read(&factory.path("scenes/4.checks"));
     factory.attach("the report Build read in round 2", &checks);
     assert!(checks.contains("are red"), "{checks}");
-    assert!(
-        !factory
-            .path(&format!("state/{}/works/w1", factory.directory()))
-            .exists(),
-        "cleanup left the clones of the ended work"
-    );
+    // the cleanup of a walked work runs after the waiting command returned
+    let clones = factory.path(&format!("state/{}/works/w1", factory.directory()));
+    let removed = (0..60).any(|_| {
+        thread::sleep(Duration::from_secs(1));
+        !clones.exists()
+    });
+    assert!(removed, "cleanup left the clones of the ended work");
     let pulls = factory.ok(&["work", "read", "w1", "factory/pull-requests.md"]);
     assert!(pulls.contains(&run.sandbox.branch()), "{pulls}");
     assert_eq!(run.sandbox.pull_requests().len(), 1);
@@ -555,6 +564,137 @@ fn a_refusal_by_the_hosting_stops_the_work_and_a_retry_runs_the_step_again() {
     assert!(read(&mediator).contains("allowed CONNECT github.com:443"));
     assert!(engine_lines(factory, "open-pull-request").is_empty());
     assert!(run.sandbox.pull_requests().is_empty());
+}
+
+#[test]
+fn the_check_tells_a_login_the_hosting_takes_from_one_it_refuses() {
+    if Sandbox::from_env("check").is_none() {
+        return;
+    }
+    // a token that GitHub never gave
+    let made_up = "gho_000000000000000000000000000000000000";
+    for (name, login, line) in [
+        (
+            "hosting-login",
+            ("GH_CONFIG_DIR", machine_login()),
+            "ok       gh: logged in on this machine\n",
+        ),
+        (
+            "hosting-refused-login",
+            ("GH_TOKEN", made_up.into()),
+            "failed   gh: the hosting refuses the login on this machine\n",
+        ),
+    ] {
+        let Some(factory) = Factory::start_processes_with(name, &[login], &[]) else {
+            return;
+        };
+        let check = factory.ok(&["check"]);
+        assert!(check.contains(line), "{check}");
+    }
+}
+
+#[test]
+fn two_works_filed_together_where_no_mirror_is_yet_both_reach_their_first_session() {
+    let Some(run) = start("two-works", "900", None) else {
+        return;
+    };
+    let factory = &run.factory;
+    factory.write(
+        "noting.flow",
+        "flow noting\nrounds 1\nsession Note class=fast\nconsent Approve back=Note\n",
+    );
+    factory.ok(&["flow", "add", "noting.flow"]);
+    scene(factory, 1, PASSED);
+    scene(factory, 2, PASSED);
+    let mirrors = factory.path(&format!("state/{}/mirrors", factory.directory()));
+    assert!(!mirrors.exists());
+
+    factory.note("The owner files two works of one repository at once; the first order makes its mirror and the other waits for it.");
+    let filing = |request: &str| {
+        factory.begin(&[
+            "work",
+            "file",
+            "sandbox",
+            "--flow",
+            "noting",
+            "--harness",
+            "stand-in",
+            "--repository",
+            "tiny",
+            "--wait",
+            request,
+        ])
+    };
+    let filings = [filing("Greet the readers."), filing("Greet the writers.")];
+    let filed = filings.map(|filing| filing.finish(factory));
+    logs(factory);
+    for filed in filed {
+        // 11 would be a mirror the hosting refused, and 12 a wait for an executor
+        assert_eq!(filed.status, 10, "{}{}", filed.stdout, filed.stderr);
+        assert!(
+            filed.stdout.contains("Note visit 1: passed"),
+            "{}",
+            filed.stdout
+        );
+    }
+    assert!(
+        mirrors
+            .join(format!("github/{}.git/HEAD", run.sandbox.slug))
+            .exists()
+    );
+}
+
+#[test]
+fn a_work_the_owner_ends_leaves_its_pull_request_closed_with_a_comment_and_its_branch_deleted() {
+    let Some(run) = start("ended", "900", None) else {
+        return;
+    };
+    let factory = &run.factory;
+    factory.write(
+        "publishing.flow",
+        "flow publishing\nrounds 1\nsession Build class=fast\noperation open-pull-request\nconsent Approve back=Build\n",
+    );
+    factory.ok(&["flow", "add", "publishing.flow"]);
+    scene(factory, 1, &build(false));
+    let filed = factory.run(&[
+        "work",
+        "file",
+        "sandbox",
+        "--flow",
+        "publishing",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "tiny",
+        "--wait",
+        "Add a greeting file.",
+    ]);
+    logs(factory);
+    assert_eq!(filed.status, 10, "{}{}", filed.stdout, filed.stderr);
+    let open = run.sandbox.pull_requests();
+    assert_eq!(open.len(), 1);
+
+    factory.note("The owner ends the work while its pull request is open.");
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    assert!(
+        ended.contains("status: ended by the owner\n") && !ended.contains("cleanup left"),
+        "{ended}"
+    );
+    let pull = run.sandbox.gh(&[
+        "pr",
+        "view",
+        &open[0],
+        "--repo",
+        &run.sandbox.slug,
+        "--json",
+        "state,comments",
+        "--jq",
+        ".state, .comments[].body",
+    ]);
+    factory.attach("the pull request on the hosting", &pull);
+    assert_eq!(pull, "CLOSED\nThe work w1 was ended in the factory.\n");
+    let branches = run.sandbox.remote_branches().unwrap();
+    assert!(!branches.contains(&run.sandbox.branch()), "{branches:?}");
 }
 
 #[test]

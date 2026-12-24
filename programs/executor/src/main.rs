@@ -1,23 +1,26 @@
+mod locks;
 mod operation;
 mod programs;
+mod readiness;
 mod session;
 
 use std::fs::{self, File};
 use std::io::{self, BufReader};
-use std::os::unix::net::UnixStream;
+use std::net::Shutdown;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::Duration;
 
 use contracts::{
-    Failure, Hello, MachineGreeting, Order, PrepareReport, PushReport, SessionReport, read_message,
-    write_message,
+    Failure, Hello, MachineGreeting, Order, PrepareReport, PushReport, SessionReport,
+    UNRESOLVED_EXECUTION, read_message, write_message,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 // the status of an end the executor could not confirm, which its service never restarts
-const UNCONFIRMED: u8 = 10;
+const UNCONFIRMED: i32 = 10;
 
 pub struct Options {
     pub channel: PathBuf,
@@ -27,6 +30,9 @@ pub struct Options {
     pub scenes: Option<PathBuf>,
     // the stand-in harness of the tests may shorten the silence limit; no real harness can
     pub stand_in_silence: Duration,
+    // past which every isolated Git is ended by force: a session may leave a clone in which Git waits for good, and so
+    // does a push whose answer ends whole, but inside its report. Fixed; it stands here only so a test can shorten it.
+    pub git_limit: Duration,
     pub owner_home: Option<PathBuf>,
     pub roles: PathBuf,
 }
@@ -55,6 +61,7 @@ impl Options {
                 })?),
                 Err(_) => sessions::SILENCE,
             },
+            git_limit: sessions::SILENCE,
             owner_home: path("HOME").map(PathBuf::from),
             roles: std::env::current_exe().map_err(|error| error.to_string())?,
         })
@@ -67,15 +74,15 @@ fn main() -> ExitCode {
         return code;
     }
     match run() {
-        Ok(code) => code,
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("factory-executor: {error}");
+            contracts::log(&format!("factory-executor: {error}"));
             ExitCode::FAILURE
         }
     }
 }
 
-fn run() -> Result<ExitCode, String> {
+fn run() -> Result<(), String> {
     let options = Options::from_env()?;
     fs::create_dir_all(&options.state).map_err(|error| error.to_string())?;
     let lock =
@@ -86,61 +93,59 @@ fn run() -> Result<ExitCode, String> {
             options.state.display()
         )
     })?;
+    // no session runs yet, so a lock in there was left by one that ended with the executor before this one
+    let _ = sandbox::remove_tree(&options.state.join(session::LOGIN_DIRECTORY));
+    let options = Arc::new(options);
     let control = contracts::bind_private(&options.control).map_err(|error| error.to_string())?;
-    let state = options.state.clone();
-    // the control channel answers at once, also while a session holds the engine's channel
+    let of_control = Arc::clone(&options);
+    // the control channel is served beside the engine's
     std::thread::spawn(move || {
-        for stream in control.incoming() {
-            if let Err(error) = stream.and_then(|stream| programs::serve(&state, stream)) {
-                eprintln!("factory-executor: a connection of the control channel failed: {error}");
-            }
-        }
+        listen(&control, &of_control, "control channel", programs::serve);
     });
     let listener = contracts::bind_private(&options.channel).map_err(|error| error.to_string())?;
-    let options = Arc::new(options);
-    let (orders, taken) = mpsc::channel();
-    let receiving = Arc::clone(&options);
-    // each connection is received on a thread of its own, and the orders are carried out here one at a time
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let (options, orders) = (Arc::clone(&receiving), orders.clone());
-            std::thread::spawn(
-                move || match stream.and_then(|stream| receive(&options, stream)) {
-                    Ok(Some(order)) => {
-                        let _ = orders.send(order);
-                    }
-                    Ok(None) => {}
-                    Err(error) => failed_connection(&error),
-                },
-            );
-        }
-    });
-    for (order, writer) in taken {
-        match carry_out(&options, order, writer) {
-            Ok(Served::Resolved) => {}
-            Ok(Served::Unresolved) => {
-                eprintln!(
-                    "factory-executor: an execution could not be confirmed as ended; the executor takes no more work"
-                );
-                return Ok(ExitCode::from(UNCONFIRMED));
+    listen(&listener, &options, "engine", serve);
+    Ok(())
+}
+
+// One thread has an order or a readiness check from its connection to its report: an isolated execution dies with the
+// thread that started it.
+fn listen(
+    listener: &UnixListener,
+    options: &Arc<Options>,
+    peer: &'static str,
+    serve: fn(&Options, UnixStream) -> io::Result<()>,
+) {
+    for stream in listener.incoming() {
+        let options = Arc::clone(options);
+        let served = std::thread::Builder::new().spawn(move || {
+            if let Err(error) = stream.and_then(|stream| serve(&options, stream)) {
+                failed_connection(peer, &error);
             }
-            Err(error) => failed_connection(&error),
+        });
+        if let Err(error) = served {
+            failed_connection(peer, &error);
         }
     }
-    Ok(ExitCode::SUCCESS)
 }
 
-fn failed_connection(error: &io::Error) {
-    eprintln!("factory-executor: a connection of the engine failed: {error}");
+fn failed_connection(peer: &str, error: &io::Error) {
+    contracts::log(&format!(
+        "factory-executor: a connection of the {peer} failed: {error}"
+    ));
 }
 
-enum Served {
-    Resolved,
-    Unresolved,
+// The connection of an order, closed as the thread of the order ends, also by a panic. The watch of a session holds the
+// socket open too, and the engine would wait for good for a report that never comes.
+struct Closing(UnixStream);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
 }
 
-// The order of a welcomed engine, or none where the connection is already answered.
-fn receive(options: &Options, stream: UnixStream) -> io::Result<Option<(Order, UnixStream)>> {
+fn serve(options: &Options, stream: UnixStream) -> io::Result<()> {
+    let _closing = Closing(stream.try_clone()?);
     contracts::verify_peer(&stream)?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
@@ -161,8 +166,7 @@ fn receive(options: &Options, stream: UnixStream) -> io::Result<Option<(Order, U
             retry_safe: true,
             problems: Vec::new(),
         };
-        write_message(&mut writer, &MachineGreeting::Refused(refusal))?;
-        return Ok(None);
+        return write_message(&mut writer, &MachineGreeting::Refused(refusal));
     };
     write_message(
         &mut writer,
@@ -172,11 +176,7 @@ fn receive(options: &Options, stream: UnixStream) -> io::Result<Option<(Order, U
         },
     )?;
     match read_message::<Order>(&mut reader) {
-        Ok(Order::ReadUnfinished(order)) => {
-            write_message(&mut writer, &operation::unfinished(options, &order))?;
-            Ok(None)
-        }
-        Ok(order) => Ok(Some((order, writer))),
+        Ok(order) => carry_out(options, order, writer),
         Err(error) => {
             let failure = Failure {
                 code: "invalid-order".into(),
@@ -184,15 +184,19 @@ fn receive(options: &Options, stream: UnixStream) -> io::Result<Option<(Order, U
                 retry_safe: true,
                 problems: Vec::new(),
             };
-            write_message(&mut writer, &SessionReport::Refused { failure })?;
-            Ok(None)
+            write_message(&mut writer, &SessionReport::Refused { failure })
         }
     }
 }
 
-fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Result<Served> {
+fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Result<()> {
+    // the engine orders the cleanup or a fresh start of a work while a session it gave up may still be ending
+    let hold = |work: &str| locks::lock(&options.state.join(format!("works/{work}")));
+    // held past the report, so that no order of the work begins between an end that is not confirmed and the exit
+    let _work;
     let (written, refused) = match order {
         Order::RunSession(order) => {
+            _work = hold(&order.work);
             let report = session::run(options, &order, &session::EngineWatch::start(&writer)?);
             let written = write_message(&mut writer, &report);
             match report {
@@ -201,6 +205,7 @@ fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Res
             }
         }
         Order::PrepareWork(order) => {
+            _work = hold(&order.work);
             let report = operation::prepare(options, &order);
             let written = write_message(&mut writer, &report);
             match report {
@@ -209,6 +214,7 @@ fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Res
             }
         }
         Order::PushBranch(order) => {
+            _work = hold(&order.work);
             let report = operation::push(options, &order);
             let written = write_message(&mut writer, &report);
             match report {
@@ -217,32 +223,286 @@ fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Res
             }
         }
         Order::EndWork(order) => {
+            _work = hold(&order.work);
             let report = operation::end(options, &order);
             (write_message(&mut writer, &report), None)
         }
-        // answered as it was received
-        Order::ReadUnfinished(_) => (Ok(()), None),
+        // it only reads, and the owner reads also while a session of the work runs
+        Order::ReadUnfinished(order) => {
+            return write_message(&mut writer, &operation::unfinished(options, &order));
+        }
     };
-    served(written, refused)
+    if let Some(status) = status_after(written, refused) {
+        // the sessions of the other works end with the executor, as in a crash
+        std::process::exit(status);
+    }
+    Ok(())
 }
 
-// An end that could not be confirmed counts also when its report reaches no engine: the engine
-// stops a session by closing the connection, and a gone engine leaves it closed.
-fn served(written: io::Result<()>, refused: Option<Failure>) -> io::Result<Served> {
-    match refused {
-        Some(failure) if failure.code == session::UNRESOLVED => {
-            if let Err(error) = written {
-                failed_connection(&error);
-            }
-            Ok(Served::Unresolved)
-        }
-        _ => written.map(|()| Served::Resolved),
+// The status with which the executor ends after an order, if it ends. An end that could not be confirmed counts also
+// when its report reaches no engine, as where the engine is gone.
+fn status_after(written: io::Result<()>, refused: Option<Failure>) -> Option<i32> {
+    if let Err(error) = written {
+        failed_connection("engine", &error);
     }
+    let failure = refused.filter(|failure| failure.code == UNRESOLVED_EXECUTION)?;
+    contracts::log(&format!(
+        "factory-executor: an execution could not be confirmed as ended; the executor takes no more work: {}",
+        failure.description
+    ));
+    Some(UNCONFIRMED)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::thread;
+
+    use contracts::SessionOrder;
+    use rustix::fs::{CWD, FileType, Mode, OFlags};
+
     use super::*;
+
+    // an executor on a state directory of its own, with the program of the stand-in harness and nothing else named
+    pub fn options(name: &str) -> Options {
+        let state = std::env::temp_dir().join(format!("executor-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&state);
+        Options {
+            channel: PathBuf::new(),
+            control: PathBuf::new(),
+            state,
+            harness: Some("/usr/bin/true".into()),
+            scenes: None,
+            stand_in_silence: Duration::ZERO,
+            git_limit: sessions::SILENCE,
+            owner_home: None,
+            roles: PathBuf::new(),
+        }
+    }
+
+    pub fn session_order(repositories: serde_json::Value) -> SessionOrder {
+        serde_json::from_value(serde_json::json!({
+            "work": "w1", "step": "Build", "visit": 1, "harness": session::STAND_IN, "configuration": null,
+            "skill": null, "skills": [], "request": "", "start": {"start": "first"},
+            "branch": "factory/main/w1", "toolchains": [], "reason": null, "answered": [],
+            "repositories": repositories,
+            "folder": [], "standing_answers": "", "instructions": [], "earlier": [],
+        }))
+        .unwrap()
+    }
+
+    // the orders that start an isolated execution: the preparation of a session, a push and a session of w1
+    fn isolated_orders() -> [serde_json::Value; 3] {
+        let session = Order::RunSession(Box::new(session_order(serde_json::json!([]))));
+        [
+            serde_json::json!({"order": "prepare-work", "work": "w1", "harness": session::STAND_IN,
+                "configuration": null, "toolchains": [], "host_tools": [],
+                "repositories": [{"name": "api", "address": "github:owner/api", "base": "main"}]}),
+            serde_json::json!({"order": "push-branch", "work": "w1", "repository": "api",
+                "commit": "0".repeat(40), "slug": "owner/api", "branch": "factory/main/w1"}),
+            serde_json::to_value(session).unwrap(),
+        ]
+    }
+
+    // the mirror of github:owner/api with one commit and no remote, which the executor takes as it is
+    pub fn mirror(options: &Options) -> PathBuf {
+        let mirror = options.state.join("mirrors/github/owner/api.git");
+        fs::create_dir_all(&mirror).unwrap();
+        fs::write(mirror.join("notes.md"), "base\n").unwrap();
+        for command in [
+            "git init --quiet --initial-branch=main",
+            "git add --all",
+            "git commit --quiet --message base",
+        ] {
+            shell(&mirror, command);
+        }
+        mirror
+    }
+
+    // what a shell command of the test in the directory prints, with an identity for its Git
+    pub fn shell(directory: &Path, command: &str) -> String {
+        let mut shell = Command::new("sh");
+        shell.args(["-ec", command]).current_dir(directory).envs([
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_AUTHOR_NAME", "test"),
+            ("GIT_AUTHOR_EMAIL", "test@localhost"),
+            ("GIT_COMMITTER_NAME", "test"),
+            ("GIT_COMMITTER_EMAIL", "test@localhost"),
+        ]);
+        let ran = sandbox::run_unisolated(&mut shell).unwrap();
+        let told = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "{command}: {told}");
+        String::from_utf8(ran.stdout).unwrap()
+    }
+
+    // a program in the directory, with which the PATH of a child process of the test begins
+    pub fn program(directory: &Path, name: &str, script: &str) {
+        fs::write(directory.join("script"), script).unwrap();
+        // `install` writes the program, so no other test of this process holds it open while it is started
+        let mut install = Command::new("install");
+        install.args(["-m", "755", "script", name]);
+        assert!(install.current_dir(directory).status().unwrap().success());
+    }
+
+    // Makes every Git in the repository stand at the configuration it reads, which is a pipe from now on. The call this
+    // gives waits for the first of them, puts the file back for those after it, and gives the end of the pipe at which
+    // that Git waits, with the content it waits for.
+    pub fn hold_git(repository: &Path) -> impl FnOnce() -> (File, Vec<u8>) + use<> {
+        let config = repository.join(".git/config");
+        let content = fs::read(&config).unwrap();
+        fs::remove_file(&config).unwrap();
+        let mode = Mode::RUSR | Mode::WUSR;
+        rustix::fs::mknodat(CWD, &config, FileType::Fifo, mode, 0).unwrap();
+        move || {
+            let mut writes = File::options();
+            // with NONBLOCK the pipe opens only where a Git reads it
+            writes
+                .write(true)
+                .custom_flags(OFlags::NONBLOCK.bits() as i32);
+            let pipe = (0..500).find_map(|_| {
+                thread::sleep(Duration::from_millis(20));
+                writes.open(&config).ok()
+            });
+            fs::remove_file(&config).unwrap();
+            fs::write(&config, &content).unwrap();
+            (pipe.expect("no Git came into the repository"), content)
+        }
+    }
+
+    // Holds the next Git in the mirror. The call this gives waits for that Git, has another order ask for the mirror
+    // and lets Git go on. It tells whether that order entered beside Git, and gives the channel on which the order says
+    // that it entered.
+    pub fn hold_next_git(mirror: &Path) -> impl FnOnce() -> (bool, mpsc::Receiver<()>) {
+        let (mirror, held) = (mirror.to_path_buf(), hold_git(mirror));
+        move || {
+            let (mut pipe, content) = held();
+            let (says, entered) = mpsc::channel();
+            thread::spawn(move || {
+                let _held = locks::lock(&mirror);
+                says.send(())
+            });
+            let beside_git = entered.recv_timeout(Duration::from_millis(200)).is_ok();
+            pipe.write_all(&content).unwrap();
+            (beside_git, entered)
+        }
+    }
+
+    // Runs a test of this program once more, on this machine as the arguments of bubblewrap change it and with the
+    // directory alone on the PATH, and gives what the test printed.
+    pub fn on_a_machine(directory: &Path, arguments: &[&str], test: &str) -> String {
+        let ran = Command::new(sandbox::BUBBLEWRAP)
+            .current_dir(directory)
+            .args(["--dev-bind", "/", "/"])
+            .args(arguments)
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "--show-output", test])
+            .env("FACTORY_TEST_MACHINE", "")
+            .env("GIT_DIR", "/nowhere")
+            .env("PATH", directory)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&ran.stdout).into_owned()
+    }
+
+    #[test]
+    fn an_order_waits_for_the_one_before_it_on_its_work_and_for_none_of_another_work() {
+        let options = Arc::new(options("orders"));
+        let (says, heard) = mpsc::channel();
+        let orders = |work: &'static str| {
+            // a preparation with no repository and a push of one that handed nothing over ask the hosting nothing
+            for order in [
+                serde_json::json!({"order": "prepare-work", "work": work, "harness": session::STAND_IN,
+                    "configuration": null, "repositories": [], "toolchains": [], "host_tools": []}),
+                serde_json::json!({"order": "push-branch", "work": work, "repository": "api",
+                    "commit": "", "slug": "", "branch": ""}),
+                serde_json::json!({"order": "end-work", "work": work}),
+            ] {
+                let order = serde_json::from_value(order).unwrap();
+                let (options, says) = (Arc::clone(&options), says.clone());
+                thread::spawn(move || {
+                    let (_engine, connection) = UnixStream::pair().unwrap();
+                    let _ = carry_out(&options, order, connection);
+                    says.send(work)
+                });
+            }
+        };
+        // an order of w1 is being carried out, as that of a session which the engine gave up and which still ends
+        let first = locks::lock(&options.state.join("works/w1"));
+        orders("w1");
+        orders("w2");
+        let next = || heard.recv_timeout(Duration::from_secs(10));
+        assert_eq!([next(), next(), next()], [Ok("w2"); 3]);
+        assert!(heard.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(first);
+        assert_eq!([next(), next(), next()], [Ok("w1"); 3]);
+    }
+
+    #[test]
+    fn a_session_the_engine_gave_up_before_its_turn_makes_nothing_after_the_cleanup() {
+        let options = options("given-up");
+        let (engine, connection) = UnixStream::pair().unwrap();
+        let order = Order::RunSession(Box::new(session_order(serde_json::json!([]))));
+        // an engine is lost and the next one orders the cleanup, which may be done first where the order of the
+        // session is long to read
+        let cleanup = locks::lock(&options.state.join("works/w1"));
+        let carried_out = thread::scope(|scope| {
+            let session = scope.spawn(|| carry_out(&options, order, connection));
+            // the session comes to the lock meanwhile, and waits there for its turn
+            thread::sleep(Duration::from_millis(200));
+            // closed at once, also where a child of another test holds this end for a moment between its fork and its exec
+            engine.shutdown(std::net::Shutdown::Both).unwrap();
+            drop(cleanup);
+            session.join().unwrap()
+        });
+        assert!(!options.state.join("works/w1").exists());
+        assert!(carried_out.is_err());
+    }
+
+    #[test]
+    fn the_connection_of_an_order_ends_with_it_although_the_watch_of_its_session_holds_it_too() {
+        let (mut engine, connection) = UnixStream::pair().unwrap();
+        let hello = Hello {
+            component: "factory-engine".into(),
+            version: VERSION.into(),
+            protocol: contracts::machine_protocol(),
+        };
+        write_message(&mut engine, &hello).unwrap();
+        // with no program of its harness on this machine the session is refused once its watch has begun
+        let mut order = session_order(serde_json::json!([]));
+        order.harness = session::CLAUDE_CODE.into();
+        write_message(&mut engine, &Order::RunSession(Box::new(order))).unwrap();
+        serve(&options("order-over"), connection).unwrap();
+        let limit = Some(Duration::from_secs(10));
+        engine.set_read_timeout(limit).unwrap();
+        let mut told = String::new();
+        engine.read_to_string(&mut told).unwrap();
+        let refused = "no location of the program of claude-code is named on this machine";
+        assert!(told.contains(refused), "{told}");
+    }
+
+    #[test]
+    fn an_order_whose_thread_dies_closes_its_connection_and_frees_its_work() {
+        let work = options("order-dead").state.join("works/w1");
+        let (mut engine, connection) = UnixStream::pair().unwrap();
+        let place = work.clone();
+        // it dies with what the thread of a session holds
+        let order = thread::spawn(move || {
+            let _closing = Closing(connection.try_clone().unwrap());
+            let _work = locks::lock(&place);
+            let _watch = session::EngineWatch::start(&connection).unwrap();
+            panic!("the thread of this order dies");
+        });
+        assert!(order.join().is_err());
+        let limit = Some(Duration::from_secs(10));
+        engine.set_read_timeout(limit).unwrap();
+        assert_eq!(engine.read(&mut [0]).unwrap(), 0);
+        drop(locks::lock(&work));
+    }
 
     #[test]
     fn an_end_that_could_not_be_confirmed_counts_also_when_the_engine_cannot_be_told() {
@@ -254,21 +514,186 @@ mod tests {
                 problems: Vec::new(),
             })
         };
-        // the engine stops a session by closing the connection of its order
+        // the engine is gone
         let closed = || Err(io::Error::from(io::ErrorKind::BrokenPipe));
-        assert!(matches!(
-            served(closed(), refused(session::UNRESOLVED)),
-            Ok(Served::Unresolved)
-        ));
-        assert!(matches!(
-            served(Ok(()), refused(session::UNRESOLVED)),
-            Ok(Served::Unresolved)
-        ));
-        assert!(matches!(
-            served(Ok(()), refused("executor-failed")),
-            Ok(Served::Resolved)
-        ));
-        assert!(served(closed(), refused("executor-failed")).is_err());
-        assert!(served(closed(), None).is_err());
+        for written in [|| Ok(()), closed] {
+            assert_eq!(
+                status_after(written(), refused(UNRESOLVED_EXECUTION)),
+                Some(10)
+            );
+            assert_eq!(status_after(written(), refused("executor-failed")), None);
+            assert_eq!(status_after(written(), None), None);
+        }
+    }
+
+    #[test]
+    fn an_end_that_could_not_be_confirmed_counts_also_when_the_log_is_full() {
+        // the test above once more, in a process that cannot write its standard error
+        let name =
+            "tests::an_end_that_could_not_be_confirmed_counts_also_when_the_engine_cannot_be_told";
+        let ran = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", name])
+            .stderr(File::options().write(true).open("/dev/full").unwrap())
+            .output()
+            .unwrap();
+        let told = String::from_utf8_lossy(&ran.stdout);
+        assert!(told.contains("test result: ok. 1 passed"), "{told}");
+    }
+
+    #[test]
+    fn an_end_that_could_not_be_confirmed_counts_also_at_a_preparation_and_at_a_push() {
+        if let Ok(order) = std::env::var("FACTORY_TEST_UNCONFIRMED") {
+            // this process takes the orphans of its executions and reaps none, so the init of each stays there
+            let take_orphans = || {
+                let own = Some(rustix::process::getpid());
+                rustix::process::set_child_subreaper(own).unwrap();
+            };
+            match std::env::var_os("FACTORY_TEST_FIRST_GIT") {
+                None => take_orphans(),
+                // only from the first Git of the order on, which waits at its configuration, a pipe; its bubblewrap is
+                // stopped there, so it runs past its limit, and nothing reaps the init that is then ended by force
+                Some(config) => {
+                    thread::spawn(move || {
+                        let _pipe = File::options().write(true).open(config).unwrap();
+                        take_orphans();
+                        let own = std::process::id().to_string();
+                        let mut stop = Command::new("pkill");
+                        stop.args(["-STOP", "-x", "-P", &own, "bwrap"]);
+                        assert!(stop.status().unwrap().success());
+                    });
+                }
+            }
+            let state = std::env::current_dir().unwrap();
+            let options = Options {
+                state,
+                git_limit: Duration::from_secs(2),
+                ..options("unconfirmed")
+            };
+            let (_engine, connection) = UnixStream::pair().unwrap();
+            let order = serde_json::from_str(&order).unwrap();
+            return carry_out(&options, order, connection).unwrap();
+        }
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let state = options("unconfirmed").state;
+        // a preparation, a push and a session run their first Git in these, without a network, and never get past it
+        let [mirror, handed_over, clone] = [
+            "mirrors/github/owner/api.git",
+            "works/w1/verification/api.git",
+            "works/w1/repositories/web/.git",
+        ]
+        .map(|place| {
+            let place = state.join(place);
+            fs::create_dir_all(place.join("objects")).unwrap();
+            fs::create_dir(place.join("refs")).unwrap();
+            fs::write(place.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            let config = place.join("config");
+            let mode = Mode::RUSR | Mode::WUSR;
+            rustix::fs::mknodat(CWD, &config, FileType::Fifo, mode, 0).unwrap();
+            Some(config)
+        });
+        let identity = "[user]\nname = test\nemail = test@localhost\n";
+        fs::write(state.join("gitconfig"), identity).unwrap();
+        program(&state, "gh", "#!/bin/sh\necho token\n");
+        let name =
+            "tests::an_end_that_could_not_be_confirmed_counts_also_at_a_preparation_and_at_a_push";
+        let carried_out = |order: &serde_json::Value, first_git: Option<PathBuf>, at: &str| {
+            // this test once more, in a process that ends as the executor does
+            let ran = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture", name])
+                .current_dir(&state)
+                .env("FACTORY_TEST_UNCONFIRMED", order.to_string())
+                .envs(first_git.map(|config| ("FACTORY_TEST_FIRST_GIT", config)))
+                .env("GIT_CONFIG_GLOBAL", state.join("gitconfig"))
+                .env("PATH", format!("{}:/usr/bin:/bin", state.display()))
+                .output()
+                .unwrap();
+            let told = String::from_utf8_lossy(&ran.stderr);
+            assert_eq!(ran.status.code(), Some(10), "{order}: {told}");
+            let unconfirmed = format!("work w1: {at}: unresolved execution: ");
+            assert!(told.contains(&unconfirmed), "{order}: {told}");
+            // beside a Git that may still run in it
+            assert!(!told.contains("is made anew"), "{order}: {told}");
+        };
+        let [prepare, push, session] = isolated_orders();
+        let mut in_clone = session.clone();
+        in_clone["repositories"] = serde_json::json!([{"name": "web", "writable": true,
+            "address": "github:owner/api", "start": "0".repeat(40), "commit": null}]);
+        // where nothing is confirmed from the start on, the order is refused for the execution of its gate
+        let gate = "this machine runs no isolated execution";
+        thread::scope(|scope| {
+            for (order, first_git, at) in [
+                (&prepare, None, gate),
+                (&push, None, gate),
+                (&session, None, gate),
+                (&prepare, mirror, "cannot refresh the mirror of api"),
+                (&push, handed_over, "cannot push api"),
+                (&in_clone, clone, "repository web"),
+            ] {
+                let carried_out = &carried_out;
+                scope.spawn(move || carried_out(order, first_git, at));
+            }
+        });
+        fs::remove_dir_all(&state).unwrap();
+    }
+
+    #[test]
+    fn a_machine_that_is_not_ready_refuses_the_orders_of_an_isolated_execution_and_no_other() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let options = options("old-git");
+        // without a commit that was handed over a push ends before it starts anything
+        let handed_over = options.state.join("works/w1/verification/api.git");
+        fs::create_dir_all(&handed_over).unwrap();
+        fs::write(handed_over.join("HEAD"), "").unwrap();
+        if std::env::var_os("FACTORY_TEST_MACHINE").is_none() {
+            // the Git of the operations is the old one, and the PATH holds none
+            let git = "#!/bin/sh\n[ \"$*\" = --version ] && echo git version 2.30.0\n";
+            program(&options.state, "old-git", git);
+            let machine = ["--ro-bind", "old-git", repositories::GIT];
+            let test = "tests::a_machine_that_is_not_ready_refuses_the_orders_of_an_isolated_execution_and_no_other";
+            let told = on_a_machine(&options.state, &machine, test);
+            assert!(told.contains("test result: ok. 1 passed"), "{told}");
+            return fs::remove_dir_all(&options.state).unwrap();
+        }
+        let report = |order| {
+            let (engine, connection) = UnixStream::pair().unwrap();
+            let order = serde_json::from_value(order).unwrap();
+            carry_out(&options, order, connection).unwrap();
+            let mut report = String::new();
+            BufReader::new(engine).read_line(&mut report).unwrap();
+            report
+        };
+        let refused = r#":"refused","failure":{"code":"executor-failed","description":"this machine runs no isolated execution: git: 2.30.0 is older than the minimum 2.32.0; see factory check""#;
+        for order in isolated_orders() {
+            let report = report(order);
+            assert!(report.contains(refused), "{report}");
+        }
+        // an order that lacks its harness or its commit names that, and not the machine
+        let [mut prepare, mut push, mut session] = isolated_orders();
+        prepare["harness"] = session::CLAUDE_CODE.into();
+        session["harness"] = session::CLAUDE_CODE.into();
+        push["repository"] = "web".into();
+        let no_program = "\"no location of the program of claude-code is named on this machine";
+        let no_commit = "\"no commit of web was handed over on this machine";
+        for (order, missing) in [
+            (prepare, no_program),
+            (session, no_program),
+            (push, no_commit),
+        ] {
+            let report = report(order);
+            assert!(report.contains(missing), "{report}");
+        }
+        let read = serde_json::json!({"order": "read-unfinished", "work": "w1", "path": null});
+        let found = "{\"unfinished\":\"found\",\"files\":[],\"asked\":null}\n";
+        assert_eq!(report(read), found);
+        let ended = report(serde_json::json!({"order": "end-work", "work": "w1"}));
+        assert_eq!(ended, "{\"end\":\"removed\"}\n");
+        assert!(!options.state.join("works/w1").exists());
+        fs::remove_dir_all(&options.state).unwrap();
     }
 }

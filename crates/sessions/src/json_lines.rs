@@ -1,17 +1,18 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::PathBuf;
 use std::process::ChildStdin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use sandbox::{Execution, Isolated};
+use sandbox::{Execution, Exit, Isolated};
 use serde_json::Value;
 
 use crate::claude_code::drain;
-use crate::harness::{OverLimit, exceeded};
+use crate::harness::{Observation, OverLimit, cut, ended, exceeded};
 
 const OUTPUT: &str = "the harness output";
 const LINE: &str = "a line of the harness output";
@@ -119,6 +120,8 @@ pub(crate) struct JsonLines {
     writer: Option<SyncSender<Vec<u8>>>,
     lines: Receiver<Line>,
     errors_over: Arc<AtomicBool>,
+    // the thread that writes the log gives its path out only as it ends, so that no one reads it without its last words
+    log: Option<JoinHandle<PathBuf>>,
     failure: Option<Broken>,
     closed_since: Option<Instant>,
     heard: Instant,
@@ -126,7 +129,9 @@ pub(crate) struct JsonLines {
 }
 
 impl JsonLines {
-    pub fn start(execution: &Execution, log: File, caps: Caps) -> io::Result<JsonLines> {
+    // `log` keeps the error output of the harness, written anew for every session
+    pub fn start(execution: &Execution, log: PathBuf, caps: Caps) -> io::Result<JsonLines> {
+        let file = File::create(&log)?;
         let mut isolated = sandbox::start_piped(execution)?;
         let (stdin, stdout, stderr) = match (
             isolated.take_stdin(),
@@ -142,12 +147,16 @@ impl JsonLines {
         thread::spawn(move || write_lines(stdin, written));
         let errors_over = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&errors_over);
-        thread::spawn(move || drain(stderr, log, caps.errors, flag));
+        let log = thread::spawn(move || {
+            drain(stderr, file, caps.errors, flag);
+            log
+        });
         Ok(JsonLines {
             isolated,
             writer: Some(writer),
             lines,
             errors_over,
+            log: Some(log),
             failure: None,
             closed_since: None,
             heard: Instant::now(),
@@ -167,8 +176,23 @@ impl JsonLines {
         }
     }
 
+    // What an error of the handshake comes to. A harness that was killed from outside or lost a role before it answered
+    // its start has not refused it: `observe` tells that end, as it does in a session that has begun. The sign of a cut
+    // wins over a kill, as it does there, and not over a lost role: a login may fail for the lost network alone.
+    pub fn failed_start(&mut self, error: io::Error) -> io::Result<()> {
+        match self.isolated.try_wait()?.map(ended) {
+            Some(Observation::RoleLost(_)) => Ok(()),
+            Some(Observation::Exited(Exit::Signal(_))) if cut(&error).is_none() => Ok(()),
+            _ => Err(error),
+        }
+    }
+
     pub fn close_input(&mut self) {
         drop(self.writer.take());
+    }
+
+    pub fn log_file(&mut self) -> Option<PathBuf> {
+        self.log.take()?.join().ok()
     }
 
     pub fn fail(&mut self, over: OverLimit) -> io::Error {
