@@ -48,6 +48,8 @@ pub(crate) struct Transcript {
     compactions_counted: usize,
     // a call was answered whose tokens no file tells, as that of a web search
     uncounted: bool,
+    // the message of the last tool call of the main conversation
+    called: Option<String>,
     // the total Claude Code writes of itself as it ends
     own_total: Option<u64>,
     asked: Option<Asked>,
@@ -83,9 +85,14 @@ impl Transcript {
             Some("assistant") => {
                 // An error of the API ends the turn, mostly with no `turn_duration` behind it. Where the turn goes on,
                 // Claude Code writes `tool_use` as the stop reason of the error: behind a tool call, which runs all the
-                // same, and where the next try leaves out an image or a document that the API refused.
-                let failed = record["isApiErrorMessage"] == true
-                    && record["message"]["stop_reason"] != "tool_use";
+                // same, and where the next try leaves out an image or a document that the API refused. A refusal by the
+                // safeguards keeps its own stop reason also behind a tool call, and names the message it cut.
+                let goes_on = record["message"]["stop_reason"] == "tool_use"
+                    || self
+                        .called
+                        .as_deref()
+                        .is_some_and(|called| record["refusedMessageId"] == called);
+                let failed = record["isApiErrorMessage"] == true && !goes_on;
                 self.turns_ended += u32::from(failed);
                 self.failure = failed.then(|| said(&record, "no reason given"));
                 if record["error"] == "authentication_failed" {
@@ -107,6 +114,12 @@ impl Transcript {
                     if self.context_at_start.is_none() {
                         self.context_at_start = input(&record);
                     }
+                }
+                if blocks(&record)
+                    .iter()
+                    .any(|block| block["type"] == "tool_use")
+                {
+                    self.called = record["message"]["id"].as_str().map(str::to_string);
                 }
                 self.count(&record);
             }
@@ -349,8 +362,12 @@ mod tests {
                 "stop_sequence",
                 1,
             ),
+            // a refusal by the safeguards behind the tool call of the message it names, and one behind text alone
+            (r#""refusedMessageId":"m1""#, "refusal", 0),
+            (r#""refusedMessageId":"m2""#, "refusal", 1),
         ] {
             let mut transcript = Transcript::default();
+            transcript.read_main(&assistant("m1", 5, r#"[{"type":"tool_use","id":"t1"}]"#));
             transcript.read_main(&format!(
                 r#"{{"type":"assistant","isApiErrorMessage":true,{told},"message":{{"model":"<synthetic>","stop_reason":"{stop_reason}","content":[]}}}}"#
             ));
