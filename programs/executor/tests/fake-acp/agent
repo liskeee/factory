@@ -52,6 +52,7 @@ def options():
 
 prompts = 0
 held = None
+failing = None
 for line in sys.stdin:
     message = json.loads(line)
     method = message.get("method")
@@ -69,6 +70,13 @@ for line in sys.stdin:
             chosen[message["params"]["configId"]] = message["params"]["value"]
         update("ses_1", {"sessionUpdate": "config_option_update", "configOptions": options()})
         send({"id": ident, "result": {"configOptions": options()}})
+    elif method == "session/prompt" and (failing or "Fail with " in message["params"]["prompt"][0]["text"]):
+        # this prompt and every later one end in the error of that name, in the form of OpenCode 2.4.1
+        text = message["params"]["prompt"][0]["text"]
+        failing = failing or text.split("Fail with ")[1].split()[0]
+        send({"id": ident, "error": {"code": -32603, "message": "Internal error: The usage limit has been reached\x1b", "data": {"service": "session", "errorName": failing}}})
+        if "and exit" in text:
+            break
     elif method == "session/prompt" and "Be killed." in message["params"]["prompt"][0]["text"]:
         sys.stderr.write("out of memory\n\x1b[31mgiving up\n")
         sys.stderr.flush()

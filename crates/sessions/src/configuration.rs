@@ -59,6 +59,9 @@ pub struct AcpConfiguration {
     // naming the tool is the only declaration of the capability live question
     #[serde(default)]
     pub question_tool: Option<String>,
+    // the names, in `data.errorName` of a failed prompt, of the errors that say the limit of the harness is spent
+    #[serde(default)]
+    pub limit_errors: Vec<String>,
     #[serde(default)]
     pub token_usage: bool,
     pub versions: Vec<String>,
@@ -170,6 +173,12 @@ impl AcpConfiguration {
         }
         for tool in self.tools.iter().filter(|tool| !name_at_version(tool)) {
             fault("tools", format!("`{tool}` is no name@version"));
+        }
+        if self.limit_errors.iter().any(String::is_empty) {
+            fault(
+                "limit_errors",
+                "an error that says the limit is spent has an empty name".into(),
+            );
         }
         if self.session_limit == 0 {
             fault(
@@ -418,6 +427,22 @@ mod tests {
                 ("session_limit", "the session limit is a whole number from 1".into()),
                 ("versions", "a configuration names the versions it was run against".into()),
             ]
+        );
+    }
+
+    #[test]
+    fn the_errors_of_a_spent_limit_are_named_and_declare_no_capability() {
+        let plain = AcpConfiguration::read(ADDED).unwrap();
+        assert!(plain.limit_errors.is_empty());
+        let named = AcpConfiguration::read(&with(r#""limit_errors": ["provider.quota"]"#)).unwrap();
+        assert_eq!(named.limit_errors, ["provider.quota"]);
+        assert_eq!(named.capabilities(), plain.capabilities());
+        assert_eq!(
+            faults(&with(r#""limit_errors": ["", "provider.quota", ""]"#)),
+            [(
+                "limit_errors",
+                "an error that says the limit is spent has an empty name".to_string()
+            )]
         );
     }
 

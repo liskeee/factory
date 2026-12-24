@@ -46,6 +46,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn no_error_of_a_spent_limit_is_named_since_none_was_seen() {
+        assert!(antigravity().limit_errors.is_empty());
+    }
+
+    #[test]
     fn each_class_names_a_model_and_its_effort() {
         let antigravity = antigravity();
         let model = |class| {

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use contracts::{
     FILE_LIMIT, FOLDER_LIMIT, Failure, FolderFile, LimitWindow, Progress, RepositoryCommit,
-    SessionOrder, SessionReport, SessionStart, SessionUsage, write_message,
+    SessionCause, SessionOrder, SessionReport, SessionStart, SessionUsage, write_message,
 };
 use repositories::{Handed, WorkClone};
 use sandbox::{Execution, Exit, Grant, Killer, Mediation, Role, SESSION_HOME};
@@ -168,6 +168,7 @@ pub fn run(options: &Options, order: &SessionOrder, engine: &EngineWatch) -> Ses
                     "the {role} of the session was not ready, so the session did not start"
                 ),
                 known: true,
+                cause: None,
                 usage: SessionUsage::default(),
             }
         }
@@ -732,6 +733,7 @@ fn stopped(error: Failed, session: &mut dyn HarnessSession) -> Result<SessionRep
         Failed::Other(reason) => Ok(SessionReport::Unfinished {
             reason,
             known: true,
+            cause: None,
             usage: usage(session),
         }),
         error => Err(error),
@@ -778,10 +780,13 @@ impl Supervised<'_> {
         let mut reminded = false;
         let mut remarked = Vec::new();
         loop {
-            let observation = self
-                .session
-                .observe()
-                .map_err(|error| failed("the session", error))?;
+            let observation = match self.session.observe() {
+                Ok(observation) => observation,
+                Err(error) => match sessions::cut(&error) {
+                    Some(sign) => return self.cut(sign),
+                    None => return Err(failed("the session", error)),
+                },
+            };
             if let Observation::RoleLost(role) = observation {
                 return Ok(self.lost(role));
             }
@@ -844,16 +849,14 @@ impl Supervised<'_> {
                 }
                 Observation::TurnEnded => {
                     self.stop()?;
-                    return Ok(self.unfinished(
+                    return Ok(self.no_result(
                         "the session ended its turn with no result file after the reminder".into(),
-                        true,
                     ));
                 }
                 Observation::Exited(Exit::Code(status)) => {
-                    return Ok(self.unfinished(
-                        format!("the session exited with status {status} and no result file"),
-                        true,
-                    ));
+                    return Ok(self.no_result(format!(
+                        "the session exited with status {status} and no result file"
+                    )));
                 }
                 Observation::Exited(Exit::Signal(signal)) => return Ok(self.killed(signal)),
                 Observation::Silent => {
@@ -929,10 +932,45 @@ impl Supervised<'_> {
         self.unfinished(reason, false)
     }
 
+    // A valid result that the session left before its harness cut it stands, as that of a killed harness does.
+    // shortcut: the handover does not tell the limit, so the next session on the harness starts and is cut as well; let
+    // the handover carry the cause once such a start is seen to cost more than seconds
+    fn cut(&mut self, sign: &sessions::Cut) -> Result<SessionReport, Failed> {
+        match self.hand_over(None) {
+            handed @ (Ok(SessionReport::HandedOver { .. }) | Err(Failed::Unresolved(_))) => {
+                return handed;
+            }
+            // the harness is limited also where the machine fails here
+            Err(Failed::Other(error)) => {
+                self.log(&format!(
+                    "cannot hand over what the cut session left: {error}"
+                ));
+            }
+            _ => {}
+        }
+        // the stop may be what failed, so the session is stopped once more
+        let reason = contracts::escaped(&sign.reason);
+        let mut report = stopped(Failed::Other(reason), self.session)?;
+        if let SessionReport::Unfinished { cause, .. } = &mut report {
+            let sessions::Cause::Limit { resets_at } = sign.cause;
+            *cause = Some(SessionCause::Limit { resets_at });
+        }
+        Ok(report)
+    }
+
+    // where the last turn ended in an error, the reason ends with what the harness said of it
+    fn no_result(&mut self, mut reason: String) -> SessionReport {
+        if let Some(said) = self.session.turn_error() {
+            reason = format!("{reason}: {}", contracts::escaped(said));
+        }
+        self.unfinished(reason, true)
+    }
+
     fn unfinished(&mut self, reason: String, known: bool) -> SessionReport {
         SessionReport::Unfinished {
             reason,
             known,
+            cause: None,
             usage: usage(self.session),
         }
     }
@@ -1541,12 +1579,20 @@ exit 1
         fs::remove_dir_all(&options.state).unwrap();
     }
 
-    // a session at its stop, whose end is confirmed or, with a namespace, is not
-    struct Stopping(Option<u64>);
+    // a session that the limit of its harness cut, with the errors of its stops in reverse; a stop with none ends it
+    struct Stopping(Vec<io::Error>);
+
+    fn unresolved() -> io::Error {
+        io::Error::other(sandbox::Unresolved { namespace: 7 })
+    }
 
     impl HarnessSession for Stopping {
         fn observe(&mut self) -> io::Result<Observation> {
-            unreachable!()
+            let resets_at = Some(1_788_000_000);
+            Err(io::Error::other(sessions::Cut {
+                reason: "Fake has reached its usage limit: spent\u{1b}".into(),
+                cause: sessions::Cause::Limit { resets_at },
+            }))
         }
 
         fn remark(&mut self, _: &str) -> io::Result<()> {
@@ -1554,8 +1600,8 @@ exit 1
         }
 
         fn stop(&mut self) -> io::Result<Observation> {
-            match self.0 {
-                Some(namespace) => Err(io::Error::other(sandbox::Unresolved { namespace })),
+            match self.0.pop() {
+                Some(error) => Err(error),
                 None => Ok(Observation::Exited(Exit::Code(0))),
             }
         }
@@ -1576,25 +1622,97 @@ exit 1
     fn an_error_ends_a_session_unfinished_with_its_usage_unless_its_end_is_not_confirmed() {
         let error = || Failed::Other("the session: no valid UTF-8".into());
         assert!(matches!(
-            stopped(error(), &mut Stopping(None)),
-            Ok(SessionReport::Unfinished { reason, known: true, usage })
+            stopped(error(), &mut Stopping(vec![])),
+            Ok(SessionReport::Unfinished { reason, known: true, cause: None, usage })
                 if reason == "the session: no valid UTF-8" && usage.tokens == Some(1500)
         ));
         assert!(matches!(
-            stopped(error(), &mut Stopping(Some(7))),
+            stopped(error(), &mut Stopping(vec![unresolved()])),
             Err(Failed::Unresolved(description))
                 if description == "the session: unresolved execution: processes of pid namespace 7 are still alive"
         ));
-        let unresolved = Failed::Unresolved("the session: unresolved execution".into());
+        let earlier = Failed::Unresolved("the session: unresolved execution".into());
         assert!(matches!(
-            stopped(unresolved, &mut Stopping(None)),
+            stopped(earlier, &mut Stopping(vec![])),
             Err(Failed::Unresolved(_))
         ));
         let not_ready = Failed::NotReady(Role::Mediator, "the network mediator".into());
         assert!(matches!(
-            stopped(not_ready, &mut Stopping(None)),
+            stopped(not_ready, &mut Stopping(vec![])),
             Err(Failed::NotReady(Role::Mediator, _))
         ));
+    }
+
+    #[test]
+    fn a_session_its_harness_cut_ends_by_the_limit_unless_its_result_can_be_handed_over() {
+        let root = std::env::temp_dir().join(format!("session-cut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let at = |place: &str| root.join(place);
+        let layout = Layout {
+            folder: at("folder"),
+            inputs: at("inputs"),
+            result: at("result"),
+            result_file: at("result/result.json"),
+            repositories: at("repositories"),
+            home: at("home"),
+            cache: at("cache"),
+            runtime: at("run"),
+            login: at("login"),
+            skills: at("skills"),
+        };
+        let api = at("repositories/api");
+        for directory in [&layout.folder, &layout.result, &api.join(".git")] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        let api = [HeldClone {
+            name: "api".into(),
+            writable: true,
+            start: "0".repeat(40),
+            clone: WorkClone::ensure(&at("mirror"), &api).unwrap(),
+        }];
+        // a file in the place where the executor checks the commits of api, so the check itself fails
+        fs::write(at("verification"), "").unwrap();
+        let order = crate::tests::session_order(serde_json::json!([]));
+        let ended = |clones: &[HeldClone], stops| {
+            Supervised {
+                session: &mut Stopping(stops),
+                order: &order,
+                layout: &layout,
+                clones,
+                identity: &("test".into(), "test@localhost".into()),
+                engine: &EngineWatch::default(),
+            }
+            .run()
+        };
+        let by_the_limit = |report| {
+            matches!(
+                report,
+                Ok(SessionReport::Unfinished {
+                    reason,
+                    known: true,
+                    cause: Some(SessionCause::Limit { resets_at: Some(1_788_000_000) }),
+                    usage,
+                }) if reason == "Fake has reached its usage limit: spent\\u{1b}"
+                    && usage.tokens == Some(1500)
+            )
+        };
+
+        assert!(by_the_limit(ended(&[], vec![])), "it left no result");
+        fs::write(&layout.result_file, r#"{"verdict":"passed"}"#).unwrap();
+        assert!(matches!(
+            ended(&[], vec![]),
+            Ok(SessionReport::HandedOver { .. })
+        ));
+        assert!(
+            by_the_limit(ended(&api, vec![])),
+            "a check that failed hid the limit"
+        );
+        // an end that is not confirmed is told before the limit, also where the first stop failed for another reason
+        let unreadable = io::Error::other("cannot read /proc");
+        for stops in [vec![unresolved()], vec![unresolved(), unreadable]] {
+            assert!(matches!(ended(&[], stops), Err(Failed::Unresolved(_))));
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

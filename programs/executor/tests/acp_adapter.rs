@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use sandbox::{Execution, Exit, Grant, Mediation};
 use serde_json::{Value, json};
 use sessions::{
-    Acp, AcpConfiguration, AcpLaunch, AcpSession, HarnessSession, LiveQuestion, Observation,
+    Acp, AcpConfiguration, AcpLaunch, AcpSession, Cause, Cut, HarnessSession, LiveQuestion,
+    Observation,
 };
 
 const ROLES: &str = env!("CARGO_BIN_EXE_factory-executor");
@@ -25,6 +26,7 @@ fn fake_agent() -> AcpConfiguration {
             "models": {"strong": {"model": "x/sol"}, "standard": {"model": "x/terra"}, "fast": {"model": "x/luna"}},
             "refused": ["refresh.invalid"],
             "question_tool": "question",
+            "limit_errors": ["provider.quota"],
             "token_usage": true,
             "versions": ["0.4.2"]}"#,
     )
@@ -240,6 +242,54 @@ fn a_call_of_the_question_tool_in_another_shape_is_reported_and_not_waited_out()
         )
     );
     assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
+}
+
+#[test]
+fn an_error_the_configuration_names_cuts_the_session_by_its_limit_and_any_other_ends_the_turn() {
+    let Some(root) = root("limit") else {
+        return;
+    };
+    let mut session = start(&root, Some("x/luna"), None).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    assert_eq!(session.turn_error(), None);
+    session.remark("Fail with provider.internal").unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    let said = "Internal error: The usage limit has been reached\u{1b}";
+    assert_eq!(session.turn_error(), Some(said));
+    session.stop().unwrap();
+
+    let mut session = start(&root, Some("x/luna"), None).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    session.remark("Fail with provider.quota").unwrap();
+    assert_eq!(
+        sessions::cut(&session.observe().unwrap_err()),
+        Some(&Cut {
+            reason: format!("Fake has reached its usage limit: {said}"),
+            cause: Cause::Limit { resets_at: None },
+        })
+    );
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
+}
+
+#[test]
+fn a_limit_an_agent_names_right_before_it_exits_is_read() {
+    let Some(root) = root("limit-exit") else {
+        return;
+    };
+    let mut session = start(&root, Some("x/luna"), None).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    session
+        .remark("Fail with provider.quota and exit.")
+        .unwrap();
+    // the adapter looks at the session only after its end: the agent told it, and its log is whole once it is gone
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while root.lines("ended").is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!root.lines("ended").is_empty(), "the agent runs on");
+    session.log_file().unwrap();
+    let cut = session.observe().unwrap_err();
+    assert!(sessions::cut(&cut).is_some(), "{cut}");
 }
 
 // the processor time this thread has used, in ticks of 10 ms

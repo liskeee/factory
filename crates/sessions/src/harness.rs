@@ -97,6 +97,35 @@ pub fn over_limit(error: &io::Error) -> Option<&OverLimit> {
         .and_then(|inner| inner.downcast_ref::<OverLimit>())
 }
 
+// Why a harness cut its session, where the work waits for the harness and the step uses no fresh start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    // its limit is spent; `resets_at` in seconds since the Unix epoch, where the harness gave it
+    Limit { resets_at: Option<u64> },
+}
+
+// The sign of a harness that it cut its session. The reason is the whole sentence the owner reads. A part of it may be
+// the harness's own words, so it is shown only escaped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cut {
+    pub reason: String,
+    pub cause: Cause,
+}
+
+impl fmt::Display for Cut {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for Cut {}
+
+pub fn cut(error: &io::Error) -> Option<&Cut> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<Cut>())
+}
+
 // A version as a harness prints it: short, and nothing a log or a view must escape.
 pub fn plain_version(version: &str) -> bool {
     !version.is_empty() && version.len() <= 64 && version.chars().all(|c| c.is_ascii_graphic())
@@ -106,6 +135,13 @@ pub(crate) fn exceeded(file: &str, limit: u64) -> io::Error {
     io::Error::other(OverLimit {
         file: file.to_string(),
         limit,
+    })
+}
+
+pub(crate) fn limited(reason: String, resets_at: Option<u64>) -> io::Error {
+    io::Error::other(Cut {
+        reason,
+        cause: Cause::Limit { resets_at },
     })
 }
 
@@ -119,6 +155,10 @@ pub trait HarnessSession {
     // terminal output of Claude Code is no such log, since it never leaves the executor. Ask for it once, after the
     // harness has ended: it waits until the file holds the last of that output.
     fn log_file(&mut self) -> Option<PathBuf> {
+        None
+    }
+    // what the harness said of the last turn that ended, where it ended in an error and the adapter reads that
+    fn turn_error(&self) -> Option<&str> {
         None
     }
 }

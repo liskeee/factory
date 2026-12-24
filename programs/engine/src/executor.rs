@@ -9,13 +9,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use contracts::{
     EndOrder, EndReport, FILE_LIMIT, Failure, FolderFile, Hello, MachineGreeting, MachineStop,
     Order, PrepareOrder, PrepareReport, Progress, PushOrder, PushReport, RepositoryAtStep,
-    RepositoryCommit, RepositoryToPrepare, SessionMessage, SessionOrder, SessionReport,
-    SessionStart, SessionUsage, StepResult, UnfinishedOrder, UnfinishedReport, read_message,
-    write_message,
+    RepositoryCommit, RepositoryToPrepare, SessionCause, SessionMessage, SessionOrder,
+    SessionReport, SessionStart, SessionUsage, StepResult, UnfinishedOrder, UnfinishedReport,
+    read_message, write_message,
 };
 use domain::{
-    Asked, LimitWindow, Operation, REQUEST_FILE, RecordedCommit, STEPS_PART, StepKind, StopReason,
-    Usage, Verdict,
+    Asked, Cause, LimitWindow, Operation, REQUEST_FILE, RecordedCommit, STEPS_PART, StepKind,
+    StopReason, Usage, Verdict,
 };
 use integrations::GitHub;
 use serde::de::DeserializeOwned;
@@ -516,6 +516,7 @@ impl Machine for LocalExecutor {
             SessionReport::Unfinished {
                 reason,
                 known,
+                cause,
                 usage,
             } => {
                 log_usage(&request, &usage);
@@ -524,7 +525,8 @@ impl Machine for LocalExecutor {
                     known,
                     usage: Some(recorded(usage)),
                     stop: None,
-                    cause: None,
+                    cause: cause
+                        .map(|SessionCause::Limit { resets_at }| Cause::Limit { resets_at }),
                 })
             }
             SessionReport::UnreadableQuestion { problem, usage } => {
@@ -932,6 +934,32 @@ mod tests {
     }
 
     #[test]
+    fn a_session_cut_by_a_limit_ends_with_its_cause_its_reset_and_its_usage() {
+        let usage = SessionUsage {
+            tokens: Some(1500),
+            ..SessionUsage::default()
+        };
+        for resets_at in [None, Some(1_788_000_000)] {
+            let cut = SessionReport::Unfinished {
+                reason: "spent".into(),
+                known: true,
+                cause: Some(SessionCause::Limit { resets_at }),
+                usage: usage.clone(),
+            };
+            assert_eq!(
+                ended_by("limit", cut),
+                Ok(StepEnd::Unfinished {
+                    reason: "spent".into(),
+                    known: true,
+                    usage: Some(recorded(usage.clone())),
+                    stop: None,
+                    cause: Some(Cause::Limit { resets_at }),
+                })
+            );
+        }
+    }
+
+    #[test]
     fn a_handover_the_engine_cannot_take_ends_the_session_with_its_usage() {
         let usage = SessionUsage {
             tokens: Some(1500),
@@ -1062,6 +1090,7 @@ mod tests {
             let killed = SessionReport::Unfinished {
                 reason: "killed by SIGKILL".into(),
                 known: false,
+                cause: None,
                 usage: SessionUsage::default(),
             };
             write_message(&mut of_first, &killed).expect("the step of w1 ended before its session");

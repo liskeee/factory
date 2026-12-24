@@ -760,17 +760,16 @@ impl Factory {
     }
 
     pub fn command(&self, arguments: &[&str]) -> Command {
-        let program = env!("CARGO_BIN_EXE_factory");
-        // on the stand-in machine a command that still waits after a minute never returns: it fails its scenario
-        // and does not hold the run for good; a gated scenario waits for minutes on the hosting
-        let mut command = if self.processes.is_empty() {
-            let mut limited = Command::new("timeout");
-            limited.args(["60", program]);
-            limited
+        // a command that still waits after this time fails its scenario and does not hold the run for good; a gated
+        // scenario waits for minutes on the hosting, and on a harness whose usage limit is spent it would for hours
+        let seconds = if self.processes.is_empty() {
+            "60"
         } else {
-            Command::new(program)
+            "1800"
         };
+        let mut command = Command::new("timeout");
         command
+            .args([seconds, env!("CARGO_BIN_EXE_factory")])
             .args(arguments)
             .current_dir(&self.root)
             .env("XDG_RUNTIME_DIR", self.root.join("run"));

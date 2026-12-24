@@ -7,11 +7,14 @@ use std::time::{Duration, Instant};
 
 use sandbox::{Execution, Grant, Isolated};
 
-use crate::harness::{Capability, HarnessSession, Observation, Usage, ended};
+use crate::harness::{Capability, HarnessSession, Observation, Usage, ended, limited};
 
 const TURN_ENDED: &str = "turn-ended";
 // a line `tokens <n>` gives the running total of the session; with none its usage is unknown
 const TOKENS: &str = "tokens ";
+// a line `limited <n>` says that the limit is spent, with its reset in seconds since the Unix epoch; `limited` alone
+// names none
+const LIMITED: &str = "limited";
 const HARNESS: &str = "/factory/harness/stand-in";
 const SCENES: &str = "/factory/scenes";
 const STOPPING: Duration = Duration::from_secs(10);
@@ -83,8 +86,13 @@ impl HarnessSession for StandInSession {
                     return Ok(Observation::TurnEnded);
                 }
                 Ok(Ok(line)) => {
-                    if let Some(tokens) = line.trim_end().strip_prefix(TOKENS) {
+                    let line = line.trim_end();
+                    if let Some(tokens) = line.strip_prefix(TOKENS) {
                         self.tokens = tokens.parse().ok();
+                    }
+                    if let Some(reset) = line.strip_prefix(LIMITED) {
+                        let reason = "the stand-in harness has reached its usage limit";
+                        return Err(limited(reason.into(), reset.trim_start().parse().ok()));
                     }
                 }
                 Ok(Err(error)) => return Err(error),

@@ -151,7 +151,7 @@ impl AppServer {
     }
 }
 
-// The sentence of an error of Codex, bounded: the factory shows it to the owner.
+// The sentence of an error of Codex or of an ACP harness, bounded: the factory shows it to the owner.
 pub(crate) fn said(error: &Value) -> String {
     let sentence = error["message"].as_str().unwrap_or("no reason given");
     sentence.chars().take(SAID_CHARS).collect()

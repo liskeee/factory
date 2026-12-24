@@ -512,6 +512,86 @@ fn a_session_whose_output_cannot_be_read_starts_fresh_and_keeps_its_usage() {
 }
 
 #[test]
+fn a_session_cut_by_a_limit_gets_no_reminder_and_its_step_starts_again_once_the_limit_passes() {
+    let Some(factory) = Factory::start_processes("executor-limit") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    // the reset must still be ahead when the engine records the end, also on a machine under load
+    scene(
+        &factory,
+        1,
+        r#"printf 'half a note\n' > "$folder/steps/note.md"
+printf '{"verdict":"pas' > "$result"
+echo tokens 1500 >&3
+echo "limited $(($(date +%s) + 5))" >&3
+"#,
+    );
+    scene(
+        &factory,
+        2,
+        &format!("cp \"$folder/steps/note.md\" \"$scenes/2.note\"\n{PASSED}\n"),
+    );
+
+    factory.note("The limit of the harness cuts the first Note session, which leaves half a note and half a result.");
+    begin_asking_work(&factory);
+    let show = show_until(
+        &factory,
+        "status: waiting for the limit of stand-in to pass at Note, resets ",
+    );
+    let cut = history_line(&show, "Note visit 1");
+    assert!(
+        cut.contains(": a session did not finish: the stand-in harness has reached its usage limit; session fast, first, ")
+            && cut.ends_with(" s, 1500 tokens"),
+        "{cut}"
+    );
+    assert_eq!(scene_file(&factory, "sessions").trim(), "1");
+
+    factory.note("The limit passes, and the step starts again with no command of the owner.");
+    let show = show_until(&factory, AT_CONSENT);
+    assert!(
+        history_line(&show, "Note visit 1: passed").contains("; session fast, after limit, "),
+        "{show}"
+    );
+    assert!(!show.contains("fresh start"), "{show}");
+    assert!(
+        !factory.path("scenes/1.remarks").exists(),
+        "the session got a reminder that its harness could not answer"
+    );
+    let message = scene_file(&factory, "2.message");
+    assert!(
+        message.contains(
+            "This step was interrupted: the stand-in harness has reached its usage limit."
+        ),
+        "{message}"
+    );
+    assert_eq!(scene_file(&factory, "2.note"), "half a note\n");
+}
+
+#[test]
+fn a_result_that_a_session_left_before_a_limit_cut_it_is_handed_over() {
+    let Some(factory) = Factory::start_processes("executor-limit-result") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    // the session goes on until its input is closed, so the limit alone ends it
+    scene(
+        &factory,
+        1,
+        &format!("{PASSED}\necho limited >&3\nread -r _\n"),
+    );
+
+    factory.note("The limit of the harness is spent only after the Note session wrote its result.");
+    begin_asking_work(&factory);
+    let show = show_until(&factory, AT_CONSENT);
+    assert!(!show.contains("did not finish"), "{show}");
+}
+
+#[test]
 fn a_directory_a_session_left_at_the_path_of_its_result_does_not_hold_the_next_session() {
     let Some(factory) = Factory::start_processes("executor-result-directory") else {
         return;
@@ -1092,6 +1172,21 @@ rounds 2
 session Note class=fast
 consent Approve back=Note
 ";
+
+fn begin_asking_work(factory: &Factory) {
+    factory.ok(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "asking",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "Greet the readers.",
+    ]);
+}
 
 fn file_asking_work(factory: &Factory) -> Run {
     factory.run(&[

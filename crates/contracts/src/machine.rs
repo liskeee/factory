@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::messages::{Asked, Failure, ProtocolRange, RepositoryCommit};
 
-pub const MACHINE_PROTOCOL_MIN: u32 = 15;
-pub const MACHINE_PROTOCOL_MAX: u32 = 15;
+pub const MACHINE_PROTOCOL_MIN: u32 = 16;
+pub const MACHINE_PROTOCOL_MAX: u32 = 16;
 pub const FILE_LIMIT: u64 = 20_000_000;
 pub const FOLDER_LIMIT: u64 = 200_000_000;
 
@@ -296,6 +296,14 @@ pub enum SessionMessage {
     Progress(Progress),
 }
 
+// Why a harness cut its session, where the work waits for the harness and the step uses no fresh start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cause", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum SessionCause {
+    // its limit is spent; `resets_at` in seconds since the Unix epoch, where the harness gave it
+    Limit { resets_at: Option<u64> },
+}
+
 // The code of a refusal where the executor could not confirm that what an order started has ended: it takes no
 // more work and stops.
 pub const UNRESOLVED_EXECUTION: &str = "unresolved-execution";
@@ -317,6 +325,7 @@ pub enum SessionReport {
     Unfinished {
         reason: String,
         known: bool,
+        cause: Option<SessionCause>,
         usage: SessionUsage,
     },
     // a call of the question tool the adapter cannot read: the work stops for the owner
@@ -454,6 +463,39 @@ mod tests {
             ),
             SessionMessage::Report(SessionReport::Unfinished { .. })
         ));
+    }
+
+    #[test]
+    fn the_report_of_a_session_cut_by_a_limit_names_its_cause_and_its_reset() {
+        let usage = r#"{"tokens":1500,"context_at_start":null,"model":null,"harness_version":null,"seconds":4,"limits":[]}"#;
+        for (text, cause) in [
+            (
+                r#"{"cause":"limit","resets_at":1788000000}"#,
+                Some(SessionCause::Limit {
+                    resets_at: Some(1_788_000_000),
+                }),
+            ),
+            (
+                r#"{"cause":"limit","resets_at":null}"#,
+                Some(SessionCause::Limit { resets_at: None }),
+            ),
+            ("null", None),
+        ] {
+            let text = format!(
+                r#"{{"session":"unfinished","reason":"spent","known":true,"cause":{text},"usage":{usage}}}"#
+            );
+            let report = SessionReport::Unfinished {
+                reason: "spent".into(),
+                known: true,
+                cause,
+                usage: serde_json::from_str(usage).unwrap(),
+            };
+            assert_eq!(serde_json::to_string(&report).unwrap(), text);
+            assert_eq!(
+                serde_json::from_str::<SessionReport>(&text).unwrap(),
+                report
+            );
+        }
     }
 
     #[test]

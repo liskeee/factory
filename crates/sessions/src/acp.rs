@@ -7,9 +7,11 @@ use std::time::{Duration, Instant};
 use sandbox::{Execution, Grant, SESSION_HOME};
 use serde_json::{Value, json};
 
-use crate::app_server::{ECHOED_ID_BYTES, REFUSAL, live_question, unreadable_question};
+use crate::app_server::{ECHOED_ID_BYTES, REFUSAL, live_question, said, unreadable_question};
 use crate::configuration::AcpConfiguration;
-use crate::harness::{Capability, HarnessSession, LiveQuestion, Observation, Usage, ended};
+use crate::harness::{
+    Capability, HarnessSession, LiveQuestion, Observation, Usage, ended, limited,
+};
 use crate::json_lines::{CAPS, JsonLines};
 
 const PROTOCOL_VERSION: u64 = 1;
@@ -48,6 +50,11 @@ struct Agent {
     prompt: Option<u64>,
     turns_ended: u32,
     login_refused: bool,
+    // the names of the errors that say the limit is spent, and the sentence of the one that came
+    limit_errors: Vec<String>,
+    limited: Option<String>,
+    // the sentence of the last turn that ended, where it ended in an error
+    failure: Option<String>,
     tokens: Option<u64>,
     question_tool: Option<String>,
     question_call: Option<String>,
@@ -76,6 +83,11 @@ impl Agent {
                         self.prompt = None;
                         self.turns_ended += 1;
                         self.login_refused |= message["error"]["code"] == LOGIN_REQUIRED;
+                        self.failure = message.get("error").map(said);
+                        let named = &message["error"]["data"]["errorName"];
+                        if self.limit_errors.iter().any(|error| named == error) {
+                            self.limited = self.failure.clone();
+                        }
                         let total = message["result"]["usage"]["totalTokens"].as_u64();
                         self.tokens = self
                             .tokens
@@ -249,6 +261,7 @@ impl AcpSession {
             lines: JsonLines::start(&execution, log, CAPS)?,
             agent: Agent {
                 question_tool: configuration.question_tool.clone(),
+                limit_errors: configuration.limit_errors.clone(),
                 tokens: configuration
                     .capabilities()
                     .contains(&Capability::TokenUsage)
@@ -449,12 +462,20 @@ impl HarnessSession for AcpSession {
                 self.question_reported = Some(call.clone());
                 return Ok(Observation::Question(question));
             }
+            if let Some(said) = &self.agent.limited {
+                let reason = format!("{} has reached its usage limit: {said}", self.title);
+                return Err(limited(reason, None));
+            }
             if self.agent.turns_ended > self.turns_reported {
                 self.turns_reported += 1;
                 return Ok(Observation::TurnEnded);
             }
             if let Some(end) = self.lines.isolated.try_wait()? {
                 self.pump_until_closed()?;
+                // the answer that names the limit may have stood behind other output
+                if self.agent.limited.is_some() {
+                    continue;
+                }
                 return Ok(ended(end));
             }
             if self.lines.quiet() > self.silence {
@@ -495,6 +516,10 @@ impl HarnessSession for AcpSession {
 
     fn log_file(&mut self) -> Option<PathBuf> {
         self.lines.log_file()
+    }
+
+    fn turn_error(&self) -> Option<&str> {
+        self.agent.failure.as_deref()
     }
 
     fn usage(&mut self) -> Usage {
@@ -573,6 +598,51 @@ mod tests {
         assert!(agent.login_refused);
         take(&mut agent, r#"{"jsonrpc":"2.0","id":9,"result":{}}"#);
         assert!(agent.responses.is_empty());
+    }
+
+    #[test]
+    fn a_prompt_that_ends_in_an_error_keeps_its_sentence_and_a_named_error_alone_is_the_limit() {
+        let quota = r#"{"code":-32603,"message":"Internal error: spent","data":{"service":"session","errorName":"provider.quota"}}"#;
+        let spent = Some("Internal error: spent".to_string());
+        for (error, limited) in [
+            (quota.to_string(), spent.clone()),
+            (quota.replace("quota", "quota.day"), None),
+            (quota.replace("quota", "Quota"), None),
+            (quota.replace(r#""provider.quota""#, "7"), None),
+            (
+                r#"{"code":-32603,"message":"Internal error: spent"}"#.into(),
+                None,
+            ),
+        ] {
+            let mut agent = Agent {
+                limit_errors: vec!["provider.quota".into()],
+                prompt: Some(4),
+                awaited: vec![4, 5],
+                ..agent()
+            };
+            let answer = format!(r#"{{"jsonrpc":"2.0","id":4,"error":{error}}}"#);
+            take(&mut agent, &answer);
+            assert_eq!(
+                (agent.turns_ended, &agent.failure, &agent.limited),
+                (1, &spent, &limited),
+                "{error}"
+            );
+            agent.prompt = Some(5);
+            take(
+                &mut agent,
+                r#"{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}"#,
+            );
+            assert_eq!(agent.failure, None, "the sentence is that of the last turn");
+        }
+        let mut agent = Agent {
+            prompt: Some(4),
+            awaited: vec![4],
+            ..agent()
+        };
+        let long = quota.replace("Internal error: spent", &"\u{e9}".repeat(301));
+        take(&mut agent, &format!(r#"{{"id":4,"error":{long}}}"#));
+        assert_eq!(agent.failure, Some("\u{e9}".repeat(300)));
+        assert_eq!(agent.limited, None, "the configuration names no error");
     }
 
     #[test]

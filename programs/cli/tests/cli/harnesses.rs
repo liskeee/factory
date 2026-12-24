@@ -8,7 +8,7 @@ use domain::{LimitWindow, StopReason, Usage};
 use serde_json::Value;
 use workflow::{StepEnd, StepOutcome};
 
-use crate::executor::{hold_session, mediator_of, origin, program, show_until};
+use crate::executor::{hold_session, mediator_of, origin, program, show_until, show_work_until};
 use crate::support::{Factory, file, passed, read};
 
 pub const KILO: &str = r#"{"name": "kilo", "title": "Kilo", "program": "kilo", "arguments": ["acp"],
@@ -845,6 +845,63 @@ fn the_reason_of_a_killed_harness_ends_with_the_last_words_of_its_log_escaped() 
         ),
         "{stopped}"
     );
+}
+
+#[test]
+fn a_work_waits_for_the_limit_its_configuration_names_and_any_other_error_stands_in_the_reason() {
+    let Some(factory) = start_with_fake_agent("harness-limit") else {
+        return;
+    };
+    let named = r#""limit_errors": ["provider.quota"], "login""#;
+    factory.write("fake.json", &FAKE.replace(r#""login""#, named));
+    factory.write("plain.json", &FAKE.replace(r#""fake""#, r#""plain""#));
+    for harness in ["fake", "plain"] {
+        factory.ok(&["harness", "add", &format!("{harness}.json")]);
+        factory.ok(&["harness", "program", harness, FAKE_AGENT]);
+    }
+    let fail_on = |harness, request| {
+        factory.ok(&[
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "note",
+            "--harness",
+            harness,
+            "--read-only",
+            "api",
+            request,
+        ]);
+    };
+
+    factory.note("Every prompt of a session ends in the error that its harness gives at a spent limit, and the configuration names it.");
+    fail_on("fake", "Fail with provider.quota");
+    let show = show_until(
+        &factory,
+        "status: waiting for the limit of fake to pass at Write\n",
+    );
+    let cut = "  Write visit 1: a session did not finish: Fake has reached its usage limit: Internal error: The usage limit has been reached\\u{1b}; session fast, first, ";
+    assert_eq!(show.matches(cut).count(), 1, "{show}");
+    assert!(!show.contains("fresh start"), "{show}");
+    let requests = read(&factory.path("state/factory/works/w1/folder/requests.jsonl"));
+    assert_eq!(requests.matches("session/prompt").count(), 1, "{requests}");
+
+    factory.note("A configuration that does not name it: the turn ended, and the owner reads what the harness said.");
+    fail_on("plain", "Fail with provider.quota");
+    fail_on("plain", "Fail with provider.quota and exit.");
+    for (work, reason) in [
+        (
+            "w2",
+            "the session ended its turn with no result file after the reminder",
+        ),
+        ("w3", "the session exited with status 0 and no result file"),
+    ] {
+        let stopped = show_work_until(&factory, work, "status: stopped at Write: ");
+        let told = format!(
+            "status: stopped at Write: the step did not finish after 2 fresh starts: {reason}: Internal error: The usage limit has been reached\\u{{1b}}\n"
+        );
+        assert!(stopped.contains(&told), "{stopped}");
+    }
 }
 
 #[test]
