@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 
 use crate::beneath::{names_beneath, open_beneath};
 use crate::harness::{
-    Capability, HarnessSession, Observation, OverLimit, Usage, ended, exceeded, limited, no_login,
-    over_limit,
+    Capability, HarnessSession, Observation, OverLimit, PROGRESS, Usage, ended, exceeded, limited,
+    no_login, over_limit,
 };
 use crate::transcript::{QUESTION_TOOL, Transcript, limits};
 
@@ -42,12 +42,13 @@ const POLL: Duration = Duration::from_millis(200);
 const TYPED: Duration = Duration::from_millis(500);
 const STARTUP: Duration = Duration::from_secs(120);
 const STOPPING: Duration = Duration::from_secs(10);
-// The switches of Claude Code that keep a session from traffic, connectors and marketplaces a step does not need.
-const SWITCHES: [(&str, &str); 4] = [
+// The switches of Claude Code that turn off the traffic, connectors, marketplaces and memory a step does not need.
+const SWITCHES: [(&str, &str); 5] = [
     ("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1"),
     ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
     ("ENABLE_CLAUDEAI_MCP_SERVERS", "false"),
     ("CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL", "1"),
+    ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
 ];
 
 pub struct ClaudeCode {
@@ -135,10 +136,54 @@ impl Tail {
 const TRANSCRIPT: &str = "the transcript";
 const SUBAGENT: &str = "a subagent transcript";
 const SUBAGENTS: &str = "the subagent transcripts";
+const CALLS: &str = "the record of its model calls";
 const ALL_TRANSCRIPTS: &str = "the transcripts together";
 const STATUS_FILE: &str = "the status file";
 const QUESTION_FILE: &str = "the question file";
 const TERMINAL: &str = "the terminal output";
+
+// how far each file of a session is read
+#[derive(Default)]
+struct Tails {
+    main: Option<Tail>,
+    // by the path of each: two workflows may name an agent alike
+    subagents: BTreeMap<String, Tail>,
+    calls: Tail,
+}
+
+impl Tails {
+    fn held(&self) -> u64 {
+        let others = self.subagents.values().chain([&self.calls]);
+        self.main.iter().chain(others).map(Tail::held).sum()
+    }
+
+    fn check_budget(&self, caps: Caps) -> io::Result<()> {
+        if self.held() > caps.total {
+            return Err(exceeded(ALL_TRANSCRIPTS, caps.total));
+        }
+        Ok(())
+    }
+}
+
+// The transcripts of the agents a session starts by itself, and those of its workflows, in a directory for each run.
+fn read_all_subagents(
+    home: &Path,
+    parts: &[&str],
+    tails: &mut BTreeMap<String, Tail>,
+    caps: Caps,
+    lines: &mut Vec<String>,
+) -> io::Result<()> {
+    read_subagents(home, parts, tails, caps, lines)?;
+    let workflows = [parts, &["workflows"]].concat();
+    for run in names(home, &workflows, caps)? {
+        let agents = [&workflows[..], &[run.as_str()]].concat();
+        match read_subagents(home, &agents, tails, caps, lines) {
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => {}
+            read => read?,
+        }
+    }
+    Ok(())
+}
 
 fn read_subagents(
     home: &Path,
@@ -147,16 +192,13 @@ fn read_subagents(
     caps: Caps,
     lines: &mut Vec<String>,
 ) -> io::Result<()> {
-    let names = match subagent_transcripts(home, parts, caps) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        names => names?,
-    };
-    for name in names {
-        if !tails.contains_key(&name) && tails.len() >= caps.subagents {
+    for name in subagent_transcripts(home, parts, caps)? {
+        let path = format!("{}/{name}", parts.join("/"));
+        if !tails.contains_key(&path) && tails.len() >= caps.subagents {
             return Err(exceeded(SUBAGENTS, caps.subagents as u64));
         }
         let opened = open_beneath(home, parts, &name);
-        let tail = tails.entry(name).or_default();
+        let tail = tails.entry(path).or_default();
         let mut file = match opened {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             opened => opened?,
@@ -170,8 +212,7 @@ fn read_transcripts(
     home: &Path,
     project: &str,
     session_id: &str,
-    main: &mut Option<Tail>,
-    tails: &mut BTreeMap<String, Tail>,
+    tails: &mut Tails,
     transcript: &mut Transcript,
     caps: Caps,
 ) -> io::Result<()> {
@@ -179,46 +220,54 @@ fn read_transcripts(
     let read = match open_beneath(home, &projects, &format!("{session_id}.jsonl")) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         opened => opened.and_then(|mut file| {
-            for line in main
+            for line in tails
+                .main
                 .get_or_insert_with(Tail::default)
                 .lines(&mut file, TRANSCRIPT, caps)?
             {
                 transcript.read_main(&line);
             }
-            check_budget(main.as_ref(), tails, caps)?;
+            tails.check_budget(caps)?;
             let subagents = [CONFIGURATION, "projects", project, session_id, "subagents"];
             let mut lines = Vec::new();
-            let read = read_subagents(home, &subagents, tails, caps, &mut lines);
+            let read = read_all_subagents(home, &subagents, &mut tails.subagents, caps, &mut lines);
             for line in lines {
                 transcript.read_subagent(&line);
             }
-            read
+            read?;
+            let calls = [&subagents[..], &["model-calls"]].concat();
+            match open_beneath(home, &calls, "calls.jsonl.record") {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                opened => {
+                    for line in tails.calls.lines(&mut opened?, CALLS, caps)? {
+                        transcript.read_call(&line);
+                    }
+                }
+            }
+            Ok(())
         }),
     };
-    check_budget(main.as_ref(), tails, caps)?;
+    tails.check_budget(caps)?;
     read
 }
 
-fn check_budget(main: Option<&Tail>, tails: &BTreeMap<String, Tail>, caps: Caps) -> io::Result<()> {
-    let held: u64 = main.map_or(0, Tail::held) + tails.values().map(Tail::held).sum::<u64>();
-    if held > caps.total {
-        return Err(exceeded(ALL_TRANSCRIPTS, caps.total));
-    }
-    Ok(())
-}
-
 fn subagent_transcripts(home: &Path, parts: &[&str], caps: Caps) -> io::Result<Vec<String>> {
-    let listed = caps.subagents * 4;
-    let names = names_beneath(home, parts, listed + 1)?;
-    let too_many = names.len() > listed;
-    let names: Vec<String> = names
-        .into_iter()
-        .filter(|name| name.ends_with(".jsonl"))
-        .collect();
-    if too_many || names.len() > caps.subagents {
+    let mut names = names(home, parts, caps)?;
+    // a workflow keeps a journal beside the transcripts of its agents
+    names.retain(|name| name.ends_with(".jsonl") && name != "journal.jsonl");
+    if names.len() > caps.subagents {
         return Err(exceeded(SUBAGENTS, caps.subagents as u64));
     }
     Ok(names)
+}
+
+fn names(home: &Path, parts: &[&str], caps: Caps) -> io::Result<Vec<String>> {
+    let listed = caps.subagents * 4;
+    match names_beneath(home, parts, listed + 1) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Ok(names) if names.len() > listed => Err(exceeded(SUBAGENTS, caps.subagents as u64)),
+        names => names,
+    }
 }
 
 fn read_capped(file: File, name: &str, limit: u64) -> io::Result<Vec<u8>> {
@@ -253,8 +302,7 @@ pub struct ClaudeCodeSession {
     project: String,
     session_id: String,
     transcript: Transcript,
-    main: Option<Tail>,
-    subagents: BTreeMap<String, Tail>,
+    tails: Tails,
     limits: Vec<crate::harness::Limit>,
     // the effort of the launch, until the status shows the session runs on it
     effort: Option<String>,
@@ -373,8 +421,7 @@ impl ClaudeCodeSession {
                 .collect(),
             session_id,
             transcript: Transcript::default(),
-            main: None,
-            subagents: BTreeMap::new(),
+            tails: Tails::default(),
             limits: Vec::new(),
             effort: launch.effort.map(str::to_string),
             terminal_over,
@@ -392,13 +439,9 @@ impl ClaudeCodeSession {
         if let Some(failure) = &self.failure {
             return Err(io::Error::other(failure.clone()));
         }
-        let held = |session: &Self| {
-            session.main.as_ref().map_or(0, Tail::held)
-                + session.subagents.values().map(Tail::held).sum::<u64>()
-        };
-        let before = held(self);
+        let before = self.tails.held();
         let read = self.read_files();
-        if held(self) != before {
+        if self.tails.held() != before {
             self.heard = Instant::now();
         }
         if let Err(error) = &read
@@ -409,17 +452,20 @@ impl ClaudeCodeSession {
         read
     }
 
-    fn read_files(&mut self) -> io::Result<()> {
-        let caps = self.caps;
+    fn read_transcripts(&mut self) -> io::Result<()> {
         read_transcripts(
             &self.home,
             &self.project,
             &self.session_id,
-            &mut self.main,
-            &mut self.subagents,
+            &mut self.tails,
             &mut self.transcript,
-            caps,
-        )?;
+            self.caps,
+        )
+    }
+
+    fn read_files(&mut self) -> io::Result<()> {
+        let caps = self.caps;
+        self.read_transcripts()?;
         if self.terminal_over.load(Ordering::SeqCst) {
             return Err(exceeded(TERMINAL, caps.terminal));
         }
@@ -469,6 +515,7 @@ impl Drop for ClaudeCodeSession {
 
 impl HarnessSession for ClaudeCodeSession {
     fn observe(&mut self) -> io::Result<Observation> {
+        let begun = Instant::now();
         loop {
             let end = self.isolated.try_wait()?;
             self.read()?;
@@ -495,13 +542,16 @@ impl HarnessSession for ClaudeCodeSession {
                 self.question_reported = Some(id.clone());
                 return Ok(question.map_or_else(Observation::Unreadable, Observation::Question));
             }
-            if self.main.is_none() && self.started.elapsed() > STARTUP {
+            if self.tails.main.is_none() && self.started.elapsed() > STARTUP {
                 return Err(io::Error::other(
                     "Claude Code wrote no transcript within two minutes of its start",
                 ));
             }
             if self.heard.elapsed() > self.silence {
                 return Ok(Observation::Silent);
+            }
+            if begun.elapsed() >= PROGRESS {
+                return Ok(Observation::Working);
             }
             thread::sleep(POLL);
         }
@@ -532,8 +582,10 @@ impl HarnessSession for ClaudeCodeSession {
 
     fn usage(&mut self) -> Usage {
         let _ = self.read();
+        // a transcript past its cap, or one that cannot be read, leaves the count short
+        let whole = self.read_transcripts().is_ok() && self.tails.main.is_some();
         Usage {
-            tokens: self.main.as_ref().map(|_| self.transcript.tokens()),
+            tokens: self.transcript.tokens().filter(|_| whole),
             context_at_start: self.transcript.context_at_start,
             model: self.transcript.model.clone(),
             harness_version: self.transcript.version.clone(),
@@ -672,9 +724,9 @@ mod tests {
 
     #[test]
     fn many_small_transcripts_past_the_session_budget_end_the_session() {
-        let mut tails = BTreeMap::new();
+        let mut tails = Tails::default();
         for name in ["a", "b"] {
-            tails.insert(
+            tails.subagents.insert(
                 name.to_string(),
                 Tail {
                     offset: 25,
@@ -682,12 +734,13 @@ mod tests {
                 },
             );
         }
-        let main = Tail {
-            offset: 5,
-            partial: b"xxxxxx".to_vec(),
-        };
-        assert!(check_budget(None, &tails, SMALL).is_ok());
-        let over = refused(check_budget(Some(&main), &tails, SMALL));
+        tails.main = Some(Tail {
+            offset: 2,
+            partial: b"xxx".to_vec(),
+        });
+        assert!(tails.check_budget(SMALL).is_ok());
+        tails.calls.offset = 6;
+        let over = refused(tails.check_budget(SMALL));
         assert_eq!(over.limit, SMALL.total);
     }
 
@@ -746,19 +799,50 @@ mod tests {
             subagents: 3,
             ..SMALL
         };
-        let mut main = None;
-        let mut tails = BTreeMap::new();
-        let result = read_transcripts(
-            &home,
-            "p",
-            "s",
-            &mut main,
-            &mut tails,
-            &mut Transcript::default(),
-            caps,
-        );
+        let mut tails = Tails::default();
+        let mut transcript = Transcript::default();
+        let result = read_transcripts(&home, "p", "s", &mut tails, &mut transcript, caps);
         assert_eq!(refused(result).limit, caps.total);
-        assert_eq!(tails.len(), 2);
+        assert_eq!(tails.subagents.len(), 2);
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn the_agents_of_every_workflow_are_read_under_the_one_cap_of_subagent_transcripts() {
+        let home = scratch("workflows");
+        let project = home.join(".claude/projects/p");
+        let write = |place: &str, content: &str| {
+            let path = project.join(place);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("{content}\n")).unwrap();
+        };
+        let call = |id: &str| {
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"{id}","usage":{{"input_tokens":1}}}}}}"#
+            )
+        };
+        write("s.jsonl", &call("m1"));
+        write("s/subagents/agent-a.jsonl", &call("m2"));
+        write("s/subagents/workflows/wf_1/agent-a.jsonl", &call("m3"));
+        write("s/subagents/workflows/wf_2/agent-a.jsonl", &call("m4"));
+        // none of these is the transcript of an agent
+        write("s/subagents/workflows/wf_1/journal.jsonl", &call("m5"));
+        write("s/subagents/workflows/notes", "");
+        write(
+            "s/subagents/model-calls/calls.jsonl.record",
+            r#"{"attachment":{"source":"compact","came":{"requestId":"r1","usage":{"input_tokens":10}}}}"#,
+        );
+        let caps = Caps {
+            subagents: 3,
+            ..CAPS
+        };
+        let mut tails = Tails::default();
+        let mut transcript = Transcript::default();
+        read_transcripts(&home, "p", "s", &mut tails, &mut transcript, caps).unwrap();
+        assert_eq!(transcript.tokens(), Some(14));
+        write("s/subagents/workflows/wf_2/agent-b.jsonl", &call("m6"));
+        let over = read_transcripts(&home, "p", "s", &mut tails, &mut transcript, caps);
+        assert_eq!(refused(over).limit, 3);
         fs::remove_dir_all(&home).unwrap();
     }
 

@@ -19,7 +19,8 @@ use sandbox::{Execution, Exit, Grant, Killer, Mediation, Role, SESSION_HOME};
 use sessions::{
     Acp, AcpConfiguration, AcpLaunch, AcpSession, Capability, ClaudeCode, ClaudeCodeSession,
     ClaudeLaunch, Codex, CodexLaunch, CodexSession, FirstMessage, HarnessSession, LiveQuestion,
-    Observation, REMINDER, SessionRepository, SkillDelivery, StandInHarness, StandInSession, Usage,
+    Observation, PROGRESS, REMINDER, SessionRepository, SkillDelivery, StandInHarness,
+    StandInSession, Usage,
 };
 
 use crate::{Options, locks, readiness};
@@ -29,8 +30,6 @@ const STEPS: &str = "steps";
 const FACTORY_FILES: &str = "factory";
 const REQUEST: &str = "factory/request.md";
 const RESULT_LIMIT: u64 = 1_000_000;
-// the running total goes to the engine when it changed, at most once in this time
-const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 const ASKED_QUESTION_CHARS: usize = 100_000;
 const ASKED_RECOMMENDATION_CHARS: usize = 10_000;
 // the end of the log of a harness that a reason quotes, and the last bytes of the file it is read from
@@ -150,8 +149,9 @@ impl EngineWatch {
     }
 }
 
+// the running total goes to the engine when it changed, at most once in the time of `PROGRESS`
 fn due(last: Option<Sent>, tokens: u64, now: Instant) -> bool {
-    last.is_none_or(|(sent, at)| sent != tokens && now.duration_since(at) >= PROGRESS_INTERVAL)
+    last.is_none_or(|(sent, at)| sent != tokens && now.duration_since(at) >= PROGRESS)
 }
 
 pub fn run(options: &Options, order: &SessionOrder, engine: &EngineWatch) -> SessionReport {
@@ -811,7 +811,7 @@ impl Supervised<'_> {
             if let Observation::RoleLost(role) = observation {
                 return Ok(self.lost(role));
             }
-            self.log_running_total(&observation);
+            self.tell_running_total(&observation);
             if let Observation::Question(questions) = &observation {
                 self.log("ended the session: it asked a live question");
                 return self.hand_over(Some(asked(questions)));
@@ -826,7 +826,10 @@ impl Supervised<'_> {
                     usage: usage(self.session),
                 });
             }
-            if self.layout.result_file.symlink_metadata().is_ok() {
+            // a session may write its result long before it ends its turn
+            if observation != Observation::Working
+                && self.layout.result_file.symlink_metadata().is_ok()
+            {
                 if observation != Observation::TurnEnded {
                     let report = self.hand_over(None)?;
                     return Ok(match (observation, report) {
@@ -886,7 +889,7 @@ impl Supervised<'_> {
                     return Ok(self.unfinished(SILENT.into(), true));
                 }
                 Observation::RoleLost(role) => return Ok(self.lost(role)),
-                Observation::Question(_) | Observation::Unreadable(_) => {}
+                Observation::Question(_) | Observation::Unreadable(_) | Observation::Working => {}
             }
         }
     }
@@ -921,14 +924,18 @@ impl Supervised<'_> {
             .map_err(|error| failed("the session", error))
     }
 
-    fn log_running_total(&mut self, observation: &Observation) {
+    fn tell_running_total(&mut self, observation: &Observation) {
         let event = match observation {
-            Observation::TurnEnded => "a turn ended",
-            Observation::Question(_) => "a live question is open",
+            Observation::TurnEnded => Some("a turn ended"),
+            Observation::Question(_) => Some("a live question is open"),
+            // the engine alone is told, or a long turn would fill the log
+            Observation::Working => None,
             _ => return,
         };
         if let Some(tokens) = self.session.usage().tokens {
-            self.log(&format!("{event}, running total {tokens} tokens"));
+            if let Some(event) = event {
+                self.log(&format!("{event}, running total {tokens} tokens"));
+            }
             self.engine.progress(tokens);
         }
     }
@@ -1777,10 +1784,9 @@ exit 1
         fs::remove_dir_all(&options.state).unwrap();
     }
 
-    #[test]
-    fn a_session_its_harness_cut_ends_by_its_cause_unless_its_result_can_be_handed_over() {
-        let root = std::env::temp_dir().join(format!("session-cut-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+    // of a session with an empty work folder and no result yet
+    fn layout(root: &Path) -> Layout {
+        let _ = fs::remove_dir_all(root);
         let at = |place: &str| root.join(place);
         let layout = Layout {
             folder: at("folder"),
@@ -1794,10 +1800,72 @@ exit 1
             login: at("login"),
             skills: at("skills"),
         };
-        let api = at("repositories/api");
-        for directory in [&layout.folder, &layout.result, &api.join(".git")] {
+        for directory in [&layout.folder, &layout.result] {
             fs::create_dir_all(directory).unwrap();
         }
+        layout
+    }
+
+    #[test]
+    fn a_turn_that_goes_on_sends_its_running_total_and_ends_nothing() {
+        // what the session is still to tell, the last first
+        struct Telling(Vec<Observation>);
+
+        impl HarnessSession for Telling {
+            fn observe(&mut self) -> io::Result<Observation> {
+                Ok(self.0.pop().unwrap())
+            }
+
+            fn remark(&mut self, _: &str) -> io::Result<()> {
+                unreachable!()
+            }
+
+            fn stop(&mut self) -> io::Result<Observation> {
+                Ok(Observation::Exited(Exit::Code(0)))
+            }
+
+            // another total each time
+            fn usage(&mut self) -> Usage {
+                Usage {
+                    tokens: Some(self.0.len() as u64),
+                    ..Usage::default()
+                }
+            }
+
+            fn killer(&self) -> Killer {
+                unreachable!()
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("session-works-{}", std::process::id()));
+        let layout = layout(&root);
+        // it writes its result before it has done all its work
+        fs::write(&layout.result_file, r#"{"verdict":"passed"}"#).unwrap();
+        let (engine, connection) = UnixStream::pair().unwrap();
+        let mut session = Telling(vec![Observation::TurnEnded, Observation::Working]);
+        let report = Supervised {
+            session: &mut session,
+            order: &crate::tests::session_order(serde_json::json!([])),
+            layout: &layout,
+            clones: &[],
+            identity: &("test".into(), "test@localhost".into()),
+            engine: &EngineWatch::start(&connection).unwrap(),
+        }
+        .run();
+        assert!(matches!(report, Ok(SessionReport::HandedOver { .. })));
+        assert_eq!(session.0, [], "it was ended in the middle of its turn");
+        let told: Progress = contracts::read_message(&mut io::BufReader::new(engine)).unwrap();
+        assert_eq!(told.tokens, 1, "the total was told only as the turn ended");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_session_its_harness_cut_ends_by_its_cause_unless_its_result_can_be_handed_over() {
+        let root = std::env::temp_dir().join(format!("session-cut-{}", std::process::id()));
+        let layout = layout(&root);
+        let at = |place: &str| root.join(place);
+        let api = at("repositories/api");
+        fs::create_dir_all(api.join(".git")).unwrap();
         let api = [HeldClone {
             name: "api".into(),
             writable: true,
@@ -2009,7 +2077,7 @@ exit 1
         let start = Instant::now();
         assert!(due(None, 5, start));
         assert!(!due(Some((5, start)), 7, start + Duration::from_secs(9)));
-        assert!(due(Some((5, start)), 7, start + PROGRESS_INTERVAL));
+        assert!(due(Some((5, start)), 7, start + PROGRESS));
         assert!(!due(Some((7, start)), 7, start + Duration::from_secs(60)));
     }
 

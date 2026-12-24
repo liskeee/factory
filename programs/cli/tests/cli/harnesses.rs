@@ -1471,6 +1471,47 @@ END"#;
 }
 
 #[test]
+fn a_session_on_codex_or_claude_code_shows_its_running_total_while_its_turn_goes_on() {
+    let Some(factory) = start_with_script("running-total", "codex", "") else {
+        return;
+    };
+    // the fake app-server of the executor's tests, which renews its login
+    factory.write("home/login/auth.json", r#"{"tokens": {}}"#);
+    factory.ok(&["harness", "program", "codex", FAKE_CODEX]);
+    // a script stands in for Claude Code
+    let script = r#"mkdir -p "$HOME/.claude/projects/-factory-folder"
+echo '{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":900}}}' > "$HOME/.claude/projects/-factory-folder/$2.jsonl"
+sleep 60"#;
+    program(&factory, "claude", script);
+    std::fs::create_dir(factory.path("home/.claude")).unwrap();
+    factory.write("home/.claude/.credentials.json", "{}");
+    factory.ok(&["harness", "program", "claude-code", "bin/claude"]);
+
+    factory
+        .note("Neither session ends its turn, and the owner reads how many tokens each has used.");
+    for harness in ["codex", "claude-code"] {
+        factory.ok(&[
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "note",
+            "--harness",
+            harness,
+            "--read-only",
+            "api",
+            "Work on.",
+        ]);
+    }
+    // no total goes out sooner
+    thread::sleep(Duration::from_secs(10));
+    show_work_until(&factory, "w1", " s, 700 tokens so far\n");
+    show_work_until(&factory, "w2", " s, 900 tokens so far\n");
+    let log = read(&factory.path("factory-executor.log"));
+    assert!(!log.contains("running total"), "{log}");
+}
+
+#[test]
 fn the_screen_of_a_killed_claude_code_reaches_neither_the_owner_nor_the_store() {
     let Some(factory) = start_with_fake_agent("harness-killed-screen") else {
         return;

@@ -7,7 +7,9 @@ use sandbox::{Execution, Grant, SESSION_HOME};
 use serde_json::{Value, json};
 
 use crate::app_server::{AppServer, said};
-use crate::harness::{Capability, HarnessSession, Observation, Usage, ended, limited, no_login};
+use crate::harness::{
+    Capability, HarnessSession, Observation, PROGRESS, Usage, ended, limited, no_login,
+};
 use crate::json_lines::{CAPS, JsonLines};
 use crate::transcript::plain;
 
@@ -261,14 +263,15 @@ impl CodexSession {
     fn turn(&mut self, text: &str) -> io::Result<()> {
         let thread = self.server.thread.clone();
         let input = json!([{ "type": "text", "text": text, "text_elements": [] }]);
-        match self.server.turn.clone() {
+        let request = match self.server.turn.clone() {
             Some(turn) => self.request(
                 "turn/steer",
                 json!({ "threadId": thread, "input": input, "expectedTurnId": turn }),
             ),
             None => self.request("turn/start", json!({ "threadId": thread, "input": input })),
-        }
-        .map(drop)
+        }?;
+        self.server.turn_request = Some(request);
+        Ok(())
     }
 
     fn take(&mut self, message: Option<Value>) -> io::Result<bool> {
@@ -313,6 +316,7 @@ impl CodexSession {
 
 impl HarnessSession for CodexSession {
     fn observe(&mut self) -> io::Result<Observation> {
+        let begun = Instant::now();
         loop {
             self.lines.check()?;
             if let Some(said) = &self.server.login_refused {
@@ -344,6 +348,9 @@ impl HarnessSession for CodexSession {
             }
             if self.lines.quiet() > self.silence {
                 return Ok(Observation::Silent);
+            }
+            if begun.elapsed() >= PROGRESS {
+                return Ok(Observation::Working);
             }
             self.pump(POLL)?;
         }

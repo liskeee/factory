@@ -1,12 +1,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::app_server::{live_question, unreadable_question};
 use crate::harness::{Limit, LiveQuestion};
 
 pub(crate) const QUESTION_TOOL: &str = "AskUserQuestion";
 const SAID_CHARS: usize = 300;
+const COMPACTION: &str = "compact_boundary";
+const INPUT: [&str; 3] = [
+    "input_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+];
+const TOKENS: [&str; 4] = [INPUT[0], INPUT[1], INPUT[2], "output_tokens"];
+// as Claude Code names them in its own total
+const OWN_TOKENS: [&str; 4] = [
+    "inputTokens",
+    "cacheReadInputTokens",
+    "cacheCreationInputTokens",
+    "outputTokens",
+];
 
 // a call of the question tool by its id: its questions, or what the owner is told of a call the adapter cannot read
 type Asked = (String, Result<Vec<LiveQuestion>, String>);
@@ -23,7 +37,15 @@ pub(crate) struct Transcript {
     pub(crate) limited: Option<(String, Option<u64>)>,
     // the input of the first model call of the main conversation, cache included
     pub(crate) context_at_start: Option<u64>,
+    // by the message or the request of each model call
     tokens: BTreeMap<String, u64>,
+    // compactions that ran, and those whose call the record of model calls tells with its tokens
+    compactions: usize,
+    compactions_counted: usize,
+    // a call was answered whose tokens no file tells, as that of a web search
+    uncounted: bool,
+    // the total Claude Code writes of itself as it ends
+    own_total: Option<u64>,
     asked: Option<Asked>,
     answered: BTreeSet<String>,
 }
@@ -42,10 +64,14 @@ impl Transcript {
         match record["type"].as_str() {
             Some("system")
                 if record["subtype"] == "turn_duration"
-                    && record["pendingBackgroundAgentCount"].as_u64().unwrap_or(0) == 0 =>
+                    && ["pendingBackgroundAgentCount", "pendingWorkflowCount"]
+                        .iter()
+                        .all(|pending| record[*pending].as_u64().unwrap_or(0) == 0) =>
             {
                 self.turns_ended += 1
             }
+            Some("system") if record["subtype"] == COMPACTION => self.compactions += 1,
+            Some("cost-state") => self.own_total = own_total(&record),
             Some("assistant") => {
                 if record["error"] == "authentication_failed" {
                     self.login_refused = Some(said(&record, "authentication failed"));
@@ -98,15 +124,38 @@ impl Transcript {
 
     // a limit that a subagent met does not cut the session: its main conversation goes on or meets the limit itself
     pub(crate) fn read_subagent(&mut self, line: &str) {
-        if let Ok(record) = serde_json::from_str::<Value>(line)
-            && record["type"] == "assistant"
-        {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        if record["type"] == "assistant" {
             self.count(&record);
+        } else if record["subtype"] == COMPACTION {
+            self.compactions += 1;
         }
     }
 
-    pub(crate) fn tokens(&self) -> u64 {
-        self.tokens.values().copied().fold(0, u64::saturating_add)
+    // A line of the record of the model calls that stand in no transcript. Claude Code tells the tokens of a compaction
+    // there, and none of a web search, a fetch or a recap. A call cut before its answer has none to tell.
+    pub(crate) fn read_call(&mut self, line: &str) {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let call = &record["attachment"];
+        let came = &call["came"];
+        if let (Some(id), Some(usage)) = (came["requestId"].as_str(), came["usage"].as_object()) {
+            self.tokens.insert(id.to_string(), sum(usage, &TOKENS));
+            self.compactions_counted += usize::from(call["source"] == "compact");
+        } else if came["isAnswered"] == true {
+            self.uncounted = true;
+        }
+    }
+
+    // unknown while a call is known to be missing from it, until Claude Code has told its own total
+    pub(crate) fn tokens(&self) -> Option<u64> {
+        if self.uncounted || self.compactions > self.compactions_counted {
+            return self.own_total;
+        }
+        Some(self.tokens.values().copied().fold(0, u64::saturating_add))
     }
 
     pub(crate) fn pending_question(&self) -> Option<&Asked> {
@@ -120,31 +169,25 @@ impl Transcript {
         let (Some(id), Some(usage)) = (message["id"].as_str(), message["usage"].as_object()) else {
             return;
         };
-        let total = [
-            "input_tokens",
-            "output_tokens",
-            "cache_read_input_tokens",
-            "cache_creation_input_tokens",
-        ]
-        .iter()
-        .filter_map(|key| usage.get(*key).and_then(Value::as_u64))
-        .fold(0, u64::saturating_add);
-        self.tokens.insert(id.to_string(), total);
+        self.tokens.insert(id.to_string(), sum(usage, &TOKENS));
     }
+}
+
+fn sum(usage: &Map<String, Value>, keys: &[&str]) -> u64 {
+    keys.iter()
+        .filter_map(|key| usage.get(*key).and_then(Value::as_u64))
+        .fold(0, u64::saturating_add)
 }
 
 fn input(record: &Value) -> Option<u64> {
     let usage = record["message"]["usage"].as_object()?;
-    Some(
-        [
-            "input_tokens",
-            "cache_read_input_tokens",
-            "cache_creation_input_tokens",
-        ]
-        .iter()
-        .filter_map(|key| usage.get(*key).and_then(Value::as_u64))
-        .fold(0, u64::saturating_add),
-    )
+    Some(sum(usage, &INPUT))
+}
+
+fn own_total(record: &Value) -> Option<u64> {
+    let models = record["modelUsage"].as_object()?.values();
+    let totals = models.filter_map(|usage| Some(sum(usage.as_object()?, &OWN_TOKENS)));
+    Some(totals.fold(0, u64::saturating_add))
 }
 
 fn blocks(record: &Value) -> &[Value] {
@@ -254,13 +297,56 @@ mod tests {
         transcript.read_main(&assistant("m1", 10, "[]"));
         transcript.read_main(&assistant("m2", 20, "[]"));
         transcript.read_subagent(&assistant("s1", 30, "[]"));
-        transcript.read_main(r#"{"type":"system","subtype":"turn_duration","durationMs":5,"pendingBackgroundAgentCount":1}"#);
-        assert_eq!(transcript.turns_ended, 0);
+        for pending in ["pendingBackgroundAgentCount", "pendingWorkflowCount"] {
+            transcript.read_main(&format!(
+                r#"{{"type":"system","subtype":"turn_duration","durationMs":5,"{pending}":1}}"#
+            ));
+            assert_eq!(transcript.turns_ended, 0, "{pending}");
+        }
         transcript.read_main(r#"{"type":"system","subtype":"turn_duration","durationMs":5}"#);
         transcript.read_main("not json");
-        assert_eq!(transcript.tokens(), 3 * 1102 + 10 + 20 + 30);
+        assert_eq!(transcript.tokens(), Some(3 * 1102 + 10 + 20 + 30));
         assert_eq!(transcript.turns_ended, 1);
         assert_eq!(transcript.model.as_deref(), Some("claude-haiku-5-5"));
+    }
+
+    #[test]
+    fn a_total_that_lacks_a_call_is_unknown_until_claude_code_tells_its_own() {
+        let call = |source: &str, came: &str| {
+            format!(
+                r#"{{"type":"attachment","attachment":{{"type":"model_call","source":"{source}",{came}}}}}"#
+            )
+        };
+        let compaction = r#"{"type":"system","subtype":"compact_boundary"}"#;
+        let mut transcript = Transcript::default();
+        transcript.read_main(&assistant("m1", 5, "[]"));
+        // of the main conversation and of a subagent, both told in the one record of model calls
+        transcript.read_main(compaction);
+        transcript.read_subagent(compaction);
+        assert_eq!(transcript.tokens(), None);
+        transcript.read_call(&call("compact", r#""sent":{"model":"claude-haiku-5-5"}"#));
+        for id in ["r1", "r2"] {
+            assert_eq!(transcript.tokens(), None);
+            let came = format!(
+                r#""came":{{"requestId":"{id}","isAnswered":true,"usage":{{"input_tokens":2000,"output_tokens":20}}}}"#
+            );
+            transcript.read_call(&call("compact", &came));
+        }
+        // cut before its answer
+        transcript.read_call(&call(
+            "compact",
+            r#""came":{"requestId":"r3","isAborted":true,"isAnswered":false}"#,
+        ));
+        transcript.read_call("not json");
+        assert_eq!(transcript.tokens(), Some(1107 + 2 * 2020));
+
+        transcript.read_call(&call(
+            "WebFetch",
+            r#""came":{"requestId":"r4","isAnswered":true}"#,
+        ));
+        assert_eq!(transcript.tokens(), None);
+        transcript.read_main(r#"{"type":"cost-state","modelUsage":{"claude-haiku-5-5":{"inputTokens":1,"outputTokens":20,"cacheReadInputTokens":300,"cacheCreationInputTokens":4000},"claude-sonnet-5-5":{"inputTokens":50000}}}"#);
+        assert_eq!(transcript.tokens(), Some(54_321));
     }
 
     #[test]
@@ -275,9 +361,9 @@ mod tests {
         let mut transcript = Transcript::default();
         transcript.read_main(&entry("m1"));
         assert_eq!(transcript.context_at_start, Some(u64::MAX));
-        assert_eq!(transcript.tokens(), u64::MAX);
+        assert_eq!(transcript.tokens(), Some(u64::MAX));
         transcript.read_subagent(&entry("s1"));
-        assert_eq!(transcript.tokens(), u64::MAX);
+        assert_eq!(transcript.tokens(), Some(u64::MAX));
     }
 
     #[test]

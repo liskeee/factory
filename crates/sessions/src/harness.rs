@@ -39,6 +39,9 @@ pub struct LiveQuestion {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Observation {
+    // The turn goes on and nothing else came for the time of `PROGRESS`, so the running total may have changed.
+    // A harness that tells no total within a turn gives none of these.
+    Working,
     TurnEnded,
     // one call of the question tool: every question of it
     Question(Vec<LiveQuestion>),
@@ -52,6 +55,8 @@ pub enum Observation {
 
 // The silence limit of part 2: fixed, set by no flow; a harness struct carries it only so a test can shorten it.
 pub const SILENCE: Duration = Duration::from_secs(30 * 60);
+// The least time of part 12 between two messages of the running total.
+pub const PROGRESS: Duration = Duration::from_secs(10);
 // The limit of part 12 for one answer of the start of a Codex or ACP harness, carried in the same way.
 pub const HANDSHAKE: Duration = Duration::from_secs(60);
 

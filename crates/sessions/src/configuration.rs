@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use crate::harness::Capability;
 
@@ -89,7 +90,17 @@ pub struct Fault {
 impl AcpConfiguration {
     // Reads and checks a configuration; its name is not checked against the built-in harnesses.
     pub fn read(text: &str) -> Result<AcpConfiguration, Vec<Fault>> {
-        let configuration: AcpConfiguration = serde_json::from_str(text).map_err(|error| {
+        // serde reads a form out of a list of its fields too, and a form with a flattened field out of an object alone
+        #[derive(Deserialize)]
+        #[serde(expecting = "a map")]
+        struct Objects {
+            #[serde(rename = "models")]
+            _models: Option<BTreeMap<String, Map<String, Value>>>,
+            #[serde(flatten)]
+            _fields: Map<String, Value>,
+        }
+        let read = serde_json::from_str::<Objects>(text).and_then(|_| serde_json::from_str(text));
+        let configuration: AcpConfiguration = read.map_err(|error| {
             vec![Fault {
                 field: "text",
                 description: error.to_string(),
@@ -396,6 +407,28 @@ mod tests {
             missing[0].1.contains("missing field `versions`"),
             "{missing:?}"
         );
+    }
+
+    #[test]
+    fn a_text_or_a_class_written_as_a_list_of_its_fields_is_no_configuration() {
+        let models = |strong: &str| {
+            with(&format!(
+                r#""models": {{"strong": {strong}, "standard": {{"model": "b"}}, "fast": {{"model": "c"}}}}"#
+            ))
+        };
+        assert!(AcpConfiguration::read(&models(r#"{"model": "a"}"#)).is_ok());
+        // every field in the order of the form
+        let whole = r#"["kilo", "Kilo", "kilo", [], {}, [".local/share/kilo"], {}, [], null, null, 3, [], [], [], null, [], false, ["1.0.0"]]"#;
+        for text in [&models(r#"["a"]"#), &models(r#"["a", "low"]"#), whole] {
+            let faults = faults(text);
+            assert_eq!((faults.len(), faults[0].0), (1, "text"), "{faults:?}");
+            assert!(
+                faults[0]
+                    .1
+                    .starts_with("invalid type: sequence, expected a map at line 1 column "),
+                "{faults:?}"
+            );
+        }
     }
 
     #[test]

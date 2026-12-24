@@ -113,6 +113,16 @@ fn start_on(
     Ok(session)
 }
 
+// what the session tells next, other than that its turn goes on
+fn observed(session: &mut CodexSession) -> Observation {
+    loop {
+        let observation = session.observe().unwrap();
+        if observation != Observation::Working {
+            return observation;
+        }
+    }
+}
+
 #[test]
 fn a_session_on_the_app_server_ends_turns_takes_remarks_asks_and_stops() {
     let Some(root) = root("session", None) else {
@@ -274,7 +284,7 @@ fn a_session_with_an_effort_does_its_work_on_the_real_codex() {
     let message =
         "Write the word done to the file done.txt in your working directory, then end your turn.";
     let mut session = start_on(&root, &codex, &login, Some("low"), message).unwrap();
-    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    assert_eq!(observed(&mut session), Observation::TurnEnded);
     let done = fs::read_to_string(root.path("folder/done.txt")).unwrap();
     assert_eq!(done.trim(), "done");
     session.stop().unwrap();
@@ -411,6 +421,20 @@ fn an_app_server_that_does_not_answer_its_start_in_time_ends_the_start() {
         );
         assert_eq!(sessions::cut(&ended), None);
     }
+}
+
+#[test]
+fn a_turn_codex_refuses_to_start_has_ended_with_its_sentence() {
+    let Some(root) = root("no-turn", None) else {
+        return;
+    };
+    // the fake sends nothing after the refusal
+    let silence = Duration::from_secs(2);
+    let mut session = start_within(&root, None, sessions::HANDSHAKE, silence).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    session.remark("Be refused.").unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    assert_eq!(session.turn_error(), Some("thread not found"));
 }
 
 #[test]

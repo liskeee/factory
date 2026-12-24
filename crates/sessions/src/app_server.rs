@@ -17,6 +17,8 @@ const UNREADABLE_CHARS: usize = 2_000;
 pub(crate) struct AppServer {
     pub thread: Option<String>,
     pub turn: Option<String>,
+    // the last request that was to start a turn or to add to one
+    pub turn_request: Option<u64>,
     pub turns_ended: u32,
     pub question: Option<(Value, Vec<LiveQuestion>)>,
     pub model: Option<String>,
@@ -63,6 +65,14 @@ impl AppServer {
                 if let Some(id) = id.as_u64().filter(|id| self.awaited.contains(id)) {
                     self.awaited.retain(|awaited| *awaited != id);
                     self.limits_from(&message["result"]);
+                    // no end follows of a turn that was refused; a turn that runs still tells its own
+                    if self.turn_request == Some(id)
+                        && self.turn.is_none()
+                        && let Some(error) = message.get("error")
+                    {
+                        self.turns_ended += 1;
+                        self.failure = Some(said(error));
+                    }
                     self.responses.insert(id, message.clone());
                 }
                 Ok(None)
@@ -370,6 +380,23 @@ mod tests {
             r#"{"method":"turn/completed","params":{"threadId":"main","turn":{"id":"t1","status":"completed"}}}"#,
         );
         assert_eq!((server.turns_ended, server.turn.clone()), (1, None));
+    }
+
+    #[test]
+    fn an_error_to_the_request_of_a_turn_ends_it_unless_a_turn_runs() {
+        for (request, running, ended) in [(5, None, 1), (5, Some("t1"), 0), (6, None, 0)] {
+            let mut server = session();
+            server.turn = running.map(str::to_string);
+            server.turn_request = Some(request);
+            server.await_response(5);
+            take(
+                &mut server,
+                r#"{"id":5,"error":{"code":-32600,"message":"thread not found"}}"#,
+            );
+            assert_eq!(server.turns_ended, ended, "{request} {running:?}");
+            let failure = (ended == 1).then_some("thread not found");
+            assert_eq!(server.failure.as_deref(), failure);
+        }
     }
 
     #[test]

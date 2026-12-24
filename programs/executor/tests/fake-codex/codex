@@ -74,13 +74,18 @@ for line in sys.stdin:
         sys.stderr.write("out of memory")
         sys.stderr.flush()
         os.kill(os.getpid(), signal.SIGKILL)
+    elif method == "turn/start" and message["params"]["input"][0]["text"] == "Be refused.":
+        send({"id": ident, "error": {"code": -32600, "message": "thread not found"}})
     elif method == "turn/start":
         turns += 1
         turn = "turn-%d" % turns
         send({"id": ident, "result": {"turn": {"id": turn}}})
         send({"method": "turn/started", "params": {"threadId": "main", "turn": {"id": turn}}})
         text = message["params"]["input"][0]["text"]
-        if "Fail with " in text:
+        if "Work on." in text:
+            # no end of the turn follows
+            usage("main", 700)
+        elif "Fail with " in text:
             # the turn ends in the error of that name, with a spent window and one that is not and resets later; the
             # spent one resets at the time after `until`, where that follows the name
             words = text.split("Fail with ")[1].split()

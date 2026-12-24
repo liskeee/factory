@@ -1,6 +1,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use sandbox::{Execution, Exit, Grant, Mediation};
 use sessions::{
@@ -47,13 +48,26 @@ fn start(
     effort: Option<&str>,
     first_message: &str,
 ) -> std::io::Result<ClaudeCodeSession> {
+    start_within(root, effort, first_message, sessions::SILENCE)
+}
+
+fn start_within(
+    root: &Root,
+    effort: Option<&str>,
+    first_message: &str,
+    silence: Duration,
+) -> std::io::Result<ClaudeCodeSession> {
+    let claude_code = ClaudeCode {
+        program: root.path("claude"),
+        silence,
+    };
     let login = root.path("credentials.json");
-    start_on(root, root.path("claude"), &login, effort, first_message)
+    start_on(root, &claude_code, &login, effort, first_message)
 }
 
 fn start_on(
     root: &Root,
-    program: PathBuf,
+    claude_code: &ClaudeCode,
     login: &Path,
     effort: Option<&str>,
     first_message: &str,
@@ -80,11 +94,17 @@ fn start_on(
         }),
         ..Execution::default()
     };
-    let claude_code = ClaudeCode {
-        program,
-        silence: sessions::SILENCE,
-    };
-    ClaudeCodeSession::start(&claude_code, &launch, execution)
+    ClaudeCodeSession::start(claude_code, &launch, execution)
+}
+
+// what the session tells next, other than that its turn goes on
+fn observed(session: &mut ClaudeCodeSession) -> Observation {
+    loop {
+        let observation = session.observe().unwrap();
+        if observation != Observation::Working {
+            return observation;
+        }
+    }
 }
 
 #[test]
@@ -220,8 +240,12 @@ fn a_session_with_an_effort_does_its_work_on_the_real_claude_code() {
         .join(sessions::CLAUDE_CODE_LOGIN);
     let message =
         "Write the word done to the file done.txt in your working directory, then end your turn.";
-    let mut session = start_on(&root, program.into(), &login, Some("low"), message).unwrap();
-    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    let claude_code = ClaudeCode {
+        program: program.into(),
+        silence: sessions::SILENCE,
+    };
+    let mut session = start_on(&root, &claude_code, &login, Some("low"), message).unwrap();
+    assert_eq!(observed(&mut session), Observation::TurnEnded);
     let done = fs::read_to_string(root.path("folder/done.txt")).unwrap();
     assert_eq!(done.trim(), "done");
     let status = fs::read_to_string(root.path("home/.claude/factory-status.json")).unwrap();
@@ -308,6 +332,95 @@ sleep 60
     };
     let mut session = start(&root, None, "Write the result file.").unwrap();
     assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+}
+
+#[test]
+fn a_session_starts_with_the_memory_of_claude_code_turned_off() {
+    let script = r#"printf '%s' "$CLAUDE_CODE_DISABLE_AUTO_MEMORY" > /factory/folder/memory"#;
+    let Some(root) = root("memory", script) else {
+        return;
+    };
+    let mut session = start(&root, None, "Write the result file.").unwrap();
+    assert_eq!(
+        session.observe().unwrap(),
+        Observation::Exited(Exit::Code(0))
+    );
+    let disabled = fs::read_to_string(root.path("folder/memory")).unwrap();
+    assert_eq!(disabled, "1");
+}
+
+#[test]
+fn a_turn_that_leaves_a_workflow_running_has_not_ended_and_the_agents_of_it_count_and_are_heard() {
+    // the main conversation is quiet for longer than the silence limit, while an agent of the workflow works
+    let script = r#"transcript="$HOME/.claude/projects/-factory-folder/$2"
+workflow="$transcript/subagents/workflows/wf_1"
+mkdir -p "$workflow"
+echo '{"type":"system","subtype":"turn_duration","pendingWorkflowCount":1}' > "$transcript.jsonl"
+for call in {1..12}; do
+    sleep 0.5
+    echo '{"type":"assistant","message":{"id":"m'$call'","usage":{"input_tokens":10}}}' >> "$workflow/agent-a.jsonl"
+done
+echo '{"type":"system","subtype":"turn_duration"}' >> "$transcript.jsonl"
+sleep 60
+"#;
+    let Some(root) = root("workflow", script) else {
+        return;
+    };
+    let silence = Duration::from_secs(4);
+    let mut session = start_within(&root, None, "Write the result file.", silence).unwrap();
+    assert_eq!(observed(&mut session), Observation::TurnEnded);
+    assert_eq!(session.usage().tokens, Some(120));
+}
+
+#[test]
+fn the_call_of_a_compaction_counts_and_a_call_told_without_its_tokens_leaves_the_total_unknown() {
+    // as Claude Code 2.1.357 writes them: these calls stand in no transcript, and its own total comes as it ends
+    let script = r#"transcript="$HOME/.claude/projects/-factory-folder/$2"
+calls="$transcript/subagents/model-calls/calls.jsonl.record"
+mkdir -p "$transcript/subagents/model-calls"
+echo '{"type":"attachment","attachment":{"type":"model_call","source":"compact","came":{"requestId":"r1","isAborted":false,"isAnswered":true,"usage":{"input_tokens":1,"output_tokens":20,"cache_read_input_tokens":300,"cache_creation_input_tokens":4000}}}}' > "$calls"
+cat > "$transcript.jsonl" << 'END'
+{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":10000}}}
+{"type":"system","subtype":"compact_boundary"}
+{"type":"system","subtype":"turn_duration"}
+END
+read -r
+stty raw
+echo '{"type":"attachment","attachment":{"type":"model_call","source":"WebSearch","came":{"requestId":"r2","isAborted":false,"isAnswered":true}}}' >> "$calls"
+echo '{"type":"system","subtype":"turn_duration"}' >> "$transcript.jsonl"
+# the key that stops it
+head -c 1 > /dev/null
+echo '{"type":"cost-state","modelUsage":{"claude-haiku-5-5":{"inputTokens":50000,"outputTokens":6}}}' >> "$transcript.jsonl"
+"#;
+    let Some(root) = root("compaction", script) else {
+        return;
+    };
+    let mut session = start(&root, None, "Write the result file.").unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    assert_eq!(session.usage().tokens, Some(14_321));
+    session.remark("Go on.").unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    assert_eq!(session.usage().tokens, None);
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
+    assert_eq!(session.usage().tokens, Some(50_006));
+}
+
+#[test]
+fn a_session_past_a_cap_has_an_unknown_total() {
+    // what stands behind the record with no end is not read
+    let script = r#"mkdir -p "$HOME/.claude/projects/-factory-folder"
+{
+    echo '{"type":"assistant","message":{"id":"m1","usage":{"input_tokens":10}}}'
+    head -c 10000001 /dev/zero | tr '\0' x
+} > "$HOME/.claude/projects/-factory-folder/$2.jsonl"
+sleep 60
+"#;
+    let Some(root) = root("cap", script) else {
+        return;
+    };
+    let mut session = start(&root, None, "Write the result file.").unwrap();
+    assert!(sessions::over_limit(&session.observe().unwrap_err()).is_some());
+    assert_eq!(session.usage().tokens, None);
 }
 
 #[test]
