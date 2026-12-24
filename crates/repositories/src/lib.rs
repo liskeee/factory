@@ -674,10 +674,12 @@ fn refusal(action: &str, branch: &str, ran: &sandbox::Ran) -> String {
 }
 
 fn failure(arguments: &[&str], stderr: &[u8]) -> io::Error {
+    // the end alone, where Git says why: a filter that a session left in its clone may write as much as it likes before
+    let end = &stderr[stderr.len().saturating_sub(2000)..];
     io::Error::other(format!(
         "git {}: {}",
         arguments.join(" "),
-        String::from_utf8_lossy(stderr).trim()
+        String::from_utf8_lossy(end).trim()
     ))
 }
 
@@ -1104,6 +1106,31 @@ mod tests {
         assert_eq!(clone.branch_commit("factory/w1").unwrap(), planted);
         assert!(object_id("--upload-pack=touch").is_err());
         assert!(clone.put_back("factory/w1", "-q").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_error_quotes_the_end_of_what_git_says_however_much_a_filter_wrote_before_it() {
+        let Some(root) = root("loud-filter") else {
+            return;
+        };
+        let origin = origin(&root);
+        let clone = clone_of(&origin, &root);
+        let base = base_head(&origin, "main", LIMIT).unwrap().unwrap();
+        fs::write(clone.path().join(".git/info/attributes"), "* filter=loud\n").unwrap();
+        for (key, value) in [
+            ("clean", "cat"),
+            ("smudge", "head --bytes=1000000 /dev/zero >&2; false"),
+            ("required", "true"),
+        ] {
+            let key = format!("filter.loud.{key}");
+            host_git(clone.path(), &["config", &key, value]).unwrap();
+        }
+        fs::remove_file(clone.path().join("readme.md")).unwrap();
+        let refused = clone.put_back("factory/w1", &base).unwrap_err().to_string();
+        assert!(refused.len() < 3000, "{} bytes", refused.len());
+        assert!(refused.starts_with("git checkout --quiet --force -B factory/w1 "));
+        assert!(refused.ends_with("smudge filter loud failed"), "{refused}");
         let _ = fs::remove_dir_all(&root);
     }
 

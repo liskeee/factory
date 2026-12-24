@@ -22,7 +22,7 @@ use rustix::termios::Winsize;
 use crate::environment::{self, SESSION_HOME};
 use crate::{
     BUBBLEWRAP, Ended, Execution, Exit, MEDIATOR_LOG, MEDIATOR_SOCKET, Mediation, NotReady,
-    ROLES_PROGRAM, Role, Unresolved, unresolved,
+    ROLES_PROGRAM, Role, Unresolved, filter, unresolved,
 };
 
 const SYSTEM_READ_ONLY: [&str; 4] = [
@@ -43,6 +43,8 @@ const REAP_ATTEMPTS: u32 = 50;
 const POLL: Duration = Duration::from_millis(20);
 // the time that bubblewrap has to report a session it started
 const REPORT: Duration = Duration::from_secs(60);
+// the most that each output of an execution may hold where it is read whole, as for the error output of a harness
+const OUTPUT_LIMIT: usize = 50_000_000;
 
 static SPAWNING: Mutex<()> = Mutex::new(());
 
@@ -151,8 +153,8 @@ pub fn start_on_terminal(
     Ok((isolated, fs::File::from(terminal)))
 }
 
-// Runs an execution to its end. One that runs past the limit is ended by force, which is an error of the kind
-// `TimedOut`, unless that end cannot be confirmed.
+// Runs an execution to its end. One that runs past the limit is ended by force, and so is one that writes more than an
+// output may hold: an error of the kind `TimedOut` and one of the kind `Other`, unless that end cannot be confirmed.
 pub fn run(execution: &Execution, limit: Duration) -> io::Result<Ran> {
     let mut isolated = launch(execution, limit, |command| {
         command
@@ -160,20 +162,18 @@ pub fn run(execution: &Execution, limit: Duration) -> io::Result<Ran> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
     })?;
-    let mut stdout = isolated
+    let stdout = isolated
         .take_stdout()
         .ok_or_else(|| io::Error::other("the execution has no output"))?;
-    let mut stderr = isolated
+    let stderr = isolated
         .take_stderr()
         .ok_or_else(|| io::Error::other("the execution has no error output"))?;
-    let errors = thread::spawn(move || {
-        let mut content = Vec::new();
-        stderr.read_to_end(&mut content).map(|_| content)
-    });
+    let killer = isolated.killer();
+    let errors = thread::spawn(move || read_output(stderr, &killer));
     let (says, heard) = mpsc::channel();
+    let killer = isolated.killer();
     thread::spawn(move || {
-        let mut content = Vec::new();
-        let output = stdout.read_to_end(&mut content).map(|_| content);
+        let output = read_output(stdout, &killer);
         says.send((output, errors.join()))
     });
     // this thread launched the execution, which dies with it, so it is the one that waits; both outputs end with
@@ -192,11 +192,31 @@ pub fn run(execution: &Execution, limit: Duration) -> io::Result<Ran> {
     };
     let stderr = stderr.map_err(|_| io::Error::other("the error output reader failed"))??;
     let ended = isolated.wait()?;
-    Ok(Ran {
+    let ran = Ran {
         ended,
         stdout: stdout?,
         stderr,
-    })
+    };
+    if ran.stdout.len().max(ran.stderr.len()) > OUTPUT_LIMIT {
+        return Err(io::Error::other(format!(
+            "{} wrote an output over the limit of {OUTPUT_LIMIT} bytes and was ended by force",
+            execution.program.display()
+        )));
+    }
+    Ok(ran)
+}
+
+// Reads an output to its end, or to the first byte over the limit, where it ends the execution and so the other output
+// too: what a session left in its clone may write with no end, and the memory it fills is that of every session.
+fn read_output(output: impl Read, killer: &Killer) -> io::Result<Vec<u8>> {
+    let mut content = Vec::new();
+    let read = output
+        .take(OUTPUT_LIMIT as u64 + 1)
+        .read_to_end(&mut content)?;
+    if read > OUTPUT_LIMIT {
+        killer.kill()?;
+    }
+    Ok(content)
 }
 
 impl Isolated {
@@ -278,6 +298,7 @@ fn launch(
     let (unblock, block_end) = (block.1, block.0);
     let mut child = {
         let _spawning = spawning();
+        close_on_exec()?;
         let mut inherited = Vec::new();
         let arguments = arguments(execution, &info.1, &block_end, &mut inherited)?;
         let mut command = Command::new(BUBBLEWRAP);
@@ -337,14 +358,25 @@ fn pipe() -> io::Result<((OwnedFd, OwnedFd), (OwnedFd, OwnedFd))> {
     Ok((info, block))
 }
 
+// Marks every descriptor of the process but the first three, so that no program inherits it. The factory opens its own
+// ones so, but it may have been started with others, by `flock` or by a shell that left one open. Bubblewrap would hand
+// them on, and from one of a directory a program walks the whole machine.
+fn close_on_exec() -> io::Result<()> {
+    // SAFETY: the call touches no memory, and it closes nothing before a program is started
+    match unsafe { libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as i32) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 fn inherited(fd: &OwnedFd) -> io::Result<String> {
     rustix::io::fcntl_setfd(fd, FdFlags::empty())?;
     Ok(fd.as_raw_fd().to_string())
 }
 
-fn data(content: &str, inherited_fds: &mut Vec<OwnedFd>) -> io::Result<String> {
+fn data(content: impl AsRef<[u8]>, inherited_fds: &mut Vec<OwnedFd>) -> io::Result<String> {
     let (reader, writer) = rustix::pipe::pipe_with(PipeFlags::CLOEXEC)?;
-    fs::File::from(writer).write_all(content.as_bytes())?;
+    fs::File::from(writer).write_all(content.as_ref())?;
     let number = inherited(&reader)?;
     inherited_fds.push(reader);
     Ok(number)
@@ -371,6 +403,8 @@ fn arguments(
         &inherited(info)?,
         "--block-fd",
         &inherited(block)?,
+        "--seccomp",
+        &data(filter::system_calls(), inherited_fds)?,
     ]);
     push(&["--ro-bind", "/usr", "/usr"]);
     for (target, link) in SYSTEM_LINKS {

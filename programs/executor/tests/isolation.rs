@@ -189,6 +189,19 @@ fn read(path: &Path) -> String {
 }
 
 #[test]
+fn a_descriptor_that_the_executor_was_started_with_stays_outside_a_session() {
+    let Some(root) = root("descriptors") else {
+        return;
+    };
+    // as `flock <directory> factory-executor` hands its own on
+    let held = fs::File::open(&root.0).unwrap();
+    rustix::io::fcntl_setfd(&held, rustix::io::FdFlags::empty()).unwrap();
+    let (_, output) = run("descriptors", &root, &session(&root, "ls /proc/self/fd"));
+    // with the fourth `ls` reads the directory
+    assert_eq!(output, "0\n1\n2\n3\n");
+}
+
+#[test]
 fn a_session_environment_holds_only_the_fixed_set_and_no_privilege() {
     let Some(root) = root("environment") else {
         return;
@@ -352,6 +365,28 @@ for attempt in $(seq 50); do curl -fsS http://127.0.0.1:8123/page.txt 2>/dev/nul
     assert_eq!(ended.exit, Exit::Code(0), "{output}");
     assert!(output.contains("own server"), "{output}");
     assert!(!root.mediator_log().contains("8123"));
+}
+
+#[test]
+fn git_a_loopback_connection_and_a_sandbox_of_its_own_work_in_a_session() {
+    let Some(root) = root("works-inside") else {
+        return;
+    };
+    // the entry of the session listens at this port, and Codex starts its own sandbox much like this one
+    let script = r#"set -e
+git init --quiet repository
+git -C repository -c user.name=a -c user.email=a@b commit --quiet --allow-empty --message committed
+git -C repository log --format=%s
+exec 3<>/dev/tcp/127.0.0.1/8124
+echo connected
+bwrap --unshare-all --ro-bind / / --dev /dev --proc /proc git -C repository log --format='%s, read in a sandbox'"#;
+    let (ended, output) = run("works-inside", &root, &session(&root, script));
+
+    assert_eq!(ended.exit, Exit::Code(0), "{output}");
+    assert_eq!(
+        output,
+        "committed\nconnected\ncommitted, read in a sandbox\n"
+    );
 }
 
 #[test]
@@ -593,6 +628,32 @@ sleep 600";
     let namespace = fs::read_to_string(root.path("work/namespace")).unwrap();
     let namespace = namespace.trim().trim_matches(|c: char| !c.is_ascii_digit());
     assert!(!alive(namespace.parse().unwrap()), "a process runs on");
+}
+
+#[test]
+fn an_execution_that_writes_past_the_cap_of_an_output_is_ended_by_force() {
+    let Some(root) = root("output-cap") else {
+        return;
+    };
+    let writes = |bytes: u32, then: &str| {
+        let script = format!("head --bytes={bytes} /dev/zero {then}");
+        let execution = Execution {
+            mediation: None,
+            ..session(&root, &script)
+        };
+        sandbox::run(&execution, Duration::from_secs(20))
+    };
+    for output in ["", ">&2"] {
+        let ran = writes(50_000_000, output).unwrap();
+        assert_eq!(ran.ended.exit, Exit::Code(0));
+        assert_eq!(ran.stdout.len() + ran.stderr.len(), 50_000_000);
+
+        let ran = writes(50_000_001, &format!("{output}; sleep 600"));
+        assert_eq!(
+            ran.err().unwrap().to_string(),
+            "/usr/bin/bash wrote an output over the limit of 50000000 bytes and was ended by force"
+        );
+    }
 }
 
 #[test]
