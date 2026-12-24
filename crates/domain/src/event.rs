@@ -260,6 +260,11 @@ pub enum Event {
         flow: String,
         at: usize,
     },
+    // the owner put every step of the work on this harness, the checking ones too
+    HarnessChanged {
+        work: String,
+        harness: String,
+    },
     ConsentGiven {
         work: String,
         step: usize,

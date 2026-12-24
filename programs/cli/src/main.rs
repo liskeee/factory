@@ -50,6 +50,7 @@ Entry points:
   factory work remark <work> <text>        send a remark to a work
   factory work retry|back|pass|end <work>  answer a stop, or end a work
   factory work flow <work> <flow>          change the flow of a waiting work
+  factory work harness <work> <harness>    change the harness of a work
 
 Every command takes --json. The commands that move a work take --wait.
 A request, an answer and a remark take --attach <file>, once for each file.
@@ -481,8 +482,9 @@ fn project_plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
 }
 
 fn work_plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
-    let action = arguments
-        .word("file, list, show, files, read, export, remark, retry, back, pass, end or flow")?;
+    let action = arguments.word(
+        "file, list, show, files, read, export, remark, retry, back, pass, end, flow or harness",
+    )?;
     Ok(match action.as_str() {
         "file" => {
             let wait = arguments.flag("--wait");
@@ -649,6 +651,12 @@ fn work_plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
                 wait_for: wait.then(|| work.clone()),
                 request: Request::ChangeFlow { work, flow, at },
             }
+        }
+        "harness" => {
+            let work = arguments.word("a work")?;
+            let harness = arguments.word("a harness")?;
+            let done = format!("changed the harness of {work} to {harness}");
+            send(Request::ChangeHarness { work, harness }, done)
         }
         "export" => Plan::Export {
             work: arguments.word("a work")?,

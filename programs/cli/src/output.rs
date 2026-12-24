@@ -534,7 +534,9 @@ fn entry(entry: &EntryView) -> String {
             command,
             step,
             description,
-        } if command == "flow" => format!("owner: changed the flow at {step} {description}"),
+        } if command == "flow" || command == "harness" => {
+            format!("owner: changed the {command} at {step} {description}")
+        }
         EntryView::Command { command, step, .. } => format!("owner: {command} at {step}"),
     }
 }

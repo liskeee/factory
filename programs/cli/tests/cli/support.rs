@@ -489,16 +489,13 @@ impl Drop for Factory {
             return;
         }
         // The engine of `start` runs on in the test process and may record as the scenario ends, as it does the
-        // cleanup of a work that walked its flow. What it writes while its root is removed stays, and once the
-        // root is gone it writes nothing: the root is removed until it stays away.
+        // cleanup of a work that walked its flow. So does the Git of an engine that was killed above. What they
+        // write while the root is removed stays, and once the root is gone they write nothing: the root is removed
+        // until it stays away.
         // shortcut: a record that is longer on its way than one pause leaves its files; stop the engine first
         // once an engine can be stopped
         for _ in 0..100 {
             let _ = fs::remove_dir_all(&self.root);
-            // the programs of the other scenarios are processes, which ended above
-            if !self.processes.is_empty() {
-                return;
-            }
             thread::sleep(Duration::from_millis(20));
             if !self.root.exists() {
                 return;

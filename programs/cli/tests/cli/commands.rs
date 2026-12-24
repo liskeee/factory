@@ -25,6 +25,7 @@ fn a_bare_invocation_prints_help_without_an_engine() {
         "factory harness limit <harness> <number>|--default",
         "factory harness resume <harness>         end the hold of a harness after a login",
         "factory check                            the readiness of this machine",
+        "factory work harness <work> <harness>    change the harness of a work",
     ] {
         assert!(help.contains(&format!("\n  {line}\n")), "{help}");
     }
@@ -136,6 +137,7 @@ fn an_option_a_command_does_not_take_and_a_flag_given_twice_are_usage_errors() {
         ),
         (&["work", "end", "w1", "--wait", "--wait"], "--wait"),
         (&["work", "list", "--all", "--all"], "--all"),
+        (&["work", "harness", "w1", "codex", "--wait"], "--wait"),
         (
             &["work", "files", "w1", "--unfinished", "--unfinished"],
             "--unfinished",
@@ -557,6 +559,72 @@ fn a_capability_a_checking_step_requires_is_one_of_the_harness_it_runs_on() {
         "{}",
         run.stderr
     );
+}
+
+#[test]
+fn a_change_of_the_harness_is_refused_for_what_the_remaining_steps_alone_require() {
+    let factory = Factory::start("harness-capabilities");
+    set_up_capabilities(
+        &factory,
+        "flow required\nrounds 1\nsession Plan class=strong requires=token-usage\nsession Build class=standard requires=live-question\nsession Review class=strong requires=skill-discovery,live-question back=Build\n",
+    );
+    // codex has what Review requires, but the change takes Review off it
+    let naming = ["project", "harness", "bookshop", "claude-code"];
+    factory.ok(&[&naming[..], &["--checking", "codex"]].concat());
+    let stand_in = &factory.stand_in;
+    // the lines of the refusal to put w1 on the harness, one for each problem, and those for what each step lacks there
+    let problems = |harness: &str| {
+        let run = factory.run(&["work", "harness", "w1", harness]);
+        assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+        run.stderr.split_once('\n').unwrap().1.to_string()
+    };
+    let lacks = |harness: &str, lacked: &[(&str, &str)]| -> String {
+        let problem = |(step, capability): &(&str, &str)| {
+            format!(
+                "  flow: step `{step}` requires `{capability}`, which the harness `{harness}` lacks (capability-missing)\n"
+            )
+        };
+        lacked.iter().map(problem).collect()
+    };
+    let plan = ("Plan", "token-usage");
+    let others = [
+        ("Build", "live-question"),
+        ("Review", "live-question"),
+        ("Review", "skill-discovery"),
+    ];
+
+    factory.note("w1 runs on claude-code, its Review on codex, and it asks at Plan. opencode lacks what Plan requires, and the stand-in harness what every step does.");
+    stand_in.then("Plan", question("Which?", "this one"));
+    let filing = [
+        "work",
+        "file",
+        "bookshop",
+        "A request.",
+        "--flow",
+        "required",
+        "--wait",
+    ];
+    factory.exits(10, &filing);
+    assert_eq!(problems("opencode"), lacks("opencode", &[plan]));
+    let every = [&[plan], &others[..]].concat();
+    assert_eq!(problems("stand-in"), lacks("stand-in", &every));
+
+    factory.note("w1 asks at Review, which goes back to Build and not to Plan. The stand-in harness is refused for both, and opencode, which lacks what Plan alone requires, takes the work.");
+    for step in ["Plan", "Build"] {
+        stand_in.then(step, passed(Vec::new()));
+    }
+    stand_in.then("Review", question("Which?", "this one"));
+    let answering = ["answer", "w1", "This one.", "--wait"];
+    factory.exits(10, &answering);
+    assert_eq!(problems("stand-in"), lacks("stand-in", &others));
+    factory.ok(&["work", "harness", "w1", "opencode"]);
+    assert_eq!(
+        factory.ok(&["work", "list"]),
+        "w1  bookshop  required  opencode  waiting for the owner's answer at Review\n"
+    );
+    stand_in.then("Review", passed(Vec::new()));
+    factory.ok(&answering);
+    assert_eq!(stand_in.last_seen("Review").harness, "opencode");
 }
 
 #[test]

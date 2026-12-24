@@ -622,6 +622,23 @@ mod tests {
     }
 
     #[test]
+    fn a_work_whose_harness_the_owner_changed_after_a_session_counts_in_neither_usual_cost() {
+        // the works behind the usual cost on each harness, once the owner moved w0 to codex ahead of its record `at`
+        let works = |at: usize| {
+            let mut records = three(0, FLOW, None, [Some(10); 3]);
+            let change = Event::HarnessChanged {
+                work: "w0".into(),
+                harness: "codex".into(),
+            };
+            records.insert(at, (records[at].0, change));
+            let state = fold(&records);
+            ["claude-code", "codex"].map(|harness| state.usual_cost("shop", harness, "build").0)
+        };
+        assert_eq!(works(1), [2, 1], "every session of w0 ran on codex");
+        assert_eq!(works(3), [2, 0], "its first session ran on claude-code");
+    }
+
+    #[test]
     fn the_usual_cost_shows_the_context_at_start_of_the_sessions_on_its_own_harness_alone() {
         for checked in [Some(10), None] {
             let works = three(0, FLOW, Some("codex"), [Some(300), Some(500), checked]);

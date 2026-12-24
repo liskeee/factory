@@ -622,6 +622,15 @@ impl Core {
                 factory.change_flow(&work, &flow, at.as_deref())?;
                 Reply::Done
             }
+            Request::ChangeHarness { work, harness } => {
+                let in_session = matches!(self.in_flight.get(&work), Some(Some(_)));
+                factory.change_harness(&work, &harness, in_session)?;
+                // the next try is due at once, but not where the hosting is what keeps the work waiting
+                if self.waiting.remove(&work).is_some() {
+                    self.later.remove(&work);
+                }
+                Reply::Done
+            }
             Request::Pending { project } => {
                 let state = factory.state()?;
                 Reply::Pending {
@@ -1445,6 +1454,89 @@ exit 1";
             matches!(&status, StatusView::WaitingForHarness { harness, .. } if harness == "codex"),
             "{status:?}"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // the answer to the owner who puts w1 on the harness
+    fn change_harness(core: &mut Core, harness: &str) -> Response {
+        core.handle(Request::ChangeHarness {
+            work: "w1".into(),
+            harness: harness.into(),
+        })
+    }
+
+    #[test]
+    fn the_harness_of_a_work_changes_only_where_no_session_of_it_is_prepared_or_open() {
+        let (root, mut core) = core_with_w1("change-harness");
+        let changed = Response::Ok(Reply::Done);
+        let refused = |core: &mut Core, state: &str| match change_harness(core, "codex") {
+            Response::Refused(failure) => {
+                assert_eq!(failure.code, "session-running", "{state}");
+                assert_eq!(failure.description, "a session of work `w1` runs");
+            }
+            taken => panic!("{state}: {taken:?}"),
+        };
+        let request = step(&mut core).unwrap();
+        refused(&mut core, "the machine prepares the session");
+        core.record_start(&request, &[]).unwrap();
+        refused(&mut core, "the session runs");
+        // the store refuses each record of the end, so the start stays open with no thread behind it
+        refuse_records(&root, 2);
+        core.finish(&request, Err("the session was lost".into()));
+        refused(&mut core, "the end of the session is not recorded");
+
+        // an engine that starts again ends that session on the harness it ran on
+        drop(core);
+        let mut core = started(&root).unwrap();
+        assert_eq!(change_harness(&mut core, "codex"), changed);
+        let request = step(&mut core).expect("the Build of w1 is due");
+        assert_eq!(request.harness, "codex");
+        core.record_start(&request, &[]).unwrap();
+        core.finish(&request, Ok(passed()));
+        let state = core.factory.state().unwrap();
+        let sessions = state.work("w1").unwrap().sessions();
+        let ran_on: Vec<_> = sessions.map(|session| &session.harness).collect();
+        assert_eq!(ran_on, ["stand-in", "codex"]);
+
+        // an operation runs on no harness, so the change waits for no thread of one
+        let request = step(&mut core).expect("wait-for-checks is due");
+        assert_eq!(change_harness(&mut core, "claude-code"), changed);
+        core.finish(&request, Ok(passed()));
+        assert_eq!(w1(&mut core).harness, "claude-code");
+        assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_change_of_the_harness_ends_the_wait_after_a_failed_order_and_keeps_the_pause_of_the_hosting()
+     {
+        let (root, mut core) = core_with_w1("change-harness-waits");
+        // the engine tried the stand-in harness twice, and its next try is an hour away
+        for next_try in [Instant::now(), in_an_hour()] {
+            let request = step(&mut core).unwrap();
+            core.finish(&request, Err("no program".into()));
+            core.later.insert("w1".into(), next_try);
+        }
+        assert!(step(&mut core).is_none());
+        change_harness(&mut core, "codex");
+        assert_eq!(waits(&mut core), None);
+        let request = step(&mut core).expect("w1 waits for its next try");
+        assert_eq!(request.harness, "codex");
+        core.finish(&request, Err("no login".into()));
+        assert_eq!(core.waiting["w1"].1, FIRST_WAIT, "the waits start over");
+
+        // the refresh of a mirror failed for a while, which no harness has to do with
+        change_harness(&mut core, "claude-code");
+        let request = step(&mut core).unwrap();
+        let after = Duration::from_secs(3600);
+        core.finish(&request, Ok(StepEnd::NotYet { after }));
+        let next_try = core.later["w1"];
+        change_harness(&mut core, "codex");
+        assert!(step(&mut core).is_none());
+        assert_eq!(core.next_wake(), Some(next_try));
+        core.later.clear();
+        let request = step(&mut core).expect("the Build of w1 is due");
+        assert_eq!(request.harness, "codex");
         fs::remove_dir_all(root).unwrap();
     }
 

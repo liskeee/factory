@@ -5,8 +5,8 @@ use domain::{Cause, StartReason};
 use workflow::{Start, StepEnd};
 
 use crate::executor::{show_until, show_work_until};
-use crate::session_limit::{filing, set_up, set_up_checking};
-use crate::support::{Factory, StandIn, passed, question};
+use crate::session_limit::{SOLO, filing, set_up, set_up_checking};
+use crate::support::{Factory, StandIn, file, not_passed, passed, proposal, question};
 
 const SPENT: &str = "the usage limit is reached";
 const NO_LOGIN: &str = "its login does not work on this machine: log in with the harness itself";
@@ -500,5 +500,204 @@ fn only_a_held_harness_is_resumed() {
     );
     let show = factory.ok(&["work", "show", "w1"]);
     assert!(show.contains(limited), "{show}");
+    assert!(stand_in.faults().is_empty());
+}
+
+// the owner puts the work on the harness
+fn change_harness(factory: &Factory, work: &str, harness: &str) {
+    assert_eq!(
+        factory.ok(&["work", "harness", work, harness]),
+        format!("changed the harness of {work} to {harness}\n")
+    );
+}
+
+#[test]
+fn the_owner_takes_a_work_off_a_held_harness_and_its_session_starts_on_the_named_one() {
+    let factory = Factory::start("hold-change-harness");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    stand_in
+        .then_end("Build", no_login())
+        .then("Build", passed(Vec::new()));
+    factory.exits(12, &filing("quick", "stand-in", true));
+
+    factory.note("The login of the stand-in harness does not work. The owner puts w1 on solo and logs in to nothing.");
+    change_harness(&factory, "w1", "solo");
+    let show = show_until(
+        &factory,
+        "status: waiting for the owner's consent at Approve\nrounds used: 0 of 1\n",
+    );
+    assert!(
+        show.starts_with("work w1 (project bookshop, flow quick, harness solo)\n"),
+        "{show}"
+    );
+    assert!(
+        show.contains(
+            "\n  owner: changed the harness at Build to solo\n  Build visit 1: passed; session standard, first, "
+        ),
+        "{show}"
+    );
+    let shown = factory.ok(&["--json", "work", "show", "w1"]);
+    assert!(
+        shown.contains(
+            r#"{"entry":"command","command":"harness","step":"Build","description":"to solo"}"#
+        ),
+        "{shown}"
+    );
+    let orders = stand_in.seen();
+    let ran_on = orders
+        .iter()
+        .map(|order| (order.harness.as_str(), order.configuration.as_deref()));
+    let ran_on: Vec<_> = ran_on.collect();
+    assert_eq!(ran_on, [("stand-in", None), ("solo", Some(SOLO))]);
+    let interrupted = NO_LOGIN.to_string();
+    assert_eq!(orders[1].start, Start::Fresh { interrupted });
+
+    factory.note("The hold of the stand-in harness stands until the owner ends it.");
+    let pending = factory.ok(&["pending"]);
+    assert!(
+        pending.contains(&format!("harness stand-in: held: {NO_LOGIN}\n")),
+        "{pending}"
+    );
+    assert!(stand_in.script_is_spent());
+    assert!(stand_in.faults().is_empty());
+}
+
+#[test]
+fn the_harness_of_a_work_changes_neither_while_its_session_runs_nor_once_it_has_ended() {
+    let factory = Factory::start("hold-change-refused");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    let refused = |work: &str, harness: &str, code: &str, field: &str, description: &str| {
+        let run = factory.run(&["work", "harness", work, harness]);
+        assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+        assert_eq!(
+            run.stderr,
+            format!(
+                "factory: refused ({code}): {description}\n  {field}: {description} ({code})\n"
+            )
+        );
+    };
+    let report = || vec![file("build.md", "It is too much at once.\n")];
+    stand_in
+        .then("Build", proposal("build.md", report()))
+        .then("Build", not_passed("build.md", report()))
+        .then("Build", passed(Vec::new()));
+    stand_in.hold();
+    factory.ok(&filing("quick", "stand-in", false));
+    stand_in.wait_running("Build");
+    let runs = "a session of work `w1` runs";
+    refused("w1", "solo", "session-running", "work", runs);
+    refused("w2", "solo", "unknown-work", "work", "no work `w2`");
+
+    factory.note("The session ends with a flow proposal, and the refused change took no effect later. There and at the stop after it the owner names another harness, and the next session runs on that one.");
+    stand_in.release();
+    let show = show_until(
+        &factory,
+        "status: waiting for the owner's word on a flow proposal at Build\n",
+    );
+    assert!(!show.contains("changed the harness"), "{show}");
+    for (harness, goes_on, status) in [
+        ("solo", ["answer", "w1", "No.", "--wait"], 11),
+        ("stand-in", ["work", "retry", "w1", "--wait"], 10),
+    ] {
+        change_harness(&factory, "w1", harness);
+        factory.exits(status, &goes_on);
+        assert_eq!(stand_in.last_seen("Build").harness, harness);
+    }
+    let nobody = "no harness `nobody`";
+    refused("w1", "nobody", "unknown-harness", "harness", nobody);
+    factory.ok(&["work", "end", "w1"]);
+    let ended = "work `w1` has ended";
+    refused("w1", "solo", "already-ended", "work", ended);
+    assert_eq!(
+        factory.ok(&["work", "list", "--all"]),
+        "w1  bookshop  quick  stand-in  ended by the owner\n"
+    );
+}
+
+#[test]
+fn a_work_that_waits_for_a_limit_or_for_a_place_starts_at_once_on_the_harness_the_owner_names() {
+    let factory = Factory::start("hold-change-waits");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    let [running, placeless, limited] = ["w1", "w2", "w3"].map(|work| stand_in.of(work));
+    // 2100-01-01T00:00:00Z
+    limited.then_end("Build", cut(Some(4_102_444_800)));
+    for work in [&running, &placeless, &limited] {
+        work.then("Build", passed(Vec::new()));
+    }
+    running.hold();
+    factory.ok(&filing("quick", "solo", false));
+    running.wait_running("Build");
+    factory.ok(&filing("quick", "solo", false));
+    factory.ok(&filing("quick", "stand-in", false));
+
+    factory.note("w2 waits for the place of w1 on solo, and w3 for the limit of the stand-in harness. The owner puts both on codex.");
+    for (work, waits) in [
+        ("w2", "a free place on solo at Build"),
+        (
+            "w3",
+            "the limit of stand-in to pass at Build, resets 2100-01-01T00:00:00Z",
+        ),
+    ] {
+        show_work_until(&factory, work, &format!("status: waiting for {waits}\n"));
+        change_harness(&factory, work, "codex");
+        show_work_until(
+            &factory,
+            work,
+            "status: waiting for the owner's consent at Approve\n",
+        );
+        assert_eq!(stand_in.of(work).last_seen("Build").harness, "codex");
+    }
+    running.release();
+    assert!(stand_in.faults().is_empty());
+}
+
+#[test]
+fn a_work_whose_checking_harness_is_held_runs_every_step_on_the_harness_the_owner_names() {
+    let factory = Factory::start("hold-change-checking");
+    set_up_checking(&factory);
+    let stand_in = &factory.stand_in;
+    let red = vec![file("review.md", "It is red.\n")];
+    stand_in
+        .then("Build", passed(Vec::new()))
+        .then_end("Review", no_login())
+        .then("Review", not_passed("review.md", red))
+        .then("Build", passed(Vec::new()))
+        .then("Review", passed(Vec::new()));
+    factory.exits(10, &filing("reviewed", "solo", true));
+    let show = factory.exits(12, &["consent", "--wait", "w1", "pass"]);
+    let status = format!("status: {}", held("kilo", "Review"));
+    assert!(show.contains(&status), "{show}");
+
+    factory.note("w1 runs on solo and waits at Review for kilo, the checking harness of its project. The owner names solo, which w1 has already, and its Review runs there, and so does the Build it goes back to.");
+    change_harness(&factory, "w1", "solo");
+    show_until(
+        &factory,
+        "status: waiting for the owner's consent at Approve\n",
+    );
+
+    factory.note(
+        "At the consent the owner puts w1 on the stand-in harness, and the next Review runs there.",
+    );
+    change_harness(&factory, "w1", "stand-in");
+    factory.exits(0, &["consent", "--wait", "w1", "pass"]);
+    let orders = stand_in.seen();
+    let ran_on = orders
+        .iter()
+        .map(|order| (order.step.as_str(), order.harness.as_str()));
+    let ran_on: Vec<_> = ran_on.collect();
+    assert_eq!(
+        ran_on,
+        [
+            ("Build", "solo"),
+            ("Review", "kilo"),
+            ("Review", "solo"),
+            ("Build", "solo"),
+            ("Review", "stand-in"),
+        ]
+    );
+    assert!(stand_in.script_is_spent());
     assert!(stand_in.faults().is_empty());
 }

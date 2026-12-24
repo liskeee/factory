@@ -547,6 +547,34 @@ fn a_work_on_a_harness_with_no_program_named_waits_with_no_session_and_walks_on_
 }
 
 #[test]
+fn a_work_on_a_harness_with_no_program_named_runs_on_the_harness_the_owner_puts_it_on() {
+    let Some(factory) = start_with_fake_agent("harness-changed") else {
+        return;
+    };
+    factory.write("fake.json", FAKE);
+    factory.ok(&["harness", "add", "fake.json"]);
+    factory.write(
+        "scenes/1.sh",
+        r#"printf '{"verdict":"passed"}' > "$result""#,
+    );
+
+    factory.note("The owner files a work on the fake agent, whose program is not named on this machine, and puts it on the stand-in harness.");
+    let waiting = factory.exits(12, &filing("fake"));
+    assert!(
+        waiting.contains("status: waiting for an executor at Write: "),
+        "{waiting}"
+    );
+    factory.ok(&["work", "harness", "w1", "stand-in"]);
+    let show = show_until(&factory, "status: ended\n");
+    assert!(
+        show.contains(
+            "history:\n  owner: changed the harness at Write to stand-in\n  Write visit 1: passed; session fast, first, "
+        ),
+        "{show}"
+    );
+}
+
+#[test]
 fn an_added_harness_with_no_place_for_skills_finds_its_skill_where_the_first_message_names_it() {
     let Some(factory) = start_with_fake_agent("harness-skills") else {
         return;

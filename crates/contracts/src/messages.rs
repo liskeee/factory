@@ -2,8 +2,8 @@ use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 20;
-pub const PROTOCOL_MAX: u32 = 20;
+pub const PROTOCOL_MIN: u32 = 21;
+pub const PROTOCOL_MAX: u32 = 21;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -219,6 +219,10 @@ pub enum Request {
         work: String,
         flow: String,
         at: Option<String>,
+    },
+    ChangeHarness {
+        work: String,
+        harness: String,
     },
     Pending {
         project: Option<String>,

@@ -984,6 +984,50 @@ impl<S: Store> Factory<S> {
         )
     }
 
+    // Puts every step of the work on the harness, the checking ones too. `in_session` says that a thread carries out a
+    // session step of the work, which may have recorded no start yet.
+    pub fn change_harness(
+        &self,
+        work_id: &str,
+        harness: &str,
+        in_session: bool,
+    ) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let work = known_work(&state, work_id)?;
+        let Some(stands) = work.status.step() else {
+            return Err(already_ended(work_id));
+        };
+        // a session is recorded at its end under the harness of its step, so none may be open, with a thread or without
+        if in_session || work.session.is_some() {
+            return Err(Refusal::one(
+                "session-running",
+                "work",
+                format!("a session of work `{work_id}` runs"),
+            ));
+        }
+        if !known_harness(&state, harness) {
+            return Err(Refusal::one(
+                "unknown-harness",
+                "harness",
+                format!("no harness `{harness}`"),
+            ));
+        }
+        let remaining = remaining_steps(&work.flow, stands);
+        let problems = missing_capabilities(&state, remaining, harness, None);
+        if !problems.is_empty() {
+            return Err(Refusal::Problems(problems));
+        }
+        let event = Event::HarnessChanged {
+            work: work_id.to_string(),
+            harness: harness.to_string(),
+        };
+        self.record(
+            &[],
+            &[event],
+            &format!("change the harness of {work_id} to {harness}"),
+        )
+    }
+
     pub fn consent(
         &self,
         work_id: &str,
@@ -1707,6 +1751,21 @@ fn missing_capabilities(
     problems
 }
 
+// The steps to which the flow can still lead a work that stands at this one: from it on, or from the earliest step a way
+// back of those leads to.
+// shortcut: `factory work back` sends a stopped work to a step before these too, and nothing checks what that step
+// requires of the harness; check it in `back` once the owner decides so
+fn remaining_steps(flow: &Flow, stands: usize) -> &[Step] {
+    let mut first = stands;
+    // a way back names an earlier step, so one look from the last step to the first follows each of them
+    for (at, step) in flow.steps.iter().enumerate().rev() {
+        if at >= first {
+            first = first.min(step.back.unwrap_or(first));
+        }
+    }
+    &flow.steps[first..]
+}
+
 // Each skill a step of the flow delivers that neither the project nor the owner's library holds.
 fn unknown_skills(state: &State, project: &str, flow: &Flow) -> Vec<Problem> {
     let mut problems = Vec::new();
@@ -2083,6 +2142,27 @@ mod tests {
                 "solo: end-reason limit-state live-question model-choice skill-discovery token-usage",
             ]
         );
+    }
+
+    #[test]
+    fn the_remaining_steps_begin_where_a_way_back_of_one_of_them_leads() {
+        let flow = "flow f
+rounds 1
+session Plan class=strong
+session Draft class=fast
+session Build class=standard back=Draft
+consent Approve back=Build
+session Publish class=fast
+operation open-pull-request back=Publish
+";
+        let flow = Flow::parse(flow).unwrap();
+        let first = |stands| remaining_steps(&flow, stands)[0].name.as_str();
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5].map(first),
+            // Approve goes back to Build, and Build to Draft
+            ["Plan", "Draft", "Draft", "Draft", "Publish", "Publish"]
+        );
+        assert_eq!(remaining_steps(&flow, 5).len(), 2);
     }
 
     #[test]

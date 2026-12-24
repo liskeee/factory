@@ -96,6 +96,7 @@ pub enum Command {
     Pass,
     End,
     Flow,
+    Harness,
 }
 
 impl Command {
@@ -106,6 +107,7 @@ impl Command {
             Command::Pass => "pass",
             Command::End => "end",
             Command::Flow => "flow",
+            Command::Harness => "harness",
         }
     }
 }
@@ -293,7 +295,7 @@ pub struct Work {
     pub project: String,
     pub flow: Flow,
     pub harness: String,
-    // the checking harness of the project when the work was filed
+    // the checking harness of the project when the work was filed, until the owner changes the harness of the work
     pub checking_harness: Option<String>,
     pub earlier: Option<String>,
     pub repositories: Vec<WorkRepository>,
@@ -350,15 +352,19 @@ impl Work {
         }
     }
 
-    // The history without what moved nothing: the remarks sent to the work, and a stop before a
-    // session with the retry that answers it. What reads the history by the place of its entries
-    // reads this.
+    // The history without what moved nothing: the remarks sent to the work, the changes of its
+    // harness, and a stop before a session with the retry that answers it. What reads the history
+    // by the place of its entries reads this.
     pub fn moves(&self) -> Vec<&Entry> {
         let mut stopped = false;
         self.history
             .iter()
             .filter(|entry| match entry {
-                Entry::Remark { sent: true, .. } => false,
+                Entry::Remark { sent: true, .. }
+                | Entry::Command {
+                    command: Command::Harness,
+                    ..
+                } => false,
                 Entry::Stop { step, reason } if self.before_session(step, reason) => {
                     stopped = true;
                     false
@@ -1093,6 +1099,16 @@ impl State {
                     // the rounds used stay, the limit comes from the new flow
                     work.flow = flow;
                     work.enter(at);
+                }
+            }
+            // the checking steps too, so that the work leaves a held harness, whichever of its two that is
+            Event::HarnessChanged { work, harness } => {
+                if let Some(work) = self.work_mut(&work)
+                    && let Some(step) = work.status.step()
+                {
+                    work.command(Command::Harness, step, format!("to {harness}"));
+                    work.harness = harness;
+                    work.checking_harness = None;
                 }
             }
             Event::ConsentGiven {
@@ -1850,6 +1866,103 @@ mod tests {
         );
     }
 
+    fn harness_changed(harness: &str) -> Event {
+        Event::HarnessChanged {
+            work: "w1".into(),
+            harness: harness.into(),
+        }
+    }
+
+    #[test]
+    fn a_change_of_the_harness_puts_every_step_on_the_named_one_and_moves_nothing() {
+        use StartReason::{AfterAnswer, AfterLimit, FirstRun, FreshStart, OwnerCommand, Round};
+        let work = || "w1".to_string();
+        let asked = || Verdict::Question {
+            questions: Vec::new(),
+        };
+        let answered = Event::QuestionAnswered {
+            work: work(),
+            file: "factory/answers/1.md".into(),
+        };
+        let retried = Event::WorkRetried {
+            work: work(),
+            rounds: None,
+        };
+        let sent_back = Event::WorkSentBack {
+            work: work(),
+            to: 0,
+            remark: "factory/remarks/1.md".into(),
+        };
+        // what the work went through before the change, and why its Build starts next, also where the owner is asked first
+        for (went, reason) in [
+            (vec![], FirstRun),
+            (vec![ended(0, asked())], FirstRun),
+            (vec![ended(0, PASSED), ended(1, PASSED)], FirstRun),
+            (vec![unfinished(0, true)], FreshStart),
+            (vec![limited(None)], AfterLimit),
+            // a fresh start that met no working login: the next one takes its place and is not counted again
+            (
+                vec![started(0, FreshStart), caused(Cause::Login)],
+                FreshStart,
+            ),
+            (vec![ended(0, asked()), answered], AfterAnswer),
+            (vec![ended(0, PASSED), ended(1, not_passed())], Round),
+            (vec![ended(0, not_passed()), retried], OwnerCommand),
+            (vec![ended(0, not_passed()), sent_back], OwnerCommand),
+        ] {
+            let mut events = filed_with(FLOW, Some("checking"));
+            events.extend(went);
+            let before = fold(&events);
+            events.push(harness_changed("kilo"));
+            let last = events.len() as u64 - 1;
+            let mut expected = Work {
+                harness: "kilo".into(),
+                checking_harness: None,
+                last_at: 10 * last,
+                last_record: last,
+                ..before.clone()
+            };
+            expected.history.push(Entry::Command {
+                command: Command::Harness,
+                step: before.name(before.status.step().unwrap()),
+                description: "to kilo".into(),
+            });
+            let work = fold(&events);
+            assert_eq!(work, expected, "only the harnesses change");
+            assert_eq!(work.moves(), before.moves());
+            assert_eq!(work.start_reason(0), reason);
+
+            let after_a_start = |mut events: Vec<Event>| {
+                events.push(started(0, reason));
+                fold(&events).fresh_starts
+            };
+            let mut unchanged = events.clone();
+            unchanged.pop();
+            assert_eq!(after_a_start(events), after_a_start(unchanged));
+        }
+        assert_eq!(Command::Harness.id(), "harness");
+    }
+
+    #[test]
+    fn after_a_change_of_the_harness_every_session_is_recorded_under_the_named_one() {
+        use StartReason::{FirstRun, FreshStart, Round};
+        let mut events = filed_with(FLOW, Some("checking"));
+        events.extend([
+            started(0, FirstRun),
+            ended(0, PASSED),
+            started(1, FirstRun),
+            unfinished(1, true),
+            harness_changed("kilo"),
+            started(1, FreshStart),
+            ended(1, not_passed()),
+            started(0, Round),
+            ended(0, PASSED),
+        ]);
+        let work = fold(&events);
+        let recorded: Vec<&str> = work.sessions().map(|s| s.harness.as_str()).collect();
+        assert_eq!(recorded, ["harness", "checking", "kilo", "kilo"]);
+    }
+
     #[test]
     fn an_added_harness_is_kept_by_its_name_and_a_second_replaces_it() {
         let added = |text: &str| Event::HarnessAdded {
@@ -2406,11 +2519,12 @@ mod tests {
                     reason: stop.clone(),
                 });
                 assert_eq!(fold(&events).status, stopped(0, stop.clone()));
-                // what the owner sends at the stop does not part it from its retry
+                // neither a remark nor a change of the harness at the stop parts it from its retry
                 events.push(Event::RemarkSent {
                     work: "w1".into(),
                     file: "factory/remarks/9.md".into(),
                 });
+                events.push(harness_changed("kilo"));
                 events.push(Event::WorkRetried {
                     work: "w1".into(),
                     rounds: None,
