@@ -42,6 +42,19 @@ pub fn set_up(factory: &Factory) {
     factory.ok(&["harness", "add", "solo.json"]);
 }
 
+// the same with the flow `reviewed`, whose Review runs on kilo in a work on solo; kilo runs one session at a time too
+pub fn set_up_checking(factory: &Factory) {
+    set_up(factory);
+    let reviewed =
+        QUICK_FLOW.replace("quick", "reviewed") + "session Review class=strong back=Build\n";
+    factory.write("reviewed.flow", &reviewed);
+    factory.ok(&["flow", "add", "reviewed.flow"]);
+    factory.write("kilo.json", &SOLO.replace("solo", "kilo"));
+    factory.ok(&["harness", "add", "kilo.json"]);
+    let naming = ["project", "harness", "bookshop", "solo"];
+    factory.ok(&[&naming[..], &["--checking", "kilo"]].concat());
+}
+
 pub fn filing<'a>(flow: &'a str, harness: &'a str, wait: bool) -> Vec<&'a str> {
     let mut arguments = vec!["work", "file", "bookshop", "--flow", flow];
     arguments.extend(["--harness", harness, "Add price alerts."]);
@@ -204,15 +217,7 @@ fn an_operation_runs_while_the_places_of_the_harness_are_taken() {
 #[test]
 fn a_checking_step_takes_a_place_of_the_checking_harness_and_none_of_the_harness_of_its_work() {
     let factory = Factory::start("session-limit-checking");
-    set_up(&factory);
-    let reviewed =
-        QUICK_FLOW.replace("quick", "reviewed") + "session Review class=strong back=Build\n";
-    factory.write("reviewed.flow", &reviewed);
-    factory.ok(&["flow", "add", "reviewed.flow"]);
-    factory.write("kilo.json", &SOLO.replace("solo", "kilo"));
-    factory.ok(&["harness", "add", "kilo.json"]);
-    let naming = ["project", "harness", "bookshop", "solo"];
-    factory.ok(&[&naming[..], &["--checking", "kilo"]].concat());
+    set_up_checking(&factory);
     let stand_in = &factory.stand_in;
     let [first, second, building, last] = ["w1", "w2", "w3", "w4"].map(|work| stand_in.of(work));
     for work in [&first, &second] {

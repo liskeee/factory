@@ -129,7 +129,8 @@ pub trait Machine: Send + Sync {
     // a session step calls `started` with the start commits it read, if the request had none,
     // before it sends the order, and sends nothing if it fails; the session gets the request that
     // `started` gives back, which holds what the owner added while the step was prepared; an error
-    // before `started` leaves the work to its next try, and one after it ends the session
+    // before `started` leaves the work to its next try, and one after it ends the session; an end
+    // for the cause `login` before `started` holds the harness and records no session
     fn run_step(
         &self,
         request: StepRequest,
@@ -415,6 +416,29 @@ impl<S: Store> Factory<S> {
         };
         self.record(&[], &[event], &format!("add harness {name}"))?;
         Ok(name)
+    }
+
+    // Ends the hold on the owner's word: a login that still does not work holds the harness again.
+    pub fn resume_harness(&self, harness: &str) -> Result<(), Refusal> {
+        let state = self.state()?;
+        if !known_harness(&state, harness) {
+            return Err(Refusal::one(
+                "unknown-harness",
+                "harness",
+                format!("no harness `{harness}`"),
+            ));
+        }
+        if !state.held.contains_key(harness) {
+            return Err(Refusal::one(
+                "not-held",
+                "harness",
+                format!("the harness `{harness}` is not held"),
+            ));
+        }
+        let event = Event::HarnessResumed {
+            harness: harness.to_string(),
+        };
+        self.record(&[], &[event], &format!("resume harness {harness}"))
     }
 
     pub fn set_default_flow(&self, flow: &str) -> Result<(), Refusal> {
@@ -1301,12 +1325,13 @@ impl<S: Store> Factory<S> {
         let work = known_work(&state, &request.work)?;
         let step = running_step(work, request)?;
         let request = self.request(&state, work, step)?;
-        // the limit cut another session while this one was prepared
-        if state.limit(&request.harness, now).is_some() {
+        // another session met the dead login or the limit while this one was prepared
+        if state.held.contains_key(&request.harness) || state.limit(&request.harness, now).is_some()
+        {
             return Err(Refusal::one(
                 "harness-limited",
                 "harness",
-                format!("the harness `{}` is in its limit", request.harness),
+                format!("the harness `{}` is held or in its limit", request.harness),
             ));
         }
         let event = Event::SessionStarted {
@@ -1338,8 +1363,26 @@ impl<S: Store> Factory<S> {
         cause: Option<Cause>,
     ) -> Result<(), Refusal> {
         let state = self.state()?;
-        let step = running_step(known_work(&state, &request.work)?, request)?;
-        let event = Event::StepUnfinished {
+        let work = known_work(&state, &request.work)?;
+        let step = running_step(work, request)?;
+        let no_login = cause == Some(Cause::Login);
+        // a session older than the last resume may know only the login the owner replaced since: the next one tells
+        // shortcut: a preparation has no start to compare, so one that found no login before the resume and ends after
+        // it holds the harness anew, until one more resume; let the request say when it was handed out once that is met
+        let outdated = work
+            .session
+            .is_some_and(|session| state.resumed.get(&request.harness) > Some(&session.record));
+        let holds = no_login && !outdated && !state.held.contains_key(&request.harness);
+        let hold = holds.then(|| Event::HarnessHeld {
+            harness: request.harness.clone(),
+            reason: reason.to_string(),
+        });
+        // the login was found not to work before the session started, so none ended
+        if no_login && work.session.is_none() {
+            let message = format!("hold harness {}", request.harness);
+            return hold.map_or(Ok(()), |hold| self.record(&[], &[hold], &message));
+        }
+        let mut events = vec![Event::StepUnfinished {
             work: request.work.clone(),
             step,
             reason: reason.to_string(),
@@ -1348,12 +1391,13 @@ impl<S: Store> Factory<S> {
             stop,
             cause,
             lost: false,
-        };
+        }];
+        events.extend(hold);
         let message = format!(
             "{} {} visit {} did not finish",
             request.work, request.step, request.visit
         );
-        self.record(&[], &[event], &message)
+        self.record(&[], &events, &message)
     }
 
     // At its start the engine ends each session whose start has no end: the engine stopped during it.
@@ -1821,6 +1865,11 @@ fn next_work<'a>(
 // What a work waits for on the harness of the step it is due at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wait<'a> {
+    // the owner is to resume it, for this reason of its hold
+    Harness {
+        harness: &'a str,
+        reason: &'a str,
+    },
     // `resets_at` in seconds since the Unix epoch, where the harness named it
     Limit {
         harness: &'a str,
@@ -1834,13 +1883,17 @@ pub enum Wait<'a> {
 // What the work waits for at `now`, in seconds since the Unix epoch, if it is due. A free place goes to the work that
 // became ready first, so the works before it count like the places taken.
 pub fn waits_for<'a>(
-    state: &State,
+    state: &'a State,
     work: &'a Work,
     skip: &[String],
     taken: &[String],
     now: u64,
 ) -> Option<Wait<'a>> {
     let harness = work.harness_at(due(work, skip)?)?;
+    // only the owner ends a hold, whatever else passes meanwhile
+    if let Some(reason) = state.held.get(harness) {
+        return Some(Wait::Harness { harness, reason });
+    }
     // no free place helps while the harness is in its limit
     if let Some(limit) = state.limit(harness, now) {
         let resets_at = limit.resets_at;
@@ -2084,6 +2137,50 @@ mod tests {
         assert_eq!(
             decided(&state, &["w3", "w4"], &[], 101),
             (vec![None, place, None, None], Some("w1"))
+        );
+    }
+
+    #[test]
+    fn a_held_harness_holds_every_session_on_it_ahead_of_its_limit_and_of_a_place() {
+        let passed = Verdict::Passed { report: None };
+        let harness = || "solo".to_string();
+        let mut events = vec![
+            filed("w1", "solo"),
+            filed("w2", "solo"),
+            filed("w3", "codex"),
+            filed("w4", "solo"),
+            build_ended("w4", passed),
+            cut("w1", 100),
+            Event::HarnessHeld {
+                harness: harness(),
+                reason: "log in".into(),
+            },
+        ];
+        let held = state(&events);
+        let hold = Some(Wait::Harness {
+            harness: "solo",
+            reason: "log in",
+        });
+        for taken in [&[][..], &["solo"]] {
+            // within the limit of solo, once it has passed, and however long after: no hold passes by itself
+            for now in [100, 101, u64::MAX] {
+                assert_eq!(
+                    decided(&held, &[], taken, now),
+                    (vec![hold, hold, None, None], Some("w3"))
+                );
+                assert_eq!(decided(&held, &["w3"], taken, now).1, Some("w4"));
+                assert_eq!(decided(&held, &["w3", "w4"], taken, now).1, None);
+            }
+        }
+        // the owner resumes solo within its limit, which holds on
+        events.push(Event::HarnessResumed { harness: harness() });
+        let limit = Some(Wait::Limit {
+            harness: "solo",
+            resets_at: Some(100),
+        });
+        assert_eq!(
+            decided(&state(&events), &[], &[], 100),
+            (vec![limit, limit, None, None], Some("w3"))
         );
     }
 }

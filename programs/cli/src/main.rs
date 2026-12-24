@@ -29,6 +29,7 @@ Entry points:
   factory harness add <file>
   factory harness program <harness> <path>  the program of a harness on this machine
   factory harness list|show [<harness>]
+  factory harness resume <harness>         end the hold of a harness after a login
   factory flow add <file> [--project <project>]
   factory flow default <flow>
   factory flow show <flow> [--project <project>]
@@ -198,7 +199,7 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
             }
         }
         "harness" => {
-            let action = arguments.word("add, program, list or show")?;
+            let action = arguments.word("add, program, list, show or resume")?;
             match action.as_str() {
                 "program" => {
                     let harness = arguments.word("a harness")?;
@@ -221,6 +222,11 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
                     },
                     String::new(),
                 ),
+                "resume" => {
+                    let harness = arguments.word("a harness")?;
+                    let done = format!("resumed {harness}");
+                    send(Request::ResumeHarness { harness }, done)
+                }
                 other => return Err(format!("unknown action `harness {other}`").into()),
             }
         }
@@ -811,7 +817,7 @@ fn exit_status(status: &StatusView, ending: bool) -> Option<u8> {
         | StatusView::WaitingConsent { .. }
         | StatusView::WaitingProposal { .. } => 10,
         StatusView::Stopped { .. } => 11,
-        StatusView::WaitingForExecutor { .. } => 12,
+        StatusView::WaitingForExecutor { .. } | StatusView::WaitingForHarness { .. } => 12,
         StatusView::Ended { cleaned: false, .. } if ending => return None,
         StatusView::Ended { outcome, .. } if outcome == "cancelled" && !ending => 13,
         StatusView::Ended { .. } => 0,

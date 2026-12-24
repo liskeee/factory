@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 18;
-pub const PROTOCOL_MAX: u32 = 18;
+pub const PROTOCOL_MIN: u32 = 19;
+pub const PROTOCOL_MAX: u32 = 19;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -232,6 +232,10 @@ pub enum Request {
     ShowHarness {
         harness: String,
     },
+    // ends the hold of the harness, whose login the owner made work again
+    ResumeHarness {
+        harness: String,
+    },
     // the three requests of the executor's control channel, which the engine refuses
     NameHarnessProgram {
         harness: String,
@@ -323,6 +327,7 @@ pub enum Reply {
     },
     Pending {
         decisions: Vec<PendingDecision>,
+        harnesses: Vec<HeldHarness>,
     },
     Flows {
         project: Option<String>,
@@ -568,6 +573,12 @@ pub enum StatusView {
         harness: String,
         resets_at: Option<u64>,
     },
+    // `reason` is that of the hold, which the owner ends
+    WaitingForHarness {
+        step: String,
+        harness: String,
+        reason: String,
+    },
     WaitingAnswer {
         step: String,
         questions: Vec<Asked>,
@@ -693,6 +704,14 @@ pub struct Asked {
 pub struct PendingDecision {
     pub project: String,
     pub work: String,
+    pub description: String,
+    pub commands: Vec<String>,
+}
+
+// A harness that waits for the owner, beside the works and whatever their project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldHarness {
+    pub harness: String,
     pub description: String,
     pub commands: Vec<String>,
 }

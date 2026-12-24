@@ -53,7 +53,7 @@ pub struct Core {
     // shortcut: an engine that starts again counts the places from zero, while the executor may still be ending the
     // sessions of the engine before it; count those the executor says it runs once a harness is seen past its limit
     in_flight: BTreeMap<String, Option<String>>,
-    // those of them whose start was refused, as their harness was in its limit
+    // those of them whose start was refused, as their harness was held or in its limit
     limited: BTreeSet<String>,
     stop_session: Stopper,
     running_total: RunningTotal,
@@ -201,8 +201,8 @@ impl Core {
 
     pub fn finish(&mut self, request: &StepRequest, end: Result<StepEnd, String>) {
         self.in_flight.remove(&request.work);
-        // a start refused for the limit is no order that failed, also where the limit has passed since: the executor
-        // took the order, so the wait for it starts over
+        // a start refused for the hold or the limit is no order that failed, also where that is over since: the
+        // executor took the order, so the wait for it starts over
         if self.limited.remove(&request.work) {
             self.waiting.remove(&request.work);
             return;
@@ -619,19 +619,23 @@ impl Core {
                 factory.change_flow(&work, &flow, at.as_deref())?;
                 Reply::Done
             }
-            Request::Pending { project } => Reply::Pending {
-                decisions: factory
-                    .state()?
-                    .works
-                    .iter()
-                    .filter(|work| {
-                        project
-                            .as_ref()
-                            .is_none_or(|project| &work.project == project)
-                    })
-                    .filter_map(views::pending)
-                    .collect(),
-            },
+            Request::Pending { project } => {
+                let state = factory.state()?;
+                Reply::Pending {
+                    decisions: state
+                        .works
+                        .iter()
+                        .filter(|work| {
+                            project
+                                .as_ref()
+                                .is_none_or(|project| &work.project == project)
+                        })
+                        .filter_map(views::pending)
+                        .collect(),
+                    // a hold belongs to no project, so the filter leaves none out
+                    harnesses: views::held_harnesses(&state),
+                }
+            }
             Request::ListFlows { project, harness } => {
                 let state = factory.state()?;
                 if let Some(project) = &project {
@@ -678,6 +682,10 @@ impl Core {
                     described,
                     &self.taken(),
                 )))
+            }
+            Request::ResumeHarness { harness } => {
+                factory.resume_harness(&harness)?;
+                Reply::Done
             }
             Request::NameHarnessProgram { .. }
             | Request::ShowHarnessProgram { .. }
@@ -781,10 +789,14 @@ mod tests {
     use super::*;
 
     fn filing() -> Request {
+        filing_on("stand-in")
+    }
+
+    fn filing_on(harness: &str) -> Request {
         Request::FileWork {
             project: "bookshop".into(),
             flow: Some("quick".into()),
-            harness: Some("stand-in".into()),
+            harness: Some(harness.into()),
             earlier: None,
             repositories: Vec::new(),
             request: "Add price alerts.".into(),
@@ -873,15 +885,20 @@ mod tests {
         })
     }
 
-    // the end of a session that the limit of its harness cut
-    fn cut(resets_at: Option<u64>) -> StepEnd {
+    // the end of a session that its harness ended for the cause
+    fn caused(reason: &str, cause: Cause) -> StepEnd {
         StepEnd::Unfinished {
-            reason: "the usage limit is reached".into(),
+            reason: reason.into(),
             known: true,
             usage: None,
             stop: None,
-            cause: Some(Cause::Limit { resets_at }),
+            cause: Some(cause),
         }
+    }
+
+    // that of one the limit of its harness cut
+    fn cut(resets_at: Option<u64>) -> StepEnd {
+        caused("the usage limit is reached", Cause::Limit { resets_at })
     }
 
     // What Git runs around the commit of each record from now on. A shell writes it: had this process written it,
@@ -1160,11 +1177,7 @@ exit 1";
     #[test]
     fn two_harnesses_have_a_limit_each_and_the_engine_looks_again_as_each_passes() {
         let (root, mut core) = core_with_w1("two-limits");
-        let mut on_codex = filing();
-        if let Request::FileWork { harness, .. } = &mut on_codex {
-            *harness = Some("codex".into());
-        }
-        core.handle(on_codex);
+        core.handle(filing_on("codex"));
         let [first, second] = [(); 2].map(|()| step(&mut core).unwrap());
         core.record_start(&first, &[]).unwrap();
         core.record_start(&second, &[]).unwrap();
@@ -1216,7 +1229,7 @@ exit 1";
 
         // the step of w2 was handed out before the limit was known, and is prepared now
         let refused = core.record_start(&second, &[]).unwrap_err();
-        assert_eq!(refused, "the harness `stand-in` is in its limit");
+        assert_eq!(refused, "the harness `stand-in` is held or in its limit");
         core.finish(&second, Err(refused));
         let w2 = view(&mut core, "w2");
         assert!(
@@ -1275,6 +1288,133 @@ exit 1";
             "{status:?}"
         );
         assert_eq!(core.waiting["w2"].1, FIRST_WAIT);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // the status of a work whose Build waits for the owner to resume the stand-in harness
+    fn held(reason: &str) -> StatusView {
+        StatusView::WaitingForHarness {
+            step: "Build".into(),
+            harness: "stand-in".into(),
+            reason: reason.into(),
+        }
+    }
+
+    fn resume(core: &mut Core) {
+        let harness = "stand-in".to_string();
+        let resumed = core.handle(Request::ResumeHarness { harness });
+        assert_eq!(resumed, Response::Ok(Reply::Done));
+    }
+
+    #[test]
+    fn a_step_prepared_as_its_harness_becomes_held_starts_no_session_until_the_owner_resumes_it() {
+        let (root, mut core) = core_with_w1("hold-prepared");
+        core.handle(filing());
+        let [first, second] = [(); 2].map(|()| step(&mut core).unwrap());
+        core.record_start(&first, &[]).unwrap();
+        core.finish(&first, Ok(caused("log in", Cause::Login)));
+
+        // the step of w2 was handed out before the hold, and is prepared now
+        let refused = core.record_start(&second, &[]).unwrap_err();
+        assert_eq!(refused, "the harness `stand-in` is held or in its limit");
+        core.finish(&second, Err(refused));
+        assert!(view(&mut core, "w2").history.is_empty());
+
+        // nothing is tried by itself, also where the engine starts again
+        for _ in 0..2 {
+            assert!(step(&mut core).is_none(), "a step starts on a held harness");
+            assert_eq!(core.next_wake(), None);
+            for work in ["w1", "w2"] {
+                assert_eq!(view(&mut core, work).status, held("log in"));
+            }
+            drop(core);
+            core = started(&root).unwrap();
+        }
+        resume(&mut core);
+        let started = [(); 2].map(|()| step(&mut core).expect("w1 and w2 are due"));
+        assert_eq!(started.map(|request| request.work), ["w1", "w2"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_harness_is_held_once_and_again_where_its_login_still_does_not_work_after_the_resume() {
+        let (root, mut core) = core_with_w1("hold-again");
+        core.handle(filing());
+        core.handle(filing());
+        let records = || {
+            let log = fs::read_to_string(root.join("events.jsonl")).unwrap();
+            log.lines().count()
+        };
+        let [first, second, third] = [(); 3].map(|()| step(&mut core).unwrap());
+        core.record_start(&first, &[]).unwrap();
+        core.record_start(&second, &[]).unwrap();
+        let before = records();
+        core.finish(&first, Ok(caused("log in", Cause::Login)));
+        assert_eq!(records(), before + 1, "the end and the hold are one record");
+
+        // the session of w2 ends on the same login, and w3 finds it before its session starts
+        core.finish(&second, Ok(caused("log in, says w2", Cause::Login)));
+        core.finish(&third, Ok(caused("log in, says w3", Cause::Login)));
+        assert_eq!(records(), before + 2, "w3 has nothing to record");
+        for (work, entries) in [("w1", 1), ("w2", 1), ("w3", 0)] {
+            let view = view(&mut core, work);
+            assert_eq!(view.status, held("log in"));
+            assert_eq!(view.history.len(), entries, "{:?}", view.history);
+        }
+
+        // the owner resumes the harness and logged in to nothing
+        resume(&mut core);
+        let request = step(&mut core).expect("the Build of w1 is due");
+        core.finish(&request, Ok(caused("log in at last", Cause::Login)));
+        assert_eq!(w1(&mut core).status, held("log in at last"));
+        assert_eq!(w1(&mut core).history.len(), 1, "no session started");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_session_older_than_the_last_resume_of_its_harness_holds_nothing_with_a_dead_login() {
+        let (root, mut core) = core_with_w1("hold-older");
+        core.handle(filing());
+        // the Review of w3, a work on the stand-in harness too, runs on codex
+        core.handle(Request::SetHarness {
+            project: "bookshop".into(),
+            harness: "stand-in".into(),
+            checking_harness: Some("codex".into()),
+        });
+        core.handle(Request::AddFlow {
+            project: None,
+            text: "flow quick\nrounds 1\nsession Build class=standard\nsession Review class=strong back=Build\n"
+                .into(),
+        });
+        core.handle(filing());
+        let [mut first, mut second, build] = [(); 3].map(|()| step(&mut core).unwrap());
+        core.record_start(&build, &[]).unwrap();
+        core.finish(&build, Ok(passed()));
+        let review = step(&mut core).expect("the Review of w3 is due");
+        core.record_start(&review, &[]).unwrap();
+        for said in ["log in", "log in again"] {
+            core.record_start(&first, &[]).unwrap();
+            core.record_start(&second, &[]).unwrap();
+            // no resume came since both sessions began, so the login that of w1 meets is the one of now
+            core.finish(&first, Ok(caused(said, Cause::Login)));
+            assert_eq!(w1(&mut core).status, held(said));
+            resume(&mut core);
+
+            // that of w2 knows the login of before alone, so its step starts again at once
+            core.finish(&second, Ok(caused(said, Cause::Login)));
+            [first, second] = [(); 2].map(|()| step(&mut core).expect("w1 and w2 are due"));
+            assert_eq!([&first.work, &second.work], ["w1", "w2"]);
+        }
+
+        // the Review of w3 is the oldest session of all, and the owner resumed no codex. The harness of its work was resumed
+        // since and is held once more, which says nothing of the login of codex
+        core.finish(&first, Ok(caused("log in once more", Cause::Login)));
+        core.finish(&review, Ok(caused("log in to codex", Cause::Login)));
+        let status = view(&mut core, "w3").status;
+        assert!(
+            matches!(&status, StatusView::WaitingForHarness { harness, .. } if harness == "codex"),
+            "{status:?}"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

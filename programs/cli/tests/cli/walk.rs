@@ -764,7 +764,7 @@ fn a_step_asks_several_questions_and_one_answer_answers_them_all() {
     let pending = factory.ok(&["pending"]);
     assert!(
         pending.contains(
-            "Build asks: 1. hello.txt or hi.txt? (recommended: hello.txt) 2. Polish or English?"
+            "Build asks: 1. hello.txt or hi.txt? (recommended: hello.txt); 2. Polish or English?\n"
         ),
         "{pending}"
     );

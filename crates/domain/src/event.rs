@@ -118,6 +118,14 @@ pub enum Event {
         harness: String,
         text: String,
     },
+    // the harness has no working login: no session starts on it until the owner resumes it
+    HarnessHeld {
+        harness: String,
+        reason: String,
+    },
+    HarnessResumed {
+        harness: String,
+    },
     // the owner's default flow, which a work of a project with none runs
     DefaultFlowSet {
         flow: String,

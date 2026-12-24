@@ -85,6 +85,8 @@ pub struct Session {
 pub struct Running {
     pub reason: StartReason,
     pub at: u64,
+    // the number of the record of its start
+    pub record: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,6 +215,8 @@ impl StopReason {
 pub enum Cause {
     // its limit is reached; `resets_at` in seconds since the Unix epoch, where the harness said it with that
     Limit { resets_at: Option<u64> },
+    // it has no working login
+    Login,
 }
 
 // why a session of a step starts; a command of the owner is `retry` or `back`, and its entry says which
@@ -402,6 +406,15 @@ impl Work {
                     ..
                 },
             ] => StartReason::AfterLimit,
+            // the session that met no working login starts over
+            [
+                ..,
+                Entry::Unfinished {
+                    cause: Some(Cause::Login),
+                    session: Some(session),
+                    ..
+                },
+            ] => session.reason,
             [.., Entry::Unfinished { .. }] => StartReason::FreshStart,
             [.., Entry::Answer { .. }] => StartReason::AfterAnswer,
             [
@@ -639,6 +652,10 @@ pub struct State {
     pub harnesses: BTreeMap<String, String>,
     // the last limit of each harness that cut a session, by its name; it may be over
     pub limits: BTreeMap<String, Limit>,
+    // why each held harness is held, by its name
+    pub held: BTreeMap<String, String>,
+    // the number of the record in which the owner last resumed each harness, by its name
+    pub resumed: BTreeMap<String, u64>,
     pub works: Vec<Work>,
     // the number and the time of the record being folded
     record: u64,
@@ -782,6 +799,14 @@ impl State {
             Event::HarnessAdded { harness, text } => {
                 self.harnesses.insert(harness, text);
             }
+            // one resume ends the hold, and the owner has read its first reason
+            Event::HarnessHeld { harness, reason } => {
+                self.held.entry(harness).or_insert(reason);
+            }
+            Event::HarnessResumed { harness } => {
+                self.held.remove(&harness);
+                self.resumed.insert(harness, self.record);
+            }
             Event::SkillAdded { project, skill } => {
                 self.skills.insert((project, skill));
             }
@@ -888,13 +913,21 @@ impl State {
                 starts,
                 ..
             } => {
-                let at = self.at;
+                let (record, at) = (self.record, self.at);
                 if let Some(work) = self.work_mut(&work) {
                     for start in starts {
                         work.starts.entry(start.repository).or_insert(start.commit);
                     }
-                    work.session = Some(Running { reason, at });
-                    if reason == StartReason::FreshStart {
+                    work.session = Some(Running { reason, at, record });
+                    // a fresh start that met no working login is counted already
+                    let again = matches!(
+                        work.moves().last(),
+                        Some(Entry::Unfinished {
+                            cause: Some(Cause::Login),
+                            ..
+                        })
+                    );
+                    if reason == StartReason::FreshStart && !again {
                         work.fresh_starts += 1;
                     }
                 }
@@ -1975,13 +2008,18 @@ mod tests {
         );
     }
 
-    // the end of a session of Build that the limit of its harness cut, with the reset the harness named with it
-    fn limited(resets_at: Option<u64>) -> Event {
+    // the end of a session of Build that its harness ended for this cause
+    fn caused(by: Cause) -> Event {
         let mut event = unfinished(0, true);
         if let Event::StepUnfinished { cause, .. } = &mut event {
-            *cause = Some(Cause::Limit { resets_at });
+            *cause = Some(by);
         }
         event
+    }
+
+    // that of one the limit of its harness cut, with the reset the harness named with it
+    fn limited(resets_at: Option<u64>) -> Event {
+        caused(Cause::Limit { resets_at })
     }
 
     #[test]
@@ -2126,7 +2164,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_that_ends_for_another_reason_leaves_the_limit_of_its_harness() {
+    fn a_session_that_ends_for_another_reason_leaves_the_limit_and_the_hold_of_its_harness() {
         for end in [ended(0, PASSED), unfinished(0, true)] {
             let events = [
                 filed().remove(0),
@@ -2134,12 +2172,14 @@ mod tests {
                 of_w2(started(0, StartReason::FirstRun)),
                 // the session of w1 is cut, and that of w2 runs on
                 limited(Some(5000)),
+                held("harness", "log in"),
                 of_w2(end),
             ];
             let records = events.iter().enumerate();
             let state = State::fold(records.map(|(record, event)| (record as u64, 1000, event)));
             assert_eq!(state.work("w2").unwrap().sessions().count(), 1);
             assert!(state.limit("harness", 5000).is_some());
+            assert!(state.held.contains_key("harness"));
         }
     }
 
@@ -2155,6 +2195,103 @@ mod tests {
         let state = State::fold(records.map(|(record, event)| (record as u64, 1000, event)));
         assert!(state.limit("checking", 5000).is_some());
         assert_eq!(state.limit("harness", 5000), None);
+    }
+
+    fn held(harness: &str, reason: &str) -> Event {
+        Event::HarnessHeld {
+            harness: harness.into(),
+            reason: reason.into(),
+        }
+    }
+
+    #[test]
+    fn a_harness_is_held_with_the_reason_of_its_first_hold_until_the_owner_resumes_it() {
+        let after = |events: &[Event]| {
+            let records = events.iter().enumerate();
+            let state = State::fold(records.map(|(record, event)| (record as u64, 0, event)));
+            state.held.into_iter().collect::<Vec<_>>()
+        };
+        let hold = |harness: &str, reason: &str| (harness.to_string(), reason.to_string());
+        let resumed = Event::HarnessResumed {
+            harness: "harness".into(),
+        };
+        let mut events = filed();
+        events.extend([
+            held("harness", "log in"),
+            held("kilo", "no login at a path"),
+        ]);
+        let kilo = hold("kilo", "no login at a path");
+        assert_eq!(after(&events), [hold("harness", "log in"), kilo.clone()]);
+        // neither a second hold nor its configuration added again nor the end of a work on it ends the hold
+        events.extend([
+            held("harness", "log in again"),
+            Event::HarnessAdded {
+                harness: "harness".into(),
+                text: String::new(),
+            },
+            Event::WorkEnded { work: "w1".into() },
+        ]);
+        assert_eq!(after(&events), [hold("harness", "log in"), kilo.clone()]);
+        events.push(resumed);
+        assert_eq!(after(&events), std::slice::from_ref(&kilo));
+        events.push(held("harness", "log in again"));
+        assert_eq!(after(&events), [hold("harness", "log in again"), kilo]);
+    }
+
+    #[test]
+    fn a_session_that_met_no_working_login_starts_again_for_its_reason_and_uses_nothing() {
+        use StartReason::{AfterAnswer, AfterLimit, FirstRun, FreshStart, OwnerCommand, Round};
+        let mut events = filed();
+        events.push(started(0, FirstRun));
+        // one more than a visit has fresh starts
+        for _ in 0..=FRESH_STARTS {
+            events.push(caused(Cause::Login));
+            let work = fold(&events);
+            assert_eq!(work.status, Status::Ready { step: 0 });
+            assert_eq!(work.start_reason(0), FirstRun);
+            assert_eq!(work.unfinished_step(), Some(("Build", 1)));
+            events.push(started(0, FirstRun));
+            let work = fold(&events);
+            assert_eq!((work.fresh_starts, work.rounds_used), (0, 0));
+            assert_eq!(work.visit(0), 1);
+        }
+
+        // a fresh start that met none counts once, however often it starts, and a remark of the owner changes nothing
+        for fresh in 1..=FRESH_STARTS {
+            events.extend([unfinished(0, true), started(0, FreshStart)]);
+            for _ in 0..2 {
+                events.push(caused(Cause::Login));
+                events.push(Event::RemarkSent {
+                    work: "w1".into(),
+                    file: "factory/remarks/1.md".into(),
+                });
+                let work = fold(&events);
+                assert_eq!(work.status, Status::Ready { step: 0 });
+                assert_eq!(work.start_reason(0), FreshStart);
+                events.push(started(0, FreshStart));
+                assert_eq!(fold(&events).fresh_starts, fresh);
+            }
+        }
+        events.push(unfinished(0, true));
+        assert_eq!(
+            fold(&events).status,
+            stopped(0, StopReason::Unfinished),
+            "a visit has its two fresh starts and no third"
+        );
+
+        for reason in [Round, AfterLimit, AfterAnswer, OwnerCommand] {
+            let mut events = filed();
+            events.extend([started(0, reason), caused(Cause::Login)]);
+            assert_eq!(fold(&events).start_reason(0), reason);
+        }
+    }
+
+    #[test]
+    fn a_hold_found_before_a_session_started_leaves_each_work_as_it_was() {
+        let mut events = filed();
+        let before = fold(&events);
+        events.push(held("harness", "log in"));
+        assert_eq!(fold(&events), before);
     }
 
     #[test]

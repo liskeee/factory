@@ -1,7 +1,7 @@
 use std::fs;
 
 use crate::executor::show_until;
-use crate::hold::{cut, seconds_ahead};
+use crate::hold::{cut, no_login, seconds_ahead};
 use crate::session_limit::SOLO;
 use crate::support::{Factory, file, not_passed, passed, question};
 
@@ -111,6 +111,17 @@ fn a_waiting_command_returns_with_the_status_of_the_state_the_work_reaches() {
     factory.exits(10, &file_quick("Add a wish list."));
     let walked = factory.exits(0, &["consent", "--wait", "w3", "pass"]);
     assert!(walked.contains("status: ended\n"), "{walked}");
+
+    factory.note("A harness held for its login gives 12, and at once to a work filed on it later.");
+    stand_in.of("w4").then_end("Build", no_login());
+    for (work, request) in [("w4", "Add a gift card."), ("w5", "Add a newsletter.")] {
+        let held = factory.exits(12, &file_quick(request));
+        assert!(held.starts_with(&format!("filed {work}\n")), "{held}");
+        assert!(
+            held.contains("status: waiting for stand-in to be resumed at Build: "),
+            "{held}"
+        );
+    }
 }
 
 #[test]

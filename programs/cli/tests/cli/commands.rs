@@ -21,12 +21,12 @@ fn a_bare_invocation_prints_help_without_an_engine() {
     assert!(output.status.success());
     let help = String::from_utf8_lossy(&output.stdout);
     assert!(help.contains("factory pending"));
-    assert!(
-        help.contains(
-            "\n  factory check                            the readiness of this machine\n"
-        ),
-        "{help}"
-    );
+    for line in [
+        "factory harness resume <harness>         end the hold of a harness after a login",
+        "factory check                            the readiness of this machine",
+    ] {
+        assert!(help.contains(&format!("\n  {line}\n")), "{help}");
+    }
 }
 
 #[test]

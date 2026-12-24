@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use contracts::{
     ClassView, ConsentView, ContextSpread, CostView, EntryView, FileView, FlowView, HarnessView,
-    LimitWindow, LimitsView, OutcomeView, PendingDecision, ProjectRepositoryView, ProjectView,
-    PullRequestView, ReportView, RepositoryChoice, RepositoryCommit, RunningSessionView,
-    SessionView, Spread, StatusView, TokensSpread, UsageView, WorkLine, WorkView,
+    HeldHarness, LimitWindow, LimitsView, OutcomeView, PendingDecision, ProjectRepositoryView,
+    ProjectView, PullRequestView, ReportView, RepositoryChoice, RepositoryCommit,
+    RunningSessionView, SessionView, Spread, StatusView, TokensSpread, UsageView, WorkLine,
+    WorkView,
 };
 use domain::{
     Asked, Command, Cost, Entry, Origin, Project, Session, StartReason, State, Status, StepKind,
@@ -63,6 +64,11 @@ pub fn status_view(
             (_, Some(resets_at), _) => StatusView::WaitingForBudget {
                 step: name(*step),
                 resets_at,
+            },
+            (_, None, Some(Wait::Harness { harness, reason })) => StatusView::WaitingForHarness {
+                step: name(*step),
+                harness: harness.into(),
+                reason: reason.into(),
             },
             (_, None, Some(Wait::Limit { harness, resets_at })) => StatusView::WaitingForLimit {
                 step: name(*step),
@@ -241,12 +247,12 @@ pub fn harness_view(
                 })
                 .collect(),
         });
+    let hold = state.held.get(&harness.name);
     HarnessView {
         harness: harness.name.clone(),
         built_in: harness.built_in,
-        // shortcut: no harness is held until a login that does not work holds one
-        state: "ready".into(),
-        reason: None,
+        state: if hold.is_some() { "held" } else { "ready" }.into(),
+        reason: hold.cloned(),
         program: None,
         session_limit: harness.session_limit,
         session_limit_default: harness.session_limit,
@@ -628,7 +634,7 @@ pub fn pending(work: &Work) -> Option<PendingDecision> {
                     .enumerate()
                     .map(|(index, asked)| format!("{}. {}", index + 1, recommended(asked)))
                     .collect::<Vec<_>>()
-                    .join(" "),
+                    .join("; "),
             };
             (
                 format!("{} asks: {asked}", name(*step)),
@@ -677,4 +683,15 @@ pub fn pending(work: &Work) -> Option<PendingDecision> {
         description,
         commands,
     })
+}
+
+// each held harness in the order of the names
+pub fn held_harnesses(state: &State) -> Vec<HeldHarness> {
+    let held = state.held.iter();
+    held.map(|(harness, reason)| HeldHarness {
+        harness: harness.clone(),
+        description: format!("held: {reason}"),
+        commands: vec![format!("factory harness resume {harness}")],
+    })
+    .collect()
 }

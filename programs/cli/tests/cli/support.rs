@@ -20,6 +20,8 @@ use workflow::{
 enum Answer {
     // refuses it before the session starts, as where no executor takes it
     Refuses(String),
+    // ends it before the session starts
+    Unstarted(Box<StepEnd>),
     Ends(Box<StepEnd>),
     // fails once the start of the session is recorded
     Fails(String),
@@ -67,6 +69,10 @@ impl StandIn {
 
     pub fn then_end(&self, step: &str, end: StepEnd) -> &StandIn {
         self.script(step, Answer::Ends(Box::new(end)))
+    }
+
+    pub fn then_unstarted(&self, step: &str, end: StepEnd) -> &StandIn {
+        self.script(step, Answer::Unstarted(Box::new(end)))
     }
 
     pub fn then_refusal(&self, step: &str, reason: &str) -> &StandIn {
@@ -187,14 +193,16 @@ impl StandIn {
     }
 
     // The answer the script has for the order; an order it refuses or has nothing for is an error. A held step has
-    // no answer before its release, but a refusal does not wait for one.
+    // no answer before its release, but an order that starts no session does not wait for one.
     fn next_answer(&self, request: &StepRequest, held: bool) -> Result<Option<Answer>, String> {
         let own = Some(request.work.clone());
         let mut script = self.script.lock().unwrap();
         // a work with no script of its own takes the next entry of the one queue
         let queue = if script.contains_key(&own) { own } else { None };
         let queue = script.entry(queue).or_default();
-        match queue.pop_front_if(|(_, answer)| !held || matches!(answer, Answer::Refuses(_))) {
+        let unstarted =
+            |answer: &Answer| matches!(answer, Answer::Refuses(_) | Answer::Unstarted(_));
+        match queue.pop_front_if(|(_, answer)| !held || unstarted(answer)) {
             Some((step, _)) if step != request.step => Err(format!(
                 "the stand-in expected {step}, the engine ran {}",
                 request.step
@@ -216,10 +224,11 @@ impl StandIn {
             let held = self.held.lock().unwrap();
             held.contains(&None) || held.contains(&own)
         };
-        // an order that is refused starts no session, and neither does a turn that ends as not yet
+        // no session starts for an order that is refused or ended before its start, nor in a turn that ends as not yet
         let mut answer = self.next_answer(request, held())?;
         let not_yet = |end: &StepEnd| matches!(end, StepEnd::NotYet { .. });
         let seen = match (&request.kind, &answer) {
+            (_, Some(Answer::Unstarted(_))) => request.clone(),
             (_, Some(Answer::Ends(end))) if not_yet(end) => request.clone(),
             (StepKind::Session { .. }, _) => started(&[])?,
             _ => request.clone(),
@@ -267,7 +276,7 @@ impl Machine for StandIn {
         let answer = self.scripted(&request, started);
         self.running.lock().unwrap().remove(&work);
         match answer? {
-            Answer::Ends(end) => Ok(*end),
+            Answer::Ends(end) | Answer::Unstarted(end) => Ok(*end),
             Answer::Refuses(reason) | Answer::Fails(reason) => Err(reason),
             Answer::Dies => panic!("the stand-in died at {step} of {work}"),
         }

@@ -96,17 +96,24 @@ fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
         }
         Reply::Content { content } => out.write_all(content)?,
         Reply::Export { files } => writeln!(out, "{} files", files.len())?,
-        Reply::Pending { decisions } => {
-            if decisions.is_empty() {
+        Reply::Pending {
+            decisions,
+            harnesses,
+        } => {
+            if decisions.is_empty() && harnesses.is_empty() {
                 writeln!(out, "nothing waits for the owner")?;
             }
-            for decision in decisions {
-                writeln!(
-                    out,
-                    "{} {}: {}",
-                    decision.project, decision.work, decision.description
-                )?;
-                for command in &decision.commands {
+            let works = decisions.iter().map(|decision| {
+                let waiting = format!("{} {}", decision.project, decision.work);
+                (waiting, &decision.description, &decision.commands)
+            });
+            let held = harnesses.iter().map(|held| {
+                let waiting = format!("harness {}", held.harness);
+                (waiting, &held.description, &held.commands)
+            });
+            for (waiting, description, commands) in works.chain(held) {
+                writeln!(out, "{waiting}: {description}")?;
+                for command in commands {
                     writeln!(out, "    {command}")?;
                 }
             }
@@ -438,6 +445,11 @@ fn status(status: &StatusView) -> String {
             }
             text
         }
+        StatusView::WaitingForHarness {
+            step,
+            harness,
+            reason,
+        } => format!("waiting for {harness} to be resumed at {step}: {reason}"),
         StatusView::WaitingAnswer { step, questions } => {
             let mut text = format!("waiting for the owner's answer at {step}");
             for (index, asked) in questions.iter().enumerate() {
