@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::os::unix::ffi::OsStrExt;
@@ -19,16 +20,79 @@ fn without_engine() -> Command {
 fn a_bare_invocation_prints_help_without_an_engine() {
     let output = without_engine().output().unwrap();
     assert!(output.status.success());
-    let help = String::from_utf8_lossy(&output.stdout);
-    assert!(help.contains("factory pending"));
-    for line in [
-        "factory harness class <harness> <class> <model> [--effort <effort>]|--default",
-        "factory harness limit <harness> <number>|--default",
-        "factory harness resume <harness>         end the hold of a harness after a login",
-        "factory check                            the readiness of this machine",
-        "factory work harness <work> <harness>    change the harness of a work",
-    ] {
-        assert!(help.contains(&format!("\n  {line}\n")), "{help}");
+    // the text of part 10 without the lines and the words that stages 3 and 4 bring
+    let help = "factory - the native Software Factory
+
+Entry points:
+  factory check                             the readiness of this machine
+  factory pending                           decisions waiting for the owner
+
+  factory project add|repository|forbid|toolchains|host-tools|harness|flow|show ...
+  factory flow add|default|show|list ...    flows of the library and of a project
+  factory skill add|list ...                skills of the library and of a project
+  factory instructions set <project> <repository> <file>
+  factory answers add|list|remove ...       standing answers
+  factory harness add|program|list|show|class|limit|resume ...
+
+  factory work file <project> <request>     file a work
+  factory work list|show|files|read|export ...
+  factory answer <work> <text>              answer a question or decline a flow proposal
+  factory consent <work> pass|fail          end a consent step
+  factory work remark <work> <text>         send a remark to a work
+  factory work retry|back|pass|end <work>   answer a stop, or end a work
+  factory work flow|harness <work> ...
+
+Every command takes --json. The commands that move a work take --wait.
+";
+    assert_eq!(String::from_utf8_lossy(&output.stdout), help);
+}
+
+// What a help text names: each command, with its actions where it is a group, in the order of the text.
+fn named(help: &str) -> BTreeMap<&str, Vec<&str>> {
+    let mut named: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    // the title names no command
+    for line in help.split("factory ").skip(2) {
+        // the words of a command end at its first argument, its description or the end of its line
+        let mut words = line
+            .split([' ', '\n'])
+            .take_while(|word| word.starts_with(|first: char| first.is_ascii_lowercase()));
+        let actions = named.entry(words.next().unwrap()).or_default();
+        actions.extend(words.flat_map(|word| word.split('|')));
+    }
+    named
+}
+
+#[test]
+fn the_cli_knows_each_command_its_help_names_and_a_group_names_the_same_actions() {
+    let help = String::from_utf8(without_engine().output().unwrap().stdout).unwrap();
+    // the line of a usage error, which the help follows
+    let usage = |words: &[&str]| {
+        let written = without_engine().args(words).output().unwrap().stderr;
+        let written = String::from_utf8(written).unwrap();
+        let line = written.strip_suffix(&format!("\n\n{help}"));
+        line.unwrap_or_else(|| panic!("{words:?}: {written}"))
+            .to_string()
+    };
+    let assert_known = |group: &[&str], word: &str| {
+        // an option no command takes makes each of them a usage error, so nothing is sent
+        let said = |word| usage(&[group, &[word, "--surplus"]].concat());
+        let unknown = said("shout");
+        assert!(unknown.contains("shout`"), "{group:?}: {unknown}");
+        assert_ne!(said(word), unknown.replace("shout", word));
+    };
+    for (command, actions) in named(&help) {
+        if actions.is_empty() {
+            assert_known(&[], command);
+            continue;
+        }
+        for action in &actions {
+            assert_known(&[command], action);
+        }
+        let expected = usage(&[command]);
+        let words = expected
+            .split([' ', ',', '`'])
+            .filter(|word| !["", "factory:", "expected", "or"].contains(word));
+        assert_eq!(words.collect::<Vec<_>>(), actions, "{expected}");
     }
 }
 
@@ -74,9 +138,10 @@ fn a_usage_error_with_json_is_one_failure_on_standard_output() {
         stderr.starts_with("factory: --unfinished does not go with --step\n"),
         "{stderr}"
     );
-    let [_, stderr] = factory(&["project", "flow", "bookshop", "fix", "--checking", "codex"]);
+    // an unknown action is told whatever options stand beside it
+    let [_, stderr] = factory(&["project", "shout", "--base", "main", "--checking", "codex"]);
     assert!(
-        stderr.starts_with("factory: --checking goes with project harness\n"),
+        stderr.starts_with("factory: unknown action `project shout`\n"),
         "{stderr}"
     );
 }
@@ -118,6 +183,14 @@ fn an_option_a_command_does_not_take_and_a_flag_given_twice_are_usage_errors() {
         (
             &["answers", "remove", "1", "--project", "bookshop"],
             "--project",
+        ),
+        (
+            &["project", "forbid", "bookshop", "--base", "main"],
+            "--base",
+        ),
+        (
+            &["project", "flow", "bookshop", "fix", "--checking", "codex"],
+            "--checking",
         ),
         (
             &["project", "harness", "bookshop", "codex", "--checking"],

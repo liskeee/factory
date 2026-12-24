@@ -1714,10 +1714,7 @@ fn attachment_problems(attached: &[FileEntry]) -> Vec<Problem> {
     for (at, file) in attached.iter().enumerate() {
         let name = &file.path;
         // Git keeps no file named `.git`
-        let plain = !["", ".", "..", ".git"].contains(&name.as_str())
-            && !name.contains('/')
-            && !name.contains(char::is_control);
-        if !plain {
+        if !component(name) || name == ".git" {
             problem(
                 "attachment-invalid",
                 format!("`{}` is no name of an attachment", name.escape_debug()),
@@ -1865,6 +1862,11 @@ fn count(work: &Work, wanted: impl Fn(&Entry) -> bool) -> usize {
     work.history.iter().filter(|entry| wanted(entry)).count()
 }
 
+// one plain path component with no control character
+fn component(word: &str) -> bool {
+    !["", ".", ".."].contains(&word) && !word.contains('/') && !word.contains(char::is_control)
+}
+
 // Every fault of the data of a project at once, as the engine refuses them.
 fn project_problems(data: &ProjectData) -> Vec<Problem> {
     let mut problems = Vec::new();
@@ -1892,7 +1894,16 @@ fn project_problems(data: &ProjectData) -> Vec<Problem> {
         );
     }
     for (at, repository) in data.repositories.iter().enumerate() {
-        if data.repositories[..at]
+        if !component(&repository.name) {
+            problem(
+                "repository-invalid",
+                "repositories",
+                format!(
+                    "the repository name `{}` is not one plain path component",
+                    repository.name.escape_debug()
+                ),
+            );
+        } else if data.repositories[..at]
             .iter()
             .any(|earlier| earlier.name == repository.name)
         {
@@ -1950,12 +1961,7 @@ fn project_problems(data: &ProjectData) -> Vec<Problem> {
         }
     }
     for tool in &data.host_tools {
-        let plain = !tool.is_empty()
-            && tool != "."
-            && tool != ".."
-            && !tool.contains('/')
-            && !tool.contains(char::is_control);
-        if !plain {
+        if !component(tool) {
             problem(
                 "host-tool-invalid",
                 "host_tools",

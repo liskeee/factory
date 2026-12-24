@@ -253,10 +253,8 @@ fn the_list_of_flows_shows_the_usual_cost_of_three_walked_works_on_one_harness()
     factory.note(
         "Without a project the list names the owner's flows alone, the library's among them.",
     );
-    assert_eq!(
-        factory.ok(&["flow", "list"]),
-        "build (owner)\ndraft (owner)\nfix (owner)\nnote (owner)\nspecification (owner)\n"
-    );
+    let owned = "build (owner)\ndraft (owner)\nfix (owner)\nnote (owner)\nspecification (owner)\n";
+    assert_eq!(factory.ok(&["flow", "list"]), owned);
     assert_eq!(
         factory.ok(&["flow", "list", "--project", "bookshop"]),
         "build (owner)\ndraft (owner)\nfix (owner)\nnote (owner)\nspecification (owner)\ntriage (project)\n"
@@ -331,6 +329,10 @@ fn the_list_of_flows_shows_the_usual_cost_of_three_walked_works_on_one_harness()
     assert_eq!(note["cost"]["tokens"]["unknown_works"], 1);
     assert_eq!(note["cost"]["context_at_start"]["unknown_sessions"], 1);
     assert!(json["ok"]["flows"][0]["cost"].is_null());
+
+    factory.note("The cost is counted for one harness and one project, so a harness named with no project shows none.");
+    let on_stand_in = ["flow", "list", "--harness", "stand-in"];
+    assert_eq!(factory.ok(&on_stand_in), owned);
 
     let refused = factory.run(&["flow", "list", "--project", "nowhere"]);
     assert_eq!(refused.status, 1);

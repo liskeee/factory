@@ -64,6 +64,11 @@ fn the_owner_states_the_data_of_a_project_and_sees_them_whole() {
         &["project", "toolchains", "bookshop", "node"],
         "toolchain-invalid",
     );
+    refused(
+        &factory,
+        &["project", "host-tools", "bookshop", "bin/make"],
+        "host-tool-invalid",
+    );
     assert_eq!(
         factory.ok(&["project", "toolchains", "bookshop", "node@22.23.5"]),
         "set the toolchains of bookshop\n"
@@ -193,5 +198,61 @@ default flow: quick
             "Twice.",
         ],
         "repository-twice",
+    );
+}
+
+#[test]
+fn a_project_takes_a_repository_named_by_one_plain_path_component_alone() {
+    let factory = Factory::start("project-repository-names");
+    let based = |words: &[&str]| factory.run(&[words, &["--base", "main"]].concat());
+    let named = |name: &str| format!("{name}=github:owner/api");
+    let added = based(&["project", "add", "bookshop", "--repository", &named("c++")]);
+    assert_eq!((added.status, added.stderr.as_str()), (0, ""));
+    for (name, shown) in [
+        ("", ""),
+        (".", "."),
+        ("..", ".."),
+        ("web/api", "web/api"),
+        ("api\n", "api\\n"),
+    ] {
+        let problem = format!("the repository name `{shown}` is not one plain path component");
+        let refusal = format!(
+            "factory: refused (repository-invalid): {problem}\n  repositories: {problem} (repository-invalid)\n"
+        );
+        for command in [
+            &["project", "add", "other", "--repository", &named(name)][..],
+            &["project", "repository", "bookshop", &named(name)],
+        ] {
+            let run = based(command);
+            assert_eq!(run.status, 1, "{command:?}");
+            assert_eq!(run.stderr, refusal);
+        }
+    }
+    // a name stands once in a project, and each problem of a command is told beside the others
+    let mut command = vec!["project", "add", "other", "--forbid", "deploy"];
+    for repository in [
+        "web/api=gitlab:owner/api",
+        "web/api=github:owner/api",
+        "api=github:owner/api",
+        "api=github:owner/api",
+    ] {
+        command.extend(["--repository", repository, "--base", "main"]);
+    }
+    let run = factory.run(&command);
+    assert_eq!(run.status, 1);
+    assert_eq!(
+        run.stderr.split_once('\n').unwrap().1,
+        "  repositories: the repository name `web/api` is not one plain path component (repository-invalid)
+  repositories: `gitlab:owner/api` is no address of the form github:<owner>/<repository> (address-invalid)
+  repositories: the repository name `web/api` is not one plain path component (repository-invalid)
+  repositories: repository `api` is named twice (repository-twice)
+  forbidden: `deploy` is not an operation of the factory (unknown-operation)
+"
+    );
+    refused(&factory, &["project", "show", "other"], "unknown-project");
+    let shown = factory.ok(&["project", "show", "bookshop"]);
+    assert!(
+        shown.contains("\n  1. c++ github:owner/api, base main, instructions none\nforbidden "),
+        "{shown}"
     );
 }

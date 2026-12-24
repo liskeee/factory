@@ -118,9 +118,15 @@ fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
                 }
             }
         }
-        Reply::Flows { harness, flows, .. } => {
+        Reply::Flows {
+            project,
+            harness,
+            flows,
+        } => {
+            // the cost is counted for one harness and one project, so a harness alone shows none
+            let harness = project.as_ref().and(harness.as_deref());
             for flow in flows {
-                write!(out, "{}", flow_text(flow, harness.as_deref()))?;
+                write!(out, "{}", flow_text(flow, harness))?;
             }
         }
         Reply::Project(view) => write!(out, "{}", project(view))?,
