@@ -14,6 +14,7 @@ mod transcript;
 
 pub use acp::{Acp, AcpLaunch, AcpSession};
 pub use antigravity::antigravity;
+pub use beneath::{directory_beneath, open_beneath};
 pub use claude_code::{
     CLAUDE_CODE_CAPABILITIES, CLAUDE_CODE_LOGIN, CLAUDE_CODE_VERSIONS, ClaudeCode,
     ClaudeCodeSession, ClaudeLaunch,

@@ -721,6 +721,51 @@ printf '{"verdict":"passed"}' > "$result"
 "#;
 
 #[test]
+fn a_chain_of_directories_deeper_than_any_path_holds_no_later_session_and_no_cleanup() {
+    let Some(factory) = Factory::start_processes("executor-deep-directories") else {
+        return;
+    };
+    set_up(&factory);
+    scene(
+        &factory,
+        1,
+        r#"for place in "$HOME" "$COREPACK_HOME" "$folder/steps"; do
+    mkdir -p "$place"
+    cd "$place"
+    mkdir -p "$(printf 'd/%.0s' $(seq 15000))"
+done
+printf '{"verdict":"passed"}' > "$result"
+"#,
+    );
+    after_remark(&factory, 1, "rm -r \"$folder/steps/d\"\n");
+    scene(&factory, 2, PASSED);
+    scene(&factory, 3, PASSED);
+
+    factory.note(
+        "A session leaves such a chain in its home, in the cache and among the files of steps.",
+    );
+    let run = file_build_work(&factory, REQUEST);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout.contains("stopped at open-pull-request"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(
+        scene_file(&factory, "1.remarks"),
+        format!(
+            "the files of steps hold a path over the limit of 1000 bytes, which begins with steps/{}\n",
+            "d/".repeat(47)
+        )
+    );
+
+    factory.note("The owner ends the work, and the cleanup removes its files on the executor.");
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    assert!(!ended.contains("stayed on the executor"), "{ended}");
+    assert!(!factory.path("state/factory/works/w1").exists());
+}
+
+#[test]
 fn the_locks_that_a_killed_git_left_do_not_hold_the_next_first_start() {
     let Some(factory) = Factory::start_processes("executor-git-locks") else {
         return;

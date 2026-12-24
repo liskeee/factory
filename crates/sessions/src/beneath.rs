@@ -5,7 +5,7 @@ use std::path::Path;
 
 use rustix::fs::{Dir, Mode, OFlags};
 
-fn directory(root: &Path, parts: &[&str]) -> io::Result<OwnedFd> {
+pub fn directory_beneath(root: &Path, parts: &[&str]) -> io::Result<OwnedFd> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut directory = rustix::fs::open(root, flags, Mode::empty())?;
     for part in parts {
@@ -14,8 +14,8 @@ fn directory(root: &Path, parts: &[&str]) -> io::Result<OwnedFd> {
     Ok(directory)
 }
 
-pub(crate) fn open_beneath(root: &Path, parts: &[&str], name: &str) -> io::Result<File> {
-    let directory = directory(root, parts)?;
+pub fn open_beneath(root: &Path, parts: &[&str], name: &str) -> io::Result<File> {
+    let directory = directory_beneath(root, parts)?;
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = File::from(rustix::fs::openat(&directory, name, flags, Mode::empty())?);
     if !file.metadata()?.is_file() {
@@ -30,7 +30,7 @@ pub(crate) fn names_beneath(
     at_most: usize,
 ) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
-    for entry in Dir::read_from(directory(root, parts)?)? {
+    for entry in Dir::read_from(directory_beneath(root, parts)?)? {
         let name = entry?.file_name().to_string_lossy().into_owned();
         if name != "." && name != ".." {
             names.push(name);

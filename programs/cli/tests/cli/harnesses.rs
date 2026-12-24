@@ -686,10 +686,15 @@ fn the_owner_names_the_program_of_a_harness_on_this_machine_and_an_added_harness
     factory.ok(&["harness", "add", "kilo.json"]);
 
     factory.note("A name that is no harness and a place that holds no program are refused.");
-    refused(
-        &factory,
-        &["harness", "program", "Kilo", "/opt"],
-        "unknown-harness",
+    // the executor refuses it in the form of the engine
+    let of_the_engine = factory.exits(1, &["harness", "show", "Kilo", "--json"]);
+    assert!(
+        of_the_engine.contains(r#""problems":[{"code":"unknown-harness","field":"harness","#),
+        "{of_the_engine}"
+    );
+    assert_eq!(
+        factory.exits(1, &["harness", "program", "Kilo", "/opt", "--json"]),
+        of_the_engine
     );
     std::fs::create_dir_all(factory.path("codex/0.170.0")).unwrap();
     let missing = refused(
@@ -698,9 +703,11 @@ fn the_owner_names_the_program_of_a_harness_on_this_machine_and_an_added_harness
         "program-missing",
     );
     let release = factory.path("codex/0.170.0").display().to_string();
-    assert!(
-        missing.contains(&format!("{release} holds no codex")),
-        "{missing}"
+    assert_eq!(
+        missing,
+        format!(
+            "factory: refused (program-missing): {release} holds no codex\n  path: {release} holds no codex (program-missing)\n"
+        )
     );
     refused(
         &factory,

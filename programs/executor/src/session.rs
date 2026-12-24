@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::mem;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
@@ -15,6 +17,7 @@ use contracts::{
     SessionCause, SessionOrder, SessionReport, SessionStart, SessionUsage, write_message,
 };
 use repositories::{Handed, WorkClone};
+use rustix::fs::{AtFlags, CWD, Mode, OFlags};
 use sandbox::{Execution, Exit, Grant, Killer, Mediation, Role, SESSION_HOME};
 use sessions::{
     Acp, AcpConfiguration, AcpLaunch, AcpSession, Capability, ClaudeCode, ClaudeCodeSession,
@@ -31,6 +34,8 @@ const STEPS: &str = "steps";
 const FACTORY_FILES: &str = "factory";
 const REQUEST: &str = "factory/request.md";
 const RESULT_LIMIT: u64 = 1_000_000;
+// of a path of steps, in bytes: it also bounds how deep they go, and the store takes any such path
+const PATH_LIMIT: usize = 1000;
 const ASKED_QUESTION_CHARS: usize = 100_000;
 const ASKED_RECOMMENDATION_CHARS: usize = 10_000;
 // the end of the log of a harness that a reason quotes, and the last bytes of the file it is read from
@@ -285,27 +290,40 @@ fn installed_login(options: &Options, title: &str, place: &str) -> Result<PathBu
 // the link is bound with the right to write: it must hold the login and its lock alone.
 fn codex_login(home: &Path) -> Result<PathBuf, Failed> {
     let place = home.join(sessions::CODEX_LOGIN);
-    if !place.is_file() {
-        return Err(no_login("Codex", &place));
-    }
+    let missing = || no_login("Codex", &place);
     let own_directory = format!(
         "move the login into a directory that holds nothing else and leave a link to it at {}",
         place.display()
     );
-    if !place.is_symlink() {
+    let Ok(leads) = fs::read_link(&place) else {
+        return Err(match place.is_file() {
+            true => held(&format!(
+                "Codex keeps its login in a plain file at {} on this machine: {own_directory}",
+                place.display()
+            )),
+            false => missing(),
+        });
+    };
+    let named = place.parent().unwrap_or(home).join(leads);
+    let (Some(directory), Some(file)) = (named.parent(), named.file_name()) else {
+        return Err(missing());
+    };
+    let directory = directory.canonicalize().map_err(|_| missing())?;
+    let login = directory.join(file);
+    // every session on Codex writes there, so a link in it may lead to any directory of the owner
+    if login.is_symlink() {
         return Err(held(&format!(
-            "Codex keeps its login in a plain file at {} on this machine: {own_directory}",
-            place.display()
+            "a link stands in place of the Codex login at {} on this machine: remove it and log in with Codex itself",
+            login.display()
         )));
     }
+    if !login.is_file() {
+        return Err(missing());
+    }
     let unreadable = |error: io::Error| format!("{}: {error}", place.display());
-    let login = place.canonicalize().map_err(unreadable)?;
-    let (Some(directory), Some(file)) = (login.parent(), login.file_name()) else {
-        return Err(no_login("Codex", &place));
-    };
     let mut lock = file.to_os_string();
     lock.push(".lock");
-    for entry in fs::read_dir(directory).map_err(unreadable)? {
+    for entry in fs::read_dir(&directory).map_err(unreadable)? {
         let name = entry.map_err(unreadable)?.file_name();
         if name != file && name != lock {
             return Err(held(&format!(
@@ -1327,14 +1345,11 @@ fn fresh_directory(directory: &Path) -> Result<(), String> {
     fs::create_dir_all(directory).map_err(|error| format!("{}: {error}", directory.display()))
 }
 
-// A session runs as the user of the executor and may leave a directory that takes no write, as Go
-// leaves its module cache.
 pub fn remove_tree(directory: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(directory) {
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            make_writable(directory)?;
-            fs::remove_dir_all(directory)
-        }
+    walk(directory, true)?;
+    match fs::remove_dir(directory) {
+        // a link in its place goes too
+        Err(error) if error.kind() == io::ErrorKind::NotADirectory => fs::remove_file(directory),
         removed => removed,
     }
 }
@@ -1352,19 +1367,69 @@ fn clear_root(folder: &Path) -> io::Result<()> {
     Ok(())
 }
 
-// Every directory of the tree, for the user alone; a link is neither followed nor changed.
 fn make_writable(path: &Path) -> io::Result<()> {
-    let found = fs::symlink_metadata(path)?;
-    if !found.is_dir() {
+    walk(path, false)
+}
+
+// Gives the user every right on each directory of the tree and, where `empty` says so, removes all that is in it; a link
+// is neither followed nor changed. A session runs as the user of the executor and may leave a directory that takes no
+// write, as Go leaves its module cache, and a tree of any depth. So the walk does not call itself and holds one
+// directory open at a time, from which it goes back up by `..`.
+fn walk(path: &Path, empty: bool) -> io::Result<()> {
+    if !fs::symlink_metadata(path)?.is_dir() {
         return Ok(());
     }
-    let mut permissions = found.permissions();
-    permissions.set_mode(permissions.mode() | 0o700);
-    fs::set_permissions(path, permissions)?;
-    for entry in fs::read_dir(path)? {
-        make_writable(&entry?.path())?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    // the directory of the name, and the names of those in it
+    let enter = |above: BorrowedFd, name: &OsStr| -> io::Result<(OwnedFd, Vec<OsString>)> {
+        let found = rustix::fs::statat(above, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let mode = Mode::from_raw_mode(found.st_mode);
+        if !mode.contains(Mode::RWXU) {
+            rustix::fs::chmodat(above, name, mode | Mode::RWXU, AtFlags::empty())?;
+        }
+        let here = rustix::fs::openat(above, name, flags, Mode::empty())?;
+        let mut inside = Vec::new();
+        for entry in entries(&here)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                inside.push(entry.file_name());
+            } else if empty {
+                rustix::fs::unlinkat(&here, entry.file_name(), AtFlags::empty())?;
+            }
+        }
+        Ok((here, inside))
+    };
+    let identity = |directory: &OwnedFd| {
+        rustix::fs::fstat(directory).map(|found| (found.st_dev, found.st_ino))
+    };
+    let (mut here, mut inside) = enter(CWD, path.as_os_str())?;
+    // of each level above: which directory it is, the one that was entered in it and the others that are left
+    let mut above = Vec::new();
+    loop {
+        if let Some(name) = inside.pop() {
+            let level = identity(&here)?;
+            let (entered, its) = enter(here.as_fd(), &name)?;
+            here = entered;
+            above.push((level, name, mem::replace(&mut inside, its)));
+        } else if let Some((level, name, left)) = above.pop() {
+            here = rustix::fs::openat(&here, "..", flags, Mode::empty())?;
+            // where someone moved the directory meanwhile, the names that are left are not of this tree
+            if identity(&here)? != level {
+                return Err(io::Error::other("a directory was moved out of the tree"));
+            }
+            if empty {
+                rustix::fs::unlinkat(&here, &name, AtFlags::REMOVEDIR)?;
+            }
+            inside = left;
+        } else {
+            return Ok(());
+        }
     }
-    Ok(())
+}
+
+// What an opened directory holds, wherever its path leads meanwhile.
+fn entries(directory: &OwnedFd) -> io::Result<fs::ReadDir> {
+    fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))
 }
 
 fn remove_file(path: &Path) -> Result<(), String> {
@@ -1387,14 +1452,13 @@ fn handed_back(
     let (result, written) = match asked {
         Some(result) => (result, false),
         None => (
-            read_regular(&layout.result_file, RESULT_LIMIT)
+            read_regular(&layout.result, "result.json", RESULT_LIMIT)
                 .map_err(|problem| (Fault::BadResult, format!("the result file {problem}")))?,
             true,
         ),
     };
     let folder = &layout.folder;
     let steps = folder.join(STEPS);
-    let mut found = Vec::new();
     for directory in [folder, &steps] {
         match directory.symlink_metadata() {
             Ok(metadata) if metadata.is_dir() => {}
@@ -1402,7 +1466,10 @@ fn handed_back(
             _ => return Err(size(format!("{} is not a directory", directory.display()))),
         }
     }
-    list(&steps, STEPS, &mut found).map_err(size)?;
+    let (found, fault) = files_of_steps(folder).map_err(size)?;
+    if let Some(problem) = fault {
+        return Err(size(problem));
+    }
     if let Some(problem) = written
         .then(|| contracts::result_fault(&result, &found))
         .flatten()
@@ -1422,7 +1489,7 @@ fn handed_back(
     let mut total = 0;
     let mut changed = Vec::new();
     for path in found {
-        let content = read_regular(&folder.join(&path), FILE_LIMIT)
+        let content = read_regular(folder, &path, FILE_LIMIT)
             .map_err(|problem| size(format!("{path} {problem}")))?;
         total += content.len() as u64;
         if total > FOLDER_LIMIT {
@@ -1437,17 +1504,18 @@ fn handed_back(
     Ok((result, changed, removed))
 }
 
-pub fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(flags.bits() as i32)
-        .open(path)
-        .map_err(|error| format!("cannot be opened as a regular file: {error}"))?;
-    let metadata = file.metadata().map_err(|error| error.to_string())?;
-    if !metadata.is_file() {
-        return Err("is not a regular file".into());
-    }
+// A file by its path in a directory that a session writes. The session may still run and put a link in place of any
+// part of the path, so none is followed.
+pub fn read_regular(directory: &Path, path: &str, limit: u64) -> Result<Vec<u8>, String> {
+    let mut parts: Vec<&str> = path.split('/').collect();
+    let name = parts.pop().unwrap_or_default();
+    let file = sessions::open_beneath(directory, &parts, name).map_err(|error| {
+        match error.raw_os_error() {
+            Some(_) => format!("cannot be opened as a regular file: {error}"),
+            // opened, and of another kind
+            None => "is not a regular file".into(),
+        }
+    })?;
     let mut content = Vec::new();
     file.take(limit + 1)
         .read_to_end(&mut content)
@@ -1458,47 +1526,76 @@ pub fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     Ok(content)
 }
 
-fn list(directory: &Path, prefix: &str, found: &mut Vec<String>) -> Result<(), String> {
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(format!("{prefix}: {error}")),
-    };
-    let mut entries: Vec<_> = entries
-        .collect::<Result<_, _>>()
-        .map_err(|error| format!("{prefix}: {error}"))?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let file_name = entry.file_name();
-        let file_name = file_name
-            .to_str()
-            .ok_or_else(|| format!("{prefix} holds a name that is not UTF-8"))?;
-        if file_name.chars().any(char::is_control) {
-            return Err(format!(
-                "{prefix} holds a name with a control character: {}",
-                contracts::escaped(file_name)
-            ));
-        }
-        let path = format!("{prefix}/{file_name}");
-        // the store is a Git repository: it keeps nothing of this name, and its Git would work inside it
-        if file_name.eq_ignore_ascii_case(".git") {
-            return Err(format!(
-                "{path} is named .git, which the work folder cannot keep"
-            ));
-        }
-        let metadata = entry
-            .path()
-            .symlink_metadata()
-            .map_err(|error| format!("{path}: {error}"))?;
-        if metadata.is_dir() {
-            list(&entry.path(), &path, found)?;
-        } else if metadata.is_file() {
+// The files of steps in the order of their names, and the first thing there that the work folder cannot keep. A link, a
+// special file, a name that is not UTF-8 and a path over the limit are no file of it. The session may still run and put
+// a link in place of a directory, so each is opened from the one above it, and it decides how deep the tree is, so the
+// walk does not call itself.
+pub fn files_of_steps(folder: &Path) -> Result<(Vec<String>, Option<String>), String> {
+    let (mut found, mut fault) = (Vec::new(), None);
+    // what is left to look at, the next one last, and whether it is a directory
+    let mut left = vec![(STEPS.to_string(), true)];
+    while let Some((path, directory)) = left.pop() {
+        if !directory {
             found.push(path);
-        } else {
-            return Err(format!("{path} is not a regular file or a directory"));
+            continue;
         }
+        let parts: Vec<&str> = path.split('/').collect();
+        let listed = sessions::directory_beneath(folder, &parts)
+            .and_then(|directory| entries(&directory)?.collect::<io::Result<Vec<_>>>());
+        let mut listed = match listed {
+            Ok(listed) => listed,
+            // it is no directory any more
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(contracts::escaped(&format!("{path}: {error}"))),
+        };
+        listed.sort_by_key(|entry| entry.file_name());
+        let mut refuse = |problem: String| {
+            fault.get_or_insert(problem);
+        };
+        let next = left.len();
+        for entry in listed {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                refuse(format!("{path} holds a name that is not UTF-8"));
+                continue;
+            };
+            if name.chars().any(char::is_control) {
+                refuse(format!(
+                    "{path} holds a name with a control character: {}",
+                    contracts::escaped(name)
+                ));
+            }
+            let path = format!("{path}/{name}");
+            // the store is a Git repository: it keeps nothing of this name, and its Git would work inside it
+            if name.eq_ignore_ascii_case(".git") {
+                refuse(format!(
+                    "{path} is named .git, which the work folder cannot keep"
+                ));
+            }
+            let kind = entry
+                .file_type()
+                .map_err(|error| contracts::escaped(&format!("{path}: {error}")))?;
+            if path.len() > PATH_LIMIT {
+                let start: String = path.chars().take(100).collect();
+                refuse(format!(
+                    "the files of steps hold a path over the limit of {PATH_LIMIT} bytes, which begins with {start}"
+                ));
+            } else if kind.is_dir() || kind.is_file() {
+                left.push((path, kind.is_dir()));
+            } else {
+                refuse(format!("{path} is not a regular file or a directory"));
+            }
+        }
+        left[next..].reverse();
     }
-    Ok(())
+    Ok((found, fault))
 }
 
 fn relative(path: &str) -> Result<&Path, String> {
@@ -1524,7 +1621,11 @@ fn name(word: &str) -> Result<&str, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc;
+
+    use rustix::fs::RenameFlags;
 
     use super::*;
 
@@ -2152,7 +2253,88 @@ exit 1
         }
         remove_tree(&tree).unwrap();
         assert!(!tree.exists());
+        std::os::unix::fs::symlink(&outside, &tree).unwrap();
+        remove_tree(&tree).unwrap();
+        assert!(!tree.is_symlink(), "a link in place of the tree stayed");
         assert_eq!(mode(&outside), 0o500);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_tree_deeper_than_any_path_is_refused_in_steps_and_mended_and_removed_elsewhere() {
+        if std::env::var_os("FACTORY_TEST_DEEP_TREE").is_none() {
+            // this test once more, in a process that may open few files at once
+            let name = "session::tests::a_tree_deeper_than_any_path_is_refused_in_steps_and_mended_and_removed_elsewhere";
+            let child = Command::new("sh")
+                .args(["-c", "ulimit -n 64 && exec \"$0\" --exact \"$1\""])
+                .arg(std::env::current_exe().unwrap())
+                .arg(name)
+                .env("FACTORY_TEST_DEEP_TREE", "")
+                .output()
+                .unwrap();
+            let told = String::from_utf8_lossy(&child.stdout);
+            assert!(told.contains("test result: ok. 1 passed"), "{told}");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("deep-tree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let steps = root.join(STEPS);
+        fs::create_dir_all(&steps).unwrap();
+        fs::write(steps.join("plan.md"), "").unwrap();
+        // made by relative names, as a session can, and too deep for the stack of a walk that calls itself
+        let flags = OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let mut last = rustix::fs::open(&steps, flags, Mode::empty()).unwrap();
+        for _ in 0..20_000 {
+            rustix::fs::mkdirat(&last, "d", Mode::RWXU).unwrap();
+            last = rustix::fs::openat(&last, "d", flags, Mode::empty()).unwrap();
+        }
+        rustix::fs::fchmod(&last, Mode::RUSR | Mode::XUSR).unwrap();
+
+        let (found, fault) = files_of_steps(&root).unwrap();
+        assert_eq!(found, ["steps/plan.md"]);
+        let start = format!("steps/{}", "d/".repeat(47));
+        assert_eq!(
+            fault.unwrap(),
+            format!(
+                "the files of steps hold a path over the limit of 1000 bytes, which begins with {start}"
+            )
+        );
+        make_writable(&root).unwrap();
+        let mode = rustix::fs::fstat(&last).unwrap().st_mode;
+        assert!(Mode::from_raw_mode(mode).contains(Mode::RWXU));
+        // held open, it would keep every directory above it in the cache of the kernel, which each removal walks
+        drop(last);
+        remove_tree(&root).unwrap();
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn a_link_put_in_place_of_a_directory_while_steps_are_read_tells_nothing_of_where_it_leads() {
+        let root = std::env::temp_dir().join(format!("swapped-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (folder, outside) = (root.join("folder"), root.join("outside"));
+        let (notes, link) = (folder.join("steps/notes"), folder.join("link"));
+        for (directory, content) in [(&notes, "of the session"), (&outside, "of the owner")] {
+            fs::create_dir_all(directory).unwrap();
+            fs::write(directory.join("plan.md"), content).unwrap();
+        }
+        fs::write(outside.join("secret.md"), "").unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        thread::scope(|scope| {
+            let looks = scope.spawn(|| {
+                for _ in 0..5_000 {
+                    let told = format!("{:?}", files_of_steps(&folder));
+                    assert!(!told.contains("secret"), "{told}");
+                    let read = read_regular(&folder, "steps/notes/plan.md", 100);
+                    assert_ne!(read.as_deref(), Ok(&b"of the owner"[..]));
+                }
+            });
+            // as a process of the session that still runs
+            while !looks.is_finished() {
+                rustix::fs::renameat_with(CWD, &notes, CWD, &link, RenameFlags::EXCHANGE).unwrap();
+            }
+            looks.join().unwrap();
+        });
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2243,12 +2425,82 @@ exit 1
     }
 
     #[test]
+    fn a_link_that_a_session_left_in_place_of_the_codex_login_is_never_followed() {
+        let root = std::env::temp_dir().join(format!("codex-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for directory in [".codex", "login", "ssh"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        let login = root.canonicalize().unwrap().join("login/auth.json");
+        // the owner may name the login from the directory of the link
+        std::os::unix::fs::symlink("../login/auth.json", root.join(".codex/auth.json")).unwrap();
+        fs::write(&login, "{}").unwrap();
+        assert_eq!(codex_login(&root).unwrap(), login);
+
+        // the one file of its directory, as a login is
+        fs::write(root.join("ssh/authorized_keys"), "").unwrap();
+        for leads in ["ssh/authorized_keys", "ssh/gone", "ssh"] {
+            fs::remove_file(&login).unwrap();
+            std::os::unix::fs::symlink(root.join(leads), &login).unwrap();
+            let told = codex_login(&root);
+            let reason = format!(
+                "a link stands in place of the Codex login at {} on this machine: remove it and log in with Codex itself",
+                login.display()
+            );
+            assert!(
+                matches!(&told, Err(Failed::Cut(said, SessionCause::Login)) if *said == reason),
+                "{leads}: {told:?}"
+            );
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn what_the_work_folder_cannot_keep_is_told_and_leaves_the_other_files_of_steps_in_their_order()
+    {
+        let root = std::env::temp_dir().join(format!("steps-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // the last path is as long as one may be
+        let long = format!("steps/{}/", ["x"; 4].map(|part| part.repeat(240)).join("/"));
+        let kept = [
+            "steps/a/z.md".to_string(),
+            "steps/b.md".into(),
+            format!("{long}{}", "y".repeat(30)),
+        ];
+        assert_eq!(kept[2].len(), PATH_LIMIT);
+        for path in &kept {
+            fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+            fs::write(root.join(path), "").unwrap();
+        }
+        assert_eq!(files_of_steps(&root).unwrap(), (kept.to_vec(), None));
+
+        let over = format!(
+            "the files of steps hold a path over the limit of 1000 bytes, which begins with steps/{}",
+            "x".repeat(94)
+        );
+        let not_utf8 = "steps/a holds a name that is not UTF-8".to_string();
+        for (path, told) in [
+            (OsString::from(format!("{long}{}", "y".repeat(31))), over),
+            (OsStr::from_bytes(b"steps/a/\xff.md").into(), not_utf8),
+        ] {
+            fs::write(root.join(&path), "").unwrap();
+            assert_eq!(files_of_steps(&root).unwrap(), (kept.to_vec(), Some(told)));
+            fs::remove_file(root.join(&path)).unwrap();
+        }
+        std::os::unix::fs::symlink("z.md", root.join("steps/a/link")).unwrap();
+        let told = "steps/a/link is not a regular file or a directory".to_string();
+        assert_eq!(files_of_steps(&root).unwrap(), (kept.to_vec(), Some(told)));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn a_name_with_a_newline_and_an_escape_is_refused_and_shown_escaped() {
         let root = std::env::temp_dir().join(format!("listing-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("plan\n\u{1b}[31mforged.md"), "x").unwrap();
-        let problem = list(&root, STEPS, &mut Vec::new()).unwrap_err();
+        fs::create_dir_all(root.join(STEPS)).unwrap();
+        fs::write(root.join("steps/plan\n\u{1b}[31mforged.md"), "x").unwrap();
+        let (_, problem) = files_of_steps(&root).unwrap();
+        let problem = problem.unwrap();
         assert!(!problem.chars().any(char::is_control), "{problem:?}");
         assert!(
             problem.contains("plan\\u{a}\\u{1b}[31mforged.md"),

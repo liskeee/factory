@@ -1,4 +1,3 @@
-use std::fs;
 use std::io;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -274,25 +273,20 @@ pub fn end(options: &Options, order: &EndOrder) -> EndReport {
     }
 }
 
-// The files of steps in the copy of the work folder. A link, a special file and a name that is not
-// UTF-8 are left out, since the step may be unfinished for exactly such a file.
+// The files of steps in the copy of the work folder, without what the work folder cannot keep, since the step may be
+// unfinished for exactly that.
 pub fn unfinished(options: &Options, order: &UnfinishedOrder) -> UnfinishedReport {
     let read = single(&order.work).and_then(|work| {
         let folder = options.state.join("works").join(work).join("folder");
-        let mut files = Vec::new();
-        let steps = folder.join("steps");
-        // a session may have put a link in place of the directory itself
-        if steps.symlink_metadata().is_ok_and(|found| found.is_dir()) {
-            regular_files(&steps, "steps", &mut files)
-                .map_err(|error| format!("the files of {work}: {error}"))?;
-        }
+        let (files, _) = session::files_of_steps(&folder)
+            .map_err(|error| format!("the files of {work}: {error}"))?;
         let asked = match &order.path {
             Some(path) => files
                 .iter()
                 .find(|file| contracts::escaped(file) == *path)
                 .map(|file| {
                     // over the limit of a handover, so the file that broke it can be read
-                    session::read_regular(&folder.join(file), FOLDER_LIMIT)
+                    session::read_regular(&folder, file, FOLDER_LIMIT)
                         .map(|content| FolderFile {
                             path: path.clone(),
                             content,
@@ -310,28 +304,6 @@ pub fn unfinished(options: &Options, order: &UnfinishedOrder) -> UnfinishedRepor
     read.unwrap_or_else(|description| UnfinishedReport::Refused {
         failure: refusal(description),
     })
-}
-
-fn regular_files(directory: &Path, prefix: &str, found: &mut Vec<String>) -> io::Result<()> {
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let mut entries = entries.collect::<io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let kind = entry.file_type()?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let path = format!("{prefix}/{name}");
-        if kind.is_dir() {
-            regular_files(&entry.path(), &path, found)?;
-        } else if kind.is_file() {
-            found.push(path);
-        }
-    }
-    Ok(())
 }
 
 // git's answer to a token the hosting refused, with what the owner does about it
@@ -424,6 +396,7 @@ pub fn branch(text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::thread;
 
     use contracts::RepositoryToPrepare;

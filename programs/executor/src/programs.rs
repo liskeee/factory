@@ -2,8 +2,10 @@
 // `<state>/harness-programs/<harness>`, and the control channel, which names and shows them and asks for the readiness
 // check.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufReader, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -12,12 +14,17 @@ use std::time::{Duration, Instant};
 use crate::session::{CLAUDE_CODE, CODEX, STAND_IN};
 use crate::{Options, locks, readiness};
 use contracts::{
-    Failure, Hello, MachineGreeting, ProtocolRange, Reply, Request, Response, read_message,
-    write_message,
+    Failure, FieldProblem, Hello, MachineGreeting, ProtocolRange, Reply, Request, Response,
+    read_message, write_message,
 };
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
 use sandbox::{Execution, Exit, Grant};
+
+// where programs rest that every execution has from the machine, at the same paths
+// shortcut: a link to a program by `/bin`, `/sbin` or `/lib`, which an execution has as links into /usr, is refused;
+// follow those too once an installation of a harness leaves such a link
+const SYSTEM: [&str; 2] = ["/usr", "/etc/alternatives"];
 
 // What a location names: the program file itself, or the directory that holds the named file;
 // an added harness holds the file its configuration names, which only an order carries.
@@ -35,22 +42,29 @@ fn names(harness: &str) -> Result<Names, Failure> {
         "antigravity" => Ok(Names::Holding(sessions::antigravity().program)),
         STAND_IN => Err(refused(
             "unknown-harness",
+            Some("harness"),
             "the stand-in harness of the tests takes its program from FACTORY_STAND_IN_HARNESS",
         )),
         other if sessions::harness_name(other) => Ok(Names::Added),
         other => Err(refused(
             "unknown-harness",
+            Some("harness"),
             &contracts::escaped(&format!("no harness `{other}`")),
         )),
     }
 }
 
-fn refused(code: &str, description: &str) -> Failure {
+// a request with one problem, told in the form in which the engine tells it
+fn refused(code: &str, field: Option<&str>, description: &str) -> Failure {
     Failure {
         code: code.into(),
         description: description.into(),
         retry_safe: false,
-        problems: Vec::new(),
+        problems: vec![FieldProblem {
+            code: code.into(),
+            field: field.map(str::to_string),
+            description: description.into(),
+        }],
     }
 }
 
@@ -58,18 +72,42 @@ fn file(state: &Path, harness: &str) -> PathBuf {
     state.join("harness-programs").join(harness)
 }
 
-// Whether the directory holds the program also for an execution, which has the directory alone and at another place: no
-// link on the way to the program leads out of it, as every absolute one does.
+// Whether the directory holds the program also for an execution, which has the directory at another place and beside it
+// only what `SYSTEM` names. A link in place of the program is followed here, since an absolute one may lead there; any
+// other link on the way must stay in its directory.
 fn has(directory: &Path, program: &str) -> io::Result<bool> {
     let (flags, mode) = (OFlags::PATH | OFlags::CLOEXEC, Mode::empty());
-    let directory = rustix::fs::open(directory, flags, mode)?;
-    loop {
-        match rustix::fs::openat2(&directory, program, flags, mode, ResolveFlags::BENEATH) {
-            // the kernel asks for another try where something on the machine was renamed or mounted meanwhile
-            Err(Errno::AGAIN) => {}
-            found => return Ok(fs::File::from(found?).metadata()?.is_file()),
+    let (mut root, mut path) = (directory.to_path_buf(), PathBuf::from(program));
+    // the kernel follows as many links and no more
+    for _ in 0..40 {
+        let directory = rustix::fs::open(&root, flags, mode)?;
+        let found = loop {
+            let (flags, beneath) = (flags | OFlags::NOFOLLOW, ResolveFlags::BENEATH);
+            match rustix::fs::openat2(&directory, &path, flags, mode, beneath) {
+                // the kernel asks for another try where something on the machine was renamed or mounted meanwhile
+                Err(Errno::AGAIN) => {}
+                found => break fs::File::from(found?),
+            }
+        };
+        let kind = found.metadata()?.file_type();
+        if !kind.is_symlink() {
+            return Ok(kind.is_file());
+        }
+        let leads = rustix::fs::readlinkat(&found, "", Vec::new())?;
+        path = path
+            .with_file_name("")
+            .join(OsStr::from_bytes(leads.to_bytes()));
+        if path.is_absolute() {
+            let Some((system, rest)) = SYSTEM
+                .iter()
+                .find_map(|system| Some((system, path.strip_prefix(system).ok()?)))
+            else {
+                return Ok(false);
+            };
+            (root, path) = (system.into(), rest.into());
         }
     }
+    Ok(false)
 }
 
 // The program at a location, its links resolved; `program` is the file an added harness names.
@@ -117,19 +155,25 @@ pub fn name(options: &Options, harness: &str, path: &str) -> Result<(), Failure>
     if !location.is_absolute() || path.contains(['\n', '\0']) {
         return Err(refused(
             "program-missing",
+            Some("path"),
             &contracts::escaped(&format!("`{path}` is no absolute path")),
         ));
     }
-    holds(options, location, &names, None)
-        .map_err(|missing| refused("program-missing", &contracts::escaped(&missing)))?;
+    holds(options, location, &names, None).map_err(|missing| {
+        refused(
+            "program-missing",
+            Some("path"),
+            &contracts::escaped(&missing),
+        )
+    })?;
     let target = file(&options.state, harness);
     // two commands at once would write one draft
     let _location = locks::lock(&target);
-    let written = |error: io::Error| {
-        refused(
-            "state-unwritable",
-            &format!("{}: {error}", target.display()),
-        )
+    let written = |error: io::Error| Failure {
+        code: "state-unwritable".into(),
+        description: format!("{}: {error}", target.display()),
+        retry_safe: false,
+        problems: Vec::new(),
     };
     fs::create_dir_all(target.with_file_name("")).map_err(written)?;
     let draft = target.with_extension("new");
@@ -255,9 +299,9 @@ pub fn serve(options: &Options, stream: UnixStream) -> io::Result<()> {
     let invalid = |error: contracts::ChannelError| io::Error::other(error.to_string());
     let hello: Hello = read_message(&mut reader).map_err(invalid)?;
     let Some(protocol) = ProtocolRange::supported().select(&hello.protocol) else {
-        let refusal = refused(
-            "protocol-incompatible",
-            &format!(
+        let refusal = Failure {
+            code: "protocol-incompatible".into(),
+            description: format!(
                 "the control channel of factory-executor {} speaks protocol {}..{}, {} {} asked for {}..{}",
                 crate::VERSION,
                 contracts::PROTOCOL_MIN,
@@ -267,7 +311,9 @@ pub fn serve(options: &Options, stream: UnixStream) -> io::Result<()> {
                 hello.protocol.min,
                 hello.protocol.max
             ),
-        );
+            retry_safe: true,
+            problems: Vec::new(),
+        };
         return write_message(&mut writer, &MachineGreeting::Refused(refusal));
     };
     write_message(
@@ -288,6 +334,7 @@ pub fn serve(options: &Options, stream: UnixStream) -> io::Result<()> {
         Request::CheckReadiness => Response::Ok(readiness::check(options, readiness::ANSWER)),
         _ => Response::Refused(refused(
             "wrong-channel",
+            None,
             "the control channel of the executor takes only the location of a harness program and the readiness check",
         )),
     };
@@ -363,7 +410,7 @@ mod tests {
     }
 
     #[test]
-    fn a_program_behind_a_link_is_there_only_where_the_link_stays_in_its_location() {
+    fn a_program_behind_a_link_that_a_session_cannot_follow_is_refused_and_told() {
         let (root, options) = root("links");
         let release = root.join("release");
         let path = release.to_str().unwrap();
@@ -408,6 +455,61 @@ mod tests {
     }
 
     #[test]
+    fn a_program_is_there_where_an_execution_finds_it_behind_its_links() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let (root, _) = root("execution");
+        let release = root.join("release");
+        fs::create_dir(release.join("bin")).unwrap();
+        let link = |leads: &Path, place: &str| {
+            let _ = fs::remove_file(root.join(place));
+            std::os::unix::fs::symlink(leads, root.join(place)).unwrap();
+        };
+        let finds = || {
+            let asked = Execution {
+                program: "/usr/bin/test".into(),
+                arguments: vec!["-f".into(), "/factory/harness/codex/codex".into()],
+                grants: vec![Grant::read_only(&release, "/factory/harness/codex")],
+                ..Execution::default()
+            };
+            let ran = sandbox::run(&asked, Duration::from_secs(60)).unwrap();
+            ran.ended.exit == Exit::Code(0)
+        };
+        // a program that the alternatives of this machine name, where it has them
+        let alternatives = fs::read_dir("/etc/alternatives")
+            .into_iter()
+            .flatten()
+            .flatten();
+        let alternative = alternatives.map(|entry| entry.path()).find(|path| {
+            path.is_file() && fs::canonicalize(path).is_ok_and(|real| real.starts_with("/usr"))
+        });
+        let out = PathBuf::from("/usr/..").join(root.strip_prefix("/").unwrap());
+        fs::write(root.join("codex"), "").unwrap();
+        link(Path::new("/usr/bin/true"), "outside");
+        link(Path::new("/usr/bin/true"), "release/bin/codex");
+        let expected = [
+            ("/usr/bin/true".into(), true),
+            ("bin/codex".into(), true),
+            (alternative.unwrap_or("/usr/bin/true".into()), true),
+            // to one that an execution has only by a link at a place it has not
+            (root.join("outside"), false),
+            ("../outside".into(), false),
+            (out.join("codex"), false),
+            ("/usr/bin".into(), false),
+            ("/usr/bin/no-such-program".into(), false),
+            ("codex".into(), false),
+        ];
+        for (leads, there) in expected {
+            link(&leads, "release/codex");
+            assert_eq!(finds(), there, "an execution at {leads:?}");
+            assert_eq!(has(&release, "codex").unwrap_or(false), there, "{leads:?}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_program_behind_a_link_is_there_also_while_files_are_renamed_elsewhere() {
         let (root, _) = root("renames");
         let release = root.join("release");
@@ -426,6 +528,24 @@ mod tests {
             assert!(looks.join().unwrap());
         });
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_client_of_another_protocol_may_ask_again_as_on_the_other_channels() {
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        let hello = Hello {
+            component: "factory".into(),
+            version: "9.0.0".into(),
+            protocol: ProtocolRange { min: 900, max: 900 },
+        };
+        write_message(&mut client, &hello).unwrap();
+        serve(&crate::tests::options("control-protocol"), stream).unwrap();
+        let answer = read_message::<MachineGreeting>(&mut BufReader::new(client)).unwrap();
+        let MachineGreeting::Refused(failure) = answer else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(failure.code, "protocol-incompatible");
+        assert!(failure.retry_safe && failure.problems.is_empty());
     }
 
     #[test]
