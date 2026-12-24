@@ -628,6 +628,9 @@ fn run_session(
             let launch = ClaudeLaunch {
                 first_message: &message,
                 model: sessions::class_model(&order.class).ok_or_else(|| no_model(order))?,
+                // shortcut: Claude Code and Codex run on their default effort alone; take it from the order once the
+                // owner can set one
+                effort: None,
                 login: &login,
                 directory: Path::new(FOLDER),
                 added: &added,
@@ -648,6 +651,7 @@ fn run_session(
             let launch = CodexLaunch {
                 first_message: &message,
                 model: sessions::codex_model(&order.class).ok_or_else(|| no_model(order))?,
+                effort: None,
                 login: &login,
                 directory: Path::new(FOLDER),
                 home: &layout.home,

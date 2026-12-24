@@ -40,12 +40,28 @@ fn root(name: &str, script: &str) -> Option<Root> {
     Some(root)
 }
 
-fn start(root: &Root, first_message: &str) -> std::io::Result<ClaudeCodeSession> {
+fn start(
+    root: &Root,
+    effort: Option<&str>,
+    first_message: &str,
+) -> std::io::Result<ClaudeCodeSession> {
+    let login = root.path("credentials.json");
+    start_on(root, root.path("claude"), &login, effort, first_message)
+}
+
+fn start_on(
+    root: &Root,
+    program: PathBuf,
+    login: &Path,
+    effort: Option<&str>,
+    first_message: &str,
+) -> std::io::Result<ClaudeCodeSession> {
     let home = root.path("home");
     let launch = ClaudeLaunch {
         first_message,
         model: "claude-haiku-5-5",
-        login: &root.path("credentials.json"),
+        effort,
+        login,
         directory: Path::new(FOLDER),
         added: &[],
         home: &home,
@@ -63,7 +79,7 @@ fn start(root: &Root, first_message: &str) -> std::io::Result<ClaudeCodeSession>
         ..Execution::default()
     };
     let claude_code = ClaudeCode {
-        program: root.path("claude"),
+        program,
         silence: sessions::SILENCE,
     };
     ClaudeCodeSession::start(&claude_code, &launch, execution)
@@ -81,7 +97,7 @@ printf '%s' "${@: -1}" > /factory/folder/argument
             return;
         };
         let message = "a".repeat(bytes);
-        let mut session = start(&root, &message).unwrap();
+        let mut session = start(&root, None, &message).unwrap();
         assert_eq!(
             session.observe().unwrap(),
             Observation::Exited(Exit::Code(0))
@@ -104,6 +120,115 @@ printf '%s' "${@: -1}" > /factory/folder/argument
 }
 
 #[test]
+fn an_effort_stands_among_the_arguments_and_none_is_left_out() {
+    let script = r#"printf '%s\n' "${@:3}" > /factory/folder/arguments"#;
+    for (effort, given) in [(Some("high"), &["--effort", "high"][..]), (None, &[])] {
+        let Some(root) = root("effort", script) else {
+            return;
+        };
+        let mut session = start(&root, effort, "Write the result file.").unwrap();
+        assert_eq!(
+            session.observe().unwrap(),
+            Observation::Exited(Exit::Code(0))
+        );
+        let arguments = fs::read_to_string(root.path("folder/arguments")).unwrap();
+        // the first two name the session
+        let expected = [
+            &[
+                "--model",
+                "claude-haiku-5-5",
+                "--dangerously-skip-permissions",
+            ],
+            given,
+            &["--", "Write the result file."],
+        ]
+        .concat();
+        assert_eq!(arguments.lines().collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
+fn an_effort_claude_code_does_not_take_ends_the_session() {
+    // the status line of the session's settings writes the level in force into this file, and none for a model
+    // that has none
+    for status in [r#"{"effort":{"level":"medium"}}"#, r#"{"model":{}}"#] {
+        let script =
+            format!("printf '%s' '{status}' > \"$HOME/.claude/factory-status.json\"\nsleep 20\n");
+        let Some(root) = root("refused-effort", &script) else {
+            return;
+        };
+        let mut session = start(&root, Some("high"), "Write the result file.").unwrap();
+        assert_eq!(
+            session.observe().err().unwrap().to_string(),
+            "Claude Code did not take the effort high"
+        );
+    }
+}
+
+#[test]
+fn a_session_with_no_effort_goes_on_at_the_level_of_its_model() {
+    // Claude Code names the level in force also where it was given none
+    let script = r#"printf '{"effort":{"level":"medium"}}' > "$HOME/.claude/factory-status.json""#;
+    let Some(root) = root("no-effort", script) else {
+        return;
+    };
+    let mut session = start(&root, None, "Write the result file.").unwrap();
+    assert_eq!(
+        session.observe().unwrap(),
+        Observation::Exited(Exit::Code(0))
+    );
+}
+
+#[test]
+fn the_first_readable_status_alone_judges_the_effort() {
+    let script = r#"mkdir -p "$HOME/.claude/projects/-factory-folder"
+echo '{"type":"system","subtype":"turn_duration"}' > "$HOME/.claude/projects/-factory-folder/$2.jsonl"
+read -r
+printf '{"effort":{"level":"medium"}}' > "$HOME/.claude/factory-status.json"
+"#;
+    let goes_on = Ok(Observation::Exited(Exit::Code(0)));
+    let ended = Err("Claude Code did not take the effort high".to_string());
+    // the status line empties the file before it writes, so a poll may meet it empty
+    for (first, end) in [(r#"{"effort":{"level":"high"}}"#, goes_on), ("", ended)] {
+        let first = format!("printf '%s' '{first}' > \"$HOME/.claude/factory-status.json\"\n");
+        let Some(root) = root("first-status", &(first + script)) else {
+            return;
+        };
+        let mut session = start(&root, Some("high"), "Write the result file.").unwrap();
+        // written after the first status, so that status is read by now
+        assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+        session.remark("Go on.").unwrap();
+        assert_eq!(session.observe().map_err(|error| error.to_string()), end);
+    }
+}
+
+// gated: one short session of the installed harness on its own login
+#[test]
+fn a_session_with_an_effort_does_its_work_on_the_real_claude_code() {
+    let program = std::env::var_os("FACTORY_CLAUDE_CODE").filter(|value| !value.is_empty());
+    let Some(program) = program else {
+        eprintln!("skipped: FACTORY_CLAUDE_CODE must name the Claude Code program");
+        return;
+    };
+    let Some(root) = root("real-effort", "") else {
+        return;
+    };
+    let login = std::env::home_dir()
+        .unwrap()
+        .join(sessions::CLAUDE_CODE_LOGIN);
+    let message =
+        "Write the word done to the file done.txt in your working directory, then end your turn.";
+    let mut session = start_on(&root, program.into(), &login, Some("low"), message).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    let done = fs::read_to_string(root.path("folder/done.txt")).unwrap();
+    assert_eq!(done.trim(), "done");
+    let status = fs::read_to_string(root.path("home/.claude/factory-status.json")).unwrap();
+    let status: serde_json::Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(status["effort"]["level"], "low");
+    session.stop().unwrap();
+}
+
+#[test]
 fn a_call_of_the_question_tool_in_another_shape_is_observed_as_unreadable() {
     // the hook of the session's settings writes the call of the question tool into this file
     let script = r#"printf '%s' '{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":{"prompt":"hello.txt or hi.txt?"},"tool_use_id":"t1"}' > "$HOME/.claude/factory-question.json"
@@ -112,7 +237,7 @@ sleep 60
     let Some(root) = root("unreadable", script) else {
         return;
     };
-    let mut session = start(&root, "Write the result file.").unwrap();
+    let mut session = start(&root, None, "Write the result file.").unwrap();
     assert_eq!(
         session.observe().unwrap(),
         Observation::Unreadable(
@@ -128,7 +253,7 @@ fn a_killed_claude_code_gives_its_signal_and_nothing_of_its_terminal() {
     let Some(root) = root("killed", script) else {
         return;
     };
-    let mut session = start(&root, "Write the result file.").unwrap();
+    let mut session = start(&root, None, "Write the result file.").unwrap();
     assert_eq!(
         session.observe().unwrap(),
         Observation::Exited(Exit::Signal(9))

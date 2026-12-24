@@ -59,6 +59,8 @@ pub struct Codex {
 pub struct CodexLaunch<'a> {
     pub first_message: &'a str,
     pub model: &'a str,
+    // none: the default of the harness
+    pub effort: Option<&'a str>,
     pub login: &'a Path,
     pub directory: &'a Path,
     pub home: &'a Path,
@@ -161,10 +163,20 @@ impl CodexSession {
                 "approvalPolicy": "never",
                 "sandbox": "danger-full-access",
                 "model": launch.model,
+                "config": launch.effort.map(|effort| json!({ "model_reasoning_effort": effort })),
             }),
         )?;
         let thread = self.answer(thread, "the thread")?;
         let thread = &thread["result"];
+        // shortcut: Codex 0.170.0 reads back any word as given, so this finds only a Codex that drops the setting and
+        // never a wrong effort; check the effort against `model/list` once the owner can set one
+        if let Some(effort) = launch.effort
+            && thread["reasoningEffort"] != effort
+        {
+            return Err(io::Error::other(format!(
+                "Codex did not take the effort {effort}"
+            )));
+        }
         self.server.thread = Some(
             thread["thread"]["id"]
                 .as_str()

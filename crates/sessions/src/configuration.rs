@@ -216,6 +216,8 @@ pub struct Description {
     pub configured: bool,
     // none: the sessions run on the default model of the harness
     pub models: Option<BTreeMap<String, ClassEntry>>,
+    // whether its adapter hands the effort of a class entry to it
+    pub sets_effort: bool,
     // the limit in force, and that of the configuration, which the owner may override
     pub session_limit: u32,
     pub session_limit_default: u32,
@@ -248,6 +250,7 @@ impl AcpConfiguration {
             built_in,
             configured: true,
             models: self.models.clone(),
+            sets_effort: true,
             session_limit: self.session_limit,
             session_limit_default: self.session_limit,
             versions: self.versions.clone(),
@@ -283,6 +286,7 @@ pub fn built_in() -> Vec<Description> {
                     })
                     .collect(),
             ),
+            sets_effort: true,
             session_limit: SESSION_LIMIT,
             session_limit_default: SESSION_LIMIT,
             versions: versions.iter().map(|version| version.to_string()).collect(),
@@ -312,6 +316,7 @@ pub fn built_in() -> Vec<Description> {
             built_in: true,
             configured: false,
             models: None,
+            sets_effort: false,
             session_limit: SESSION_LIMIT,
             session_limit_default: SESSION_LIMIT,
             versions: Vec::new(),
@@ -448,6 +453,31 @@ mod tests {
             built_in()[1].models.as_ref().unwrap()["fast"].model,
             "gpt-6-luna"
         );
+    }
+
+    #[test]
+    fn the_adapter_of_every_harness_but_the_stand_in_sets_an_effort() {
+        let without: Vec<String> = built_in()
+            .into_iter()
+            .filter(|harness| !harness.sets_effort)
+            .map(|harness| harness.name)
+            .collect();
+        assert_eq!(without, ["stand-in"]);
+        let added = AcpConfiguration::read(ADDED).unwrap();
+        assert!(added.describe(false).sets_effort);
+    }
+
+    #[test]
+    fn the_class_table_of_antigravity_alone_sets_an_effort() {
+        let with: Vec<String> = built_in()
+            .into_iter()
+            .filter(|harness| {
+                let mut entries = harness.models.iter().flatten();
+                entries.any(|(_, entry)| entry.effort.is_some())
+            })
+            .map(|harness| harness.name)
+            .collect();
+        assert_eq!(with, ["antigravity"]);
     }
 
     #[test]

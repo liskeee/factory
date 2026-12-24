@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use sandbox::{Execution, Exit, Grant, Mediation};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sessions::{
     Codex, CodexLaunch, CodexSession, HarnessSession, Limit, LiveQuestion, Observation,
 };
@@ -51,12 +51,13 @@ fn root(name: &str, refused: Option<&str>) -> Option<Root> {
     Some(root)
 }
 
-fn start(root: &Root) -> std::io::Result<CodexSession> {
-    start_within(root, sessions::HANDSHAKE, sessions::SILENCE)
+fn start(root: &Root, effort: Option<&str>) -> std::io::Result<CodexSession> {
+    start_within(root, effort, sessions::HANDSHAKE, sessions::SILENCE)
 }
 
 fn start_within(
     root: &Root,
+    effort: Option<&str>,
     handshake: Duration,
     silence: Duration,
 ) -> std::io::Result<CodexSession> {
@@ -66,12 +67,28 @@ fn start_within(
         r#"{"tokens":{"access_token":"first","refresh_token":"r"}}"#,
     )
     .unwrap();
+    let codex = Codex {
+        release: root.path("release"),
+        handshake,
+        silence,
+    };
+    start_on(root, &codex, &login, effort, "Write the result file.")
+}
+
+fn start_on(
+    root: &Root,
+    codex: &Codex,
+    login: &Path,
+    effort: Option<&str>,
+    first_message: &str,
+) -> std::io::Result<CodexSession> {
     let home = root.path("home");
     let private = root.path("private");
     let launch = CodexLaunch {
-        first_message: "Write the result file.",
+        first_message,
         model: "gpt-6-luna",
-        login: &login,
+        effort,
+        login,
         directory: Path::new(FOLDER),
         home: &home,
         private: &private,
@@ -87,16 +104,12 @@ fn start_within(
         }),
         ..Execution::default()
     };
-    let mut session = CodexSession::start(
-        &Codex {
-            release: root.path("release"),
-            handshake,
-            silence,
-        },
-        &launch,
-        execution,
-    )?;
-    session.begin(&launch)?;
+    let mut session = CodexSession::start(codex, &launch, execution)?;
+    if let Err(refused) = session.begin(&launch) {
+        // as the executor does; the fake then records all it was sent before it ends
+        session.stop().unwrap();
+        return Err(refused);
+    }
     Ok(session)
 }
 
@@ -105,7 +118,7 @@ fn a_session_on_the_app_server_ends_turns_takes_remarks_asks_and_stops() {
     let Some(root) = root("session", None) else {
         return;
     };
-    let mut session = start(&root).unwrap();
+    let mut session = start(&root, None).unwrap();
     assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
     let usage = session.usage();
     assert_eq!(usage.tokens, Some(150));
@@ -157,6 +170,7 @@ fn a_session_on_the_app_server_ends_turns_takes_remarks_asks_and_stops() {
     assert_eq!(fs::read_dir(root.path("owner/login")).unwrap().count(), 1);
     assert_eq!(requests[3]["params"]["approvalPolicy"], "never");
     assert_eq!(requests[3]["params"]["sandbox"], "danger-full-access");
+    assert_eq!(requests[3]["params"]["config"], Value::Null);
     assert_eq!(
         requests[6]["params"]["input"][0]["text"],
         "The result file is missing."
@@ -171,11 +185,70 @@ fn a_session_on_the_app_server_ends_turns_takes_remarks_asks_and_stops() {
 }
 
 #[test]
+fn an_effort_is_set_on_the_thread_of_the_session() {
+    let Some(root) = root("effort", None) else {
+        return;
+    };
+    let mut session = start(&root, Some("high")).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    assert_eq!(
+        root.lines("requests.jsonl")[3]["params"]["config"],
+        json!({ "model_reasoning_effort": "high" })
+    );
+}
+
+#[test]
+fn an_effort_codex_does_not_take_ends_the_start_before_any_turn() {
+    let Some(root) = root("refused-effort", None) else {
+        return;
+    };
+    let refused = start(&root, Some("dropped")).err().unwrap();
+    assert_eq!(refused.to_string(), "Codex did not take the effort dropped");
+    let requests = root.lines("requests.jsonl");
+    assert_eq!(requests.last().unwrap()["method"], "thread/start");
+}
+
+// gated: one short session of the installed harness on its own login
+#[test]
+fn a_session_with_an_effort_does_its_work_on_the_real_codex() {
+    let release = std::env::var_os("FACTORY_CODEX").filter(|value| !value.is_empty());
+    let Some(release) = release else {
+        eprintln!("skipped: FACTORY_CODEX must name the Codex release directory");
+        return;
+    };
+    let Some(root) = root("real-effort", None) else {
+        return;
+    };
+    let login = std::env::home_dir().unwrap().join(sessions::CODEX_LOGIN);
+    let login = login.canonicalize().unwrap();
+    // the session may write in this directory, so it must hold the login and its lock alone, as the executor asks
+    let file = login.file_name().unwrap();
+    let mut lock = file.to_os_string();
+    lock.push(".lock");
+    for entry in fs::read_dir(login.parent().unwrap()).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(name == file || name == lock, "{name:?} is beside the login");
+    }
+    let codex = Codex {
+        release: release.into(),
+        handshake: sessions::HANDSHAKE,
+        silence: sessions::SILENCE,
+    };
+    let message =
+        "Write the word done to the file done.txt in your working directory, then end your turn.";
+    let mut session = start_on(&root, &codex, &login, Some("low"), message).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    let done = fs::read_to_string(root.path("folder/done.txt")).unwrap();
+    assert_eq!(done.trim(), "done");
+    session.stop().unwrap();
+}
+
+#[test]
 fn a_codex_with_no_working_login_ends_the_start() {
     let Some(root) = root("refused", Some("account")) else {
         return;
     };
-    let refused = start(&root).err().unwrap();
+    let refused = start(&root, None).err().unwrap();
     assert_eq!(
         refused.to_string(),
         "Codex has no working login on this machine"
@@ -198,7 +271,7 @@ fn a_codex_that_refuses_to_read_its_account_says_why_in_its_own_sentence() {
     let Some(root) = root("refused-read", Some("error")) else {
         return;
     };
-    let refused = start(&root).err().unwrap();
+    let refused = start(&root, None).err().unwrap();
     assert_eq!(
         refused.to_string(),
         format!("Codex refused to read its account: {SENTENCE}")
@@ -210,7 +283,7 @@ fn a_turn_failed_as_unauthorized_ends_the_session_as_a_login_that_does_not_work(
     let Some(root) = root("refused-turn", Some("turn")) else {
         return;
     };
-    let mut session = start(&root).unwrap();
+    let mut session = start(&root, None).unwrap();
     let refused = session.observe().err().unwrap();
     assert_eq!(
         refused.to_string(),
@@ -224,8 +297,8 @@ fn an_app_server_that_does_not_answer_its_start_in_time_ends_the_start() {
     let Some(root) = root("no-answer", None) else {
         return;
     };
-    fs::write(root.path("release/codex"), "#!/bin/sh\nexec sleep 20\n").unwrap();
-    let late = start_within(&root, Duration::from_secs(1), sessions::SILENCE).err();
+    fs::write(root.path("release/codex"), "#!/bin/sh\ncat > /dev/null\n").unwrap();
+    let late = start_within(&root, None, Duration::from_secs(1), sessions::SILENCE).err();
     assert_eq!(
         late.unwrap().to_string(),
         "Codex did not answer the start in time"
@@ -238,7 +311,7 @@ fn an_app_server_that_sends_nothing_for_the_silence_limit_is_silent() {
         return;
     };
     let silence = Duration::from_secs(1);
-    let mut session = start_within(&root, sessions::HANDSHAKE, silence).unwrap();
+    let mut session = start_within(&root, None, sessions::HANDSHAKE, silence).unwrap();
     assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
     // the fake waits for the next turn and sends nothing meanwhile
     assert_eq!(session.observe().unwrap(), Observation::Silent);
@@ -251,7 +324,7 @@ fn a_killed_app_server_gives_its_signal_and_its_error_output_to_the_last_word() 
         return;
     };
     fs::write(root.path("private/app-server.log"), "an earlier session").unwrap();
-    let mut session = start(&root).unwrap();
+    let mut session = start(&root, None).unwrap();
     assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
     session.remark("Be killed.").unwrap();
     assert_eq!(

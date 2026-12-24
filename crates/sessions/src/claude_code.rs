@@ -57,6 +57,8 @@ pub struct ClaudeCode {
 pub struct ClaudeLaunch<'a> {
     pub first_message: &'a str,
     pub model: &'a str,
+    // none: the default of the harness
+    pub effort: Option<&'a str>,
     pub login: &'a Path,
     pub directory: &'a Path,
     pub added: &'a [PathBuf],
@@ -253,6 +255,8 @@ pub struct ClaudeCodeSession {
     main: Option<Tail>,
     subagents: BTreeMap<String, Tail>,
     limits: Vec<crate::harness::Limit>,
+    // the effort of the launch, until the status shows the session runs on it
+    effort: Option<String>,
     terminal_over: Arc<AtomicBool>,
     failure: Option<OverLimit>,
     caps: Caps,
@@ -334,6 +338,10 @@ impl ClaudeCodeSession {
             arguments.push("--add-dir".into());
             arguments.push(added.to_string_lossy().into_owned());
         }
+        if let Some(effort) = launch.effort {
+            arguments.push("--effort".into());
+            arguments.push(effort.into());
+        }
         arguments.push("--".into());
         if launch.first_message.len() > ARGUMENT_BYTES {
             // shortcut: no real session has read its message from this file yet; find another way in if Claude Code is seen to skip or cut it.
@@ -367,6 +375,7 @@ impl ClaudeCodeSession {
             main: None,
             subagents: BTreeMap::new(),
             limits: Vec::new(),
+            effort: launch.effort.map(str::to_string),
             terminal_over,
             failure: None,
             caps: CAPS,
@@ -417,6 +426,17 @@ impl ClaudeCodeSession {
             Ok(file) => {
                 let status = read_capped(file, STATUS_FILE, caps.status)?;
                 self.limits = limits(&String::from_utf8_lossy(&status));
+                if let Some(effort) = &self.effort
+                    && let Ok(status) = serde_json::from_slice::<Value>(&status)
+                {
+                    // Claude Code ignores an effort it does not know and lowers one its model lacks, and goes on
+                    if status["effort"]["level"] != effort.as_str() {
+                        return Err(io::Error::other(format!(
+                            "Claude Code did not take the effort {effort}"
+                        )));
+                    }
+                    self.effort = None;
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
