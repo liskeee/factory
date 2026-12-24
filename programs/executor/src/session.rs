@@ -1792,10 +1792,16 @@ exit 1
         };
         // a session commits and hands over, so the verification repository holds a commit that the mirror does not
         let clones = prepare(&order, true).unwrap();
+        commit("half built\n");
         let built = commit("built\n");
         let handed = clones[0].clone.handed_back(&order.branch, &start);
         assert_eq!(handed.unwrap(), Handed::Descends(built.clone()));
         order.repositories[0].commit = Some(built.clone());
+        // the base moves on, and each next session merges it
+        shell(
+            &mirror,
+            "for moved in one two; do echo $moved > moved.md; git add moved.md; git commit --quiet --message $moved; done",
+        );
         let is_put_back = |broken: &str| {
             let state =
                 "git status --porcelain --branch --ignored; git rev-parse HEAD; cat notes.md";
@@ -1813,16 +1819,23 @@ exit 1
             "mv .git moved; echo 'gitdir: /factory/repositories/api/moved' > .git",
             "mv .git ../outside; ln -s ../outside .git",
             "git checkout --quiet --detach; git worktree add --quiet elsewhere factory/main/w1",
+            // cut at a commit of the work, which the mirror does not hold
+            "git fetch --quiet --depth=1 file://$PWD factory/main/w1; git reflog expire --expire=now --all; git gc --quiet --prune=now",
         ];
         let empty = "find . -type f -exec chmod u+w {} + -exec truncate --size 0 {} +";
+        let empty_tree = |commit: &str| {
+            format!(
+                "tree=.git/objects/$(git rev-parse {commit}^{{tree}} | sed 's,^..,&/,'); chmod u+w $tree; : > $tree"
+            )
+        };
         let left_by_a_loss_of_power = [
             "cd .git; : > HEAD; : > index".to_string(),
             ": > .git/refs/heads/factory/main/w1".to_string(),
             format!("cd .git/objects; {empty}"),
             // in the history behind the recorded commit, which a checkout does not read
-            format!(
-                "tree=.git/objects/$(git rev-parse {start}^{{tree}} | sed 's,^..,&/,'); chmod u+w $tree; : > $tree"
-            ),
+            empty_tree(&start),
+            // and in that of the base, which the next session merges
+            empty_tree("origin/main~1"),
         ];
         for broken in left_by_a_session
             .map(String::from)
@@ -1835,9 +1848,14 @@ exit 1
             let clones =
                 prepare(&order, true).unwrap_or_else(|error| panic!("{broken}: {error:?}"));
             is_put_back(broken);
+            let merged = shell(
+                &api,
+                "git merge --quiet --no-edit origin/main; git rev-parse HEAD",
+            );
             let handed = clones[0].clone.handed_back(&order.branch, &start);
-            let whole = Handed::Descends(built.clone());
+            let whole = Handed::Descends(merged.trim().to_string());
             assert_eq!(handed.unwrap(), whole, "{broken}");
+            shell(&api, &format!("git reset --quiet --hard {built}"));
         }
         let outside = work.join("repositories/outside/HEAD");
         assert!(outside.exists(), "a link out of the clone was followed");

@@ -859,7 +859,7 @@ fn a_mirror_that_a_loss_of_power_emptied_is_made_anew_at_the_next_refresh() {
     let Some(root) = root("emptied") else {
         return;
     };
-    // a hosting that has one more commit once a mirror is there
+    // a hosting that has one more commit once a mirror is there, and a branch named like a file that Git left unfinished
     let roles = roles(
         &root,
         r#"git init --quiet --initial-branch=main /tmp/api
@@ -869,6 +869,7 @@ for content in base $([ ! -e "$OLDPWD/HEAD" ] || date +%N); do
     git add notes.md
     git -c user.name=test -c user.email=test@localhost commit --quiet -m "$content"
 done
+git branch tmp_fix
 cd "$OLDPWD"
 exec "$@""#,
     );
@@ -891,6 +892,7 @@ exec "$@""#,
         "HEAD",
         "config",
         "refs/heads/main",
+        "refs/heads/tmp_fix",
         // a refresh does not notice that one of these is empty
         "objects/$(git rev-parse main:notes.md | sed 's,^..,&/,')",
         "objects/$(git rev-parse main^{tree} | sed 's,^..,&/,')",

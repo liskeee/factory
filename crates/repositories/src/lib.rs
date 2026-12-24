@@ -148,11 +148,21 @@ impl WorkClone {
             &["checkout", "--quiet", "--force", "-B", branch, &commit],
         )?;
         self.remove_untracked()?;
-        // a handover takes the whole history, of which the checkout reads the last commit alone
+        // a handover takes the whole history, of which the checkout reads the last commit alone, and that of the base
+        // where the session merged it
         // shortcut: a file of an older commit is looked for and not read, so a damaged one still refuses each handover;
         // make a bundle here, as a handover does, once one is seen
-        self.git(Access::Read, &["rev-list", "--quiet", "--objects", &commit])
-            .map(|_| ())
+        self.git(
+            Access::Read,
+            &[
+                "rev-list",
+                "--quiet",
+                "--objects",
+                &commit,
+                "--remotes=origin",
+            ],
+        )
+        .map(|_| ())
     }
 
     pub fn put_back_read_only(&self, commit: &str) -> io::Result<()> {
@@ -276,6 +286,8 @@ impl WorkClone {
         let mut arguments = vec!["-C", CLONE, "fetch", "--quiet", "--prune"];
         // a session that fetched with a depth left the history cut, and no later one could merge the base; Git refuses
         // the option where nothing is cut
+        // shortcut: a cut at a commit that only the work has stays, and no later session can merge the base where the
+        // objects behind it are still there; make such a clone anew, but not for a cut library, once one is seen
         if self.path.join(".git/shallow").symlink_metadata().is_ok() {
             arguments.push("--unshallow");
         }
@@ -354,8 +366,9 @@ impl WorkClone {
                 format!("{VERIFICATION}/objects"),
             ));
         }
-        if access == Access::Bundle {
-            // no file of cuts, so that the history goes whole also where the session fetched with a depth
+        if matches!(access, Access::Bundle | Access::Read) {
+            // no file of cuts, so that the history goes whole also where the session fetched with a depth, and the put
+            // back finds what is missing behind a cut
             git.environment
                 .push(("GIT_SHALLOW_FILE".into(), String::new()));
         }
@@ -500,9 +513,11 @@ pub fn mirror(
 fn emptied(mirror: &Path) -> bool {
     let needed = ["HEAD", "config", "refs", "objects"].map(|place| mirror.join(place));
     files(needed.into()).any(|(path, found)| {
-        // what a Git ended by force leaves with nothing in it, and no later one reads
+        // what a Git ended by force leaves with nothing in it, and no later one reads; among the references `tmp_`
+        // begins the name of a branch or a tag
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let unfinished = name.starts_with("tmp_") || name.ends_with(".lock");
+        let unfinished = name.ends_with(".lock")
+            || name.starts_with("tmp_") && path.starts_with(mirror.join("objects"));
         found.is_file() && found.len() == 0 && !unfinished
     })
 }
@@ -1038,6 +1053,13 @@ mod tests {
         let built = clone.branch_commit("factory/w1").unwrap();
         let handed = clone.handed_back("factory/w1", &start).unwrap();
         assert_eq!(handed, Handed::Descends(built.clone()));
+        // a library that a session fetched so stays cut, and no put back is refused for it
+        let library = self::origin(&root.join("library"));
+        fs::write(library.join("readme.md"), "library\n").unwrap();
+        commit_all(&library, "library");
+        let library = format!("file://{}", library.display());
+        let fetch = ["fetch", "--quiet", "--depth=1", &library, "main:library"];
+        host_git(clone.path(), &fetch).unwrap();
 
         for reference in ["main", "+main:refs/remotes/origin/main"] {
             move_on(&format!("one before {reference}"));
@@ -1051,6 +1073,7 @@ mod tests {
             let merged = fs::read_to_string(clone.path().join("notes.md"));
             assert_eq!(merged.unwrap(), reference);
         }
+        assert!(clone.path().join(".git/shallow").exists());
         let _ = fs::remove_dir_all(&root);
     }
 
