@@ -1,7 +1,7 @@
 mod operations;
 
 pub use operations::{
-    Checks, Clock, HostedRepository, Hosting, HostingError, Operations, PULL_REQUESTS_FILE,
+    Budget, Checks, HostedRepository, Hosting, HostingError, Operations, PULL_REQUESTS_FILE,
     Publisher, PullRequest, PullState, Remembered, Waiting,
 };
 
@@ -121,8 +121,8 @@ pub enum StepEnd {
     },
     // an operation met a cause outside the change
     Stopped(StopReason),
-    // the aim of an operation does not hold yet, or the hosting failed for a while at an operation or before a session:
-    // the engine comes back to the step after this long
+    // the aim of an operation does not hold yet, no request is left for it, or the hosting failed for a while at an
+    // operation or before a session: the engine comes back to the step after this long
     NotYet {
         after: Duration,
     },
@@ -161,8 +161,8 @@ pub trait Machine: Send + Sync {
         Arc::new(|_| None)
     }
 
-    fn budget(&self) -> Budget {
-        Arc::new(|_| None)
+    fn budget(&self) -> Arc<Budget> {
+        Arc::default()
     }
 
     fn unfinished_files(&self) -> UnfinishedFiles {
@@ -173,8 +173,6 @@ pub trait Machine: Send + Sync {
 pub type Stopper = Arc<dyn Fn(&str) + Send + Sync>;
 // the last running total of tokens of the running session of a work, as the machine last heard it
 pub type RunningTotal = Arc<dyn Fn(&str) -> Option<u64> + Send + Sync>;
-// the reset of the spent request budget a work waits out, in seconds since the Unix epoch
-pub type Budget = Arc<dyn Fn(&str) -> Option<u64> + Send + Sync>;
 
 // the files of steps an unfinished step of a work left on the machine, and the content of the one
 // named, if it is there; the outer error is a machine that cannot be reached

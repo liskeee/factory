@@ -45,7 +45,7 @@ pub struct StandIn {
     stopped: Arc<Mutex<Vec<String>>>,
     held: Arc<Mutex<BTreeSet<Option<String>>>>,
     running_total: Arc<Mutex<BTreeMap<Option<String>, u64>>>,
-    budget: Arc<Mutex<Option<u64>>>,
+    budget: Arc<Budget>,
     // the works whose step runs
     running: Arc<Mutex<BTreeSet<String>>>,
     cleanups_held: Arc<AtomicBool>,
@@ -105,9 +105,9 @@ impl StandIn {
         totals.insert(self.work.clone(), tokens);
     }
 
-    // the reset of a spent request budget the held step waits out
+    // the hosting has no request left for any work until this reset
     pub fn spend_budget(&self, resets_at: u64) {
-        *self.budget.lock().unwrap() = Some(resets_at);
+        self.budget.spend(resets_at);
     }
 
     pub fn release(&self) {
@@ -312,9 +312,8 @@ impl Machine for StandIn {
         })
     }
 
-    fn budget(&self) -> Budget {
-        let budget = Arc::clone(&self.budget);
-        Arc::new(move |_| *budget.lock().unwrap())
+    fn budget(&self) -> Arc<Budget> {
+        Arc::clone(&self.budget)
     }
 
     fn stopper(&self) -> Stopper {

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use domain::{Conflict, Operation, RecordedPullRequest, StopReason, Verdict};
@@ -146,9 +147,27 @@ pub trait Publisher {
     ) -> Result<Result<(), HostingError>, String>;
 }
 
-pub trait Clock {
-    // sends nothing until `resets_at`, in seconds since the Unix epoch, with the work shown waiting for the budget
-    fn wait_for_budget(&mut self, resets_at: u64);
+// The request budget of the login that the factory acts as. What the hosting says of it to one work holds for all.
+// shortcut: one time for whichever account of `gh` is active, so after `gh auth switch` every work still waits for the
+// reset of the account before; keep it by account, and wake the works that wait, once an owner switches during a wait
+#[derive(Default)]
+pub struct Budget {
+    // one second past the reset of a spent one, since the hosting names it to the second
+    opens_at: AtomicU64,
+}
+
+impl Budget {
+    // the reset that a request waits for at `now`, both in seconds since the Unix epoch
+    pub fn spent(&self, now: u64) -> Option<u64> {
+        let opens_at = self.opens_at.load(Ordering::SeqCst);
+        (now < opens_at).then(|| opens_at - 1)
+    }
+
+    // of two resets the later one holds, so that no request goes out before either
+    pub fn spend(&self, resets_at: u64) {
+        self.opens_at
+            .fetch_max(resets_at.saturating_add(1), Ordering::SeqCst);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,16 +187,18 @@ pub struct Remembered {
     asked: BTreeSet<String>,
 }
 
-pub struct Operations<'a, H, P, C> {
+pub struct Operations<'a, H, P> {
     pub hosting: &'a H,
     pub publisher: &'a mut P,
-    pub clock: &'a mut C,
+    pub budget: &'a Budget,
+    // the time in seconds since the Unix epoch
+    pub now: &'a dyn Fn() -> u64,
     pub remembered: &'a mut Remembered,
     pub waiting: Waiting,
     // the name of the work branch, `factory/<instance>/<work>`
     pub branch: &'a str,
-    // told why a turn ends on a failure that passes by itself, since the work shows no more than `running` then
-    pub log: &'a dyn Fn(&str),
+    // told why a turn ends on a failure that passes by itself or on the spent budget, and how long the step waits
+    pub log: &'a dyn Fn(&str, Duration),
 }
 
 struct Target {
@@ -196,7 +217,7 @@ impl Target {
     }
 }
 
-impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
+impl<H: Hosting, P: Publisher> Operations<'_, H, P> {
     pub fn run(&mut self, operation: Operation, request: &StepRequest) -> Result<StepEnd, String> {
         let targets = request
             .repositories
@@ -231,17 +252,20 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
                     hosted.branch, hosted.name
                 )
             };
-            let pull = match own(self.hosting, &target) {
+            let pull = match self.answered(|hosting| own(hosting, &target)) {
                 Ok(pull) => pull,
                 Err(error) => {
-                    // one may be open that no step recorded
+                    // one may be open that no step recorded, and a step that ended before its push left no branch
                     if cancelled {
                         left.push(format!(
                             "a pull request of {} from {} may still be open: {error}",
                             hosted.name, hosted.branch
                         ));
                     }
-                    left.push(branch_stayed(error.to_string()));
+                    left.push(format!(
+                        "the branch {} of {} may still be there: {error}",
+                        hosted.branch, hosted.name
+                    ));
                     continue;
                 }
             };
@@ -251,8 +275,7 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
             if let Some(pull) = pull.filter(|pull| cancelled && pull.state == PullState::Open) {
                 let comment = format!("The work {work} was ended in the factory.");
                 if let Err(problem) = self
-                    .hosting
-                    .close_pull_request(hosted, pull.number, &comment)
+                    .answered(|hosting| hosting.close_pull_request(hosted, pull.number, &comment))
                 {
                     left.push(format!(
                         "the pull request {} of {} stayed open: {problem}",
@@ -263,7 +286,7 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
                 }
             }
             if (merged || cancelled)
-                && let Err(problem) = self.hosting.delete_branch(hosted)
+                && let Err(problem) = self.answered(|hosting| hosting.delete_branch(hosted))
             {
                 left.push(branch_stayed(problem.to_string()));
             }
@@ -296,31 +319,56 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
         }))
     }
 
-    // A spent budget is waited out in place. Any other failure is the caller's, who ends the turn with `failed`.
-    fn retried<T>(
-        &mut self,
-        mut call: impl FnMut(&H) -> Result<T, HostingError>,
+    // The answer of the hosting, which is asked for nothing while the budget is spent. A failure is the caller's, who
+    // ends the turn with `failed`.
+    // shortcut: a call of several requests looks at the budget before the first one alone, so one on its way as another
+    // work finds it spent goes on until the hosting refuses it too; look before each one once a limit lets some pass
+    fn answered<T>(
+        &self,
+        call: impl FnOnce(&H) -> Result<T, HostingError>,
     ) -> Result<T, HostingError> {
-        loop {
-            match call(self.hosting) {
-                Err(HostingError::Spent { resets_at }) => self.clock.wait_for_budget(resets_at),
-                answer => return answer,
-            }
+        if let Some(resets_at) = self.budget.spent((self.now)()) {
+            return Err(HostingError::Spent { resets_at });
         }
+        let answer = call(self.hosting);
+        if let Err(HostingError::Spent { resets_at }) = answer {
+            self.budget.spend(resets_at);
+        }
+        answer
     }
 
-    // A refusal stops the work. A failure that passes by itself only ends the turn: the next one takes the step from
-    // its top, and what this one did on the hosting is found there.
+    // A refusal stops the work. A failure that passes by itself and a spent budget only end the turn: the next one
+    // takes the step from its top, and what this one did on the hosting is found there.
     fn failed(&self, hosted: &HostedRepository, error: &HostingError) -> StepEnd {
-        match error {
-            HostingError::Transient(problem) => {
-                (self.log)(problem);
-                StepEnd::NotYet {
-                    after: self.waiting.interval,
-                }
+        let after = match error {
+            HostingError::Refused(refusal) => return refused(hosted, refusal),
+            HostingError::Transient(_) => self.waiting.interval,
+            HostingError::Spent { .. } => {
+                let now = (self.now)();
+                let resets_at = self.budget.spent(now).unwrap_or(now);
+                Duration::from_secs(resets_at + 1 - now)
             }
-            refusal => refused(hosted, &refusal.to_string()),
+        };
+        (self.log)(&error.to_string(), after);
+        StepEnd::NotYet { after }
+    }
+
+    // The same for a poll of Wait for checks. One that the spent budget cuts short is none, so what the one before it
+    // left goes on. One that failed is no green one, and before the time limit it leaves only the marks it set itself.
+    fn poll_failed(
+        &mut self,
+        hosted: &HostedRepository,
+        error: &HostingError,
+        over: bool,
+        pending: &[String],
+    ) -> StepEnd {
+        if !matches!(error, HostingError::Spent { .. }) {
+            self.remembered.green = false;
+            if !over {
+                self.remembered.asked.retain(|name| pending.contains(name));
+            }
         }
+        self.failed(hosted, error)
     }
 
     fn open(&mut self, request: &StepRequest, targets: &[Target]) -> Result<StepEnd, String> {
@@ -356,7 +404,7 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
         // shortcut: a description gets no links to the other pull requests of the work; add them with the works across several repositories.
         for (target, (title, body)) in targets.iter().zip(&descriptions) {
             let hosted = &target.hosted;
-            let existing = match self.retried(|hosting| own(hosting, target)) {
+            let existing = match self.answered(|hosting| own(hosting, target)) {
                 Ok(existing) => existing,
                 Err(error) => return Ok(self.failed(hosted, &error)),
             };
@@ -374,18 +422,19 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
                     }
                     let published = match existing {
                         Some(pull) if pull.state == PullState::Open => Ok(pull),
-                        Some(pull) if pull.state == PullState::Closed => {
-                            self.retried(|hosting| hosting.reopen_pull_request(hosted, pull.number))
-                        }
+                        Some(pull) if pull.state == PullState::Closed => self
+                            .answered(|hosting| hosting.reopen_pull_request(hosted, pull.number)),
                         _ => match self
-                            .retried(|hosting| hosting.open_pull_request(hosted, title, body))
+                            .answered(|hosting| hosting.open_pull_request(hosted, title, body))
                         {
                             // refused too where one was opened meanwhile, also by a request whose answer was lost
                             Err(HostingError::Refused(refusal)) => {
-                                match self.retried(|hosting| hosting.find_pull_request(hosted)) {
+                                match self.answered(|hosting| hosting.find_pull_request(hosted)) {
                                     Ok(Some(pull)) if pull.state == PullState::Open => Ok(pull),
-                                    Err(error @ HostingError::Transient(_)) => Err(error),
-                                    _ => Err(HostingError::Refused(refusal)),
+                                    Ok(_) | Err(HostingError::Refused(_)) => {
+                                        Err(HostingError::Refused(refusal))
+                                    }
+                                    Err(error) => Err(error),
                                 }
                             }
                             opened => opened,
@@ -427,12 +476,7 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
                     .into(),
             ));
         }
-        let green = std::mem::take(&mut self.remembered.green);
         let over = request.waited >= self.waiting.limit;
-        if !over {
-            // past the time limit a mark stays, so that a conflict which comes and goes ends the wait too
-            self.remembered.asked.clear();
-        }
         let mut only_asked = false;
         let mut pending = Vec::new();
         let mut unlisted = Vec::new();
@@ -451,7 +495,7 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
                         hosted.name, hosted.branch
                     )));
                 }
-                Err(error) => return Ok(self.failed(hosted, &error)),
+                Err(error) => return Ok(self.poll_failed(hosted, &error, over, &pending)),
             };
             match pull.state {
                 PullState::Merged => continue,
@@ -461,13 +505,20 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
             if pull.head != target.commit {
                 return Ok(self.moved(target, &pull));
             }
+            // what is remembered of the polls changes with the answers alone, since the spent budget can end a turn
+            // before it has asked for the rest
+            self.remembered.green &= pull.conflicts == Some(false);
+            if pull.conflicts.is_some() && !over {
+                // past the time limit a mark stays, so that a conflict which comes and goes ends the wait too
+                self.remembered.asked.remove(&hosted.name);
+            }
             if pull.conflicts == Some(true) {
                 match self.conflict(hosted, &pull) {
                     Ok((report, conflict)) => {
                         reports.push(report);
                         conflicts.push(conflict);
                     }
-                    Err(error) => return Ok(self.failed(hosted, &error)),
+                    Err(error) => return Ok(self.poll_failed(hosted, &error, over, &pending)),
                 }
                 continue;
             }
@@ -478,15 +529,21 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
                 continue;
             }
             // past the time limit of the wait a log that still fails is one that cannot be had
-            match self.retried(|hosting| hosting.checks(hosted, &target.commit, over)) {
-                Ok(Checks::Green) => read.push(record(hosted, &pull, Some(true))),
-                Ok(Checks::Pending) => pending.push(hosted.name.clone()),
-                Ok(Checks::Unlisted) => unlisted.push(target),
-                Ok(Checks::NoResult { checks }) => without.push(format!(
+            let checks = match self.answered(|hosting| hosting.checks(hosted, &target.commit, over))
+            {
+                Ok(checks) => checks,
+                Err(error) => return Ok(self.poll_failed(hosted, &error, over, &pending)),
+            };
+            self.remembered.green &= checks == Checks::Green;
+            match checks {
+                Checks::Green => read.push(record(hosted, &pull, Some(true))),
+                Checks::Pending => pending.push(hosted.name.clone()),
+                Checks::Unlisted => unlisted.push(target),
+                Checks::NoResult { checks } => without.push(format!(
                     "the checks of {} ended with no result: {checks}",
                     hosted.name
                 )),
-                Ok(Checks::Red { log }) => {
+                Checks::Red { log } => {
                     read.push(record(hosted, &pull, Some(false)));
                     red.push(FileEntry {
                         path: format!("checks/{}.md", hosted.name),
@@ -500,7 +557,6 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
                         .into_bytes(),
                     });
                 }
-                Err(error) => return Ok(self.failed(hosted, &error)),
             }
         }
         if !red.is_empty() {
@@ -518,7 +574,7 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
             // the hosting lists a job that waits for another one only once that one has ended, so the poll after this
             // one has to find every check green too; where every pull request is merged there is none to wait for
             // shortcut: a job that the hosting lists later than one interval after the end of the one it waits for is missed; ask for the workflow runs of the commit once the owner allows a poll one more request
-            if green || read.is_empty() {
+            if self.remembered.green || read.is_empty() {
                 return Ok(passed(read));
             }
             self.remembered.green = true;
@@ -625,14 +681,16 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
             let hosted = &target.hosted;
             let number = pull.number;
             let answer = match self
-                .retried(|hosting| hosting.merge_pull_request(hosted, number, &target.commit))
+                .answered(|hosting| hosting.merge_pull_request(hosted, number, &target.commit))
             {
                 // refused too where it was merged meanwhile, also by a request whose answer was lost
                 Err(HostingError::Refused(refusal)) => {
-                    match self.retried(|hosting| hosting.pull_request(hosted, number)) {
+                    match self.answered(|hosting| hosting.pull_request(hosted, number)) {
                         Ok(pull) if pull.state == PullState::Merged => Ok(()),
-                        Err(error @ HostingError::Transient(_)) => Err(error),
-                        _ => Err(HostingError::Refused(refusal)),
+                        Ok(_) | Err(HostingError::Refused(_)) => {
+                            Err(HostingError::Refused(refusal))
+                        }
+                        Err(error) => Err(error),
                     }
                 }
                 answer => answer,
@@ -652,9 +710,9 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
         target: &Target,
     ) -> Result<Option<PullRequest>, HostingError> {
         let hosted = &target.hosted;
-        let found = match self.retried(|hosting| own(hosting, target))? {
+        let found = match self.answered(|hosting| own(hosting, target))? {
             Some(pull) if pull.state == PullState::Closed && target.reopens(request) => {
-                Some(self.retried(|hosting| hosting.reopen_pull_request(hosted, pull.number))?)
+                Some(self.answered(|hosting| hosting.reopen_pull_request(hosted, pull.number))?)
             }
             found => found,
         };
@@ -707,7 +765,7 @@ impl<H: Hosting, P: Publisher, C: Clock> Operations<'_, H, P, C> {
         hosted: &HostedRepository,
         pull: &PullRequest,
     ) -> Result<(FileEntry, Conflict), HostingError> {
-        let commit = self.retried(|hosting| hosting.base_commit(hosted))?;
+        let commit = self.answered(|hosting| hosting.base_commit(hosted))?;
         let report = FileEntry {
             path: format!("conflicts/{}.md", hosted.name),
             content: format!(
@@ -854,6 +912,9 @@ mod tests {
     const NOT_YET: StepEnd = StepEnd::NotYet {
         after: Duration::from_secs(10),
     };
+    const SPENT: &str = "the request budget of the hosting is spent";
+    // the reset that the hosting names with it
+    const RESET: u64 = 100;
 
     #[derive(Default)]
     struct FakeHosting {
@@ -874,9 +935,15 @@ mod tests {
         merge_answers: RefCell<VecDeque<Result<(), HostingError>>>,
         // the hosting acted although its answer says otherwise
         answer_lost: bool,
-        // the request that fails for a while, and the one that is refused, counted from the first
+        // the request that fails for a while, the one that is refused and the one that meets the spent budget, counted
+        // from the first
         fails_at: Option<u32>,
         refused_at: Option<u32>,
+        spent_at: Option<u32>,
+        // the request during which another work meets it, and the reset which that one is told
+        beside: Option<(u32, u64)>,
+        // that of the factory, which every work shares
+        budget: Budget,
         // the log of a red check fails for a while, at every read but the last
         log_fails: bool,
         // what the operation told its log
@@ -890,6 +957,14 @@ mod tests {
         fn reached(&self) -> Result<(), HostingError> {
             let mut requests = self.requests.borrow_mut();
             *requests += 1;
+            if let Some((at, resets_at)) = self.beside
+                && at == *requests
+            {
+                self.budget.spend(resets_at);
+            }
+            if self.spent_at == Some(*requests) {
+                return Err(HostingError::Spent { resets_at: RESET });
+            }
             if self.refused_at == Some(*requests) {
                 return Err(HostingError::Refused(format!("404 at {requests}")));
             }
@@ -1019,6 +1094,7 @@ mod tests {
         }
 
         fn delete_branch(&self, repository: &HostedRepository) -> Result<(), HostingError> {
+            self.reached()?;
             if let Some(refusal) = &self.delete_refusal {
                 return Err(HostingError::Refused(refusal.clone()));
             }
@@ -1053,17 +1129,6 @@ mod tests {
         ) -> Result<Result<(), HostingError>, String> {
             self.pushed.push((repository.branch.clone(), commit.into()));
             Ok(self.answers.pop_front().unwrap_or(Ok(())))
-        }
-    }
-
-    #[derive(Default)]
-    struct FakeClock {
-        budget: Vec<u64>,
-    }
-
-    impl Clock for FakeClock {
-        fn wait_for_budget(&mut self, resets_at: u64) {
-            self.budget.push(resets_at);
         }
     }
 
@@ -1142,16 +1207,16 @@ mod tests {
     fn run(
         hosting: &FakeHosting,
         publisher: &mut FakePublisher,
-        clock: &mut FakeClock,
+        now: u64,
         request: &StepRequest,
     ) -> StepEnd {
-        run_with_limit(hosting, publisher, clock, request, 60)
+        run_with_limit(hosting, publisher, now, request, 60)
     }
 
     fn run_with_limit(
         hosting: &FakeHosting,
         publisher: &mut FakePublisher,
-        clock: &mut FakeClock,
+        now: u64,
         request: &StepRequest,
         limit: u64,
     ) -> StepEnd {
@@ -1161,14 +1226,15 @@ mod tests {
         Operations {
             hosting,
             publisher,
-            clock,
+            budget: &hosting.budget,
+            now: &|| now,
             remembered: &mut hosting.remembered.borrow_mut(),
             waiting: Waiting {
                 interval: Duration::from_secs(10),
                 limit: Duration::from_secs(limit),
             },
             branch: BRANCH,
-            log: &|problem| hosting.told.borrow_mut().push(problem.into()),
+            log: &|problem, _| hosting.told.borrow_mut().push(problem.into()),
         }
         .run(operation, request)
         .unwrap()
@@ -1203,28 +1269,39 @@ mod tests {
         String::from_utf8_lossy(&file.content).into_owned()
     }
 
-    // the step, with one more turn where the first has no result
+    // the step once the reset is over, with one more turn where the first has no result
     fn resumed(
         hosting: &FakeHosting,
         publisher: &mut FakePublisher,
         request: &StepRequest,
     ) -> StepEnd {
-        let mut turn = || run(hosting, publisher, &mut FakeClock::default(), request);
+        let mut turn = || run(hosting, publisher, RESET + 1, request);
         match turn() {
             StepEnd::NotYet { .. } => turn(),
             end => end,
         }
     }
 
-    // a turn that ends on a failure which passes by itself
+    // the end of a turn after which the step waits this many seconds
+    fn held(seconds: u64) -> StepEnd {
+        StepEnd::NotYet {
+            after: Duration::from_secs(seconds),
+        }
+    }
+
+    // a turn that ends on a failure which passes by itself, or on the spent budget
     fn cut(
         hosting: &FakeHosting,
         publisher: &mut FakePublisher,
         request: &StepRequest,
         cause: &str,
     ) {
-        let end = run(hosting, publisher, &mut FakeClock::default(), request);
-        assert_eq!(end, NOT_YET, "{cause}");
+        let end = run(hosting, publisher, 0, request);
+        let after = match cause {
+            SPENT => held(RESET + 1),
+            _ => NOT_YET,
+        };
+        assert_eq!(end, after, "{cause}");
         assert_eq!(hosting.told.take(), [cause]);
     }
 
@@ -1235,7 +1312,7 @@ mod tests {
         let end = run(
             &hosting,
             &mut publisher,
-            &mut FakeClock::default(),
+            0,
             &request(
                 Operation::OpenPullRequest,
                 Some("# Add price alerts\n\nReaders get an email.\n"),
@@ -1261,12 +1338,7 @@ mod tests {
         for _ in 0..2 {
             // a later round is a visit of its own
             hosting.remembered.take();
-            let end = run(
-                &hosting,
-                &mut publisher,
-                &mut FakeClock::default(),
-                &request,
-            );
+            let end = run(&hosting, &mut publisher, 0, &request);
             assert_eq!(verdict(&end), &PASSED);
         }
         assert_eq!(hosting.opened.borrow().len(), 1);
@@ -1285,12 +1357,7 @@ mod tests {
         let mut request = request(Operation::OpenPullRequest, Some("Title\n"));
         let hosting = merged(COMMIT);
         let mut publisher = FakePublisher::default();
-        let end = run(
-            &hosting,
-            &mut publisher,
-            &mut FakeClock::default(),
-            &request,
-        );
+        let end = run(&hosting, &mut publisher, 0, &request);
         assert_eq!(verdict(&end), &PASSED);
         assert!(publisher.pushed.is_empty());
         assert!(hosting.opened.borrow().is_empty());
@@ -1301,12 +1368,7 @@ mod tests {
             request.repositories[0].pull_request = recorded;
             let hosting = merged("9999999999999999999999999999999999999999");
             let mut publisher = FakePublisher::default();
-            let end = run(
-                &hosting,
-                &mut publisher,
-                &mut FakeClock::default(),
-                &request,
-            );
+            let end = run(&hosting, &mut publisher, 0, &request);
             assert_eq!(verdict(&end), &PASSED);
             assert_eq!(publisher.pushed, [(BRANCH.into(), COMMIT.into())]);
             assert_eq!(hosting.opened.borrow().len(), 1);
@@ -1317,12 +1379,7 @@ mod tests {
             open_refusal: Some("422 No commits between main and factory/main/w1".into()),
             ..merged("9999999999999999999999999999999999999999")
         };
-        let end = run(
-            &hosting,
-            &mut publisher,
-            &mut FakeClock::default(),
-            &request,
-        );
+        let end = run(&hosting, &mut publisher, 0, &request);
         assert!(refusal(&end).contains("422 No commits between"));
     }
 
@@ -1363,12 +1420,7 @@ mod tests {
                 path: "steps/pull-request/web.md".into(),
                 content: b"Title\n".to_vec(),
             });
-            let end = run(
-                &hosting,
-                &mut FakePublisher::default(),
-                &mut FakeClock::default(),
-                &request,
-            );
+            let end = run(&hosting, &mut FakePublisher::default(), 0, &request);
             assert_eq!(hosting.opened.borrow().len(), opened);
             assert_eq!(
                 pull_requests(&end),
@@ -1397,14 +1449,8 @@ mod tests {
                 polls: RefCell::new([Ok((open(COMMIT), Checks::Green))].into()),
                 ..FakeHosting::default()
             };
-            let run = |request: &StepRequest| {
-                run(
-                    &hosting,
-                    &mut FakePublisher::default(),
-                    &mut FakeClock::default(),
-                    request,
-                )
-            };
+            let run =
+                |request: &StepRequest| run(&hosting, &mut FakePublisher::default(), 0, request);
             let end = run(&request(Operation::OpenPullRequest, Some("Title\n")));
             assert_eq!(verdict(&end), &PASSED, "beside a {last:?} one");
             assert_eq!(hosting.opened.borrow().len(), 1);
@@ -1438,12 +1484,7 @@ mod tests {
             let mut publisher = FakePublisher::default();
             let mut request = request(Operation::OpenPullRequest, Some("Title\n"));
             request.repositories[0].pull_request = Some(7);
-            let end = run(
-                &hosting,
-                &mut publisher,
-                &mut FakeClock::default(),
-                &request,
-            );
+            let end = run(&hosting, &mut publisher, 0, &request);
             assert_eq!(pull_requests(&end), [recorded("api", None)]);
             assert!(hosting.opened.borrow().is_empty());
             assert_eq!(publisher.pushed, pushed);
@@ -1479,8 +1520,7 @@ mod tests {
         let retry = |later| {
             let hosting = hosting(later);
             let mut publisher = FakePublisher::default();
-            let mut clock = FakeClock::default();
-            let end = run(&hosting, &mut publisher, &mut clock, &request);
+            let end = run(&hosting, &mut publisher, 0, &request);
             assert!(publisher.pushed.is_empty(), "{end:?}");
             end
         };
@@ -1520,7 +1560,7 @@ mod tests {
                 let end = run(
                     &hosting,
                     &mut FakePublisher::default(),
-                    &mut FakeClock::default(),
+                    0,
                     &request(operation, None),
                 );
                 match stop(&end) {
@@ -1542,12 +1582,7 @@ mod tests {
         let hosting = FakeHosting::default();
         let mut publisher = FakePublisher::default();
         let mut undescribed = request(Operation::OpenPullRequest, None);
-        let end = run(
-            &hosting,
-            &mut publisher,
-            &mut FakeClock::default(),
-            &undescribed,
-        );
+        let end = run(&hosting, &mut publisher, 0, &undescribed);
         assert_eq!(
             verdict(&end),
             &Verdict::NotPassed {
@@ -1563,12 +1598,7 @@ mod tests {
         // no commit beyond the base: none recorded, or the start commit of a session that committed nothing
         for commit in [None, Some(BASE.to_string())] {
             undescribed.repositories[0].commit = commit;
-            let end = run(
-                &hosting,
-                &mut publisher,
-                &mut FakeClock::default(),
-                &undescribed,
-            );
+            let end = run(&hosting, &mut publisher, 0, &undescribed);
             assert_eq!(
                 file(&end, OPEN_REPORT),
                 "No repository of the work has a recorded commit, so there is no branch to publish.\n"
@@ -1590,8 +1620,7 @@ mod tests {
         let request = request(Operation::OpenPullRequest, Some("Title\n"));
         cut(&hosting, &mut publisher, &request, "network");
         cut(&hosting, &mut publisher, &request, "502");
-        let mut clock = FakeClock::default();
-        let end = run(&hosting, &mut publisher, &mut clock, &request);
+        let end = run(&hosting, &mut publisher, 0, &request);
         assert!(refusal(&end).contains("protected branch"), "{end:?}");
         assert!(hosting.opened.borrow().is_empty());
         assert!(hosting.told.borrow().is_empty(), "the state names it");
@@ -1609,7 +1638,7 @@ mod tests {
             let end = run(
                 &hosting,
                 &mut FakePublisher::default(),
-                &mut FakeClock::default(),
+                0,
                 &request(Operation::OpenPullRequest, Some("Title\n")),
             );
             assert!(refusal(&end).contains("422 base invalid"), "{end:?}");
@@ -1626,7 +1655,7 @@ mod tests {
         let end = run(
             &hosting,
             &mut FakePublisher::default(),
-            &mut FakeClock::default(),
+            0,
             &request(Operation::OpenPullRequest, Some("Title\n")),
         );
         assert_eq!(verdict(&end), &PASSED);
@@ -1641,12 +1670,7 @@ mod tests {
         };
         let mut publisher = FakePublisher::default();
         let mut request = request(Operation::OpenPullRequest, Some("Title\n"));
-        let end = run(
-            &hosting,
-            &mut publisher,
-            &mut FakeClock::default(),
-            &request,
-        );
+        let end = run(&hosting, &mut publisher, 0, &request);
         assert_eq!(
             stop(&end),
             &StopReason::PullRequestClosed {
@@ -1656,12 +1680,7 @@ mod tests {
         assert!(publisher.pushed.is_empty());
 
         request.reopen = true;
-        let end = run(
-            &hosting,
-            &mut publisher,
-            &mut FakeClock::default(),
-            &request,
-        );
+        let end = run(&hosting, &mut publisher, 0, &request);
         assert_eq!(verdict(&end), &PASSED);
         assert_eq!(*hosting.reopened.borrow(), [7]);
         assert_eq!(publisher.pushed.len(), 1);
@@ -1685,12 +1704,14 @@ mod tests {
         request.waited = Duration::from_secs(waited);
         let mut end = NOT_YET;
         for poll in polls {
-            assert_eq!(end, NOT_YET, "before {:?}: {poll:?}", request.waited);
+            let not_yet = matches!(end, StepEnd::NotYet { .. });
+            assert!(not_yet, "before {:?}, {poll:?}: {end:?}", request.waited);
             *hosting.polls.borrow_mut() = [poll].into();
+            let now = request.waited.as_secs();
             end = run_with_limit(
                 &hosting,
                 &mut FakePublisher::default(),
-                &mut FakeClock::default(),
+                now,
                 &request,
                 limit,
             );
@@ -1715,13 +1736,7 @@ mod tests {
             *hosting.polls.borrow_mut() = read.cloned().map(Ok).collect();
             *hosting.listed.borrow_mut() =
                 [("api".into(), api.0), ("web".into(), of_web(web.0))].into();
-            end = run_with_limit(
-                &hosting,
-                &mut FakePublisher::default(),
-                &mut FakeClock::default(),
-                &request,
-                limit,
-            );
+            end = run_with_limit(&hosting, &mut FakePublisher::default(), 0, &request, limit);
             request.waited += Duration::from_secs(10);
         }
         end
@@ -1762,6 +1777,23 @@ mod tests {
             assert_eq!(verdict(&waiting(polls)), &PASSED, "after {between:?}");
         }
 
+        // the 502 above meets the read of the pull request, this one the read of its checks
+        let hosting = FakeHosting {
+            fails_at: Some(5),
+            polls: RefCell::new([green()].into()),
+            ..FakeHosting::default()
+        };
+        let mut request = request(Operation::WaitForChecks, None);
+        request.repositories[0].pull_request = Some(7);
+        let turn = || run(&hosting, &mut FakePublisher::default(), 0, &request);
+        assert_eq!([turn(), turn(), turn()], [NOT_YET; 3]);
+        assert_eq!(hosting.told.take(), ["502 at 5"]);
+        assert_eq!(verdict(&turn()), &PASSED);
+
+        // a turn that the spent budget cuts short is no poll between the two
+        let spent = Err(HostingError::Spent { resets_at: 15 });
+        assert_eq!(verdict(&waiting(vec![green(), spent, green()])), &PASSED);
+
         let red = Checks::Red { log: "lint".into() };
         let end = waiting(vec![green(), Ok((open(COMMIT), red))]);
         assert!(file(&end, "checks/api.md").ends_with("\n\nlint\n"));
@@ -1769,6 +1801,45 @@ mod tests {
         // the first of the two ends no wait past the time limit either
         let end = waiting_after(vec![green(), green()], 60, 60);
         assert_eq!(verdict(&end), &PASSED);
+    }
+
+    #[test]
+    fn what_a_turn_reads_before_the_budget_cuts_it_short_can_start_the_count_of_green_polls_again()
+    {
+        let green = || Ok((open(COMMIT), Checks::Green));
+        let red = Checks::Red { log: "lint".into() };
+        let checks = "build cancelled".into();
+        // the pull request of api and its checks, the requests that read them, and whether the count goes on
+        for (pull, checks, requests, goes_on) in [
+            (open(COMMIT), Checks::Green, 3, true),
+            (open(COMMIT), Checks::Pending, 3, false),
+            (open(COMMIT), Checks::Unlisted, 3, false),
+            (open(COMMIT), Checks::NoResult { checks }, 3, false),
+            (open(COMMIT), red, 3, false),
+            (conflicting(COMMIT), Checks::Green, 2, false),
+            (unknown(), Checks::Green, 1, false),
+        ] {
+            let mut hosting = hosting_two(open(COMMIT), open(WEB_COMMIT));
+            let request = request_two(Operation::WaitForChecks);
+            let turn = |hosting: &FakeHosting, now| {
+                let mut publisher = FakePublisher::default();
+                run(hosting, &mut publisher, now, &request)
+            };
+            hosting.polls = RefCell::new([green()].into());
+            assert_eq!(turn(&hosting, 0), NOT_YET);
+
+            // the first request for web meets the spent budget
+            let read = format!("after {checks:?} at {:?}", pull.conflicts);
+            hosting.spent_at = Some(*hosting.requests.borrow() + requests + 1);
+            hosting.listed.borrow_mut().insert("api".into(), pull);
+            hosting.polls = RefCell::new([Ok((open(COMMIT), checks))].into());
+            assert_eq!(turn(&hosting, 0), held(RESET + 1), "{read}");
+
+            hosting.listed = hosting_two(open(COMMIT), open(WEB_COMMIT)).listed;
+            hosting.polls = RefCell::new([green()].into());
+            let end = turn(&hosting, RESET + 1);
+            assert_eq!(end != NOT_YET, goes_on, "{read}: {end:?}");
+        }
     }
 
     #[test]
@@ -1871,8 +1942,7 @@ mod tests {
             cut(&hosting, &mut publisher, &request, "no log");
         }
         request.waited = Duration::from_secs(60);
-        let mut clock = FakeClock::default();
-        let end = run(&hosting, &mut publisher, &mut clock, &request);
+        let end = run(&hosting, &mut publisher, 0, &request);
         assert!(file(&end, "checks/api.md").ends_with(" are red\n\n(no log)\n"));
         assert!(conflicts(&end).is_empty(), "red checks use a round");
     }
@@ -1918,7 +1988,12 @@ mod tests {
         );
 
         // the time limit has run out at the poll that only asks, the first one or a later one
-        for before in [vec![], vec![asked(), poll(Checks::Pending)]] {
+        let failed = || Err(HostingError::Transient("502".into()));
+        for before in [
+            vec![],
+            vec![asked(), poll(Checks::Pending)],
+            vec![asked(), failed()],
+        ] {
             let waited = 60 - 10 * before.len() as u64;
             let polls = [before.clone(), vec![asked(), green(), green()]].concat();
             let end = waiting_after(polls, 60, waited);
@@ -1930,10 +2005,29 @@ mod tests {
         }
         let end = waiting_after(vec![asked(), asked()], 60, 50);
         assert_eq!(stop(&end), &past_the_limit(), "asked for before the limit");
+        let spent = Err(HostingError::Spent { resets_at: 55 });
+        let end = waiting_after(vec![asked(), spent, asked()], 60, 40);
+        assert_eq!(stop(&end), &past_the_limit(), "and the budget spent since");
 
-        // the base moves after each poll that finds the checks green
-        let end = waiting_after(vec![asked(), green(), asked()], 60, 60);
-        assert_eq!(stop(&end), &past_the_limit(), "asked for twice past it");
+        // asked for of api by the last poll before the limit, which then failed at web
+        let hosting = FakeHosting {
+            fails_at: Some(2),
+            polls: RefCell::new([green()].into()),
+            ..hosting_two(unknown(), open(WEB_COMMIT))
+        };
+        let mut publisher = FakePublisher::default();
+        let mut request = request_two(Operation::WaitForChecks);
+        request.waited = Duration::from_secs(50);
+        cut(&hosting, &mut publisher, &request, "502 at 2");
+        request.waited = Duration::from_secs(60);
+        let end = run(&hosting, &mut publisher, 0, &request);
+        assert_eq!(stop(&end), &past_the_limit());
+
+        // the base moves after each poll that finds the checks green, or during an outage
+        for between in [green(), failed()] {
+            let end = waiting_after(vec![asked(), between, asked()], 60, 60);
+            assert_eq!(stop(&end), &past_the_limit(), "asked for twice past it");
+        }
     }
 
     #[test]
@@ -1983,34 +2077,21 @@ mod tests {
         let closed = StepEnd::Stopped(StopReason::PullRequestClosed {
             repository: "api".into(),
         });
-        for operation in [
-            Operation::OpenPullRequest,
-            Operation::WaitForChecks,
-            Operation::WaitForMerge,
-            Operation::Merge,
-        ] {
-            // the third request, the first after #7 is open again, fails for a while and splits the step
+        let cuts = [("502 at 3", Some(3), None), (SPENT, None, Some(3))];
+        let cases = Operation::ALL.map(|operation| cuts.map(|cut| (operation, cut)));
+        for (operation, (cause, fails_at, spent_at)) in cases.into_iter().flatten() {
+            // the third request, the first after #7 is open again, fails for a while or meets the spent budget and
+            // splits the step
             let hosting = FakeHosting {
-                fails_at: Some(3),
+                fails_at,
+                spent_at,
                 polls: RefCell::new([Ok((open(COMMIT), Checks::Pending))].into()),
                 ..hosting_two(with(PullState::Closed), open(WEB_COMMIT))
             };
             let mut request = request_two(operation);
             request.reopen = true;
-            let turn = || {
-                run(
-                    &hosting,
-                    &mut FakePublisher::default(),
-                    &mut FakeClock::default(),
-                    &request,
-                )
-            };
-            cut(
-                &hosting,
-                &mut FakePublisher::default(),
-                &request,
-                "502 at 3",
-            );
+            let turn = || run(&hosting, &mut FakePublisher::default(), RESET + 1, &request);
+            cut(&hosting, &mut FakePublisher::default(), &request, cause);
             assert_eq!(*hosting.reopened.borrow(), [7]);
 
             hosting.listed.borrow_mut().get_mut("api").unwrap().state = PullState::Closed;
@@ -2038,14 +2119,7 @@ mod tests {
             };
             let mut request = request(Operation::WaitForMerge, None);
             request.reopen = true;
-            let turn = || {
-                run(
-                    &hosting,
-                    &mut FakePublisher::default(),
-                    &mut FakeClock::default(),
-                    &request,
-                )
-            };
+            let turn = || run(&hosting, &mut FakePublisher::default(), 0, &request);
             assert_eq!(turn(), NOT_YET);
             assert_eq!(*hosting.requests.borrow(), 3);
 
@@ -2074,8 +2148,7 @@ mod tests {
         cut(&hosting, &mut publisher, &request, "network");
 
         *hosting.existing.borrow_mut() = Some(with(PullState::Closed));
-        let mut clock = FakeClock::default();
-        let end = run(&hosting, &mut publisher, &mut clock, &request);
+        let end = run(&hosting, &mut publisher, 0, &request);
         let repository = "api".to_string();
         assert_eq!(stop(&end), &StopReason::PullRequestClosed { repository });
         assert!(hosting.reopened.borrow().is_empty());
@@ -2088,7 +2161,7 @@ mod tests {
             [(); 2].map(|()| {
                 hosting.requests.take();
                 let mut publisher = FakePublisher::default();
-                let end = run(hosting, &mut publisher, &mut FakeClock::default(), request);
+                let end = run(hosting, &mut publisher, 0, request);
                 assert_eq!(end, NOT_YET);
                 hosting.requests.take()
             })
@@ -2144,7 +2217,7 @@ mod tests {
         let end = run(
             &hosting,
             &mut FakePublisher::default(),
-            &mut FakeClock::default(),
+            0,
             &request(Operation::WaitForChecks, None),
         );
         assert_eq!(
@@ -2169,12 +2242,7 @@ mod tests {
         };
         let mut request = request(Operation::WaitForMerge, None);
         request.reopen = reopen;
-        let end = run(
-            &hosting,
-            &mut FakePublisher::default(),
-            &mut FakeClock::default(),
-            &request,
-        );
+        let end = run(&hosting, &mut FakePublisher::default(), 0, &request);
         (end, hosting)
     }
 
@@ -2218,12 +2286,7 @@ mod tests {
         let hosting = FakeHosting::default();
         let mut request = request(Operation::WaitForMerge, None);
         request.repositories[0].commit = None;
-        let end = run(
-            &hosting,
-            &mut FakePublisher::default(),
-            &mut FakeClock::default(),
-            &request,
-        );
+        let end = run(&hosting, &mut FakePublisher::default(), 0, &request);
         assert_eq!(verdict(&end), &PASSED);
         assert_eq!(*hosting.requests.borrow(), 0);
     }
@@ -2250,12 +2313,7 @@ mod tests {
     fn merging(hosting: &FakeHosting, reopen: bool) -> StepEnd {
         let mut request = request_two(Operation::Merge);
         request.reopen = reopen;
-        run(
-            hosting,
-            &mut FakePublisher::default(),
-            &mut FakeClock::default(),
-            &request,
-        )
+        run(hosting, &mut FakePublisher::default(), 0, &request)
     }
 
     // a work that writes to api and to web, whose pull requests #7 and #9 are recorded
@@ -2323,12 +2381,7 @@ mod tests {
         let hosting = FakeHosting::default();
         let mut request = request(Operation::Merge, None);
         request.repositories[0].commit = None;
-        let end = run(
-            &hosting,
-            &mut FakePublisher::default(),
-            &mut FakeClock::default(),
-            &request,
-        );
+        let end = run(&hosting, &mut FakePublisher::default(), 0, &request);
         assert_eq!(verdict(&end), &PASSED);
         assert_eq!(*hosting.requests.borrow(), 0);
     }
@@ -2554,7 +2607,8 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_for_a_while_at_any_request_ends_the_turn_and_the_next_turn_does_the_step() {
+    fn a_failure_or_the_spent_budget_at_any_request_ends_the_turn_and_the_next_turn_does_the_step()
+    {
         let polled = |existing, pull| FakeHosting {
             existing: RefCell::new(Some(existing)),
             polls: RefCell::new([Ok((pull, Checks::Green))].into()),
@@ -2596,23 +2650,24 @@ mod tests {
             let end = resumed(&undisturbed, &mut FakePublisher::default(), &request);
             // those of its first turn
             let counted = hosting();
-            run(
-                &counted,
-                &mut FakePublisher::default(),
-                &mut FakeClock::default(),
-                &request,
-            );
+            run(&counted, &mut FakePublisher::default(), 0, &request);
             let requests = counted.requests.take();
             assert!(requests > 1, "{operation:?}: {end:?}");
-            // the hosting did nothing, or it did what it was asked and only its answer was lost
-            for (fails_at, answer_lost) in (1..=requests).flat_map(|at| [(at, false), (at, true)]) {
+            // the hosting did nothing, it did what it was asked and only its answer was lost, or the budget is spent
+            for (at, answer_lost, spent) in (1..=requests)
+                .flat_map(|at| [(at, false, false), (at, true, false), (at, false, true)])
+            {
                 let hosting = FakeHosting {
-                    fails_at: Some(fails_at),
+                    fails_at: (!spent).then_some(at),
+                    spent_at: spent.then_some(at),
                     answer_lost,
                     ..hosting()
                 };
                 let mut publisher = FakePublisher::default();
-                let cause = format!("502 at {fails_at}");
+                let cause = match spent {
+                    true => SPENT.into(),
+                    false => format!("502 at {at}"),
+                };
                 cut(&hosting, &mut publisher, &request, &cause);
                 let next = resumed(&hosting, &mut publisher, &request);
                 assert_eq!(next, end, "{operation:?} {cause}");
@@ -2622,7 +2677,7 @@ mod tests {
                 assert_eq!(hosting.merges, undisturbed.merges);
                 // only the last request comes after the push
                 let pushes = match operation {
-                    Operation::OpenPullRequest => 1 + usize::from(fails_at == requests),
+                    Operation::OpenPullRequest => 1 + usize::from(at == requests),
                     _ => 0,
                 };
                 let push = (BRANCH.to_string(), COMMIT.to_string());
@@ -2632,40 +2687,42 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_stops_no_work_while_the_read_that_follows_it_fails() {
-        // the request took place and its answer was lost, so the hosting refuses another
-        for (operation, hosting) in [
-            (
-                Operation::OpenPullRequest,
-                FakeHosting {
-                    open_refusal: Some("422 a pull request already exists".into()),
-                    ..FakeHosting::default()
-                },
-            ),
-            (
-                Operation::Merge,
-                FakeHosting {
-                    listed: RefCell::new([("api".into(), open(COMMIT))].into()),
-                    merge_answers: RefCell::new(
-                        [Err(HostingError::Refused("405 not mergeable".into()))].into(),
-                    ),
-                    ..FakeHosting::default()
-                },
-            ),
-        ] {
-            let hosting = FakeHosting {
-                answer_lost: true,
-                fails_at: Some(4),
-                ..hosting
-            };
-            let mut publisher = FakePublisher::default();
-            let request = request(operation, Some("Title\n"));
-            cut(&hosting, &mut publisher, &request, "502 at 4");
-            let mut clock = FakeClock::default();
-            let end = run(&hosting, &mut publisher, &mut clock, &request);
-            assert_eq!(verdict(&end), &PASSED);
-            let done = hosting.opened.borrow().len() + hosting.merges.borrow().len();
-            assert_eq!(done, 1);
+    fn a_refusal_stops_no_work_while_the_read_that_follows_it_fails_or_waits_for_the_budget() {
+        for (cause, fails_at, spent_at) in [("502 at 4", Some(4), None), (SPENT, None, Some(4))] {
+            // the request took place and its answer was lost, so the hosting refuses another
+            for (operation, hosting) in [
+                (
+                    Operation::OpenPullRequest,
+                    FakeHosting {
+                        open_refusal: Some("422 a pull request already exists".into()),
+                        ..FakeHosting::default()
+                    },
+                ),
+                (
+                    Operation::Merge,
+                    FakeHosting {
+                        listed: RefCell::new([("api".into(), open(COMMIT))].into()),
+                        merge_answers: RefCell::new(
+                            [Err(HostingError::Refused("405 not mergeable".into()))].into(),
+                        ),
+                        ..FakeHosting::default()
+                    },
+                ),
+            ] {
+                let hosting = FakeHosting {
+                    answer_lost: true,
+                    fails_at,
+                    spent_at,
+                    ..hosting
+                };
+                let mut publisher = FakePublisher::default();
+                let request = request(operation, Some("Title\n"));
+                cut(&hosting, &mut publisher, &request, cause);
+                let end = run(&hosting, &mut publisher, RESET + 1, &request);
+                assert_eq!(verdict(&end), &PASSED);
+                let done = hosting.opened.borrow().len() + hosting.merges.borrow().len();
+                assert_eq!(done, 1, "{operation:?}");
+            }
         }
     }
 
@@ -2701,25 +2758,142 @@ mod tests {
     }
 
     #[test]
-    fn the_time_limit_keeps_counting_while_a_spent_budget_is_waited_out_until_its_reset() {
+    fn a_spent_budget_holds_the_requests_of_every_work_until_one_second_past_its_reset() {
         let hosting = FakeHosting {
-            polls: RefCell::new(VecDeque::from([
-                Err(HostingError::Spent { resets_at: 45 }),
-                Err(HostingError::Spent { resets_at: 100 }),
-                Ok((open(COMMIT), Checks::Pending)),
-            ])),
-            ..FakeHosting::default()
+            spent_at: Some(1),
+            ..hosting_two(open(COMMIT), open(WEB_COMMIT))
         };
-        let mut clock = FakeClock::default();
-        let mut request = request(Operation::WaitForChecks, None);
-        request.repositories[0].pull_request = Some(7);
-        let mut turn =
-            |request: &_| run(&hosting, &mut FakePublisher::default(), &mut clock, request);
-        assert_eq!(turn(&request), NOT_YET);
-        request.waited = Duration::from_secs(110);
-        assert_eq!(stop(&turn(&request)), &past_the_limit());
-        assert_eq!(clock.budget, [45, 100]);
-        assert!(hosting.told.borrow().is_empty(), "the state names it");
+        let mut publisher = FakePublisher::default();
+        let mut turn = |operation, now| {
+            // each is a turn of another work
+            hosting.remembered.take();
+            let request = request_two(operation);
+            run(&hosting, &mut publisher, now, &request)
+        };
+        assert_eq!(turn(Operation::WaitForChecks, 40), held(61));
+        for operation in Operation::ALL {
+            assert_eq!(turn(operation, 70), held(31), "{operation:?}");
+            assert_eq!(turn(operation, RESET), held(1), "{operation:?}");
+        }
+        assert_eq!(*hosting.requests.borrow(), 1, "before the reset");
+        assert_eq!(hosting.told.take(), [SPENT; 9]);
+
+        assert_eq!(turn(Operation::WaitForMerge, RESET + 1), NOT_YET);
+        assert_eq!(*hosting.requests.borrow(), 3);
+        assert!(publisher.pushed.is_empty());
+    }
+
+    #[test]
+    fn a_budget_that_another_work_meets_spent_during_a_turn_holds_the_next_request_of_that_turn() {
+        for operation in Operation::ALL {
+            let hosting = FakeHosting {
+                beside: Some((1, RESET)),
+                ..hosting_two(open(COMMIT), open(WEB_COMMIT))
+            };
+            let request = request_two(operation);
+            cut(&hosting, &mut FakePublisher::default(), &request, SPENT);
+            assert_eq!(*hosting.requests.borrow(), 1, "{operation:?}");
+        }
+
+        // the requests after the search, which is one where it finds none and two where it finds #7: the opening, the
+        // read after a refused one, the reopening, the commit of the base, the merge and the read after a refused one
+        let none = FakeHosting::default;
+        let found = |pull| FakeHosting {
+            listed: RefCell::new([("api".into(), pull)].into()),
+            ..none()
+        };
+        let refused = Err(HostingError::Refused("405 not mergeable".into()));
+        for (operation, hosting, at) in [
+            (Operation::OpenPullRequest, none(), 1),
+            (
+                Operation::OpenPullRequest,
+                FakeHosting {
+                    open_refusal: Some("422 a pull request already exists".into()),
+                    ..none()
+                },
+                2,
+            ),
+            (
+                Operation::OpenPullRequest,
+                found(with(PullState::Closed)),
+                2,
+            ),
+            (Operation::WaitForMerge, found(with(PullState::Closed)), 2),
+            (Operation::WaitForChecks, found(conflicting(COMMIT)), 2),
+            (Operation::Merge, found(open(COMMIT)), 2),
+            (
+                Operation::Merge,
+                FakeHosting {
+                    merge_answers: RefCell::new([refused].into()),
+                    ..found(open(COMMIT))
+                },
+                3,
+            ),
+        ] {
+            let hosting = FakeHosting {
+                beside: Some((at, RESET)),
+                ..hosting
+            };
+            let mut request = request(operation, Some("Title\n"));
+            request.reopen = true;
+            cut(&hosting, &mut FakePublisher::default(), &request, SPENT);
+            assert_eq!(*hosting.requests.borrow(), at, "{operation:?}");
+        }
+
+        // in a cleanup the closing of #7 and the deletion of its branch
+        for at in [2, 3] {
+            let hosting = FakeHosting {
+                beside: Some((at, RESET)),
+                ..found(open(COMMIT))
+            };
+            clean_up(&hosting, &request(Operation::WaitForMerge, None), true);
+            assert_eq!(*hosting.requests.borrow(), at);
+        }
+    }
+
+    #[test]
+    fn of_two_answers_that_name_a_reset_the_later_one_holds() {
+        for (other, later) in [(60, RESET), (160, 160)] {
+            let hosting = FakeHosting {
+                beside: Some((1, other)),
+                spent_at: Some(1),
+                ..hosting_two(open(COMMIT), open(WEB_COMMIT))
+            };
+            let request = request_two(Operation::WaitForMerge);
+            let turn = |now| {
+                let mut publisher = FakePublisher::default();
+                run(&hosting, &mut publisher, now, &request)
+            };
+            assert_eq!(turn(0), held(later + 1));
+            assert_eq!(turn(later), held(1));
+            assert_eq!(*hosting.requests.borrow(), 1);
+            assert_eq!(turn(later + 1), NOT_YET);
+        }
+    }
+
+    #[test]
+    fn the_time_limit_keeps_counting_while_a_spent_budget_is_waited_out_until_its_reset() {
+        let stopped = || StepEnd::Stopped(past_the_limit());
+        for (waited, checks, end) in [
+            (50, Checks::Pending, stopped()),
+            (70, Checks::Pending, stopped()),
+            (50, Checks::Green, NOT_YET),
+        ] {
+            let hosting = FakeHosting {
+                spent_at: Some(1),
+                polls: RefCell::new([Ok((open(COMMIT), checks))].into()),
+                ..FakeHosting::default()
+            };
+            let mut publisher = FakePublisher::default();
+            let mut request = request(Operation::WaitForChecks, None);
+            request.repositories[0].pull_request = Some(7);
+            request.waited = Duration::from_secs(waited);
+            cut(&hosting, &mut publisher, &request, SPENT);
+
+            // the first poll that answers is the one that judges the limit of 60 s
+            request.waited += Duration::from_secs(RESET + 1);
+            assert_eq!(run(&hosting, &mut publisher, RESET + 1, &request), end);
+        }
     }
 
     #[test]
@@ -2729,14 +2903,15 @@ mod tests {
         let outcome = Operations {
             hosting: &FakeHosting::default(),
             publisher: &mut FakePublisher::default(),
-            clock: &mut FakeClock::default(),
+            budget: &Budget::default(),
+            now: &|| 0,
             remembered: &mut Remembered::default(),
             waiting: Waiting {
                 interval: Duration::from_secs(1),
                 limit: Duration::from_secs(1),
             },
             branch: BRANCH,
-            log: &|_| {},
+            log: &|_, _| {},
         }
         .run(Operation::OpenPullRequest, &request);
         assert_eq!(
@@ -2749,14 +2924,15 @@ mod tests {
         Operations {
             hosting,
             publisher: &mut FakePublisher::default(),
-            clock: &mut FakeClock::default(),
+            budget: &hosting.budget,
+            now: &|| 0,
             remembered: &mut Remembered::default(),
             waiting: Waiting {
                 interval: Duration::from_secs(1),
                 limit: Duration::from_secs(1),
             },
             branch: BRANCH,
-            log: &|_| {},
+            log: &|_, _| {},
         }
         .clean_up(&request.work, &request.repositories, cancelled)
     }
@@ -2844,16 +3020,17 @@ mod tests {
     #[test]
     fn a_cleanup_the_hosting_cuts_short_names_the_pull_request_and_the_branch_that_stayed() {
         let maybe = "a pull request of api from factory/main/w1 may still be open: 502 at 1";
+        let branch_maybe = "the branch factory/main/w1 of api may still be there: 502 at 1";
         let stayed = "the pull request https://hosting/pull/7 of api stayed open: 502 at 2";
-        let branch = |at| format!("the branch factory/main/w1 of api stayed: 502 at {at}");
-        for (recorded, cancelled, fails_at, pull) in [
+        let branch_stayed = "the branch factory/main/w1 of api stayed: 502 at 2";
+        for (recorded, cancelled, fails_at, left) in [
             // the search fails, also for one that no step recorded
-            (Some(7), true, 1, Some(maybe)),
-            (None, true, 1, Some(maybe)),
+            (Some(7), true, 1, vec![maybe, branch_maybe]),
+            (None, true, 1, vec![maybe, branch_maybe]),
             // the open one of a work that walked its flow passes to the owner
-            (Some(7), false, 1, None),
+            (Some(7), false, 1, vec![branch_maybe]),
             // the closing fails
-            (Some(7), true, 2, Some(stayed)),
+            (Some(7), true, 2, vec![stayed, branch_stayed]),
         ] {
             let mut request = request(Operation::WaitForMerge, None);
             request.repositories[0].pull_request = recorded;
@@ -2863,10 +3040,44 @@ mod tests {
                 fails_at: Some(fails_at),
                 ..FakeHosting::default()
             };
-            let mut left: Vec<String> = pull.map(str::to_string).into_iter().collect();
-            left.push(branch(fails_at));
             assert_eq!(clean_up(&hosting, &request, cancelled), left);
             assert!(hosting.closed.borrow().is_empty() && hosting.deleted.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_cleanup_asks_for_nothing_while_the_budget_is_spent_and_names_all_that_stayed() {
+        let maybe = |name: &str| {
+            format!("a pull request of {name} from {BRANCH} may still be open: {SPENT}")
+        };
+        let branch_maybe =
+            |name: &str| format!("the branch {BRANCH} of {name} may still be there: {SPENT}");
+        let open_still =
+            format!("the pull request https://hosting/pull/7 of api stayed open: {SPENT}");
+        let branch_stayed = format!("the branch {BRANCH} of api stayed: {SPENT}");
+        let request = request_two(Operation::WaitForMerge);
+        for (spent_at, cancelled, mut left) in [
+            // before the cleanup begins, also that of a work which walked its flow
+            (0, true, vec![maybe("api"), branch_maybe("api")]),
+            (0, false, vec![branch_maybe("api")]),
+            // at the read of the pull request of api, at its closing and at the deletion of its branch
+            (1, true, vec![maybe("api"), branch_maybe("api")]),
+            (2, true, vec![open_still, branch_stayed.clone()]),
+            (3, true, vec![branch_stayed]),
+        ] {
+            let hosting = FakeHosting {
+                spent_at: Some(spent_at),
+                ..hosting_two(open(COMMIT), open(WEB_COMMIT))
+            };
+            if spent_at == 0 {
+                hosting.budget.spend(RESET);
+            }
+            left.extend(cancelled.then(|| maybe("web")));
+            left.push(branch_maybe("web"));
+            assert_eq!(clean_up(&hosting, &request, cancelled), left);
+            assert_eq!(*hosting.requests.borrow(), spent_at, "one went out for web");
+            assert_eq!(hosting.closed.borrow().len(), usize::from(spent_at == 3));
+            assert!(hosting.deleted.borrow().is_empty());
         }
     }
 }

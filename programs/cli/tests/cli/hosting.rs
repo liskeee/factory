@@ -645,6 +645,59 @@ fn two_works_filed_together_where_no_mirror_is_yet_both_reach_their_first_sessio
 }
 
 #[test]
+fn a_work_the_owner_ends_leaves_its_pull_request_closed_with_a_comment_and_its_branch_deleted() {
+    let Some(run) = start("ended", "900", None) else {
+        return;
+    };
+    let factory = &run.factory;
+    factory.write(
+        "publishing.flow",
+        "flow publishing\nrounds 1\nsession Build class=fast\noperation open-pull-request\nconsent Approve back=Build\n",
+    );
+    factory.ok(&["flow", "add", "publishing.flow"]);
+    scene(factory, 1, &build(false));
+    let filed = factory.run(&[
+        "work",
+        "file",
+        "sandbox",
+        "--flow",
+        "publishing",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "tiny",
+        "--wait",
+        "Add a greeting file.",
+    ]);
+    logs(factory);
+    assert_eq!(filed.status, 10, "{}{}", filed.stdout, filed.stderr);
+    let open = run.sandbox.pull_requests();
+    assert_eq!(open.len(), 1);
+
+    factory.note("The owner ends the work while its pull request is open.");
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    assert!(
+        ended.contains("status: ended by the owner\n") && !ended.contains("cleanup left"),
+        "{ended}"
+    );
+    let pull = run.sandbox.gh(&[
+        "pr",
+        "view",
+        &open[0],
+        "--repo",
+        &run.sandbox.slug,
+        "--json",
+        "state,comments",
+        "--jq",
+        ".state, .comments[].body",
+    ]);
+    factory.attach("the pull request on the hosting", &pull);
+    assert_eq!(pull, "CLOSED\nThe work w1 was ended in the factory.\n");
+    let branches = run.sandbox.remote_branches().unwrap();
+    assert!(!branches.contains(&run.sandbox.branch()), "{branches:?}");
+}
+
+#[test]
 fn a_pull_request_merged_by_hand_ends_wait_for_merge_and_the_cleanup_deletes_its_branch() {
     let Some(run) = start("merged", "900", None) else {
         return;

@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use contracts::{
@@ -60,7 +61,7 @@ pub struct Core {
     limited: BTreeSet<String>,
     stop_session: Stopper,
     running_total: RunningTotal,
-    budget: Budget,
+    budget: Arc<Budget>,
 }
 
 impl Core {
@@ -69,7 +70,7 @@ impl Core {
         store: workspace::Store,
         stop_session: Stopper,
         running_total: RunningTotal,
-        budget: Budget,
+        budget: Arc<Budget>,
     ) -> io::Result<Core> {
         let factory = Factory::new(GitStore(store));
         // a work whose session has no recorded end gets no step, so an engine that cannot record it does not start
@@ -265,6 +266,8 @@ impl Core {
                 .factory
                 .record_unfinished(request, &reason, known, usage, stop, cause),
             StepEnd::Stopped(reason) => self.factory.stop_step(request, reason),
+            // shortcut: this clock stands still while the machine sleeps, so a work that waits for the request budget
+            // comes back late by that sleep; read the time again as for the limit of a harness once an owner meets it
             StepEnd::NotYet { after } => {
                 self.later
                     .insert(request.work.clone(), Instant::now() + after);
@@ -302,7 +305,7 @@ impl Core {
         views::status_view(
             work,
             waiting.map(|(reason, _)| reason.as_str()),
-            (self.budget)(&work.id),
+            self.budget.spent(now()),
             workflow::waits_for(state, work, &self.skip(), &self.taken(), now()),
         )
     }
@@ -722,7 +725,8 @@ impl Core {
     }
 }
 
-fn now() -> u64 {
+// in seconds since the Unix epoch
+pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
@@ -801,7 +805,6 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
 
     use contracts::WorkView;
     use domain::{Cause, RecordedPullRequest, StopReason, Verdict};
@@ -828,8 +831,14 @@ mod tests {
     // the core of an engine that starts on the store at the root
     fn started(root: &Path) -> io::Result<Core> {
         let store = workspace::Store::open(root).unwrap();
-        let none = || Arc::new(|_: &str| None);
-        Core::new("main".into(), store, Arc::new(|_| {}), none(), none())
+        let total = Arc::new(|_: &str| None);
+        Core::new(
+            "main".into(),
+            store,
+            Arc::new(|_| {}),
+            total,
+            Arc::default(),
+        )
     }
 
     // the core of an engine on a store of its own, which holds the work w1 at the first step of its flow
@@ -1558,15 +1567,33 @@ exit 1";
     }
 
     #[test]
-    fn a_try_that_waits_out_the_request_budget_is_not_shown_as_a_wait_for_an_executor() {
+    fn a_spent_request_budget_is_what_a_work_waits_for_at_an_operation_alone() {
         let (root, mut core) = core_with_w1("budget");
-        let request = step(&mut core).unwrap();
-        core.finish(&request, Err("no executor".into()));
+        let resets_at = now() + 3600;
+        core.budget.spend(resets_at);
+        // neither the session nor its order asks the hosting for anything
+        let build = step(&mut core).unwrap();
+        let running = StatusView::Running {
+            step: "Build".into(),
+        };
+        assert_eq!(w1(&mut core).status, running);
+        core.finish(&build, Err("no executor".into()));
         assert_eq!(waits(&mut core).as_deref(), Some("no executor"));
-        // the next try has reached the hosting, whose budget is spent
-        core.budget = Arc::new(|_| Some(3600));
-        assert_eq!(waits(&mut core), None);
-        std::fs::remove_dir_all(root).unwrap();
+
+        core.later.clear();
+        let build = step(&mut core).unwrap();
+        core.record_start(&build, &[]).unwrap();
+        core.finish(&build, Ok(passed()));
+        let spent = StatusView::WaitingForBudget {
+            step: "wait-for-checks".into(),
+            resets_at,
+        };
+        assert_eq!(w1(&mut core).status, spent);
+        // a try that another reason ended waits for the reset too
+        let poll = step(&mut core).unwrap();
+        core.finish(&poll, Err("no executor".into()));
+        assert_eq!(w1(&mut core).status, spent);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

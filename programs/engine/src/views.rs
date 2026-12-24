@@ -49,8 +49,8 @@ pub fn work_line(work: &Work, status: StatusView) -> WorkLine {
     }
 }
 
-// `waiting` is why the work waits for an executor, `budget` the reset of the request budget it waits out, and `wait` what
-// it waits for on the harness of its step
+// `waiting` is why the work waits for an executor, `budget` the reset of the spent request budget of the hosting, and
+// `wait` what the work waits for on the harness of its step
 pub fn status_view(
     work: &Work,
     waiting: Option<&str>,
@@ -58,9 +58,11 @@ pub fn status_view(
     wait: Option<Wait>,
 ) -> StatusView {
     let name = |step: usize| work.flow.steps[step].name.clone();
+    // Git alone goes to the hosting for a session, and it spends no request
+    let operates = |step: usize| matches!(work.flow.steps[step].kind, StepKind::Operation(_));
     match &work.status {
-        Status::Ready { step } => match (waiting, budget, wait) {
-            // the try that waits for the budget has come past the reason of the one before
+        Status::Ready { step } => match (waiting, budget.filter(|_| operates(*step)), wait) {
+            // whatever ended the try before, the next one waits for the reset
             (_, Some(resets_at), _) => StatusView::WaitingForBudget {
                 step: name(*step),
                 resets_at,

@@ -4,7 +4,7 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use contracts::{
     EndOrder, EndReport, FILE_LIMIT, Failure, FolderFile, Hello, MachineGreeting, MachineStop,
@@ -20,11 +20,12 @@ use domain::{
 use integrations::GitHub;
 use serde::de::DeserializeOwned;
 use workflow::{
-    Budget, Clock, FileEntry, HostedRepository, HostingError, Machine, Operations, Publisher,
-    Remembered, RunningTotal, Start, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper,
+    Budget, FileEntry, HostedRepository, HostingError, Machine, Operations, Publisher, Remembered,
+    RunningTotal, Start, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper,
     UnfinishedFiles, Waiting,
 };
 
+use crate::core::now;
 use crate::server::VERSION;
 
 const HOSTING_HOST: &str = "github.com";
@@ -36,9 +37,8 @@ pub struct LocalExecutor {
     waiting: Waiting,
     // the running session of each work
     running: Arc<Mutex<BTreeMap<String, RunningSession>>>,
-    // the work that waits out a spent request budget, and the reset
-    // shortcut: one slot, so of two works that wait out the budget only the last shows it, and the first that wakes clears it; one reset for the whole engine comes with the one request budget of the factory
-    budget: Arc<Mutex<Option<(String, u64)>>>,
+    // the one of the hosting for every work, which their status reads too
+    budget: Arc<Budget>,
     // what the turns of an operation leave for the next one, by work, step and visit: a retry is a visit of its own
     remembered: Mutex<BTreeMap<(String, String, u32), Remembered>>,
 }
@@ -92,14 +92,12 @@ impl LocalExecutor {
             publisher: &mut ExecutorPublisher {
                 channel: &self.channel,
             },
-            clock: &mut SystemClock {
-                work: &request.work,
-                budget: &self.budget,
-            },
+            budget: &self.budget,
+            now: &now,
             remembered: &mut remembered,
             waiting: self.waiting,
             branch: &branch,
-            log: &|problem| self.log_failure(request, problem),
+            log: &|problem, after| log_failure(request, problem, after),
         }
         .run(operation, request)
         .map(escaped_end);
@@ -129,18 +127,6 @@ impl LocalExecutor {
 
     fn exchange<T: DeserializeOwned>(&self, order: &Order) -> Result<T, String> {
         exchange(&self.channel, order)
-    }
-
-    // A step that is tried again shows no more than `running`, so the log says why.
-    fn log_failure(&self, request: &StepRequest, problem: &str) {
-        eprintln!(
-            "factory-engine: {} {} visit {}: retrying in {} s: {}",
-            request.work,
-            request.step,
-            request.visit,
-            self.waiting.interval.as_secs(),
-            contracts::escaped(problem)
-        );
     }
 
     // The checks of the harness and of the machine and the refresh of the mirrors before a session,
@@ -180,10 +166,9 @@ impl LocalExecutor {
             }
             PrepareReport::Failed { reason } => {
                 let problem = format!("the refresh of a mirror failed for a while: {reason}");
-                self.log_failure(request, &problem);
-                Err(StepEnd::NotYet {
-                    after: self.waiting.interval,
-                })
+                let after = self.waiting.interval;
+                log_failure(request, &problem, after);
+                Err(StepEnd::NotYet { after })
             }
             PrepareReport::Refused { failure } => return Err(failure.description),
         })
@@ -259,23 +244,6 @@ fn connect(channel: &Path) -> Result<Connection, String> {
     Ok(Connection { reader, writer })
 }
 
-struct SystemClock<'a> {
-    work: &'a str,
-    budget: &'a Mutex<Option<(String, u64)>>,
-}
-
-impl Clock for SystemClock<'_> {
-    fn wait_for_budget(&mut self, resets_at: u64) {
-        *lock(self.budget) = Some((self.work.to_string(), resets_at));
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs());
-        // one second past the reset, since the hosting names it to the second
-        std::thread::sleep(Duration::from_secs(resets_at.saturating_sub(now) + 1));
-        lock(self.budget).take();
-    }
-}
-
 struct ExecutorPublisher<'a> {
     channel: &'a Path,
 }
@@ -316,14 +284,8 @@ impl Machine for LocalExecutor {
         })
     }
 
-    fn budget(&self) -> Budget {
-        let budget = Arc::clone(&self.budget);
-        Arc::new(move |work| {
-            lock(&budget)
-                .as_ref()
-                .filter(|(waiting, _)| waiting == work)
-                .map(|(_, resets_at)| *resets_at)
-        })
+    fn budget(&self) -> Arc<Budget> {
+        Arc::clone(&self.budget)
     }
 
     fn unfinished_files(&self) -> UnfinishedFiles {
@@ -372,15 +334,13 @@ impl Machine for LocalExecutor {
                 publisher: &mut ExecutorPublisher {
                     channel: &self.channel,
                 },
-                clock: &mut SystemClock {
-                    work,
-                    budget: &self.budget,
-                },
+                budget: &self.budget,
+                now: &now,
                 remembered: &mut Remembered::default(),
                 waiting: self.waiting,
                 branch: &branch,
                 // what the cleanup could not do stands in the view of the work
-                log: &|_| {},
+                log: &|_, _| {},
             }
             .clean_up(work, repositories, cancelled)
             .iter()
@@ -582,6 +542,18 @@ fn with_usage(end: StepEnd, usage: SessionUsage) -> StepEnd {
         },
         other @ (StepEnd::Stopped(_) | StepEnd::NotYet { .. }) => other,
     }
+}
+
+// A step that is tried again shows no more than `running`, so the log says why.
+fn log_failure(request: &StepRequest, problem: &str, after: Duration) {
+    eprintln!(
+        "factory-engine: {} {} visit {}: retrying in {} s: {}",
+        request.work,
+        request.step,
+        request.visit,
+        after.as_secs(),
+        contracts::escaped(problem)
+    );
 }
 
 fn log_usage(request: &StepRequest, usage: &SessionUsage) {
@@ -1139,42 +1111,5 @@ mod tests {
 
         executor.end_work("w1", &[], false);
         assert!(lock(&executor.remembered).keys().eq(&visits[3..]));
-    }
-
-    #[test]
-    fn a_spent_request_budget_marks_its_work_alone_until_one_second_past_the_reset() {
-        let seconds = || {
-            let since = SystemTime::now().duration_since(UNIX_EPOCH);
-            since.unwrap().as_secs()
-        };
-        let channel = PathBuf::from("/nonexistent/executor.sock");
-        let executor = LocalExecutor::from_env(channel, "main".into());
-        let budget = Machine::budget(&executor);
-        let resets_at = seconds() + 1;
-        let shown = std::thread::scope(|scope| {
-            let mut clock = SystemClock {
-                work: "w1",
-                budget: &executor.budget,
-            };
-            let waiting = scope.spawn(move || clock.wait_for_budget(resets_at));
-            // what the views of two works read while the clock waits
-            loop {
-                let shown = (budget("w1"), budget("w2"));
-                if shown != (None, None) || waiting.is_finished() {
-                    break shown;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        });
-        assert_eq!(
-            shown,
-            (Some(resets_at), None),
-            "the work that waits shows the reset, and no other work"
-        );
-        assert!(
-            seconds() > resets_at,
-            "the wait ended before one second past the reset"
-        );
-        assert_eq!(budget("w1"), None, "the mark is gone after the wait");
     }
 }

@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use crate::support::{Factory, file, not_passed, passed, used};
+use crate::support::{Factory, file, not_passed, passed, question, used};
 
 const DRAFT_FLOW: &str = "flow draft
 rounds 2
@@ -31,7 +31,7 @@ fn set_up(factory: &Factory) {
     factory.ok(&["flow", "add", "note.flow"]);
 }
 
-fn file_work(factory: &Factory, flow: &str, wait: bool) -> String {
+fn filing(flow: &str, wait: bool) -> Vec<&str> {
     let mut arguments = vec![
         "work",
         "file",
@@ -47,7 +47,11 @@ fn file_work(factory: &Factory, flow: &str, wait: bool) -> String {
         arguments.push("--wait");
     }
     arguments.push("Write it down.");
-    factory.run(&arguments).stdout
+    arguments
+}
+
+fn file_work(factory: &Factory, flow: &str, wait: bool) -> String {
+    factory.run(&filing(flow, wait)).stdout
 }
 
 fn line<'a>(show: &'a str, start: &str) -> &'a str {
@@ -214,29 +218,62 @@ fn each_of_two_running_sessions_shows_the_running_total_of_its_own_work() {
 }
 
 #[test]
-fn a_work_that_waits_out_a_spent_request_budget_says_so_and_until_when() {
+fn a_work_at_an_operation_says_that_it_waits_for_the_spent_request_budget_and_until_when() {
     let factory = Factory::start("usage-budget");
     set_up(&factory);
-    let stand_in = &factory.stand_in;
-    stand_in.hold();
-    stand_in.then("Write", passed(Vec::new()));
-    file_work(&factory, "note", false);
-    stand_in.wait_running("Write");
-
-    factory.note("The hosting answers that no request is left until a reset it names; the work waits for it and counts no round.");
-    stand_in.spend_budget(1_796_114_412);
-    let show = factory.ok(&["work", "show", "w1"]);
-    assert!(
-        show.contains(
-            "waiting for the request budget of the hosting at Write, resets 2026-12-01T08:40:12Z"
-        ),
-        "{show}"
+    factory.write(
+        "publish.flow",
+        "flow publish\nrounds 1\noperation open-pull-request\n",
     );
-    let json: Value = serde_json::from_str(&factory.ok(&["work", "show", "w1", "--json"])).unwrap();
-    assert_eq!(json["ok"]["status"]["state"], "waiting-for-budget");
-    assert_eq!(json["ok"]["status"]["resets_at"], 1_796_114_412_u64);
-    assert_eq!(factory.ok(&["pending"]), "nothing waits for the owner\n");
-    stand_in.release();
+    factory.ok(&["flow", "add", "publish.flow"]);
+    let stand_in = &factory.stand_in;
+    let [publishing, writing, asking] = ["w1", "w2", "w3"].map(|work| stand_in.of(work));
+    publishing.hold();
+    writing.hold();
+    publishing.then("open-pull-request", passed(Vec::new()));
+    writing.then("Write", passed(Vec::new()));
+    asking.then("Write", question("For whom?", "The readers"));
+    let mut first = factory.begin(&filing("publish", true));
+    assert_eq!(first.accepted(), "filed w1\n");
+    let mut second = factory.begin(&filing("note", true));
+    assert_eq!(second.accepted(), "filed w2\n");
+    factory.exits(10, &filing("draft", true));
+    publishing.wait_running("open-pull-request");
+    writing.wait_running("Write");
+
+    factory.note("The hosting answers that no request is left until a reset it names. w1 waits for it at its operation and counts no round. The session of w2 runs on, and w3 waits for the owner as before.");
+    // 2100-01-01T00:00:00Z
+    stand_in.spend_budget(4_102_444_800);
+    let waits = "waiting for the request budget of the hosting at open-pull-request, resets 2100-01-01T00:00:00Z\n";
+    let show = factory.ok(&["work", "show", "w1"]);
+    let status = format!("status: {waits}rounds used: 0 of 1\n");
+    assert!(show.contains(&status), "{show}");
+    let shown = factory.ok(&["--json", "work", "show", "w1"]);
+    assert!(
+        shown.contains(
+            r#""status":{"state":"waiting-for-budget","step":"open-pull-request","resets_at":4102444800}"#
+        ),
+        "{shown}"
+    );
+    let asks = "waiting for the owner's answer at Write\n";
+    assert_eq!(
+        factory.ok(&["work", "list"]),
+        format!(
+            "w1  bookshop  publish  stand-in  {waits}w2  bookshop  note  stand-in  running Write\nw3  bookshop  draft  stand-in  {asks}"
+        )
+    );
+    assert_eq!(
+        factory.ok(&["pending"]),
+        "bookshop w3: Write asks: For whom? (recommended: The readers)\n    factory answer w3 <answer>\n"
+    );
+
+    factory.note("The commands that wait for w1 and w2 go on until each has ended.");
+    for (work, filing) in [(publishing, first), (writing, second)] {
+        work.release();
+        let run = filing.finish(&factory);
+        assert_eq!(run.status, 0, "{}{}", run.stdout, run.stderr);
+        assert_eq!(run.stdout.matches("status: ").count(), 1, "{}", run.stdout);
+    }
 }
 
 #[test]

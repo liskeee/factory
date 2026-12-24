@@ -2592,6 +2592,154 @@ printf 'HTTP/1.1 200 OK\r\n\r\n%s' "$found""#,
     assert!(took < Duration::from_secs(20), "the end took {took:?}");
 }
 
+#[test]
+fn no_work_sends_a_request_before_the_reset_of_a_spent_budget_and_an_end_does_not_wait_for_it() {
+    let root = std::env::temp_dir().join(format!("factory-executor-budget-{}", std::process::id()));
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let Some(factory) = Factory::start_processes_with(
+        "executor-budget",
+        &[],
+        &[("PATH", path), ("FACTORY_POLL_SECONDS", "1".into())],
+    ) else {
+        return;
+    };
+    program(&factory, "gh", "echo token");
+    // the pull request on the commit of the session and its one green check. The first read of the check finds no
+    // request left until a reset six seconds later, and every request does until the reset that the scenes hold
+    program(
+        &factory,
+        "curl",
+        r#"request=$(cat)
+now=$(date +%s)
+echo "$now $request" >> asked
+case $request in *check-runs*) [ -e scenes/reset ] || echo $((now + 6)) > scenes/reset ;; esac
+if [ -e scenes/reset ] && [ $now -le $(cat scenes/reset) ]; then
+printf 'HTTP/1.1 403 Forbidden\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: %s\r\n\r\n{"message":"API rate limit exceeded"}' $(cat scenes/reset)
+exit
+fi
+case $request in
+*pulls\?*) found='[{"number":7}]' ;;
+*pulls/7*) found='{"number":7,"state":"open","mergeable":true,"head":{"sha":"'$(cat scenes/commit)'"}}' ;;
+*check-runs*) found='{"total_count":1,"check_runs":[{"id":1,"status":"completed","conclusion":"success"}]}' ;;
+*/status*) found='{"statuses":[]}' ;;
+esac
+printf 'HTTP/1.1 200 OK\r\n\r\n%s' "$found""#,
+    );
+    set_up(&factory);
+    factory.add_skills(&["fix"]);
+    factory.write(
+        "checked.flow",
+        "flow checked\nrounds 1\nsession Build class=standard\noperation wait-for-checks back=Build\nconsent Approve back=Build\n",
+    );
+    factory.ok(&["flow", "add", "checked.flow"]);
+    for session in 1..=3 {
+        let commit = "git rev-parse HEAD > \"$scenes/commit\"\n";
+        scene(&factory, session, &format!("{COMMITTED}{commit}"));
+    }
+    let filing = |flow| {
+        let mut arguments = vec!["work", "file", "bookshop", "--flow", flow];
+        arguments.extend(["--harness", "stand-in", "--repository", "api"]);
+        arguments.extend(["--wait", "Fix the alert."]);
+        factory.begin(&arguments)
+    };
+    // when each request reached the hosting, and its address
+    let asked = || -> Vec<(u64, String)> {
+        let asked = read(&factory.path("asked"));
+        let requests = asked.lines().filter_map(|line| line.split_once(" url = "));
+        requests
+            .map(|(at, address)| (at.parse().unwrap(), address.into()))
+            .collect()
+    };
+    // each turn that found no request left, as the log tells it: the work with its step, and the seconds it waits
+    let told = || -> Vec<(String, u64)> {
+        let log = read(&factory.path("factory-engine.log"));
+        let turns = log.lines().filter_map(|line| {
+            let (turn, waits) = line.split_once(" visit 1: retrying in ")?;
+            let seconds = waits.strip_suffix(" s: the request budget of the hosting is spent")?;
+            Some((turn.to_string(), seconds.parse().unwrap()))
+        });
+        turns.collect()
+    };
+
+    factory.note("No request is left as w1 polls its checks, until six seconds later.");
+    let first = filing("checked");
+    show_until(
+        &factory,
+        "status: waiting for the request budget of the hosting at wait-for-checks, resets 20",
+    );
+    let shown = factory.ok(&["--json", "work", "show", "w1"]);
+    let reset: u64 = scene_file(&factory, "reset").trim().parse().unwrap();
+    let status = format!(
+        r#""status":{{"state":"waiting-for-budget","step":"wait-for-checks","resets_at":{reset}}}"#
+    );
+    assert!(shown.contains(&status), "{shown}");
+
+    factory
+        .note("w1 goes on by itself after the reset, and the command that waits for it with it.");
+    let run = first.finish(&factory);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    let consent = "status: waiting for the owner's consent at Approve\n";
+    assert!(run.stdout.contains(consent), "{}", run.stdout);
+    let requests = asked();
+    let before = requests.iter().filter(|(at, _)| *at <= reset).count();
+    assert_eq!(before, 3, "{requests:?}");
+    let searched = requests.iter().filter(|(_, url)| url.contains("/pulls?"));
+    assert_eq!(searched.count(), 1, "the number was lost: {requests:?}");
+
+    factory.note("No request is left again, for longer. The first poll of w2 finds it so, and w3 at Open pull request asks for nothing.");
+    factory.write("scenes/reset", "4102444800\n");
+    let before = asked().len();
+    let mut filings = Vec::new();
+    for (turns, work, flow, step) in [
+        (2, "w2", "checked", "wait-for-checks"),
+        (3, "w3", "fix", "open-pull-request"),
+    ] {
+        filings.push(filing(flow));
+        let status = format!(
+            "status: waiting for the request budget of the hosting at {step}, resets 2100-01-01T00:00:00Z\n"
+        );
+        show_work_until(&factory, work, &status);
+        let tried = (0..500).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            told().len() == turns
+        });
+        assert!(tried, "no turn of {work}: {:?}", told());
+        assert_eq!(asked().len(), before + 1, "{work} asked before the reset");
+    }
+
+    factory.note("The owner ends both long before the reset. The cleanup of w3 asks the hosting for nothing and says what may still be there.");
+    let left = "cleanup left: a pull request of api from factory/main/w3 may still be open: the request budget of the hosting is spent
+cleanup left: the branch factory/main/w3 of api may still be there: the request budget of the hosting is spent
+";
+    for (work, left) in [("w2", ""), ("w3", left)] {
+        let asked_at = std::time::Instant::now();
+        let ended = factory.exits(0, &["work", "end", "--wait", work]);
+        assert!(ended.contains("status: ended by the owner\n"), "{ended}");
+        assert!(ended.contains(left), "{ended}");
+        assert_eq!(ended.contains("cleanup left"), !left.is_empty(), "{ended}");
+        let took = asked_at.elapsed();
+        assert!(took < Duration::from_secs(20), "the end took {took:?}");
+    }
+    for filing in filings {
+        assert_eq!(filing.finish(&factory).status, 13);
+    }
+    assert_eq!(asked().len(), before + 1, "a request before the reset");
+    // the log tells what the hosting said and to which request, once for each reset
+    let log = read(&factory.path("factory-engine.log"));
+    let said = " answered 403: API rate limit exceeded\n";
+    assert_eq!(log.matches(said).count(), 2, "{log}");
+    let request = "factory-engine: GET /repos/owner/api/pulls?head=owner%3Afactory%2Fmain%2Fw2&state=all&per_page=10";
+    assert!(log.contains(&format!("{request}{said}")), "{log}");
+    let (turns, seconds): (Vec<_>, Vec<_>) = told().into_iter().unzip();
+    let step_of = [
+        "w1 wait-for-checks",
+        "w2 wait-for-checks",
+        "w3 open-pull-request",
+    ];
+    assert_eq!(turns, step_of.map(|step| format!("factory-engine: {step}")));
+    assert!(seconds[0] <= 7 && seconds[1] > 1_000_000_000, "{seconds:?}");
+}
+
 const NO_IDENTITY: &str = "status: stopped at Note: the machine has no commit identity";
 
 #[test]
@@ -3258,7 +3406,7 @@ fn the_cleanup_asks_the_hosting_only_about_a_work_that_stood_at_open_pull_reques
     let ended = factory.exits(0, &["work", "end", "--wait", "w2"]);
     assert!(
         ended.contains(
-            "cleanup left: the branch factory/main/w2 of api stayed: the hosting login of `gh` on this machine does not work"
+            "cleanup left: the branch factory/main/w2 of api may still be there: the hosting login of `gh` on this machine does not work"
         ),
         "{ended}"
     );
