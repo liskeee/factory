@@ -1,9 +1,6 @@
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::mem;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
@@ -17,8 +14,9 @@ use contracts::{
     SessionCause, SessionOrder, SessionReport, SessionStart, SessionUsage, write_message,
 };
 use repositories::{Handed, WorkClone};
-use rustix::fs::{AtFlags, CWD, Mode, OFlags};
-use sandbox::{Execution, Exit, Grant, Killer, Mediation, Role, SESSION_HOME};
+use sandbox::{
+    Execution, Exit, Grant, Killer, Mediation, Role, SESSION_HOME, entries, mend_tree, remove_tree,
+};
 use sessions::{
     Acp, AcpConfiguration, AcpLaunch, AcpSession, Capability, ClaudeCode, ClaudeCodeSession,
     ClaudeLaunch, Codex, CodexLaunch, CodexSession, FirstMessage, HarnessSession, LiveQuestion,
@@ -34,7 +32,8 @@ const STEPS: &str = "steps";
 const FACTORY_FILES: &str = "factory";
 const REQUEST: &str = "factory/request.md";
 const RESULT_LIMIT: u64 = 1_000_000;
-// of a path of steps, in bytes: it also bounds how deep they go, and the store takes any such path
+// of a path of steps, in bytes: it also bounds how deep they go, and the store takes any such path; a clone in which Git
+// failed is cut to it too, since Git holds each level open and may as a rule hold no more than 1024 files
 const PATH_LIMIT: usize = 1000;
 const ASKED_QUESTION_CHARS: usize = 100_000;
 const ASKED_RECOMMENDATION_CHARS: usize = 10_000;
@@ -1211,7 +1210,7 @@ fn prepare_clones(
             if kept && left {
                 make_writable(clone.path())?;
                 fs::rename(draft.path().join(".git"), clone.path().join(".git"))?;
-                return fs::remove_dir_all(draft.path());
+                return remove_tree(draft.path());
             }
             // the old one goes only now that the recorded commit, which may be nowhere else, is in the new one
             fresh_directory(clone.path()).map_err(io::Error::other)?;
@@ -1244,17 +1243,17 @@ fn prepare_clones(
                 fetch()?;
                 check_out(&clone)
             };
-            // a directory with no write permission holds Git, and so do the locks that a Git killed with its session,
-            // or with the executor, left behind; Git then runs once more, but not where it ran past its limit, since it
-            // would hold the mirror for as long again
+            // a directory with no write permission holds Git, and so do one deeper than a path reaches and the locks that
+            // a Git killed with its session, or with the executor, left behind; Git then runs once more, but not where it
+            // ran past its limit, since it would hold the mirror for as long again
             match put_back() {
                 Err(error)
                     if sandbox::unresolved(&error).is_none()
                         && error.kind() != io::ErrorKind::TimedOut =>
                 {
-                    let writable = make_writable(clone.path());
+                    let mended = mend_tree(clone.path(), PATH_LIMIT);
                     repositories::remove_locks(&clone.path().join(".git"));
-                    writable.and_then(|()| put_back())
+                    mended.and_then(|()| put_back())
                 }
                 put => put,
             }
@@ -1345,15 +1344,6 @@ fn fresh_directory(directory: &Path) -> Result<(), String> {
     fs::create_dir_all(directory).map_err(|error| format!("{}: {error}", directory.display()))
 }
 
-pub fn remove_tree(directory: &Path) -> io::Result<()> {
-    walk(directory, true)?;
-    match fs::remove_dir(directory) {
-        // a link in its place goes too
-        Err(error) if error.kind() == io::ErrorKind::NotADirectory => fs::remove_file(directory),
-        removed => removed,
-    }
-}
-
 // Removes everything at the root of a work folder but the directory `steps/`; a link in its place goes too.
 fn clear_root(folder: &Path) -> io::Result<()> {
     for entry in fs::read_dir(folder)? {
@@ -1368,68 +1358,7 @@ fn clear_root(folder: &Path) -> io::Result<()> {
 }
 
 fn make_writable(path: &Path) -> io::Result<()> {
-    walk(path, false)
-}
-
-// Gives the user every right on each directory of the tree and, where `empty` says so, removes all that is in it; a link
-// is neither followed nor changed. A session runs as the user of the executor and may leave a directory that takes no
-// write, as Go leaves its module cache, and a tree of any depth. So the walk does not call itself and holds one
-// directory open at a time, from which it goes back up by `..`.
-fn walk(path: &Path, empty: bool) -> io::Result<()> {
-    if !fs::symlink_metadata(path)?.is_dir() {
-        return Ok(());
-    }
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    // the directory of the name, and the names of those in it
-    let enter = |above: BorrowedFd, name: &OsStr| -> io::Result<(OwnedFd, Vec<OsString>)> {
-        let found = rustix::fs::statat(above, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        let mode = Mode::from_raw_mode(found.st_mode);
-        if !mode.contains(Mode::RWXU) {
-            rustix::fs::chmodat(above, name, mode | Mode::RWXU, AtFlags::empty())?;
-        }
-        let here = rustix::fs::openat(above, name, flags, Mode::empty())?;
-        let mut inside = Vec::new();
-        for entry in entries(&here)? {
-            let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                inside.push(entry.file_name());
-            } else if empty {
-                rustix::fs::unlinkat(&here, entry.file_name(), AtFlags::empty())?;
-            }
-        }
-        Ok((here, inside))
-    };
-    let identity = |directory: &OwnedFd| {
-        rustix::fs::fstat(directory).map(|found| (found.st_dev, found.st_ino))
-    };
-    let (mut here, mut inside) = enter(CWD, path.as_os_str())?;
-    // of each level above: which directory it is, the one that was entered in it and the others that are left
-    let mut above = Vec::new();
-    loop {
-        if let Some(name) = inside.pop() {
-            let level = identity(&here)?;
-            let (entered, its) = enter(here.as_fd(), &name)?;
-            here = entered;
-            above.push((level, name, mem::replace(&mut inside, its)));
-        } else if let Some((level, name, left)) = above.pop() {
-            here = rustix::fs::openat(&here, "..", flags, Mode::empty())?;
-            // where someone moved the directory meanwhile, the names that are left are not of this tree
-            if identity(&here)? != level {
-                return Err(io::Error::other("a directory was moved out of the tree"));
-            }
-            if empty {
-                rustix::fs::unlinkat(&here, &name, AtFlags::REMOVEDIR)?;
-            }
-            inside = left;
-        } else {
-            return Ok(());
-        }
-    }
-}
-
-// What an opened directory holds, wherever its path leads meanwhile.
-fn entries(directory: &OwnedFd) -> io::Result<fs::ReadDir> {
-    fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+    mend_tree(path, usize::MAX)
 }
 
 fn remove_file(path: &Path) -> Result<(), String> {
@@ -1621,11 +1550,12 @@ fn name(word: &str) -> Result<&str, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::{OsStr, OsString};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::mpsc;
 
-    use rustix::fs::RenameFlags;
+    use rustix::fs::{CWD, Mode, OFlags, RenameFlags};
 
     use super::*;
 
@@ -2236,28 +2166,6 @@ exit 1
             )
         );
         fs::remove_file(&log).unwrap();
-    }
-
-    #[test]
-    fn a_tree_with_a_directory_that_takes_no_write_is_removed_and_no_link_out_of_it_is_followed() {
-        let root = std::env::temp_dir().join(format!("remove-tree-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let (tree, outside) = (root.join("tree"), root.join("outside"));
-        fs::create_dir_all(tree.join("locked")).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-        fs::write(tree.join("locked/file"), "left by a session").unwrap();
-        std::os::unix::fs::symlink(&outside, tree.join("locked/link")).unwrap();
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        for directory in [&tree.join("locked"), &outside] {
-            fs::set_permissions(directory, fs::Permissions::from_mode(0o500)).unwrap();
-        }
-        remove_tree(&tree).unwrap();
-        assert!(!tree.exists());
-        std::os::unix::fs::symlink(&outside, &tree).unwrap();
-        remove_tree(&tree).unwrap();
-        assert!(!tree.is_symlink(), "a link in place of the tree stayed");
-        assert_eq!(mode(&outside), 0o500);
-        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

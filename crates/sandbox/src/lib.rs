@@ -3,6 +3,7 @@ mod environment;
 mod filter;
 mod mediator;
 mod relay;
+mod tree;
 
 use std::fmt;
 use std::io;
@@ -17,6 +18,7 @@ pub use bubblewrap::{
 };
 pub use environment::{PROXY, SESSION_HOME, session_environment};
 pub use mediator::{HostNetworks, permitted, refused_address};
+pub use tree::{entries, mend_tree, remove_tree};
 
 pub const BUBBLEWRAP: &str = "/usr/bin/bwrap";
 pub const ROLES_PROGRAM: &str = "/factory/bin/factory-executor";

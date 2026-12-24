@@ -253,7 +253,7 @@ fn pushed(options: &Options, order: &PushOrder) -> Result<Pushed, (&'static str,
 pub fn end(options: &Options, order: &EndOrder) -> EndReport {
     let removed = single(&order.work).and_then(|work| {
         let directory = options.state.join("works").join(work);
-        match session::remove_tree(&directory) {
+        match sandbox::remove_tree(&directory) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(format!("cannot remove {}: {error}", directory.display())),

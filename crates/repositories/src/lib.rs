@@ -595,7 +595,7 @@ fn in_verification(
 }
 
 fn fresh_directory(directory: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(directory) {
+    match sandbox::remove_tree(directory) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => fs::create_dir_all(directory),
     }
@@ -1268,6 +1268,24 @@ mod tests {
 
     fn plain_git_says_it_descends(clone: &WorkClone, start: &str, commit: &str) -> bool {
         plain_git(clone, &["merge-base", "--is-ancestor", start, commit])
+    }
+
+    #[test]
+    fn a_chain_of_directories_deeper_than_any_path_beside_the_bundle_holds_no_later_handover() {
+        let Some((root, clone, _, commit)) = rewritten_history("deep-bundle") else {
+            return;
+        };
+        // as a program leaves it that the session named in its clone, and that Git runs for an object it lacks
+        let mut chain = Command::new("sh");
+        chain.args(["-c", "mkdir -p $(printf 'd/%.0s' $(seq 15000))"]);
+        chain.current_dir(root.join("work/verification/api.bundle"));
+        let made = sandbox::run_unisolated(&mut chain).unwrap();
+        assert!(made.status.success(), "{made:?}");
+
+        let handed = clone.handed_back("factory/w1", &commit).unwrap();
+
+        assert_eq!(handed, Handed::Descends(commit));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

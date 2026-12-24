@@ -729,7 +729,7 @@ fn a_chain_of_directories_deeper_than_any_path_holds_no_later_session_and_no_cle
     scene(
         &factory,
         1,
-        r#"for place in "$HOME" "$COREPACK_HOME" "$folder/steps"; do
+        r#"for place in "$HOME" "$COREPACK_HOME" "$folder/steps" "$(repository api)"; do
     mkdir -p "$place"
     cd "$place"
     mkdir -p "$(printf 'd/%.0s' $(seq 15000))"
@@ -742,7 +742,7 @@ printf '{"verdict":"passed"}' > "$result"
     scene(&factory, 3, PASSED);
 
     factory.note(
-        "A session leaves such a chain in its home, in the cache and among the files of steps.",
+        "A session leaves such a chain in its home, in the cache, among the files of steps and in a clone.",
     );
     let run = file_build_work(&factory, REQUEST);
     assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
@@ -885,6 +885,8 @@ fn the_owner_reads_the_files_of_an_unfinished_step_also_while_another_session_ru
 mkdir -p "$folder/steps/notes"
 printf 'a note\n' > "$folder/steps/notes/one.md"
 ln -sf '{}' "$folder/steps/key"
+cd "$folder/steps"
+mkdir -p "$(printf 'd/%.0s' $(seq 15000))"
 exit 4
 "#,
         factory.path("secret").display()
