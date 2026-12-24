@@ -185,8 +185,8 @@ pub struct Waiting {
 pub struct Remembered {
     // the number of the pull request that a turn saw open, by repository
     open: BTreeMap<String, u64>,
-    // the repositories whose branch a turn of Open pull request pushed
-    pushed: BTreeSet<String>,
+    // when a turn of Open pull request first found the pull request open and behind its push, by repository
+    behind: BTreeMap<String, u64>,
     // whether the last poll of Wait for checks found every check green
     green: bool,
     // the repositories whose conflict that poll only asked for, as the hosting had not worked it out
@@ -432,7 +432,6 @@ impl<H: Hosting, P: Publisher> Operations<'_, H, P> {
         // shortcut: a description gets no links to the other pull requests of the work; add them with the works across several repositories.
         for (target, (title, body)) in targets.iter().zip(&descriptions) {
             let hosted = &target.hosted;
-            let pushed_before = self.remembered.pushed.contains(&hosted.name);
             let existing = match self.answered(|hosting| own(hosting, target)) {
                 Ok(existing) => existing,
                 Err(error) => return Ok(self.failed(hosted, &error)),
@@ -449,7 +448,6 @@ impl<H: Hosting, P: Publisher> Operations<'_, H, P> {
                     if let Err(error) = pushed {
                         return Ok(self.failed(hosted, &error));
                     }
-                    self.remembered.pushed.insert(hosted.name.clone());
                     let published = match existing {
                         // read again, since the owner may merge or close it during the push
                         Some(pull) if pull.state == PullState::Open => {
@@ -482,10 +480,17 @@ impl<H: Hosting, P: Publisher> Operations<'_, H, P> {
             self.remember(hosted, Some(&pull));
             // One that is merged before the hosting has brought it up to the push leaves this commit out. The next turn
             // takes the step from its top, where the commit gets a pull request of its own. An open one that is still
-            // behind the push of an earlier turn is left to the steps after, which judge its head.
+            // behind after one interval is left to the steps after, which judge its head. The interval begins once a
+            // turn finds it open, as a closed one shows no push, and goes by the clock, as a turn may come sooner.
             settled &= match pull.state {
                 PullState::Merged => pull.head == target.commit,
-                PullState::Open => pull.head == target.commit || pushed_before,
+                PullState::Open if pull.head != target.commit => {
+                    let now = (self.now)();
+                    let behind = &mut self.remembered.behind;
+                    let since = *behind.entry(hosted.name.clone()).or_insert(now);
+                    Duration::from_secs(now.saturating_sub(since)) >= self.waiting.interval
+                }
+                PullState::Open => true,
                 PullState::Closed => false,
             };
             lines.push_str(&format!(
@@ -1574,9 +1579,9 @@ mod tests {
             };
             let mut publisher = FakePublisher::default();
             let request = request_two(Operation::OpenPullRequest);
-            let mut turn = || run(&hosting, &mut publisher, 0, &request);
-            assert_eq!(turn(), NOT_YET);
-            (turn(), hosting.opened.take().len())
+            let mut turn = |now| run(&hosting, &mut publisher, now, &request);
+            assert_eq!(turn(0), NOT_YET);
+            (turn(10), hosting.opened.take().len())
         };
 
         // the owner merged it during the push, so the pushed commit gets one of its own, or closed it
@@ -1603,9 +1608,60 @@ mod tests {
         let hosting = hosting_two(open(BASE), open(BASE));
         let request = request_two(Operation::OpenPullRequest);
         cut(&hosting, &mut publisher, &request, "network");
-        let mut turn = || run(&hosting, &mut publisher, 0, &request);
-        assert_eq!(turn(), NOT_YET);
-        assert_eq!(verdict(&turn()), &PASSED);
+        let mut turn = |now| run(&hosting, &mut publisher, now, &request);
+        assert_eq!(turn(10), NOT_YET);
+        assert_eq!(verdict(&turn(20)), &PASSED);
+    }
+
+    #[test]
+    fn an_open_pull_request_behind_its_push_passes_the_step_only_after_an_interval_by_the_clock() {
+        // #7 holds the commit of the round before, and the hosting never brings it up to the push
+        let behind = |state| PullRequest {
+            state,
+            ..open(BASE)
+        };
+        let cut_short = |state, fails_at, spent_at| FakeHosting {
+            fails_at,
+            spent_at,
+            ..hosting_two(behind(state), open(WEB_COMMIT))
+        };
+        let by_hand = [PullState::Open, PullState::Closed, PullState::Open]
+            .map(|state| Ok((behind(state), Checks::Pending)));
+        // how the first turn ends, and how many seconds later the next one comes
+        for (story, hosting, wait) in [
+            (
+                "the push went to a closed one, and the request that opens it again failed",
+                cut_short(PullState::Closed, Some(2), None),
+                10,
+            ),
+            (
+                "the read after the push met the spent budget",
+                cut_short(PullState::Open, None, Some(2)),
+                1,
+            ),
+            (
+                "the read of #9 met the spent budget",
+                cut_short(PullState::Open, None, Some(3)),
+                1,
+            ),
+            (
+                "the owner closed it during the push and opened it again by hand",
+                FakeHosting {
+                    polls: RefCell::new(by_hand.into()),
+                    listed: RefCell::new([("web".into(), of_web(open(WEB_COMMIT)))].into()),
+                    ..FakeHosting::default()
+                },
+                10,
+            ),
+        ] {
+            let mut publisher = FakePublisher::default();
+            let mut request = request_two(Operation::OpenPullRequest);
+            reopening(&mut request, true);
+            let mut turn = |now| run(&hosting, &mut publisher, now, &request);
+            assert_eq!(turn(RESET), held(wait), "{story}");
+            assert_eq!(turn(RESET + wait), NOT_YET, "{story}");
+            assert_eq!(verdict(&turn(RESET + wait + 10)), &PASSED, "{story}");
+        }
     }
 
     #[test]
