@@ -55,12 +55,17 @@ for line in sys.stdin:
             send({"id": ident, "result": {"account": {"type": "chatgpt", "email": "fake", "planType": "plus"}, "requiresOpenaiAuth": True}})
     elif method == "thread/start":
         effort = (message["params"]["config"] or {}).get("model_reasoning_effort")
-        send({"id": ident, "result": {"thread": {"id": "main"}, "model": "gpt-6-luna", "reasoningEffort": None if effort == "dropped" else effort}})
+        # as Codex 0.170.0: an `ultra` the model lacks becomes its default, and any other word is read back as given
+        lacks = effort == "ultra" and message["params"]["model"] == "gpt-6-luna"
+        taken = None if effort in ("dropped", "dropped-unlisted") else "medium" if lacks else effort
+        send({"id": ident, "result": {"thread": {"id": "main"}, "model": "gpt-6-luna", "reasoningEffort": taken}})
     elif method == "model/list":
         models = {"gpt-6.2-sol": ["low", "ultra"], "gpt-6-luna": ["low", "medium", "high"]}
         if effort == "unsupported":
             models["gpt-6-luna"] = []
-        elif effort == "unlisted":
+        elif effort == "dropped":
+            models["gpt-6-luna"].append(effort)
+        elif effort in ("unlisted", "dropped-unlisted"):
             del models["gpt-6-luna"]
         send({"id": ident, "result": {"data": [{"id": model, "model": model, "supportedReasoningEfforts": [{"reasoningEffort": word, "description": ""} for word in efforts]} for model, efforts in models.items()], "nextCursor": None}})
     elif method == "account/rateLimits/read":

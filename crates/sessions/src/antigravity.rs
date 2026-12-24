@@ -34,7 +34,7 @@ pub fn antigravity() -> AcpConfiguration {
                 "oauth2.googleapis.com"
             ],
             "question_tool": "Run ask_question",
-            "versions": ["1.5.23"]
+            "versions": ["1.6.2"]
         })
         .to_string(),
     )

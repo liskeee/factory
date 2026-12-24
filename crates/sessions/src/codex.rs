@@ -174,14 +174,12 @@ impl CodexSession {
         let thread = &thread["result"];
         if let Some(effort) = launch.effort {
             let not_taken = format!("Codex did not take the effort {effort}");
-            if thread["reasoningEffort"] != effort {
-                return Err(io::Error::other(not_taken));
-            }
-            // Codex 0.170.0 reads back any word as given: one the model lacks runs as another or fails the turn unnamed
+            // Codex 0.170.0 turns an `ultra` that the model lacks into its default and reads any other word back as
+            // given, which then runs as another or fails the turn unnamed: the list tells what the model takes in both
             let models = json!({ "includeHidden": true, "limit": 100 });
             let models = self.request("model/list", models)?;
             let models = self.answer(models, "the list of its models")?;
-            // shortcut: an effort on a model that this one page of 100 does not name goes on unchecked, and a turn that
+            // shortcut: an effort on a model that this one page of 100 does not name goes on as given, and a turn that
             // fails for it ends the step with a reason that names no effort; read the error of the turn once one is met
             if let Some(efforts) = efforts(&models, launch.model)
                 && !efforts.contains(&effort)
@@ -194,6 +192,9 @@ impl CodexSession {
                 return Err(io::Error::other(format!(
                     "{not_taken}: {model} takes {takes}"
                 )));
+            }
+            if thread["reasoningEffort"] != effort {
+                return Err(io::Error::other(not_taken));
             }
         }
         self.server.thread = Some(

@@ -161,7 +161,7 @@ fn the_check_verifies_each_location_the_owner_named_in_a_fixed_order_and_changes
     program(&factory, "claude", "echo 9.9.9\nexit 1");
     program(&factory, "opencode", "");
     // nothing a session would record as a version
-    program(&factory, "agy", "echo '1.5.23\u{202e}'");
+    program(&factory, "agy", "echo '1.6.2\u{202e}'");
     fs::create_dir(factory.path("release")).unwrap();
     factory.write("release/codex", "");
     for (harness, location) in [

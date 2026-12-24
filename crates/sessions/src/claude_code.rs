@@ -25,7 +25,7 @@ pub const CLAUDE_CODE_CAPABILITIES: &[Capability] = &[
     Capability::LimitState,
     Capability::SkillDiscovery,
 ];
-pub const CLAUDE_CODE_VERSIONS: &[&str] = &["2.1.355"];
+pub const CLAUDE_CODE_VERSIONS: &[&str] = &["2.1.358"];
 
 const PROGRAM: &str = "/factory/harness/claude-code";
 const CONFIGURATION: &str = ".claude";

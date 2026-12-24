@@ -199,19 +199,30 @@ fn an_effort_is_set_on_the_thread_of_the_session() {
 
 #[test]
 fn an_effort_codex_does_not_take_ends_the_start_before_any_turn() {
-    let Some(root) = root("refused-effort", None) else {
-        return;
-    };
-    let refused = start(&root, Some("dropped")).err().unwrap();
-    assert_eq!(refused.to_string(), "Codex did not take the effort dropped");
-    let requests = root.lines("requests.jsonl");
-    assert_eq!(requests.last().unwrap()["method"], "thread/start");
+    // the fake Codex lists the model with the first effort, and does not list it at all for the second
+    for effort in ["dropped", "dropped-unlisted"] {
+        let Some(root) = root("refused-effort", None) else {
+            return;
+        };
+        let refused = start(&root, Some(effort)).err().unwrap();
+        assert_eq!(
+            refused.to_string(),
+            format!("Codex did not take the effort {effort}")
+        );
+        let requests = root.lines("requests.jsonl");
+        assert_eq!(requests.last().unwrap()["method"], "model/list");
+    }
 }
 
 #[test]
 fn an_effort_the_model_does_not_take_ends_the_start_before_any_turn_and_names_those_it_takes() {
-    // for the second effort the fake Codex lists the model with none
-    for (effort, takes) in [("ultra", "low, medium, high"), ("unsupported", "no effort")] {
+    // the fake Codex reads the first effort back as another and the others as given, and lists the model with none for
+    // the last
+    for (effort, takes) in [
+        ("ultra", "low, medium, high"),
+        ("bogus", "low, medium, high"),
+        ("unsupported", "no effort"),
+    ] {
         let Some(root) = root("wrong-effort", None) else {
             return;
         };

@@ -107,7 +107,7 @@ fn the_owner_adds_a_harness_by_configuration_and_sees_every_harness() {
          \x20 strong    gemini-4-neon, effort high\n\
          \x20 standard  gemini-4-carbon, effort medium\n\
          \x20 fast      gemini-4-hydrogen, effort medium\n\
-         versions: run against 1.5.23, installed unknown\n\
+         versions: run against 1.6.2, installed unknown\n\
          limits: unknown\n"
     );
     refused(&factory, &["harness", "show", "kilo"], "unknown-harness");
