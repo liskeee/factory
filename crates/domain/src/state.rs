@@ -158,16 +158,36 @@ pub enum StopReason {
     RoundLimit,
     NoWayBack,
     Unfinished,
-    ConflictReturned { repository: String, base: String },
-    ChecksWithoutResult { cause: String },
-    PullRequestClosed { repository: String },
-    HostingRefused { cause: String },
+    ConflictReturned {
+        repository: String,
+        base: String,
+    },
+    ChecksWithoutResult {
+        cause: String,
+    },
+    PullRequestClosed {
+        repository: String,
+    },
+    HostingRefused {
+        cause: String,
+        // the repositories whose pull request the operation had found open before the refusal
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        open: Vec<String>,
+    },
     // a merged pull request is not undone, so the work does not go back; `repository` is the last one merged
-    MergeIncomplete { repository: String, cause: String },
+    MergeIncomplete {
+        repository: String,
+        cause: String,
+    },
     // the machine of the executor could not prepare the first session of a step
     NoCommitIdentity,
-    ToolchainInstallFailed { toolchain: String, cause: String },
-    HostToolMissing { tool: String },
+    ToolchainInstallFailed {
+        toolchain: String,
+        cause: String,
+    },
+    HostToolMissing {
+        tool: String,
+    },
     // a call of the question tool the adapter cannot read; the entry of the session names the tool and the input
     UnreadableQuestion,
     // a harness killed by a signal from outside the factory; the entry of the session names it and quotes the log,
@@ -1622,6 +1642,7 @@ mod tests {
         };
         let refused = StopReason::HostingRefused {
             cause: "no right to push".into(),
+            open: Vec::new(),
         };
         let no_result = StopReason::ChecksWithoutResult {
             cause: "the checks did not end within 3600 s".into(),
@@ -2621,6 +2642,7 @@ mod tests {
             },
             StopReason::HostingRefused {
                 cause: "the mirror of api was refused".into(),
+                open: Vec::new(),
             },
         ];
         for (events, reason) in [
@@ -2704,6 +2726,7 @@ mod tests {
             step: 1,
             reason: StopReason::HostingRefused {
                 cause: "no right to push".into(),
+                open: Vec::new(),
             },
         });
         events.push(Event::WorkRetried {

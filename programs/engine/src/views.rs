@@ -400,7 +400,7 @@ fn stop_reason(work: &Work, reason: &StopReason) -> String {
         StopReason::PullRequestClosed { repository } => {
             format!("the pull request of {repository} was closed without a merge")
         }
-        StopReason::HostingRefused { cause } => format!("the hosting refused: {cause}"),
+        StopReason::HostingRefused { cause, .. } => format!("the hosting refused: {cause}"),
         StopReason::MergeIncomplete { repository, cause } => {
             format!("the merge stopped after {repository}: {cause}")
         }

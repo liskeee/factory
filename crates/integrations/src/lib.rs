@@ -783,7 +783,9 @@ mod tests {
             };
             judged("GET", "/repos/o/r", answer, 1_000).err()
         };
-        assert!(matches!(answered(401), Some(HostingError::Login(_))));
+        // the text alone: the stop of a step adds the advice to log in, which a cleanup cannot give
+        let login = "GET /repos/o/r answered 401: Resource not accessible by personal access token";
+        assert_eq!(answered(401), Some(HostingError::Login(login.into())));
         assert!(matches!(answered(403), Some(HostingError::Refused(_))));
         assert!(matches!(answered(429), Some(HostingError::Transient(_))));
     }

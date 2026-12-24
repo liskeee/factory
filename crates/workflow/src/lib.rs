@@ -34,6 +34,8 @@ pub struct StepRepository {
     pub commit: Option<String>,
     // the number of the pull request of the work, once an operation recorded it
     pub pull_request: Option<u64>,
+    // the owner answered the stop at a closed pull request, so the operation opens this one again if it is closed
+    pub reopen: bool,
 }
 
 impl StepRepository {
@@ -49,6 +51,7 @@ impl StepRepository {
                 .pull_requests
                 .get(&repository.name)
                 .map(|pull| pull.number),
+            reopen: reopens(work, &repository.name),
         }
     }
 }
@@ -74,8 +77,6 @@ pub struct StepRequest {
     pub visit: u32,
     pub start: Start,
     pub start_reason: StartReason,
-    // the owner answered the stop at a closed pull request, so the operation opens it again
-    pub reopen: bool,
     // how long the work has waited at the step since the event in the store that set it there
     pub waited: Duration,
     pub reason: Option<String>,
@@ -1303,7 +1304,6 @@ impl<S: Store> Factory<S> {
             visit: work.visit(step),
             start,
             start_reason: work.start_reason(step),
-            reopen: reopens(work),
             waited: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1677,15 +1677,17 @@ fn visit<'a>(moves: &'a [&'a Entry], step: &str) -> (Option<&'a Entry>, Vec<&'a 
     (rest.last().copied(), answers)
 }
 
-// Whether the owner answered a stop at a closed pull request and no operation has found the pull requests of the work
-// open since. One that ended its step has, and so has one whose checks gave no result, but an Open pull request that did
-// not pass asked the hosting for nothing. The retry of an incomplete merge opens none again.
-// shortcut: a refusal does not say what its operation found before it, so a pull request that was opened again ahead of
-// the refusal and closed by the owner once more is opened again too; let the stop say it once an owner meets that
-fn reopens(work: &Work) -> bool {
+// Whether the owner answered a stop at a closed pull request and no operation has found that of the repository open
+// since. One that ended its step has, and so has one whose checks gave no result, but an Open pull request that did not
+// pass asked the hosting for nothing. A refusal names those that its operation had found open. The retry of an
+// incomplete merge opens none again.
+fn reopens(work: &Work, repository: &str) -> bool {
     let known = |entry: &Entry| match entry {
         Entry::Stop { reason, .. } => match reason {
             StopReason::PullRequestClosed { .. } => Some(true),
+            StopReason::HostingRefused { open, .. } => {
+                open.iter().any(|name| name == repository).then_some(false)
+            }
             StopReason::ChecksWithoutResult { .. } | StopReason::MergeIncomplete { .. } => {
                 Some(false)
             }
@@ -2509,7 +2511,13 @@ operation merge back=Build
                 "closed" => vec![stopped(StopReason::PullRequestClosed {
                     repository: "api".into(),
                 })],
-                "refused" => vec![stopped(StopReason::HostingRefused { cause: cause() })],
+                "refused" | "refused-api" | "refused-web" => {
+                    let open = word.strip_prefix("refused-").map(str::to_string);
+                    vec![stopped(StopReason::HostingRefused {
+                        cause: cause(),
+                        open: open.into_iter().collect(),
+                    })]
+                }
                 "no-result" => vec![stopped(StopReason::ChecksWithoutResult { cause: cause() })],
                 "incomplete" => vec![stopped(StopReason::MergeIncomplete {
                     repository: "web".into(),
@@ -2537,6 +2545,11 @@ operation merge back=Build
             ("closed retry not-passed passed", false),
             ("closed retry no-result retry", false),
             ("closed retry passed refused retry", false),
+            // refused only after the operation had found the pull request of api open, or that of web alone
+            ("closed retry refused-api retry", false),
+            ("closed retry refused-api retry refused retry", false),
+            ("closed retry refused-web retry", true),
+            ("closed retry refused-api retry closed retry", true),
             // Merge finds it closed
             ("passed closed retry incomplete retry", false),
         ] {
@@ -2550,7 +2563,7 @@ operation merge back=Build
                 let step = state(&told).works[0].status.step().unwrap();
                 told.extend(events(word, step));
             }
-            assert_eq!(reopens(&state(&told).works[0]), reopened, "{story}");
+            assert_eq!(reopens(&state(&told).works[0], "api"), reopened, "{story}");
         }
     }
 }

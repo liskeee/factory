@@ -161,7 +161,10 @@ impl LocalExecutor {
                         StopReason::ToolchainInstallFailed { toolchain, cause }
                     }
                     MachineStop::HostToolMissing { tool } => StopReason::HostToolMissing { tool },
-                    MachineStop::HostingRefused { cause } => StopReason::HostingRefused { cause },
+                    MachineStop::HostingRefused { cause } => StopReason::HostingRefused {
+                        cause,
+                        open: Vec::new(),
+                    },
                 }))
             }
             PrepareReport::Failed { reason } => {
@@ -691,7 +694,7 @@ fn handed_over(
 fn escaped_end(mut end: StepEnd) -> StepEnd {
     match &mut end {
         StepEnd::Stopped(
-            StopReason::HostingRefused { cause }
+            StopReason::HostingRefused { cause, .. }
             | StopReason::ChecksWithoutResult { cause }
             | StopReason::MergeIncomplete { cause, .. },
         ) => *cause = contracts::escaped(cause),
@@ -742,6 +745,7 @@ mod tests {
                 },
                 StopReason::HostingRefused {
                     cause: cause.into(),
+                    open: Vec::new(),
                 },
                 StopReason::MergeIncomplete {
                     repository: "api".into(),
@@ -853,7 +857,6 @@ mod tests {
             visit: 1,
             start: Start::First,
             start_reason: domain::StartReason::FirstRun,
-            reopen: false,
             waited: Duration::ZERO,
             reason: None,
             answered: Vec::new(),

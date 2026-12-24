@@ -2584,7 +2584,7 @@ fn a_wait_for_checks_stops_at_each_close_of_its_pull_request_and_ends_between_tw
     ) else {
         return;
     };
-    program(&factory, "gh", "echo token");
+    program(&factory, "gh", "[ ! -e scenes/logged-out ] && echo token");
     // the pull request on the commit of the session and its one check, in the states that the test leaves them in
     program(
         &factory,
@@ -2633,24 +2633,40 @@ printf 'HTTP/1.1 200 OK\r\n\r\n%s' "$found""#,
     assert!(shown.contains(refusal), "{shown}");
     fs::remove_file(factory.path("scenes/gone")).unwrap();
 
+    // answers with `retry`, lets the owner write the file once the pull request is open again, and gives the next stop
+    let retried = |openings: usize, file: &str, text: &str| {
+        let waiting = factory.begin(&["work", "retry", "w1", "--wait"]);
+        let opened = (0..1500).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            asked("\"PATCH\"") == openings
+        });
+        assert!(opened, "the retry did not open the pull request again");
+        factory.write(file, text);
+        let run = waiting.finish(&factory);
+        assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+        run.stdout
+    };
     factory.note("The owner restores the branch. The retry opens the pull request again, and the owner closes it once more.");
-    let waiting = factory.begin(&["work", "retry", "w1", "--wait"]);
-    let opened = (0..1500).any(|_| {
-        thread::sleep(Duration::from_millis(20));
-        asked("\"PATCH\"") > 0
-    });
-    assert!(opened, "the retry did not open the pull request again");
-    factory.write("scenes/pull", "closed\n");
-    let run = waiting.finish(&factory);
-    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
-    assert!(run.stdout.contains(closed), "{}", run.stdout);
-    assert_eq!(asked("\"PATCH\""), 1);
+    let shown = retried(1, "scenes/pull", "closed\n");
+    assert!(shown.contains(closed), "{shown}");
 
-    factory.note("The next retry opens it again too, and two polls in a row find the check green.");
+    factory.note("The next retry opens it again too, and then the login of `gh` ends.");
+    let shown = retried(2, "scenes/logged-out", "");
+    let refusal = "stopped at wait-for-checks: the hosting refused: the hosting login of `gh`";
+    assert!(shown.contains(refusal), "{shown}");
+
+    factory.note("The owner closes it again and logs in. The answer to the refusal opens nothing the owner has closed since.");
+    factory.write("scenes/pull", "closed\n");
+    fs::remove_file(factory.path("scenes/logged-out")).unwrap();
+    let shown = factory.exits(11, &["work", "retry", "w1", "--wait"]);
+    assert!(shown.contains(closed), "{shown}");
+    assert_eq!(asked("\"PATCH\""), 2);
+
+    factory.note("The next retry does, and two polls in a row find the check green.");
     factory.write("scenes/check", "completed\n");
     let shown = factory.exits(0, &["work", "retry", "w1", "--wait"]);
     assert!(shown.contains("status: ended\n"), "{shown}");
-    assert_eq!(asked("\"PATCH\""), 2);
+    assert_eq!(asked("\"PATCH\""), 3);
     assert_eq!(asked("/status?"), 2);
 
     factory.note("The check of w2 does not end, and the owner ends the work between two polls.");

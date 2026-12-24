@@ -1084,6 +1084,7 @@ fn outcomes_of_the_hosting_outside_the_change_stop_the_work_for_the_owner() {
         "open-pull-request",
         StepEnd::Stopped(StopReason::HostingRefused {
             cause: "the branch is protected (repository api)".into(),
+            open: Vec::new(),
         }),
     );
     let run = file_hosted(&factory);
@@ -1124,7 +1125,7 @@ fn outcomes_of_the_hosting_outside_the_change_stop_the_work_for_the_owner() {
         "{}",
         run.stdout
     );
-    assert!(!stand_in.last_seen("open-pull-request").reopen);
+    assert!(!stand_in.last_seen("open-pull-request").repositories[0].reopen);
 
     factory.note("The owner retries: the factory opens the pull request again, and its checks give no result.");
     stand_in.then_end(
@@ -1143,7 +1144,7 @@ fn outcomes_of_the_hosting_outside_the_change_stop_the_work_for_the_owner() {
     );
     let retried = stand_in.last_seen("wait-for-checks");
     assert!(
-        retried.reopen,
+        retried.repositories[0].reopen,
         "the retry of a closed pull request opens it again"
     );
     assert_eq!(retried.visit, 2);
