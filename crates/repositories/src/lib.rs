@@ -738,7 +738,8 @@ mod tests {
         fs::create_dir_all(&origin).unwrap();
         host_git(&origin, &["init", "--quiet", "--initial-branch=main"]).unwrap();
         fs::write(origin.join(".gitignore"), "cache/\n").unwrap();
-        fs::write(origin.join("readme.md"), "base\n").unwrap();
+        // its path, so that two repositories made in the same second do not share this commit
+        fs::write(origin.join("readme.md"), root.display().to_string()).unwrap();
         commit_all(&origin, "base");
         origin
     }
@@ -1058,7 +1059,9 @@ mod tests {
         fs::write(library.join("readme.md"), "library\n").unwrap();
         commit_all(&library, "library");
         let library = format!("file://{}", library.display());
-        let fetch = ["fetch", "--quiet", "--depth=1", &library, "main:library"];
+        host_git(clone.path(), &["remote", "add", "library", &library]).unwrap();
+        // into the branch `library`, and Git brings `library/main` of the remote up to date with it
+        let fetch = ["fetch", "--quiet", "--depth=1", "library", "main:library"];
         host_git(clone.path(), &fetch).unwrap();
 
         for reference in ["main", "+main:refs/remotes/origin/main"] {
