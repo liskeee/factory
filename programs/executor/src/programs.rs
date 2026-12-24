@@ -4,7 +4,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, BufReader, Read};
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -14,8 +14,7 @@ use std::time::{Duration, Instant};
 use crate::session::{CLAUDE_CODE, CODEX, STAND_IN};
 use crate::{Options, locks, readiness};
 use contracts::{
-    Failure, FieldProblem, Hello, MachineGreeting, ProtocolRange, Reply, Request, Response,
-    read_message, write_message,
+    Failure, FieldProblem, ProtocolRange, Reply, Request, Response, read_message, write_message,
 };
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
@@ -293,36 +292,16 @@ fn version(harness: &str, names: &Names, location: PathBuf) -> io::Result<Option
 }
 
 pub fn serve(options: &Options, stream: UnixStream) -> io::Result<()> {
-    contracts::verify_peer(&stream)?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut writer = stream;
-    let invalid = |error: contracts::ChannelError| io::Error::other(error.to_string());
-    let hello: Hello = read_message(&mut reader).map_err(invalid)?;
-    let Some(protocol) = ProtocolRange::supported().select(&hello.protocol) else {
-        let refusal = Failure {
-            code: "protocol-incompatible".into(),
-            description: format!(
-                "the control channel of factory-executor {} speaks protocol {}..{}, {} {} asked for {}..{}",
-                crate::VERSION,
-                contracts::PROTOCOL_MIN,
-                contracts::PROTOCOL_MAX,
-                hello.component,
-                hello.version,
-                hello.protocol.min,
-                hello.protocol.max
-            ),
-            retry_safe: true,
-            problems: Vec::new(),
-        };
-        return write_message(&mut writer, &MachineGreeting::Refused(refusal));
+    let speaks = format!(
+        "the control channel of factory-executor {} speaks protocol",
+        crate::VERSION
+    );
+    let supported = ProtocolRange::supported();
+    let opened = contracts::greet(stream, &speaks, &supported, crate::welcome)?;
+    let Some((mut reader, mut writer)) = opened else {
+        return Ok(());
     };
-    write_message(
-        &mut writer,
-        &MachineGreeting::Welcome {
-            executor_version: crate::VERSION.into(),
-            protocol,
-        },
-    )?;
+    let invalid = |error: contracts::ChannelError| io::Error::other(error.to_string());
     let response = match read_message::<Request>(&mut reader).map_err(invalid)? {
         Request::NameHarnessProgram { harness, path } => match name(options, &harness, &path) {
             Ok(()) => Response::Ok(Reply::Done),
@@ -343,6 +322,10 @@ pub fn serve(options: &Options, stream: UnixStream) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::BufReader;
+
+    use contracts::{Hello, MachineGreeting};
+
     use super::*;
 
     // an executor of a user whose home is `home/owner` of the directory, which also holds a `release`

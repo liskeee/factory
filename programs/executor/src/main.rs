@@ -5,7 +5,7 @@ mod readiness;
 mod session;
 
 use std::fs::{self, File, TryLockError};
-use std::io::{self, BufReader};
+use std::io;
 use std::net::Shutdown;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use contracts::{
-    Failure, Hello, Instance, MachineGreeting, Order, PrepareReport, PushReport, SessionReport,
+    Failure, Instance, MachineGreeting, Order, PrepareReport, PushReport, SessionReport,
     UNRESOLVED_EXECUTION, read_message, write_message,
 };
 
@@ -180,37 +180,22 @@ impl Drop for Closing {
     }
 }
 
+// the greeting on both sockets of the executor
+fn welcome(protocol: u32) -> MachineGreeting {
+    MachineGreeting::Welcome {
+        executor_version: VERSION.into(),
+        protocol,
+    }
+}
+
 fn serve(options: &Options, stream: UnixStream) -> io::Result<()> {
     let _closing = Closing(stream.try_clone()?);
-    contracts::verify_peer(&stream)?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut writer = stream;
-    let hello: Hello =
-        read_message(&mut reader).map_err(|error| io::Error::other(error.to_string()))?;
-    let Some(protocol) = contracts::machine_protocol().select(&hello.protocol) else {
-        let refusal = Failure {
-            code: "protocol-incompatible".into(),
-            description: format!(
-                "factory-executor {VERSION} speaks machine protocol {}..{}, {} {} asked for {}..{}",
-                contracts::MACHINE_PROTOCOL_MIN,
-                contracts::MACHINE_PROTOCOL_MAX,
-                hello.component,
-                hello.version,
-                hello.protocol.min,
-                hello.protocol.max
-            ),
-            retry_safe: true,
-            problems: Vec::new(),
-        };
-        return write_message(&mut writer, &MachineGreeting::Refused(refusal));
+    let speaks = format!("factory-executor {VERSION} speaks machine protocol");
+    let supported = contracts::machine_protocol();
+    let Some((mut reader, mut writer)) = contracts::greet(stream, &speaks, &supported, welcome)?
+    else {
+        return Ok(());
     };
-    write_message(
-        &mut writer,
-        &MachineGreeting::Welcome {
-            executor_version: VERSION.into(),
-            protocol,
-        },
-    )?;
     match read_message::<Order>(&mut reader) {
         Ok(order) => carry_out(options, order, writer),
         Err(error) => {
@@ -291,13 +276,13 @@ fn status_after(written: io::Result<()>, refused: Option<Failure>) -> Option<i32
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::fs::OpenOptionsExt;
     use std::process::Command;
     use std::sync::mpsc;
     use std::thread;
 
-    use contracts::SessionOrder;
+    use contracts::{Hello, SessionOrder};
     use rustix::fs::{CWD, FileType, Mode, OFlags};
 
     use super::*;

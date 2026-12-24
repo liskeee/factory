@@ -783,17 +783,19 @@ fn run(instance: &Instance, plan: Plan, json: bool) -> Result<ExitCode, Failure>
             let mut reply = client::send(instance, request)?;
             let views = match &mut reply {
                 Reply::Harness(view) => std::slice::from_mut(&mut **view),
-                Reply::Harnesses { harnesses } => harnesses.as_mut_slice(),
+                // a line of the list shows no location
+                Reply::Harnesses { harnesses } if json => harnesses.as_mut_slice(),
                 _ => &mut [],
             };
             for view in views {
-                // no executor on this machine names no location
                 let asked = Request::ShowHarnessProgram {
                     harness: view.harness.clone(),
                 };
-                if let Ok(Reply::HarnessProgram { program }) = client::send(instance, asked) {
-                    view.program = program;
-                }
+                // no executor on this machine names no location, and one that hangs is waited for once
+                let Ok(Reply::HarnessProgram { program }) = client::send(instance, asked) else {
+                    break;
+                };
+                view.program = program;
             }
             let Some(work) = wait_for else {
                 output::reply(&reply, &done, json)?;
@@ -880,7 +882,7 @@ fn exit_status(status: &StatusView, ending: bool) -> Option<u8> {
 fn lost(work: &str, failure: Failure) -> Failure {
     if !matches!(
         failure.code.as_str(),
-        "engine-unreachable" | "connection-lost"
+        "engine-unreachable" | "foreign-peer" | "connection-lost"
     ) {
         return failure;
     }

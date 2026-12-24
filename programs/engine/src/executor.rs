@@ -7,11 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use contracts::{
-    EndOrder, EndReport, FILE_LIMIT, Failure, FolderFile, Hello, MachineGreeting, MachineStop,
-    Order, PrepareOrder, PrepareReport, Progress, PushOrder, PushReport, RepositoryAtStep,
-    RepositoryCommit, RepositoryToPrepare, SessionCause, SessionMessage, SessionOrder,
-    SessionReport, SessionStart, SessionUsage, StepResult, UnfinishedOrder, UnfinishedReport,
-    read_message, write_message,
+    EndOrder, EndReport, FILE_LIMIT, Failure, FolderFile, Hello, MachineStop, Order, PrepareOrder,
+    PrepareReport, Progress, PushOrder, PushReport, RepositoryAtStep, RepositoryCommit,
+    RepositoryToPrepare, SessionCause, SessionMessage, SessionOrder, SessionReport, SessionStart,
+    SessionUsage, StepResult, UnfinishedOrder, UnfinishedReport, read_message, write_message,
 };
 use domain::{
     Asked, Cause, LimitWindow, Operation, REQUEST_FILE, RecordedCommit, STEPS_PART, StepKind,
@@ -252,21 +251,13 @@ impl Drop for Connection {
 
 // nothing is ordered until the executor has welcomed the engine
 fn connect(channel: &Path) -> Result<Connection, String> {
-    let stream = UnixStream::connect(channel)
-        .map_err(|error| format!("no executor at {}: {error}", channel.display()))?;
-    contracts::verify_peer(&stream).map_err(|error| error.to_string())?;
-    let mut reader = BufReader::new(stream.try_clone().map_err(|error| error.to_string())?);
-    let mut writer = stream;
     let hello = Hello {
         component: "factory-engine".into(),
         version: VERSION.into(),
         protocol: contracts::machine_protocol(),
     };
-    write_message(&mut writer, &hello).map_err(|error| error.to_string())?;
-    match read_message::<MachineGreeting>(&mut reader).map_err(|error| error.to_string())? {
-        MachineGreeting::Welcome { .. } => {}
-        MachineGreeting::Refused(failure) => return Err(failure.description),
-    }
+    let (reader, writer) =
+        contracts::connect(channel, "executor", &hello).map_err(|failure| failure.description)?;
     Ok(Connection { reader, writer })
 }
 
@@ -750,6 +741,7 @@ mod tests {
     use std::process::Command;
     use std::time::Instant;
 
+    use contracts::MachineGreeting;
     use domain::RecordedPullRequest;
 
     use super::*;

@@ -10,6 +10,7 @@ mod hosting;
 mod instances;
 mod library;
 mod opencode;
+mod peers;
 mod projects;
 mod remarks;
 mod session_limit;

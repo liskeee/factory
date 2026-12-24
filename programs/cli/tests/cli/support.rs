@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::Duration;
 
-use contracts::{Greeting, Hello, ProtocolRange, Request, Response};
+use contracts::{Hello, ProtocolRange, Request, Response};
 use domain::{Asked, Event, State, StepKind, Usage, Verdict};
 use serde_json::Value;
 use workflow::{
@@ -543,9 +543,10 @@ fn program(name: &str) -> PathBuf {
     Path::new(env!("CARGO_BIN_EXE_factory")).with_file_name(name)
 }
 
+// The socket of a program that was killed stays, so only a connection that is taken tells that the new one listens.
 fn wait_for(channel: &Path, log: &Path) {
     for _ in 0..500 {
-        if channel.exists() {
+        if UnixStream::connect(channel).is_ok() {
             return;
         }
         thread::sleep(Duration::from_millis(10));
@@ -648,6 +649,24 @@ impl Factory {
         process.child.wait().unwrap().code()
     }
 
+    // the program stands still, as one that hangs, until `thaw`; gives its process id
+    pub fn freeze(&mut self, name: &str) -> libc::pid_t {
+        let pid = self.process(name).child.id() as libc::pid_t;
+        let mut status = 0;
+        // the system tells of the stop once every thread of the program stands
+        unsafe {
+            assert_eq!(libc::kill(pid, libc::SIGSTOP), 0);
+            assert_eq!(libc::waitpid(pid, &mut status, libc::WUNTRACED), pid);
+        }
+        assert!(libc::WIFSTOPPED(status), "{name} ended before: {status}");
+        pid
+    }
+
+    pub fn thaw(&mut self, name: &str) {
+        let pid = self.process(name).child.id() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    }
+
     pub fn start_again(&mut self, name: &str) {
         self.start_again_behind(name, &[]);
     }
@@ -656,7 +675,6 @@ impl Factory {
     pub fn start_again_behind(&mut self, name: &str, front: &[&str]) {
         let process = self.process(name);
         let (variables, channel) = (process.variables.clone(), process.channel.clone());
-        let _ = fs::remove_file(self.root.join(&channel));
         let child = self.launch(front, name, &variables, &channel);
         self.process(name).child = child;
     }
@@ -856,16 +874,13 @@ impl Factory {
 
     // the answer of the engine to a request that no command of the CLI sends
     pub fn exchange(&self, request: Request) -> Response {
-        let stream = UnixStream::connect(self.path("run/factory/engine.sock")).unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut writer = stream;
         let hello = Hello {
             component: "test".into(),
             version: "0".into(),
             protocol: ProtocolRange::supported(),
         };
-        contracts::write_message(&mut writer, &hello).unwrap();
-        let _: Greeting = contracts::read_message(&mut reader).unwrap();
+        let channel = self.path("run/factory/engine.sock");
+        let (mut reader, mut writer) = contracts::connect(&channel, "engine", &hello).unwrap();
         contracts::write_message(&mut writer, &request).unwrap();
         contracts::read_message(&mut reader).unwrap()
     }

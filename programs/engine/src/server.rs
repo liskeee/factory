@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::io::{self, BufReader};
+use std::io;
 use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -8,8 +8,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use contracts::{
-    Failure, FileView, Greeting, Hello, Instance, ProtocolRange, Reply, Request, Response,
-    read_message, write_message,
+    Failure, FileView, Greeting, Instance, ProtocolRange, Reply, Request, Response, read_message,
+    write_message,
 };
 use workflow::{Machine, Problem, Refusal, UnfinishedFiles};
 
@@ -168,35 +168,16 @@ fn said(death: Box<dyn Any + Send>) -> String {
 }
 
 fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
-    contracts::verify_peer(&stream)?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut writer = stream;
-    let hello: Hello =
-        read_message(&mut reader).map_err(|error| io::Error::other(error.to_string()))?;
-    let Some(protocol) = ProtocolRange::supported().select(&hello.protocol) else {
-        let refusal = Failure {
-            code: "protocol-incompatible".into(),
-            description: format!(
-                "factory-engine {VERSION} speaks protocol {}..{}, {} {} asked for {}..{}",
-                contracts::PROTOCOL_MIN,
-                contracts::PROTOCOL_MAX,
-                hello.component,
-                hello.version,
-                hello.protocol.min,
-                hello.protocol.max
-            ),
-            retry_safe: true,
-            problems: Vec::new(),
-        };
-        return write_message(&mut writer, &Greeting::Refused(refusal));
+    let speaks = format!("factory-engine {VERSION} speaks protocol");
+    let welcome = |protocol| Greeting::Welcome {
+        engine_version: VERSION.into(),
+        protocol,
     };
-    write_message(
-        &mut writer,
-        &Greeting::Welcome {
-            engine_version: VERSION.into(),
-            protocol,
-        },
-    )?;
+    let supported = ProtocolRange::supported();
+    let opened = contracts::greet(stream, &speaks, &supported, welcome)?;
+    let Some((mut reader, mut writer)) = opened else {
+        return Ok(());
+    };
     let response = match read_message::<Request>(&mut reader) {
         Ok(Request::UnfinishedFiles { work, path }) => {
             match unfinished_files(shared, &work, path.as_deref()) {

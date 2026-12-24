@@ -1,15 +1,28 @@
 use std::fmt;
-use std::fs::{self, DirBuilder};
-use std::io::{self, BufRead, Read, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::fs::{self, DirBuilder, File, TryLockError};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+use rustix::process::Pid;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::{Failure, Greeting, Hello, ProtocolRange};
 
 pub const MESSAGE_LIMIT: u64 = 1 << 30;
+
+// How long a program that asks waits for its peer to take the connection and greet it. A healthy one does so at once,
+// since a greeting waits for nothing that a command or a session holds. Nothing else on a channel has a limit.
+const GREETING_LIMIT: Duration = Duration::from_secs(10);
+
+// the two halves of an open connection
+type Connection = (BufReader<UnixStream>, UnixStream);
 
 #[derive(Debug)]
 pub enum ChannelError {
@@ -27,6 +40,12 @@ impl fmt::Display for ChannelError {
             ChannelError::TooLarge => write!(f, "a message is larger than {MESSAGE_LIMIT} bytes"),
             ChannelError::Invalid(error) => write!(f, "invalid message: {error}"),
         }
+    }
+}
+
+impl From<io::Error> for ChannelError {
+    fn from(error: io::Error) -> ChannelError {
+        ChannelError::Io(error)
     }
 }
 
@@ -66,23 +85,226 @@ pub fn login_token(output: io::Result<Output>) -> Result<String, String> {
     ))
 }
 
+// Publishes the socket of a program that is ready. It comes to its path whole, once it listens, and stays there after
+// the end of its program, so that none deletes the socket of the one after it. A socket on which nobody takes a
+// connection is replaced, and one that is served is left to its process, also where that one hangs.
 pub fn bind_private(channel: &Path) -> io::Result<UnixListener> {
+    bind_within(GREETING_LIMIT, channel)
+}
+
+fn bind_within(limit: Duration, channel: &Path) -> io::Result<UnixListener> {
     let directory = channel
         .parent()
         .ok_or_else(|| io::Error::other("the channel has no directory"))?;
-    DirBuilder::new()
+    let made = DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(directory)?;
-    if channel.exists() {
-        fs::remove_file(channel)?;
+        .create(directory);
+    // the check tells what else stands there
+    if let Err(error) = made
+        && error.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(error);
     }
-    UnixListener::bind(channel)
+    verify_directory(directory)?;
+    // Of two programs that start at once, the second looks once the first has its socket at the path. The first may need
+    // the whole limit for its own look, so one that hangs in its start is given up after twice as long.
+    let turn = File::open(directory)?;
+    let given_up = Instant::now() + 2 * limit;
+    while let Err(error) = turn.try_lock() {
+        let TryLockError::WouldBlock = error else {
+            return Err(error.into());
+        };
+        if Instant::now() > given_up {
+            let (path, seconds) = (directory.display(), 2 * limit.as_secs());
+            return Err(io::Error::other(format!(
+                "another program that starts has held the channel directory {path} for {seconds} s"
+            )));
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    let path = channel.display();
+    let unserved = [io::ErrorKind::NotFound, io::ErrorKind::ConnectionRefused];
+    match reach(channel, limit) {
+        Err(error) if unserved.contains(&error.kind()) => {}
+        Err(error) => {
+            let told = format!("cannot tell whether a process serves {path}: {error}");
+            return Err(io::Error::other(told));
+        }
+        Ok(served) => {
+            let process = verify_peer(&served)?;
+            let told = format!("process {process} already serves {path}");
+            return Err(io::Error::other(told));
+        }
+    }
+    let draft = channel.with_extension("new");
+    if let Err(error) = fs::remove_file(&draft)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
+    let listener = UnixListener::bind(&draft)?;
+    fs::rename(&draft, channel)?;
+    Ok(listener)
 }
 
-pub fn verify_peer(stream: &UnixStream) -> io::Result<()> {
+// Opens a connection to the `engine` or the `executor` that serves the channel, or tells why there is none. The peer has
+// got the hello alone, so nothing was asked of it yet.
+pub fn connect(channel: &Path, peer: &str, hello: &Hello) -> Result<Connection, Failure> {
+    connect_within(GREETING_LIMIT, channel, peer, hello)
+}
+
+fn connect_within(
+    limit: Duration,
+    channel: &Path,
+    peer: &str,
+    hello: &Hello,
+) -> Result<Connection, Failure> {
+    let failed = |code: &str, retry_safe, description| Failure {
+        code: code.into(),
+        description,
+        retry_safe,
+        problems: Vec::new(),
+    };
+    let foreign = |error: io::Error| failed("foreign-peer", false, error.to_string());
+    let unreachable = |told| failed(&format!("{peer}-unreachable"), true, told);
+    let served = format!("{peer} at {}", channel.display());
+    let seconds = limit.as_secs();
+    // what the system says of the directory, as where it is not there, it says of the socket too
+    if let Some(Err(error)) = channel.parent().map(verify_directory)
+        && error.raw_os_error().is_none()
+    {
+        return Err(foreign(error));
+    }
+    let stream = reach(channel, limit).map_err(|error| {
+        unreachable(match error.kind() {
+            io::ErrorKind::WouldBlock => {
+                format!("the {served} does not answer: it took no connection within {seconds} s")
+            }
+            _ => format!("no {served}: {error}"),
+        })
+    })?;
+    let process = verify_peer(&stream).map_err(foreign)?;
+    let (greeting, reader) = greeted(&stream, limit, hello).map_err(|error| {
+        unreachable(match error {
+            ChannelError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => format!(
+                "the {served} does not answer: process {process} gave no greeting within {seconds} s"
+            ),
+            error => format!("the {served} gave no greeting: {error}"),
+        })
+    })?;
+    match greeting {
+        AnyGreeting::Refused(failure) => Err(failure),
+        AnyGreeting::Welcome { protocol }
+            if !(hello.protocol.min..=hello.protocol.max).contains(&protocol) =>
+        {
+            let told = format!("the {served} chose protocol {protocol}, {}", asked(hello));
+            Err(failed("protocol-incompatible", true, told))
+        }
+        AnyGreeting::Welcome { .. } => Ok((reader, stream)),
+    }
+}
+
+// what the greetings of the engine and of the executor share
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum AnyGreeting {
+    Welcome { protocol: u32 },
+    Refused(Failure),
+}
+
+fn greeted(
+    mut stream: &UnixStream,
+    limit: Duration,
+    hello: &Hello,
+) -> Result<(AnyGreeting, BufReader<UnixStream>), ChannelError> {
+    stream.set_read_timeout(Some(limit))?;
+    write_message(&mut stream, hello)?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let greeting = read_message(&mut reader)?;
+    // from here on the peer has all the time it needs, as for a session
+    stream.set_read_timeout(None)?;
+    stream.set_write_timeout(None)?;
+    Ok((greeting, reader))
+}
+
+// Opens a connection that a peer asked for and greets it with the welcome for the version both speak. A peer with none
+// is refused in the words of `speaks`, which name this program and its contract, and there is no connection.
+pub fn greet<Welcome: Serialize>(
+    stream: UnixStream,
+    speaks: &str,
+    supported: &ProtocolRange,
+    welcome: impl FnOnce(u32) -> Welcome,
+) -> io::Result<Option<Connection>> {
+    // a connection that was accepted has the name its program bound, which lies in the channel directory
+    if let Some(directory) = stream.local_addr()?.as_pathname().and_then(Path::parent) {
+        verify_directory(directory)?;
+    }
+    verify_peer(&stream)?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut writer = stream;
+    let hello: Hello =
+        read_message(&mut reader).map_err(|error| io::Error::other(error.to_string()))?;
+    let Some(protocol) = supported.select(&hello.protocol) else {
+        let ProtocolRange { min, max } = supported;
+        let refusal = Failure {
+            code: "protocol-incompatible".into(),
+            description: format!("{speaks} {min}..{max}, {}", asked(&hello)),
+            retry_safe: true,
+            problems: Vec::new(),
+        };
+        // a refusal has one form in the greetings of both programs
+        write_message(&mut writer, &Greeting::Refused(refusal))?;
+        return Ok(None);
+    };
+    write_message(&mut writer, &welcome(protocol))?;
+    Ok(Some((reader, writer)))
+}
+
+fn asked(hello: &Hello) -> String {
+    let ProtocolRange { min, max } = hello.protocol;
+    format!(
+        "{} {} asked for {min}..{max}",
+        hello.component, hello.version
+    )
+}
+
+// Connects within a limit. The standard library has none for it, and waits for good on a program that hangs once the
+// queue of its socket is full.
+fn reach(channel: &Path, limit: Duration) -> io::Result<UnixStream> {
+    let (family, stream) = (AddressFamily::UNIX, SocketType::STREAM);
+    let socket = rustix::net::socket_with(family, stream, SocketFlags::CLOEXEC, None)?;
+    let stream = UnixStream::from(socket);
+    stream.set_write_timeout(Some(limit))?;
+    rustix::net::connect(&stream, &SocketAddrUnix::new(channel)?)?;
+    Ok(stream)
+}
+
+// a channel is as private as the directory that holds it
+fn verify_directory(directory: &Path) -> io::Result<()> {
+    let found = fs::symlink_metadata(directory)?;
+    let (user, own) = (found.uid(), rustix::process::getuid().as_raw());
+    let mode = found.mode() & 0o7777;
+    let fault = if found.is_symlink() {
+        "is a link and no directory".into()
+    } else if !found.is_dir() {
+        "is no directory".into()
+    } else if user != own {
+        format!("belongs to user {user} and not to user {own}")
+    } else if mode & 0o077 != 0 {
+        format!("is open to other users: its mode is {mode:04o} and not 0700")
+    } else {
+        return Ok(());
+    };
+    let told = format!("the channel directory {} {fault}", directory.display());
+    Err(io::Error::new(io::ErrorKind::PermissionDenied, told))
+}
+
+// gives the process at the other end where it runs as this user
+fn verify_peer(stream: &UnixStream) -> io::Result<Pid> {
     let peer = rustix::net::sockopt::socket_peercred(stream)?;
-    refuse_another_user(peer.uid.as_raw(), rustix::process::getuid().as_raw())
+    refuse_another_user(peer.uid.as_raw(), rustix::process::getuid().as_raw())?;
+    Ok(peer.pid)
 }
 
 fn refuse_another_user(peer: u32, own: u32) -> io::Result<()> {
@@ -114,8 +336,7 @@ pub fn read_message<T: DeserializeOwned>(reader: &mut impl BufRead) -> Result<T,
     let mut line = Vec::new();
     let read = reader
         .take(MESSAGE_LIMIT + 1)
-        .read_until(b'\n', &mut line)
-        .map_err(ChannelError::Io)?;
+        .read_until(b'\n', &mut line)?;
     if read == 0 {
         return Err(ChannelError::Closed);
     }
@@ -127,7 +348,244 @@ pub fn read_message<T: DeserializeOwned>(reader: &mut impl BufRead) -> Result<T,
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::MachineGreeting;
+
+    // an empty directory of the test and a socket in a channel directory below it, which is not there yet
+    fn place(name: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("factory-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        let channel = root.join("run/engine.sock");
+        (root, channel)
+    }
+
+    fn hello() -> Hello {
+        Hello {
+            component: "factory".into(),
+            version: "1.2.3".into(),
+            protocol: ProtocolRange { min: 3, max: 4 },
+        }
+    }
+
+    // why no connection to an engine opens, within a limit that the test does not notice
+    fn unopened(channel: &Path) -> Failure {
+        connect_within(Duration::from_millis(100), channel, "engine", &hello()).unwrap_err()
+    }
+
+    fn unreachable(description: String) -> Failure {
+        Failure {
+            code: "engine-unreachable".into(),
+            description,
+            retry_safe: true,
+            problems: Vec::new(),
+        }
+    }
+
+    fn foreign(description: String) -> Failure {
+        Failure {
+            code: "foreign-peer".into(),
+            description,
+            retry_safe: false,
+            problems: Vec::new(),
+        }
+    }
+
+    fn entries(directory: &Path) -> Vec<String> {
+        let entries = fs::read_dir(directory).unwrap();
+        entries
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_socket_nobody_serves_is_replaced_and_one_that_is_served_stays_with_its_process() {
+        let (root, channel) = place("channel-served");
+        let absent = |error| unreachable(format!("no engine at {}: {error}", channel.display()));
+        let missing = absent("No such file or directory (os error 2)");
+        assert_eq!(unopened(&channel), missing);
+        let serves = bind_private(&channel).unwrap();
+        let directory = channel.parent().unwrap();
+        let mode = fs::metadata(directory).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o700);
+        assert_eq!(entries(directory), ["engine.sock"]);
+
+        let refused = bind_private(&channel).unwrap_err().to_string();
+        let own = std::process::id();
+        let told = format!("process {own} already serves {}", channel.display());
+        assert_eq!(refused, told);
+        UnixStream::connect(&channel).unwrap();
+        // the first took both connections, that of the second program and this one
+        for _ in 0..2 {
+            serves.accept().unwrap();
+        }
+
+        // the end of a program leaves its socket, and a start that was cut short its draft
+        drop(serves);
+        let stale = absent("Connection refused (os error 111)");
+        assert_eq!(unopened(&channel), stale);
+        fs::write(channel.with_extension("new"), "").unwrap();
+        let serves = bind_private(&channel).unwrap();
+        assert_eq!(entries(directory), ["engine.sock"]);
+        UnixStream::connect(&channel).unwrap();
+        drop(serves);
+
+        // where nothing tells whether it is served it stays too, as here a link to itself
+        fs::remove_file(&channel).unwrap();
+        symlink(&channel, &channel).unwrap();
+        let refused = bind_private(&channel).unwrap_err().to_string();
+        let error = "Too many levels of symbolic links (os error 40)";
+        let path = channel.display();
+        let told = format!("cannot tell whether a process serves {path}: {error}");
+        assert_eq!(refused, told);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn of_two_programs_that_start_at_once_one_serves_the_socket() {
+        let (root, channel) = place("channel-at-once");
+        let own = std::process::id();
+        let told = format!("process {own} already serves {}", channel.display());
+        for round in 0..200 {
+            let bound = thread::scope(|scope| {
+                let starts = [(); 2].map(|()| scope.spawn(|| bind_private(&channel)));
+                starts.map(|start| start.join().unwrap())
+            });
+            let refused = bound.iter().filter_map(|bound| bound.as_ref().err());
+            let refused: Vec<_> = refused.map(io::Error::to_string).collect();
+            assert_eq!(refused, [told.as_str()], "round {round}: {bound:?}");
+            UnixStream::connect(&channel).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_channel_directory_that_is_not_private_is_refused_and_left_as_it_is() {
+        let (root, channel) = place("channel-directory");
+        let directory = channel.parent().unwrap();
+        let refused = |reason: &str| {
+            let told = format!("the channel directory {} {reason}", directory.display());
+            assert_eq!(bind_private(&channel).unwrap_err().to_string(), told);
+            assert_eq!(unopened(&channel), foreign(told.clone()));
+            told
+        };
+
+        // one bit for the group or for others is enough, also once a program serves there
+        let serves = bind_private(&channel).unwrap();
+        for open in [0o710, 0o701] {
+            fs::set_permissions(directory, fs::Permissions::from_mode(open)).unwrap();
+            let reason = format!("is open to other users: its mode is {open:04o} and not 0700");
+            let told = refused(&reason);
+            // with no hello, an end that passed over the directory would tell of that and not wait
+            drop(UnixStream::connect(&channel).unwrap());
+            let (taken, _) = serves.accept().unwrap();
+            let greeted = greet(taken, "", &ProtocolRange::supported(), |_| ());
+            assert_eq!(greeted.unwrap_err().to_string(), told);
+            let mode = fs::metadata(directory).unwrap().permissions().mode();
+            assert_eq!(mode & 0o7777, open);
+            assert_eq!(entries(directory), ["engine.sock"]);
+        }
+
+        fs::remove_dir_all(directory).unwrap();
+        fs::write(directory, "a file").unwrap();
+        refused("is no directory");
+        assert_eq!(fs::read(directory).unwrap(), b"a file");
+
+        // a link, also to a private directory and also to a place that is not there
+        fs::remove_file(directory).unwrap();
+        let private = root.join("private");
+        symlink(&private, directory).unwrap();
+        refused("is a link and no directory");
+        assert!(!private.exists());
+        DirBuilder::new().mode(0o700).create(&private).unwrap();
+        refused("is a link and no directory");
+        assert!(entries(&private).is_empty());
+        fs::remove_dir_all(root).unwrap();
+
+        // one of another user, unless the tests run as that user
+        let own = rustix::process::getuid().as_raw();
+        if own != 0 {
+            let told = verify_directory(Path::new("/usr")).unwrap_err().to_string();
+            let other = format!("belongs to user 0 and not to user {own}");
+            assert_eq!(told, format!("the channel directory /usr {other}"));
+        }
+    }
+
+    #[test]
+    fn a_program_that_hangs_is_given_up_after_the_limit_also_where_its_queue_is_full() {
+        let (root, channel) = place("channel-hangs");
+        let hangs = bind_private(&channel).unwrap();
+        let silent = |what: String| {
+            let told = format!("the engine at {} does not answer: ", channel.display());
+            unreachable(told + &what)
+        };
+        let own = std::process::id();
+        let greeting = format!("process {own} gave no greeting within 0 s");
+        assert_eq!(unopened(&channel), silent(greeting));
+
+        // the connection above stays in a queue that takes no other
+        rustix::net::listen(&hangs, 0).unwrap();
+        let connection = "it took no connection within 0 s".to_string();
+        assert_eq!(unopened(&channel), silent(connection));
+
+        // one that hangs in its own start keeps the turn from every other start
+        let directory = channel.parent().unwrap();
+        let turn = File::open(directory).unwrap();
+        turn.lock().unwrap();
+        let refused = bind_within(Duration::from_millis(100), &channel).unwrap_err();
+        let path = directory.display();
+        let told =
+            format!("another program that starts has held the channel directory {path} for 0 s");
+        assert_eq!(refused.to_string(), told);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_connection_opens_on_a_version_that_both_ends_speak_and_has_no_limit_then() {
+        let (root, channel) = place("channel-version");
+        let listener = bind_private(&channel).unwrap();
+        // both ends of a connection to an executor of these versions, which may tell of another one than it chose
+        let opened = |min, max, told: Option<u32>| {
+            thread::scope(|scope| {
+                let executor = scope.spawn(|| {
+                    let (stream, _) = listener.accept().unwrap();
+                    let welcome = |protocol| MachineGreeting::Welcome {
+                        executor_version: "1.0.0".into(),
+                        protocol: told.unwrap_or(protocol),
+                    };
+                    let supported = ProtocolRange { min, max };
+                    greet(stream, "the executor speaks", &supported, welcome).unwrap()
+                });
+                let asking = connect(&channel, "executor", &hello());
+                (asking, executor.join().unwrap())
+            })
+        };
+        let (asking, answering) = opened(2, 3, None);
+        let (reader, writer) = asking.unwrap();
+        for half in [reader.get_ref(), &writer] {
+            assert_eq!(half.read_timeout().unwrap(), None);
+            assert_eq!(half.write_timeout().unwrap(), None);
+        }
+        assert!(answering.is_some());
+
+        let incompatible = |told: &str| Failure {
+            code: "protocol-incompatible".into(),
+            description: format!("{told}, factory 1.2.3 asked for 3..4"),
+            retry_safe: true,
+            problems: Vec::new(),
+        };
+        let (asking, answering) = opened(5, 6, None);
+        let refused = incompatible("the executor speaks 5..6");
+        assert_eq!(asking.unwrap_err(), refused);
+        assert!(answering.is_none());
+        let (asking, _) = opened(4, 4, Some(5));
+        let chose = format!("the executor at {} chose protocol 5", channel.display());
+        assert_eq!(asking.unwrap_err(), incompatible(&chose));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn a_peer_of_the_same_user_passes() {
@@ -140,6 +598,30 @@ mod tests {
     fn a_peer_of_another_user_is_refused() {
         let refused = refuse_another_user(0, 1000).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_peer_of_another_user_is_refused_at_both_ends_and_where_a_program_starts() {
+        // the socket of the system bus, at which root listens for every user; it gets no byte of this test
+        let bus = Path::new("/run/dbus/system_bus_socket");
+        let own = rustix::process::getuid().as_raw();
+        let Some(stream) = UnixStream::connect(bus).ok().filter(|_| own != 0) else {
+            eprintln!("skipped: no other user listens at {}", bus.display());
+            return;
+        };
+        let (root, channel) = place("channel-foreign");
+        let directory = channel.parent().unwrap();
+        DirBuilder::new().mode(0o700).create(directory).unwrap();
+        symlink(bus, &channel).unwrap();
+        let told = format!("the peer on the local channel runs as user 0, not as user {own}");
+        assert_eq!(unopened(&channel), foreign(told.clone()));
+        assert_eq!(bind_private(&channel).unwrap_err().to_string(), told);
+        // an end that passed over the user would wait for a hello
+        let limit = Some(Duration::from_millis(100));
+        stream.set_read_timeout(limit).unwrap();
+        let greeted = greet(stream, "", &ProtocolRange::supported(), |_| ());
+        assert_eq!(greeted.unwrap_err().to_string(), told);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

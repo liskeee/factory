@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, Permissions};
+use std::os::unix::fs::PermissionsExt;
 
 use crate::executor::show_until;
 use crate::hold::{cut, no_login, seconds_ahead};
@@ -209,9 +210,9 @@ fn ctrl_c_ends_only_the_waiting_and_a_lost_engine_ends_it_with_wait_lost() {
     set_up(&factory);
     let stand_in = &factory.stand_in;
     stand_in.hold();
-    stand_in
-        .then("Build", passed(Vec::new()))
-        .then("Build", passed(Vec::new()));
+    for _ in 0..3 {
+        stand_in.then("Build", passed(Vec::new()));
+    }
 
     factory.note("The owner presses Ctrl-C on a waiting command while the session runs.");
     let mut waiting = factory.begin(&file_quick("Add price alerts."));
@@ -228,23 +229,31 @@ fn ctrl_c_ends_only_the_waiting_and_a_lost_engine_ends_it_with_wait_lost() {
     let shown = factory.ok(&["work", "show", "w1"]);
     assert!(shown.contains("status: running Build\n"), "{shown}");
 
+    let directory = factory.path("run/factory");
+    let open = |mode| fs::set_permissions(&directory, Permissions::from_mode(mode)).unwrap();
+    let lost = |work: &str, lose: &dyn Fn()| {
+        let mut waiting = factory.begin(&file_quick("Add stock alerts."));
+        assert_eq!(waiting.accepted(), format!("filed {work}\n"));
+        // the command has had its first look at the work by then, so it meets the loss at the start of another one
+        stand_in.of(work).wait_running("Build");
+        lose();
+        let run = waiting.finish(&factory);
+        assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+        assert!(
+            run.stderr.starts_with("factory: refused (wait-lost): ")
+                && run.stderr.contains(&format!("factory work show {work}")),
+            "{}",
+            run.stderr
+        );
+    };
+    factory.note("The directory of the channel is opened to others while a command waits for its work, and no command goes through it.");
+    lost("w2", &|| open(0o755));
+    open(0o700);
     factory.note("The engine goes away while a command waits for its work.");
-    let mut waiting = factory.begin(&file_quick("Add stock alerts."));
-    assert_eq!(waiting.accepted(), "filed w2\n");
-    fs::remove_file(factory.path("run/factory/engine.sock")).unwrap();
-    let run = waiting.finish(&factory);
+    lost("w3", &|| {
+        fs::remove_file(directory.join("engine.sock")).unwrap()
+    });
     stand_in.release();
-    assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
-    assert!(
-        run.stderr.starts_with("factory: refused (wait-lost): "),
-        "{}",
-        run.stderr
-    );
-    assert!(
-        run.stderr.contains("factory work show w2"),
-        "{}",
-        run.stderr
-    );
 }
 
 #[test]

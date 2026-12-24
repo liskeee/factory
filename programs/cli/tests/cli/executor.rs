@@ -3339,6 +3339,7 @@ for i in $(seq 600); do [ -e "$STAND_IN_SCENES/{other}/marked" ] && break; sleep
     find / \( -path /proc -o -path /usr -o -path "$STAND_IN_SCENES" \) -prune -o -name 'mark-of-*' -print | sort || true
     cat /proc/[0-9]*/cmdline | tr '\0' '\n' | grep -o 'of the work w[0-9]\+' | sort -u
     if ls '{}'; then echo 'the files of the other work are here'; fi
+    find / \( -path /proc -o -path /usr \) -prune -o -print | while read -r place; do [ -S "$place" ] && echo "socket $place"; done || true
 }} > "$folder/steps/seen.md"
 echo tokens {tokens} >&3
 "#,
@@ -3357,7 +3358,7 @@ echo tokens {tokens} >&3
     show_work_until(&factory, "w2", " s, 900 tokens so far\n");
     wait_for_both(&factory, "1.ready");
 
-    factory.note("Both sessions go on and hand over; neither found a mark, a process or a file of the other.");
+    factory.note("Both sessions go on and hand over; neither found a mark, a process or a file of the other, nor a socket of the factory but that of its own network.");
     factory.write("scenes/go", "");
     for work in WORKS {
         show_work_until(&factory, work, AT_CONSENT);
@@ -3370,6 +3371,7 @@ echo tokens {tokens} >&3
 /home/session/mark-of-{work}
 /tmp/mark-of-{work}
 of the work {work}
+socket /factory/run/mediator.sock
 "
             )
         );

@@ -149,9 +149,13 @@ fn a_session_reads_and_writes_only_its_grants() {
     fs::write(root.path("input/brief.md"), "input\n").unwrap();
     fs::write(root.path("host-secret"), "a host secret\n").unwrap();
     let host_home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+    // as a program of the factory that serves the machine, whose user the session runs as
+    let _served = contracts::bind_private(&root.path("channels/engine.sock")).unwrap();
     let script = format!(
         r#"test -e {secret} && echo host-file-visible || echo host-file-hidden
 test -e {host_home} && echo host-home-visible || echo host-home-hidden
+test -e {channels} && echo channels-visible || echo channels-hidden
+find / \( -path /proc -o -path /usr \) -prune -o -print 2>/dev/null | while read -r place; do [ -S "$place" ] && echo "socket $place"; done
 cat /factory/input/brief.md
 printf changed > /factory/input/brief.md 2>/dev/null && echo input-written || echo input-refused
 cat /factory/handed
@@ -160,7 +164,8 @@ for directory in /factory/work /home/session /tmp; do printf session > $director
 printf x > /usr/probe 2>/dev/null && echo system-written || echo system-refused
 printf x > /probe 2>/dev/null && echo root-written || echo root-refused
 ls /"#,
-        secret = root.path("host-secret").display()
+        secret = root.path("host-secret").display(),
+        channels = root.path("channels").display()
     );
     let mut execution = session(&root, &script);
     execution.files = vec![("from memory\n".into(), "/factory/handed".into())];
@@ -170,6 +175,7 @@ ls /"#,
     for line in [
         "host-file-hidden",
         "host-home-hidden",
+        "channels-hidden",
         "input\n",
         "input-refused",
         "from memory\n",
@@ -182,6 +188,11 @@ ls /"#,
     ] {
         assert!(output.contains(line), "{line} in {output}");
     }
+    let sockets: Vec<_> = output
+        .lines()
+        .filter(|line| line.starts_with("socket "))
+        .collect();
+    assert_eq!(sockets, ["socket /factory/run/mediator.sock"], "{output}");
     assert_eq!(read(&root.path("input/brief.md")), "input\n");
     assert_eq!(read(&root.path("work/probe")), "session");
     assert_eq!(read(&root.path("home/probe")), "session");

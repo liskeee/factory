@@ -12,7 +12,7 @@ const PROGRAMS: [&str; 3] = ["factory-engine", "factory-executor", "factory"];
 
 // The status of a program that is to end by itself, what it told on standard error and what stands in the root of the
 // scenario beside the directory `bin` that the test itself made there.
-fn ended(factory: &Factory, program: &mut Command) -> (Option<i32>, String, Vec<String>) {
+pub fn ended(factory: &Factory, program: &mut Command) -> (Option<i32>, String, Vec<String>) {
     let output = program.output().unwrap();
     let entries = fs::read_dir(&factory.root).unwrap();
     let made = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
@@ -24,7 +24,7 @@ fn ended(factory: &Factory, program: &mut Command) -> (Option<i32>, String, Vec<
 }
 
 // what the program tells of a start that it refuses
-fn refusal(program: &str, reason: &str) -> String {
+pub fn refusal(program: &str, reason: &str) -> String {
     match program {
         "factory" => format!("factory: refused (client-failed): {reason}\n"),
         _ => format!("{program}: {reason}\n"),
