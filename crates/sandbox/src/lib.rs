@@ -5,6 +5,7 @@ mod mediator;
 mod relay;
 mod tree;
 
+use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -154,22 +155,27 @@ pub struct Ended {
     pub lost: Option<Role>,
 }
 
-pub fn run_role(arguments: &[String]) -> Option<ExitCode> {
-    let [_, flag, role, rest @ ..] = arguments else {
+pub fn run_role(arguments: &[OsString]) -> Option<ExitCode> {
+    let words: Vec<String> = arguments
+        .iter()
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    let [_, flag, role, rest @ ..] = words.as_slice() else {
         return None;
     };
     if flag != "--role" {
         return None;
     }
     let outcome = match (role.as_str(), rest) {
-        ("mediator", [socket, parent, refused @ ..]) => {
-            mediator::serve(Path::new(socket), parent, refused.to_vec())
+        ("mediator", [_, parent, refused @ ..]) => {
+            // as it was given: the state directory that holds the socket may have a name that is not UTF-8
+            mediator::serve(Path::new(&arguments[3]), parent, refused.to_vec())
         }
         ("session-entry", [program, arguments @ ..]) => {
             return Some(relay::session_entry(program, arguments));
         }
         ("ssh-proxy", [host, port]) => relay::ssh_proxy(host, port),
-        _ => Err(io::Error::other(format!("unknown role {role}"))),
+        _ => return None,
     };
     Some(match outcome {
         Ok(()) => ExitCode::SUCCESS,

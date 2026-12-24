@@ -15,6 +15,8 @@ use crate::session::{self, Failed};
 use crate::{Options, locks, readiness};
 
 pub const HOST: &str = "github.com";
+// where the mediator of a push has its socket and its log, below the directory of the work
+pub const RUNTIME: &str = "operation/run";
 // what the owner does at a stop for a login that does not work
 const LOG_IN: &str = "; log in to `gh` on this machine and answer `retry`";
 
@@ -230,7 +232,7 @@ fn pushed(options: &Options, order: &PushOrder) -> Result<Pushed, (&'static str,
         token: &token,
         mediation: Mediation {
             roles: options.roles.clone(),
-            runtime: work.join("operation").join("run"),
+            runtime: work.join(RUNTIME),
             refused: Vec::new(),
         },
         limit: options.git_limit,
@@ -333,9 +335,9 @@ fn failure((code, description): (&str, String)) -> Failure {
 
 // Whether a later refresh or push may pass where this one failed with the error: the Git behind a mediator that was not
 // ready never ran, and one past its limit was ended by force, so the hosting has refused nothing.
-// shortcut: a mediator that can never be ready, as with a socket path over 107 bytes, and a repository whose mirror is
-// never made within the limit are ordered again for good, and the work shows no more than `running`; count such a
-// failure as an unfinished step once the owner decides so
+// shortcut: a mediator that can never be ready and a repository whose mirror is never made within the limit are ordered
+// again for good, and the work shows no more than `running`; count such a failure as an unfinished step once the owner
+// decides so
 fn may_pass_later(error: &io::Error) -> bool {
     sandbox::not_ready(error).is_some() || error.kind() == io::ErrorKind::TimedOut
 }

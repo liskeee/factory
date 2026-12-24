@@ -659,15 +659,9 @@ const FAKE: &str = r#"{"name": "fake", "title": "Fake", "program": "agent",
 const FAKE_AGENT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../executor/tests/fake-acp");
 const FAKE_CODEX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../executor/tests/fake-codex");
 
-// the executor of the scenario runs with its own home, which holds the login of the fake agent, and takes a program of
-// `bin` before that of the machine
+// the home of the scenario holds the login of the fake agent
 fn start_with_fake_agent(name: &str) -> Option<Factory> {
-    // in the root the factory makes for the scenario, so it goes with it
-    let root = std::env::temp_dir().join(format!("factory-{name}-{}", std::process::id()));
-    let home = root.join("home").display().to_string();
-    let machine = std::env::var("PATH").unwrap();
-    let path = format!("{}:{machine}", root.join("bin").display());
-    let factory = Factory::start_processes_with(name, &[("HOME", home), ("PATH", path)], &[])?;
+    let factory = Factory::start_processes(name)?;
     // the executor reads its home only when a session starts
     std::fs::create_dir_all(factory.path("home/login")).unwrap();
     std::fs::create_dir_all(factory.path("home/data")).unwrap();

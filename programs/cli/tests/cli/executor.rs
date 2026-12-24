@@ -341,6 +341,10 @@ fn a_scenario_and_its_programs_work_in_no_repository_that_the_environment_names(
     factory.git("named", &["remote", "add", "origin", remote]);
     factory.write("named/staged.md", "base\n");
     factory.git("named", &["add", "--all"]);
+    // the two files of a person that Git reads beside its configuration: a Git that reads either adds no file
+    fs::create_dir_all(factory.path("person/git")).unwrap();
+    factory.write("person/git/ignore", "*\n");
+    factory.write("person/git/attributes", "* working-tree-encoding=UTF-16\n");
     // the child runs one scenario under what Git exports to a hook and to `rebase --exec`, and what a shell for
     // dotfiles holds
     let name = "executor::the_build_flow_walks_on_the_executor_and_drops_what_the_review_changed";
@@ -355,6 +359,7 @@ fn a_scenario_and_its_programs_work_in_no_repository_that_the_environment_names(
             named.join(".git/objects"),
         )
         .env("GIT_COMMON_DIR", named.join(".git"))
+        .env("XDG_CONFIG_HOME", factory.path("person"))
         .env_remove("FACTORY_TRANSCRIPT")
         .output()
         .unwrap();
@@ -676,7 +681,7 @@ fn a_directory_a_session_left_at_the_path_of_its_result_does_not_hold_the_next_s
 
 #[test]
 fn a_directory_a_session_left_with_no_write_permission_holds_no_later_session_and_no_cleanup() {
-    let Some(factory) = Factory::start_processes("executor-read-only-directory") else {
+    let Some(factory) = Factory::start_processes("executor-read-only-dir") else {
         return;
     };
     set_up(&factory);

@@ -13,12 +13,12 @@ serde_json = "1.0.154"
 base64 = "0.23.1"
 libc = "0.2.191"
 rustix = { version = "1.1.6", features = ["fs", "net", "pipe", "process", "pty", "termios"] }
-domain = { path = "crates/domain" }
-workspace = { path = "crates/workspace" }
-sandbox = { path = "crates/sandbox" }
-sessions = { path = "crates/sessions" }
-repositories = { path = "crates/repositories" }
-integrations = { path = "crates/integrations" }
-workflow = { path = "crates/workflow" }
-contracts = { path = "crates/contracts" }
+domain = { package = "factory-domain", path = "crates/domain" }
+workspace = { package = "factory-workspace", path = "crates/workspace" }
+sandbox = { package = "factory-sandbox", path = "crates/sandbox" }
+sessions = { package = "factory-sessions", path = "crates/sessions" }
+repositories = { package = "factory-repositories", path = "crates/repositories" }
+integrations = { package = "factory-integrations", path = "crates/integrations" }
+workflow = { package = "factory-workflow", path = "crates/workflow" }
+contracts = { package = "factory-contracts", path = "crates/contracts" }
 factory-engine = { path = "programs/engine" }

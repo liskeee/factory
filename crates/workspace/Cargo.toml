@@ -1,8 +1,11 @@
 [package]
-name = "workspace"
+name = "factory-workspace"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[lib]
+name = "workspace"
 
 [dependencies]
 domain.workspace = true

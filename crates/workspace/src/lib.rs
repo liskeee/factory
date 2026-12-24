@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -36,7 +37,11 @@ impl Drop for Store {
 
 impl Store {
     pub fn open(root: &Path) -> io::Result<Store> {
-        fs::create_dir_all(root)?;
+        // no other user of the machine reads what the owner files; a directory that is there keeps its mode
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(root)?;
         if !root.join(".git").exists() {
             git(root, &["init", "--quiet", "--initial-branch=main"])?;
         }

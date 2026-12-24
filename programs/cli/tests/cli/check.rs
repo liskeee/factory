@@ -8,13 +8,11 @@ use serde_json::Value;
 use crate::executor::{GIT, hold_execution, program};
 use crate::support::{Factory, read};
 
-// an executor whose PATH is `bin` of the scenario alone, with a `gh` that has no login, and whose home is `home`
+// an executor whose PATH is `bin` of the scenario alone, with a `gh` that has no login
 fn start(name: &str) -> Option<Factory> {
     let root = std::env::temp_dir().join(format!("factory-{name}-{}", std::process::id()));
-    let [path, home] = ["bin", "home"].map(|directory| root.join(directory).display().to_string());
     let settings = [
-        ("PATH", path),
-        ("HOME", home),
+        ("PATH", root.join("bin").display().to_string()),
         // the runner of the tests sets CI too, and the check is to set it itself
         ("CI", String::new()),
         // only a start under the launch guard takes it away
@@ -37,7 +35,9 @@ fn the_check_tells_each_subject_of_the_machine_and_whether_it_is_ready_and_needs
         return;
     };
     let [bubblewrap, git] = ["/usr/bin/bwrap", "/usr/bin/git"].map(|program| {
-        let told = Command::new(program).arg("--version").output().unwrap();
+        let mut command = Command::new(program);
+        factory.apart(&mut command);
+        let told = command.arg("--version").output().unwrap();
         let told = String::from_utf8(told.stdout).unwrap();
         told.split_whitespace().last().unwrap().to_string()
     });

@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
@@ -562,6 +563,19 @@ fn a_mediator_that_is_not_ready_starts_no_session_and_says_so_by_its_type() {
     assert_eq!(sandbox::not_ready(&error), Some(Role::Mediator), "{error}");
     assert!(sandbox::not_ready(&std::io::Error::other(error.to_string())).is_none());
     assert!(!root.path("work/ran").exists());
+}
+
+#[test]
+fn a_session_runs_where_the_socket_of_its_mediator_has_a_path_that_is_not_utf_8() {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(root) = root("mediator-not-utf-8") else {
+        return;
+    };
+    let mut execution = session(&root, "true");
+    let runtime = root.0.join(OsStr::from_bytes(b"run-\xe9"));
+    execution.mediation.as_mut().unwrap().runtime = runtime;
+    let (ended, output) = run("mediator-not-utf-8", &root, &execution);
+    assert_eq!(ended.exit, Exit::Code(0), "{output}");
 }
 
 #[test]

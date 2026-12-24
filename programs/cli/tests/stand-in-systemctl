@@ -1,0 +1,7 @@
+#!/bin/sh
+# The service manager of a scenario, in place of that of the person who runs the tests: it writes each call down in the
+# root of the scenario and finds no unit. It needs no other program, as the PATH of a scenario may hold none.
+echo "$*" >> "${0%/bin/systemctl}/systemctl.log"
+for unit; do :; done
+echo "Unit $unit not found." >&2
+exit 5

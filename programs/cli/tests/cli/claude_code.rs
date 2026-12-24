@@ -27,7 +27,7 @@ fn harness() -> Option<Harness> {
 
 fn start(name: &str) -> Option<Factory> {
     let harness = harness()?;
-    let factory = Factory::start_processes(name)?;
+    let factory = throwaway::start(name)?;
     let location = harness.program.display().to_string();
     factory.ok(&["harness", "program", HARNESS, &location]);
     prepare(&factory, "Claude Code");

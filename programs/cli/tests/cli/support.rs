@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -472,7 +473,7 @@ pub struct Factory {
 // a program the test runs, with what it takes to start it again
 struct Process {
     name: String,
-    variables: Vec<(String, PathBuf)>,
+    variables: Vec<(String, String)>,
     channel: String,
     child: Child,
 }
@@ -487,6 +488,9 @@ impl Drop for Factory {
         if thread::panicking() {
             return;
         }
+        // no scenario expects a call yet: one that does takes the file away once it has read it
+        let calls = fs::read_to_string(self.root.join("systemctl.log")).unwrap_or_default();
+        assert!(calls.is_empty(), "the scenario called systemctl:\n{calls}");
         // The engine of `start` runs on in the test process and may record as the scenario ends, as it does the
         // cleanup of a work that walked its flow. So does the Git of an engine that was killed above. What they
         // write while the root is removed stays, and once the root is gone they write nothing: the root is removed
@@ -540,22 +544,17 @@ fn wait_for(channel: &Path, log: &Path) {
 }
 
 impl Factory {
+    // shortcut: this engine runs in the test process and has the home, the PATH and the bus of the person who runs the
+    // tests, start it as a process once an engine calls `systemctl`
     pub fn start(name: &str) -> Factory {
-        let root = fresh_root(name);
-        let stand_in = StandIn::default();
+        let factory = Factory::without_programs(name);
         let options = factory_engine::Options {
             instance: "main".into(),
-            workspace: root.join("data/factory/workspace"),
-            channel: root.join("run/factory/engine.sock"),
+            workspace: factory.path("data/factory/workspace"),
+            channel: factory.path("run/factory/engine.sock"),
         };
-        factory_engine::start(options, stand_in.clone()).unwrap();
-        Factory {
-            root,
-            stand_in,
-            transcript: transcript(name),
-            processes: Vec::new(),
-            instance: None,
-        }
+        factory_engine::start(options, factory.stand_in.clone()).unwrap();
+        factory
     }
 
     pub fn start_processes(name: &str) -> Option<Factory> {
@@ -580,51 +579,39 @@ impl Factory {
             eprintln!("skipped: sessions run only under bubblewrap, and /usr/bin/bwrap is missing");
             return None;
         }
-        let root = fresh_root(name);
-        fs::create_dir_all(root.join("scenes")).unwrap();
-        let mut factory = Factory {
-            root,
-            stand_in: StandIn::default(),
-            transcript: transcript(name),
-            processes: Vec::new(),
-            instance: instance.map(str::to_string),
-        };
+        let mut factory = Factory::without_programs(name);
+        factory.instance = instance.map(str::to_string);
+        fs::create_dir_all(factory.path("scenes")).unwrap();
         let directory = factory.directory();
         factory.note("The test starts factory-executor with the stand-in harness, then factory-engine, as processes.");
         factory.spawn(
             "factory-executor",
-            &[
-                ("XDG_STATE_HOME", "state"),
-                ("XDG_DATA_HOME", "data"),
-                ("STAND_IN_SCENES", "scenes"),
-            ],
             executor,
             &format!("run/{directory}/executor.sock"),
         );
         factory.spawn(
             "factory-engine",
-            &[("XDG_DATA_HOME", "data")],
             engine,
             &format!("run/{directory}/engine.sock"),
         );
         Some(factory)
     }
 
-    fn spawn(
-        &mut self,
-        name: &str,
-        directories: &[(&str, &str)],
-        settings: &[(&str, String)],
-        channel: &str,
-    ) {
-        let variables: Vec<(String, PathBuf)> = directories
+    // a root in which no program of the factory runs
+    pub fn without_programs(name: &str) -> Factory {
+        Factory {
+            root: fresh_root(name),
+            stand_in: StandIn::default(),
+            transcript: transcript(name),
+            processes: Vec::new(),
+            instance: None,
+        }
+    }
+
+    fn spawn(&mut self, name: &str, settings: &[(&str, String)], channel: &str) {
+        let variables: Vec<(String, String)> = settings
             .iter()
-            .map(|(variable, directory)| (variable.to_string(), self.root.join(directory)))
-            .chain(
-                settings
-                    .iter()
-                    .map(|(variable, value)| (variable.to_string(), PathBuf::from(value))),
-            )
+            .map(|(variable, value)| (variable.to_string(), value.clone()))
             .collect();
         let child = self.launch(&[], name, &variables, channel);
         self.processes.push(Process {
@@ -689,7 +676,7 @@ impl Factory {
         &self,
         front: &[&str],
         name: &str,
-        variables: &[(String, PathBuf)],
+        variables: &[(String, String)],
         channel: &str,
     ) -> Child {
         let log = self.root.join(format!("{name}.log"));
@@ -703,15 +690,15 @@ impl Factory {
         let program = program(name);
         let mut words = front.iter().map(Path::new).chain([program.as_path()]);
         let mut command = Command::new(words.next().unwrap());
+        self.apart(&mut command);
         command
             .args(words)
-            .current_dir(&self.root)
             .env("GIT_CONFIG_GLOBAL", identity)
-            .env("XDG_RUNTIME_DIR", self.root.join("run"))
             .env(
                 "FACTORY_STAND_IN_HARNESS",
                 concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stand-in-harness"),
             )
+            .env("FACTORY_STAND_IN_SCENES", self.root.join("scenes"))
             // no login of `gh` unless a scenario names the machine's own: no scenario reaches the hosting by chance
             .env("GH_CONFIG_DIR", self.root.join("gh"))
             .env_remove("GH_TOKEN")
@@ -726,7 +713,6 @@ impl Factory {
                     .unwrap(),
             )
             .envs(variables.iter().map(|(variable, value)| (variable, value)));
-        self.as_instance(&mut command);
         let child = command.spawn().unwrap();
         wait_for(&self.root.join(channel), &log);
         child
@@ -734,6 +720,11 @@ impl Factory {
 
     pub fn git(&self, directory: &str, arguments: &[&str]) -> String {
         let output = host_git(&self.root.join(directory))
+            // Git reads these two files of the person who runs the tests whatever the variables below say. An
+            // XDG_CONFIG_HOME of the scenario would keep them out too, and with them the login of `gh`, which Git asks
+            // for it in a scenario of the hosting.
+            .args(["-c", "core.excludesFile=/dev/null"])
+            .args(["-c", "core.attributesFile=/dev/null"])
             .args(arguments)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -785,7 +776,24 @@ impl Factory {
         }
     }
 
-    fn as_instance(&self, command: &mut Command) {
+    // Whatever a scenario starts as a process has a home and the directories of an installation in the root, no bus of
+    // the person who runs the tests, and the stand-in for `systemctl` first on its PATH, so it reaches nothing that
+    // person has installed. A scenario with a PATH of its own begins it with `bin` too.
+    pub fn apart(&self, command: &mut Command) {
+        for (variable, directory) in [
+            ("HOME", "home"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_STATE_HOME", "state"),
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_RUNTIME_DIR", "run"),
+        ] {
+            command.env(variable, self.root.join(directory));
+        }
+        let machine = std::env::var("PATH").unwrap();
+        command
+            .current_dir(&self.root)
+            .env("PATH", format!("{}:{machine}", self.path("bin").display()))
+            .env_remove("DBUS_SESSION_BUS_ADDRESS");
         match &self.instance {
             Some(instance) => command.env("FACTORY_INSTANCE", instance),
             None => command.env_remove("FACTORY_INSTANCE"),
@@ -801,12 +809,18 @@ impl Factory {
             "1800"
         };
         let mut command = Command::new("timeout");
+        self.apart(&mut command);
         command
             .args([seconds, env!("CARGO_BIN_EXE_factory")])
-            .args(arguments)
-            .current_dir(&self.root)
-            .env("XDG_RUNTIME_DIR", self.root.join("run"));
-        self.as_instance(&mut command);
+            .args(arguments);
+        command
+    }
+
+    // a program of the factory that is to end by itself: one that runs on is ended after 10 s, with the status 124
+    pub fn program(&self, name: &str) -> Command {
+        let mut command = Command::new("timeout");
+        self.apart(&mut command);
+        command.arg("10").arg(program(name));
         command
     }
 
@@ -912,7 +926,9 @@ fn fresh_root(name: &str) -> PathBuf {
     assert!(first, "two scenarios are named {name}");
     let root = std::env::temp_dir().join(format!("factory-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(root.join("bin")).unwrap();
+    let systemctl = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stand-in-systemctl");
+    symlink(systemctl, root.join("bin/systemctl")).unwrap();
     root
 }
 

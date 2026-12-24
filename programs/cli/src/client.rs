@@ -3,8 +3,8 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 use contracts::{
-    Failure, Greeting, Hello, MachineGreeting, ProtocolRange, Reply, Request, Response,
-    channel_path, read_message, write_message,
+    Failure, Greeting, Hello, Instance, MachineGreeting, ProtocolRange, Reply, Request, Response,
+    read_message, write_message,
 };
 
 pub fn local(description: String) -> Failure {
@@ -30,13 +30,13 @@ fn unreachable(code: &str) -> impl Fn(String) -> Failure + '_ {
 }
 
 // The location of a harness program and the readiness check go to the executor of this machine and never to the engine.
-pub fn send(request: Request) -> Result<Reply, Failure> {
+pub fn send(instance: &Instance, request: Request) -> Result<Reply, Failure> {
     match request {
         Request::NameHarnessProgram { .. }
         | Request::ShowHarnessProgram { .. }
         | Request::CheckReadiness => {
             let unreachable = unreachable("executor-unreachable");
-            let channel = contracts::executor_control_channel_path().map_err(&unreachable)?;
+            let channel = instance.executor_control_channel_path().map_err(local)?;
             exchange(
                 &channel,
                 request,
@@ -52,7 +52,7 @@ pub fn send(request: Request) -> Result<Reply, Failure> {
         }
         request => {
             let unreachable = unreachable("engine-unreachable");
-            let channel = channel_path().map_err(&unreachable)?;
+            let channel = instance.channel_path().map_err(local)?;
             exchange(
                 &channel,
                 request,

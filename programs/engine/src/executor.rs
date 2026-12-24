@@ -55,27 +55,43 @@ fn hosting() -> GitHub {
     GitHub::new(Box::new(|| contracts::hosting_token(HOSTING_HOST)))
 }
 
+// one of the two settings of the factory
+fn setting(name: &str, default: u64) -> Result<Duration, String> {
+    let Some(value) = std::env::var_os(name) else {
+        return Ok(Duration::from_secs(default));
+    };
+    let value = value.to_string_lossy();
+    whole_seconds(&value).ok_or_else(|| {
+        format!(
+            "{name} is `{}`, which is no whole number of seconds from 1",
+            contracts::escaped(&value)
+        )
+    })
+}
+
+fn whole_seconds(value: &str) -> Option<Duration> {
+    let digits = value.bytes().all(|byte| byte.is_ascii_digit());
+    let seconds: u64 = value
+        .parse()
+        .ok()
+        .filter(|seconds| digits && *seconds > 0)?;
+    // the clock counts its seconds in an `i64`, so half of its range still fits behind any time of a machine
+    Some(Duration::from_secs(seconds.min(i64::MAX as u64 / 2)))
+}
+
 impl LocalExecutor {
-    pub fn from_env(channel: PathBuf, instance: String) -> LocalExecutor {
-        let seconds = |name: &str, default: u64| {
-            Duration::from_secs(
-                std::env::var(name)
-                    .ok()
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or(default),
-            )
-        };
-        LocalExecutor {
+    pub fn from_env(channel: PathBuf, instance: String) -> Result<LocalExecutor, String> {
+        Ok(LocalExecutor {
             channel,
             instance,
             waiting: Waiting {
-                interval: seconds("FACTORY_POLL_SECONDS", 30),
-                limit: seconds("FACTORY_CHECKS_SECONDS", 3600),
+                interval: setting("FACTORY_POLL_SECONDS", 30)?,
+                limit: setting("FACTORY_CHECKS_SECONDS", 3600)?,
             },
             running: Arc::default(),
             budget: Arc::default(),
             remembered: Mutex::default(),
-        }
+        })
     }
 
     fn branch(&self, work: &str) -> String {
@@ -731,6 +747,8 @@ mod tests {
     use std::io::Read;
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixListener;
+    use std::process::Command;
+    use std::time::Instant;
 
     use domain::RecordedPullRequest;
 
@@ -798,6 +816,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_setting_is_a_whole_number_of_seconds_from_1_which_the_clock_can_add() {
+        for value in ["", "0", "+30", "-1", "1.5", " 30", "30s"] {
+            assert_eq!(whole_seconds(value), None, "`{value}`");
+        }
+        assert_eq!(whole_seconds("18446744073709551616"), None);
+        assert_eq!(whole_seconds("1"), Some(Duration::from_secs(1)));
+        assert_eq!(whole_seconds("5400"), Some(Duration::from_secs(5400)));
+        let longest = whole_seconds("18446744073709551615").unwrap();
+        assert!(Instant::now().checked_add(longest).is_some());
+    }
+
+    #[test]
+    fn an_engine_without_a_setting_polls_every_30_s_and_gives_the_checks_60_minutes() {
+        let settings = ["FACTORY_POLL_SECONDS", "FACTORY_CHECKS_SECONDS"];
+        if settings.map(std::env::var_os) != [None, None] {
+            // this test once more, in a process without the settings of the shell that runs the tests
+            let name = "executor::tests::an_engine_without_a_setting_polls_every_30_s_and_gives_the_checks_60_minutes";
+            let ran = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env_remove(settings[0])
+                .env_remove(settings[1])
+                .output()
+                .unwrap();
+            let told = String::from_utf8_lossy(&ran.stdout);
+            assert!(told.contains("test result: ok. 1 passed"), "{told}");
+            return;
+        }
+        let executor = LocalExecutor::from_env(PathBuf::new(), "main".into()).unwrap();
+        assert_eq!(executor.waiting.interval, Duration::from_secs(30));
+        assert_eq!(executor.waiting.limit, Duration::from_secs(3600));
+    }
+
     // a machine whose executor the test plays: the root of its channel and the listener there
     fn played(name: &str) -> (PathBuf, UnixListener, LocalExecutor) {
         let root =
@@ -808,7 +859,7 @@ mod tests {
         let socket = UnixStream::from(OwnedFd::from(listener.try_clone().unwrap()));
         let limit = Some(Duration::from_secs(5));
         socket.set_read_timeout(limit).unwrap();
-        let executor = LocalExecutor::from_env(channel, "main".into());
+        let executor = LocalExecutor::from_env(channel, "main".into()).unwrap();
         (root, listener, executor)
     }
 
@@ -1166,7 +1217,7 @@ mod tests {
     #[test]
     fn what_a_turn_leaves_is_that_of_its_work_step_and_visit_until_the_cleanup_of_the_work() {
         let channel = PathBuf::from("/nonexistent/executor.sock");
-        let executor = LocalExecutor::from_env(channel, "main".into());
+        let executor = LocalExecutor::from_env(channel, "main".into()).unwrap();
         let visits = [
             ("w1", "wait-for-checks", 1),
             ("w1", "wait-for-checks", 2),

@@ -7,6 +7,7 @@ mod session;
 use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::net::Shutdown;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,13 +15,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use contracts::{
-    Failure, Hello, MachineGreeting, Order, PrepareReport, PushReport, SessionReport,
+    Failure, Hello, Instance, MachineGreeting, Order, PrepareReport, PushReport, SessionReport,
     UNRESOLVED_EXECUTION, read_message, write_message,
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 // the status of an end the executor could not confirm, which its service never restarts
 const UNCONFIRMED: i32 = 10;
+// The path of a socket holds 107 bytes, and the longest below the state directory is that of the mediator of a push.
+// shortcut: a work past `w99999` may find no room, lower the limit once a store comes near that many
+const STATE_PATH_LIMIT: usize =
+    107 - "/works/w99999/".len() - operation::RUNTIME.len() - "/mediator.sock".len();
 
 pub struct Options {
     pub channel: PathBuf,
@@ -38,23 +43,22 @@ pub struct Options {
 }
 
 impl Options {
-    fn from_env() -> Result<Options, String> {
-        let state = match std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
-            Some(state) => PathBuf::from(state),
-            None => PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?)
-                .join(".local/state"),
-        };
-        let directory = match std::env::var("FACTORY_INSTANCE") {
-            Ok(instance) if !instance.is_empty() => format!("factory-{instance}"),
-            _ => "factory".to_string(),
-        };
+    fn of(instance: &Instance) -> Result<Options, String> {
+        let state = instance.state()?;
+        let bytes = state.as_os_str().len();
+        if bytes > STATE_PATH_LIMIT {
+            return Err(format!(
+                "the state directory {} has a path of {bytes} bytes, and only up to {STATE_PATH_LIMIT} leave room for the sockets of its works",
+                state.display()
+            ));
+        }
         let path = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
         Ok(Options {
-            channel: contracts::executor_channel_path()?,
-            control: contracts::executor_control_channel_path()?,
-            state: state.join(directory),
+            channel: instance.executor_channel_path()?,
+            control: instance.executor_control_channel_path()?,
+            state,
             harness: path("FACTORY_STAND_IN_HARNESS").map(PathBuf::from),
-            scenes: path("STAND_IN_SCENES").map(PathBuf::from),
+            scenes: path("FACTORY_STAND_IN_SCENES").map(PathBuf::from),
             stand_in_silence: match std::env::var("FACTORY_STAND_IN_SILENCE_SECONDS") {
                 Ok(seconds) => Duration::from_secs(seconds.parse().map_err(|_| {
                     format!("FACTORY_STAND_IN_SILENCE_SECONDS is `{seconds}`, which is no number of seconds")
@@ -62,16 +66,26 @@ impl Options {
                 Err(_) => sessions::SILENCE,
             },
             git_limit: sessions::SILENCE,
-            owner_home: path("HOME").map(PathBuf::from),
+            // without HOME an order for a harness with a login says so; one that names no place is refused at once
+            owner_home: std::env::var_os("HOME")
+                .map(|_| instance.home())
+                .transpose()?,
             roles: std::env::current_exe().map_err(|error| error.to_string())?,
         })
     }
 }
 
 fn main() -> ExitCode {
-    let arguments: Vec<String> = std::env::args().collect();
+    let arguments: Vec<_> = std::env::args_os().collect();
     if let Some(code) = sandbox::run_role(&arguments) {
         return code;
+    }
+    if let Some(argument) = arguments.get(1) {
+        let argument = contracts::escaped(&argument.to_string_lossy());
+        contracts::log(&format!(
+            "factory-executor: unexpected `{argument}`: the program takes no argument"
+        ));
+        return ExitCode::from(2);
     }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -83,10 +97,15 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
-    let options = Options::from_env()?;
-    fs::create_dir_all(&options.state).map_err(|error| error.to_string())?;
-    let lock =
-        File::create(options.state.join("executor.lock")).map_err(|error| error.to_string())?;
+    let instance = Instance::from_env()?;
+    let options = Options::of(&instance)?;
+    // no other user of the machine reads what the works leave there; a directory that is there keeps its mode
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&options.state)
+        .map_err(|error| error.to_string())?;
+    let lock = File::create(instance.executor_lock()?).map_err(|error| error.to_string())?;
     lock.try_lock().map_err(|_| {
         format!(
             "another executor owns the state at {}",

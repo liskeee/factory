@@ -1,11 +1,19 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let started = factory_engine::Options::from_env().and_then(|options| {
+    if let Some(argument) = std::env::args_os().nth(1) {
+        let argument = contracts::escaped(&argument.to_string_lossy());
+        contracts::log(&format!(
+            "factory-engine: unexpected `{argument}`: the program takes no argument"
+        ));
+        return ExitCode::from(2);
+    }
+    let started = contracts::Instance::from_env().and_then(|instance| {
+        let options = factory_engine::Options::of(&instance)?;
         let executor = factory_engine::LocalExecutor::from_env(
-            contracts::executor_channel_path()?,
+            instance.executor_channel_path()?,
             options.instance.clone(),
-        );
+        )?;
         factory_engine::start(options, executor).map_err(|error| error.to_string())
     });
     match started {

@@ -1,8 +1,11 @@
 [package]
-name = "integrations"
+name = "factory-integrations"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[lib]
+name = "integrations"
 
 [dependencies]
 workflow.workspace = true

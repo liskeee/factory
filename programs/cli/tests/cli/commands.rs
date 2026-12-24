@@ -2,23 +2,14 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::os::unix::ffi::OsStrExt;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use crate::support::{Factory, file, passed, question};
 
-// the CLI where no engine listens: a command it takes fails with status 1 and changes nothing
-fn without_engine() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_factory"));
-    command.env(
-        "XDG_RUNTIME_DIR",
-        std::env::temp_dir().join("factory-no-engine"),
-    );
-    command
-}
-
 #[test]
 fn a_bare_invocation_prints_help_without_an_engine() {
-    let output = without_engine().output().unwrap();
+    let factory = Factory::without_programs("help");
+    let output = factory.command(&[]).output().unwrap();
     assert!(output.status.success());
     // the text of part 10 without the lines and the words that stages 3 and 4 bring
     let help = "factory - the native Software Factory
@@ -64,10 +55,11 @@ fn named(help: &str) -> BTreeMap<&str, Vec<&str>> {
 
 #[test]
 fn the_cli_knows_each_command_its_help_names_and_a_group_names_the_same_actions() {
-    let help = String::from_utf8(without_engine().output().unwrap().stdout).unwrap();
+    let factory = Factory::without_programs("help-names");
+    let help = String::from_utf8(factory.command(&[]).output().unwrap().stdout).unwrap();
     // the line of a usage error, which the help follows
     let usage = |words: &[&str]| {
-        let written = without_engine().args(words).output().unwrap().stderr;
+        let written = factory.command(words).output().unwrap().stderr;
         let written = String::from_utf8(written).unwrap();
         let line = written.strip_suffix(&format!("\n\n{help}"));
         line.unwrap_or_else(|| panic!("{words:?}: {written}"))
@@ -98,12 +90,8 @@ fn the_cli_knows_each_command_its_help_names_and_a_group_names_the_same_actions(
 
 #[test]
 fn an_absent_engine_is_one_json_failure() {
-    let output = without_engine()
-        .args(["--json", "pending"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let factory = Factory::without_programs("engine-absent");
+    let stdout = factory.exits(1, &["--json", "pending"]);
     assert_eq!(stdout.lines().count(), 1);
     assert!(
         stdout.contains(r#""code":"engine-unreachable""#),
@@ -113,11 +101,9 @@ fn an_absent_engine_is_one_json_failure() {
 
 #[test]
 fn a_usage_error_with_json_is_one_failure_on_standard_output() {
+    let root = Factory::without_programs("usage-json");
     let factory = |arguments: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_factory"))
-            .args(arguments)
-            .output()
-            .unwrap();
+        let output = root.command(arguments).output().unwrap();
         assert_eq!(output.status.code(), Some(2));
         [output.stdout, output.stderr].map(|text| String::from_utf8(text).unwrap())
     };
@@ -148,9 +134,10 @@ fn a_usage_error_with_json_is_one_failure_on_standard_output() {
 
 #[test]
 fn an_argument_that_is_not_utf_8_is_a_usage_error() {
+    let factory = Factory::without_programs("usage-not-utf-8");
     let run = |last: &[&str]| {
-        let output = without_engine()
-            .args(["work", "remark", "w1", "See the file.", "--attach"])
+        let output = factory
+            .command(&["work", "remark", "w1", "See the file.", "--attach"])
             .arg(OsStr::from_bytes(b"raport-\xb3.txt"))
             .args(last)
             .output()
@@ -175,6 +162,7 @@ fn an_argument_that_is_not_utf_8_is_a_usage_error() {
 
 #[test]
 fn an_option_a_command_does_not_take_and_a_flag_given_twice_are_usage_errors() {
+    let factory = Factory::without_programs("usage-options");
     for (line, surplus) in [
         (
             &["flow", "default", "fix", "--project", "bookshop"][..],
@@ -220,7 +208,7 @@ fn an_option_a_command_does_not_take_and_a_flag_given_twice_are_usage_errors() {
         (&["check", "--wait"], "--wait"),
         (&["check", "codex"], "codex"),
     ] {
-        let output = without_engine().args(line).output().unwrap();
+        let output = factory.command(line).output().unwrap();
         let written = [output.stdout, output.stderr].concat();
         let written = String::from_utf8_lossy(&written);
         // status 1 is a command that was taken and found no engine
@@ -317,9 +305,10 @@ fn a_failed_write_to_standard_output_fails_the_command_and_a_reader_that_is_gone
 
 #[test]
 fn a_failed_write_to_standard_error_leaves_the_command_its_status() {
+    let factory = Factory::without_programs("standard-error");
     for (line, status) in [(&["work", "shout"][..], 2), (&["pending"], 1)] {
         let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
-        let output = without_engine().args(line).stderr(full).output().unwrap();
+        let output = factory.command(line).stderr(full).output().unwrap();
         assert_eq!(output.status.code(), Some(status), "{line:?}");
     }
 }

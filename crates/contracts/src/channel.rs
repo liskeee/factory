@@ -1,10 +1,9 @@
-use std::env;
 use std::fmt;
 use std::fs::{self, DirBuilder};
 use std::io::{self, BufRead, Read, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use serde::Serialize;
@@ -29,18 +28,6 @@ impl fmt::Display for ChannelError {
             ChannelError::Invalid(error) => write!(f, "invalid message: {error}"),
         }
     }
-}
-
-pub fn channel_path() -> Result<PathBuf, String> {
-    Ok(runtime_directory()?.join("engine.sock"))
-}
-
-pub fn executor_channel_path() -> Result<PathBuf, String> {
-    Ok(runtime_directory()?.join("executor.sock"))
-}
-
-pub fn executor_control_channel_path() -> Result<PathBuf, String> {
-    Ok(runtime_directory()?.join("executor-control.sock"))
 }
 
 // The token of the hosting login that `gh` keeps on this machine, asked at every use and kept nowhere. The executor
@@ -77,20 +64,6 @@ pub fn login_token(output: io::Result<Output>) -> Result<String, String> {
     Err(format!(
         "the hosting login of `gh` on this machine does not work: {cause}"
     ))
-}
-
-fn instance_directory() -> String {
-    match env::var("FACTORY_INSTANCE") {
-        Ok(instance) if !instance.is_empty() => format!("factory-{instance}"),
-        _ => "factory".to_string(),
-    }
-}
-
-fn runtime_directory() -> Result<PathBuf, String> {
-    let runtime = env::var_os("XDG_RUNTIME_DIR")
-        .filter(|value| !value.is_empty())
-        .ok_or("XDG_RUNTIME_DIR is not set, so the private local channel has no place")?;
-    Ok(PathBuf::from(runtime).join(instance_directory()))
 }
 
 pub fn bind_private(channel: &Path) -> io::Result<UnixListener> {

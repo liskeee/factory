@@ -8,8 +8,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use contracts::{
-    Failure, FileView, Greeting, Hello, ProtocolRange, Reply, Request, Response, read_message,
-    write_message,
+    Failure, FileView, Greeting, Hello, Instance, ProtocolRange, Reply, Request, Response,
+    read_message, write_message,
 };
 use workflow::{Machine, Problem, Refusal, UnfinishedFiles};
 
@@ -26,24 +26,11 @@ pub struct Options {
 }
 
 impl Options {
-    pub fn from_env() -> Result<Options, String> {
-        let data = match std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
-            Some(data) => PathBuf::from(data),
-            None => PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?)
-                .join(".local/share"),
-        };
-        // shortcut: any value of FACTORY_INSTANCE is taken; the check of its form comes with the lifecycle of instances
-        let instance = std::env::var("FACTORY_INSTANCE")
-            .ok()
-            .filter(|instance| !instance.is_empty());
-        let directory = match &instance {
-            Some(instance) => format!("factory-{instance}"),
-            None => "factory".to_string(),
-        };
+    pub fn of(instance: &Instance) -> Result<Options, String> {
         Ok(Options {
-            instance: instance.unwrap_or_else(|| "main".into()),
-            workspace: data.join(directory).join("workspace"),
-            channel: contracts::channel_path()?,
+            instance: instance.name().into(),
+            workspace: instance.store()?,
+            channel: instance.channel_path()?,
         })
     }
 }

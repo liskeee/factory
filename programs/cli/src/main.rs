@@ -11,8 +11,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use contracts::{
-    ClassEntry, Failure, Keep, Reply, RepositoryChoice, RepositorySetting, Request, Response,
-    SentFile, StatusView,
+    ClassEntry, Failure, Instance, Keep, Reply, RepositoryChoice, RepositorySetting, Request,
+    Response, SentFile, StatusView,
 };
 
 use arguments::Arguments;
@@ -92,15 +92,16 @@ fn main() -> ExitCode {
     }
     let mut arguments = Arguments::new(words);
     let json = arguments.flag("--json");
-    let done = match not_utf8 {
-        Some(argument) => Err(Fault::Usage(format!(
+    let done = match (Instance::from_env(), not_utf8) {
+        (Err(refused), _) => Err(Fault::Failed(client::local(refused))),
+        (_, Some(argument)) => Err(Fault::Usage(format!(
             "the argument `{}` is not UTF-8",
             argument.to_string_lossy()
         ))),
-        None if arguments.is_empty() => output::write(HELP.as_bytes())
+        _ if arguments.is_empty() => output::write(HELP.as_bytes())
             .map(|()| ExitCode::SUCCESS)
             .map_err(Fault::Failed),
-        None => plan(&mut arguments).and_then(|plan| Ok(run(plan, json)?)),
+        (Ok(instance), _) => plan(&mut arguments).and_then(|plan| Ok(run(&instance, plan, json)?)),
     };
     match done {
         Ok(code) => code,
@@ -755,10 +756,10 @@ fn attachments(arguments: &mut Arguments) -> Result<Vec<SentFile>, Fault> {
     Ok(files)
 }
 
-fn run(plan: Plan, json: bool) -> Result<ExitCode, Failure> {
+fn run(instance: &Instance, plan: Plan, json: bool) -> Result<ExitCode, Failure> {
     match plan {
         Plan::Export { work, directory } => {
-            let reply = client::send(Request::ExportWork { work: work.clone() })?;
+            let reply = client::send(instance, Request::ExportWork { work: work.clone() })?;
             let Reply::Export { files } = &reply else {
                 return Err(client::unexpected(&reply));
             };
@@ -779,7 +780,7 @@ fn run(plan: Plan, json: bool) -> Result<ExitCode, Failure> {
             wait_for,
         } => {
             let ending = matches!(request, Request::End { .. });
-            let mut reply = client::send(request)?;
+            let mut reply = client::send(instance, request)?;
             let views = match &mut reply {
                 Reply::Harness(view) => std::slice::from_mut(&mut **view),
                 Reply::Harnesses { harnesses } => harnesses.as_mut_slice(),
@@ -790,7 +791,7 @@ fn run(plan: Plan, json: bool) -> Result<ExitCode, Failure> {
                 let asked = Request::ShowHarnessProgram {
                     harness: view.harness.clone(),
                 };
-                if let Ok(Reply::HarnessProgram { program }) = client::send(asked) {
+                if let Ok(Reply::HarnessProgram { program }) = client::send(instance, asked) {
                     view.program = program;
                 }
             }
@@ -806,7 +807,7 @@ fn run(plan: Plan, json: bool) -> Result<ExitCode, Failure> {
             if !json {
                 output::reply(&reply, &done, json)?;
             }
-            wait(&work, ending, &interrupt, json)
+            wait(instance, &work, ending, &interrupt, json)
         }
     }
 }
@@ -827,12 +828,18 @@ fn export(directory: &str, path: &str, content: &[u8]) -> Result<(), Failure> {
         .map_err(|error| client::local(format!("{}: {error}", target.display())))
 }
 
-fn wait(work: &str, ending: bool, interrupt: &Interrupt, json: bool) -> Result<ExitCode, Failure> {
+fn wait(
+    instance: &Instance,
+    work: &str,
+    ending: bool,
+    interrupt: &Interrupt,
+    json: bool,
+) -> Result<ExitCode, Failure> {
     loop {
-        let reply = client::send(Request::ShowWork {
+        let shown = Request::ShowWork {
             work: work.to_string(),
-        })
-        .map_err(|failure| lost(work, failure))?;
+        };
+        let reply = client::send(instance, shown).map_err(|failure| lost(work, failure))?;
         let Reply::Work(view) = &reply else {
             return Err(client::unexpected(&reply));
         };
