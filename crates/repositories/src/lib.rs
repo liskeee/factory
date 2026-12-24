@@ -147,7 +147,12 @@ impl WorkClone {
             Access::Write,
             &["checkout", "--quiet", "--force", "-B", branch, &commit],
         )?;
-        self.remove_untracked()
+        self.remove_untracked()?;
+        // a handover takes the whole history, of which the checkout reads the last commit alone
+        // shortcut: a file of an older commit is looked for and not read, so a damaged one still refuses each handover;
+        // make a bundle here, as a handover does, once one is seen
+        self.git(Access::Read, &["rev-list", "--quiet", "--objects", &commit])
+            .map(|_| ())
     }
 
     pub fn put_back_read_only(&self, commit: &str) -> io::Result<()> {
@@ -268,19 +273,14 @@ impl WorkClone {
     // refuses the fetch, for which the clone is made anew; take away the tags that the hosting no longer has once a
     // clone made for that is missed
     pub fn fetch(&self) -> io::Result<()> {
-        self.git(
-            Access::WriteFromOrigin,
-            &[
-                "-C",
-                CLONE,
-                "fetch",
-                "--quiet",
-                "--prune",
-                ORIGIN,
-                "+refs/heads/*:refs/remotes/origin/*",
-            ],
-        )
-        .map(|_| ())
+        let mut arguments = vec!["-C", CLONE, "fetch", "--quiet", "--prune"];
+        // a session that fetched with a depth left the history cut, and no later one could merge the base; Git refuses
+        // the option where nothing is cut
+        if self.path.join(".git/shallow").symlink_metadata().is_ok() {
+            arguments.push("--unshallow");
+        }
+        arguments.extend([ORIGIN, "+refs/heads/*:refs/remotes/origin/*"]);
+        self.git(Access::WriteFromOrigin, &arguments).map(|_| ())
     }
 
     fn remove_untracked(&self) -> io::Result<()> {
@@ -354,6 +354,11 @@ impl WorkClone {
                 format!("{VERIFICATION}/objects"),
             ));
         }
+        if access == Access::Bundle {
+            // no file of cuts, so that the history goes whole also where the session fetched with a depth
+            git.environment
+                .push(("GIT_SHALLOW_FILE".into(), String::new()));
+        }
         sandbox::run(&git, self.limit)
     }
 }
@@ -423,10 +428,10 @@ pub enum Fetched {
     Failed(String),
 }
 
-// Makes the mirror of a repository from the hosting when it is missing and brings it up to date
-// otherwise, under the isolation and through the mediator. A mirror with no remote stays as it is,
-// and asks no token. The caller sees to it that nothing else makes, refreshes, clones or fetches
-// from the mirror meanwhile. Past the limit each Git is ended by force.
+// Makes the mirror of a repository from the hosting when it is missing or a loss of power emptied it, and brings it up
+// to date otherwise, under the isolation and through the mediator. A mirror with no remote stays as it is, and asks no
+// token. The caller sees to it that nothing else makes, refreshes, clones or fetches from the mirror meanwhile. Past
+// the limit each Git is ended by force.
 pub fn mirror(
     mirror: &Path,
     remote: &str,
@@ -435,6 +440,14 @@ pub fn mirror(
     limit: Duration,
 ) -> io::Result<Fetched> {
     fs::create_dir_all(mirror)?;
+    // made beside its place and moved there, since what a clone ended by force leaves would pass for a mirror
+    let draft = mirror.with_extension("new");
+    if emptied(mirror) {
+        // out of its place in one step, since one that is half removed would pass for a mirror; the making clears it
+        fresh_directory(&draft)?;
+        fs::rename(mirror, &draft)?;
+        fs::create_dir_all(mirror)?;
+    }
     // the place of a mirror stays empty until one was made whole
     let made = fs::read_dir(mirror)?.next().is_some();
     if made {
@@ -453,8 +466,6 @@ pub fn mirror(
         Ok(token) => token,
         Err(refusal) => return Ok(Fetched::Rejected(refusal)),
     };
-    // made beside its place and moved there, since what a clone ended by force leaves would pass for a mirror
-    let draft = mirror.with_extension("new");
     let (place, arguments): (&Path, &[&str]) = if made {
         remove_locks(mirror);
         (mirror, &["fetch", "--quiet", "--prune", "origin"])
@@ -477,6 +488,22 @@ pub fn mirror(
         Exit::Code(0) => Fetched::Done,
         _ if REFUSALS.iter().any(|refusal| told.contains(refusal)) => Fetched::Rejected(told),
         _ => Fetched::Failed(told),
+    })
+}
+
+// Whether a loss of power emptied a file that the mirror needs: Git syncs neither the objects and the references that a
+// refresh brings nor the HEAD and the configuration of a mirror that it makes. It does not always say so itself: with
+// an emptied HEAD or configuration a mirror has no remote, and with an emptied object a refresh may pass. What an
+// emptied `packed-refs` held comes back with the refresh.
+// shortcut: an object of several megabytes may be left half written instead, and is not found; read every object with
+// `git fsck` once a mirror is seen to stay broken
+fn emptied(mirror: &Path) -> bool {
+    let needed = ["HEAD", "config", "refs", "objects"].map(|place| mirror.join(place));
+    files(needed.into()).any(|(path, found)| {
+        // what a Git ended by force leaves with nothing in it, and no later one reads
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let unfinished = name.starts_with("tmp_") || name.ends_with(".lock");
+        found.is_file() && found.len() == 0 && !unfinished
     })
 }
 
@@ -582,18 +609,28 @@ pub fn remove_locks(git: &Path) {
     // Git writes the packed references anew into this file and only where it is not there, so one that is left refuses
     // as a lock does; a branch may have the name, so none goes from a directory below
     let packed = git.join("packed-refs.new");
-    let mut paths = vec![git.to_path_buf()];
-    while let Some(path) = paths.pop() {
-        let Ok(found) = path.symlink_metadata() else {
-            continue;
-        };
-        if found.is_dir() {
-            let entries = fs::read_dir(path).into_iter().flatten().flatten();
-            paths.extend(entries.map(|entry| entry.path()));
-        } else if path == packed || path.extension().is_some_and(|ending| ending == "lock") {
+    for (path, _) in files(vec![git.to_path_buf()]) {
+        if path == packed || path.extension().is_some_and(|ending| ending == "lock") {
             let _ = fs::remove_file(path);
         }
     }
+}
+
+// What is no directory at the paths and below them. No link is followed, also not one in place of a path itself.
+fn files(mut paths: Vec<PathBuf>) -> impl Iterator<Item = (PathBuf, fs::Metadata)> {
+    std::iter::from_fn(move || {
+        while let Some(path) = paths.pop() {
+            match path.symlink_metadata() {
+                Ok(found) if found.is_dir() => {
+                    let entries = fs::read_dir(path).into_iter().flatten().flatten();
+                    paths.extend(entries.map(|entry| entry.path()));
+                }
+                Ok(found) => return Some((path, found)),
+                Err(_) => {}
+            }
+        }
+        None
+    })
 }
 
 const REFUSALS: [&str; 5] = [
@@ -968,6 +1005,50 @@ mod tests {
         assert!(unread.is_err(), "{unread:?}");
         commit_as(clone.path(), "other");
         assert!(foreign().unwrap().contains("the author other <other@"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_history_that_a_session_cut_with_a_depth_is_handed_back_whole_and_whole_again_after_a_fetch()
+     {
+        let Some(root) = root("depth") else {
+            return;
+        };
+        let origin = origin(&root);
+        let move_on = |to: &str| {
+            fs::write(origin.join("notes.md"), to).unwrap();
+            commit_all(&origin, to);
+        };
+        move_on("start");
+        let clone = clone_of(&origin, &root);
+        let start = base_head(&origin, "main", LIMIT).unwrap().unwrap();
+        clone.put_back("factory/w1", &start).unwrap();
+        // a session looks for what is new on the hosting, into the branch of the origin too
+        let hosting = format!("file://{}", origin.display());
+        let looks = |reference: &str| {
+            let fetch = ["fetch", "--quiet", "--depth=1", &hosting, reference];
+            host_git(clone.path(), &fetch).unwrap();
+        };
+
+        looks("main");
+        fs::write(clone.path().join("readme.md"), "built\n").unwrap();
+        commit_all(clone.path(), "build");
+        let built = clone.branch_commit("factory/w1").unwrap();
+        let handed = clone.handed_back("factory/w1", &start).unwrap();
+        assert_eq!(handed, Handed::Descends(built.clone()));
+
+        for reference in ["main", "+main:refs/remotes/origin/main"] {
+            move_on(&format!("one before {reference}"));
+            move_on(reference);
+            looks(reference);
+            clone.fetch().unwrap();
+            clone.put_back("factory/w1", &built).unwrap();
+            // the next session merges its base, which Git refuses where nothing it sees is in both histories
+            let merge = ["merge", "--quiet", "--no-edit", "origin/main"];
+            host_git(clone.path(), &merge).unwrap();
+            let merged = fs::read_to_string(clone.path().join("notes.md"));
+            assert_eq!(merged.unwrap(), reference);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -92,6 +92,17 @@ fn roles(root: &Root, entry: &str) -> PathBuf {
     root.path("roles")
 }
 
+// makes or refreshes the mirror api.git, whose hosting is inside the execution
+fn make(root: &Root, roles: &Path, remote: &str) -> Fetched {
+    let mediation = Mediation {
+        roles: roles.into(),
+        runtime: root.path("run"),
+        refused: Vec::new(),
+    };
+    let token = || Ok("token".into());
+    repositories::mirror(&root.path("api.git"), remote, token, mediation, SILENCE).unwrap()
+}
+
 fn record(name: &str, command: &str, output: &str) {
     if let Some(directory) = std::env::var_os("FACTORY_TRANSCRIPT") {
         let mut file = OpenOptions::new()
@@ -748,14 +759,7 @@ if [ -e HEAD ]; then $commit moved; else git -C /tmp/api branch gone; fi
 GIT_SSH_COMMAND='kill -KILL $PPID;' exec "$@""#,
     );
     let mirror = root.path("api.git");
-    let make = |remote: &str| {
-        let mediation = Mediation {
-            roles: roles.clone(),
-            runtime: root.path("run"),
-            refused: Vec::new(),
-        };
-        repositories::mirror(&mirror, remote, || Ok("token".into()), mediation, SILENCE).unwrap()
-    };
+    let make = |remote: &str| make(&root, &roles, remote);
 
     let killed = make("ssh://git.invalid/owner/api.git");
     assert!(matches!(killed, Fetched::Failed(_)), "{killed:?}");
@@ -767,12 +771,14 @@ GIT_SSH_COMMAND='kill -KILL $PPID;' exec "$@""#,
     let [made, gone] = heads();
     assert!(made.is_some() && gone == made);
 
-    // what a refresh ended by force leaves holds no later one
+    // what a refresh ended by force leaves holds no later one, and is no reason to make the mirror anew
+    let unfinished = "objects/pack/tmp_pack_left";
     for left in [
         "refs/heads/main.lock",
         "HEAD.lock",
         "packed-refs.lock",
         "packed-refs.new",
+        unfinished,
     ] {
         fs::write(mirror.join(left), "").unwrap();
     }
@@ -783,4 +789,56 @@ GIT_SSH_COMMAND='kill -KILL $PPID;' exec "$@""#,
         "a refresh brought nothing"
     );
     assert_eq!(gone, None, "a refresh left a branch that is deleted");
+    let kept = mirror.join(unfinished).exists();
+    assert!(kept, "a whole mirror was made anew");
+}
+
+#[test]
+fn a_mirror_that_a_loss_of_power_emptied_is_made_anew_at_the_next_refresh() {
+    let Some(root) = root("emptied") else {
+        return;
+    };
+    // a hosting that has one more commit once a mirror is there
+    let roles = roles(
+        &root,
+        r#"git init --quiet --initial-branch=main /tmp/api
+cd /tmp/api
+for content in base $([ ! -e "$OLDPWD/HEAD" ] || date +%N); do
+    echo "$content" > notes.md
+    git add notes.md
+    git -c user.name=test -c user.email=test@localhost commit --quiet -m "$content"
+done
+cd "$OLDPWD"
+exec "$@""#,
+    );
+    let refresh = || make(&root, &roles, "/tmp/api");
+    let shell = |command: &str| {
+        let mut shell = Command::new("sh");
+        shell
+            .args(["-ec", command])
+            .current_dir(root.path("api.git"))
+            .envs([
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ]);
+        let ran = sandbox::run_unisolated(&mut shell).unwrap();
+        let told = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "{command}: {told}");
+    };
+    assert_eq!(refresh(), Fetched::Done);
+    for emptied in [
+        "HEAD",
+        "config",
+        "refs/heads/main",
+        // a refresh does not notice that one of these is empty
+        "objects/$(git rev-parse main:notes.md | sed 's,^..,&/,')",
+        "objects/$(git rev-parse main^{tree} | sed 's,^..,&/,')",
+        "$(find objects -type f)",
+    ] {
+        // Git syncs neither the reference nor the objects of a commit that a refresh brings
+        assert_eq!(refresh(), Fetched::Done);
+        shell(&format!("chmod u+w {emptied}; truncate --size 0 {emptied}"));
+        assert_eq!(refresh(), Fetched::Done, "{emptied}");
+        shell("git fsck; git config --get remote.origin.url");
+    }
 }

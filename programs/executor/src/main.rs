@@ -539,10 +539,11 @@ mod tests {
             return;
         }
         let state = options("unconfirmed").state;
-        // a preparation and a push run their first Git in one of these, without a network, and never get past it
-        let [mirror, handed_over] = [
+        // a preparation, a push and a session run their first Git in these, without a network, and never get past it
+        let [mirror, handed_over, clone] = [
             "mirrors/github/owner/api.git",
             "works/w1/verification/api.git",
+            "works/w1/repositories/web/.git",
         ]
         .map(|place| {
             let place = state.join(place);
@@ -562,7 +563,7 @@ mod tests {
         let carried_out = |order: &serde_json::Value, first_git: Option<PathBuf>, at: &str| {
             // this test once more, in a process that ends as the executor does
             let ran = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", name])
+                .args(["--exact", "--nocapture", name])
                 .current_dir(&state)
                 .env("FACTORY_TEST_UNCONFIRMED", order.to_string())
                 .envs(first_git.map(|config| ("FACTORY_TEST_FIRST_GIT", config)))
@@ -574,8 +575,13 @@ mod tests {
             assert_eq!(ran.status.code(), Some(10), "{order}: {told}");
             let unconfirmed = format!("work w1: {at}: unresolved execution: ");
             assert!(told.contains(&unconfirmed), "{order}: {told}");
+            // beside a Git that may still run in it
+            assert!(!told.contains("is made anew"), "{order}: {told}");
         };
         let [prepare, push, session] = isolated_orders();
+        let mut in_clone = session.clone();
+        in_clone["repositories"] = serde_json::json!([{"name": "web", "writable": true,
+            "address": "github:owner/api", "start": "0".repeat(40), "commit": null}]);
         // where nothing is confirmed from the start on, the order is refused for the execution of its gate
         let gate = "this machine runs no isolated execution";
         thread::scope(|scope| {
@@ -585,6 +591,7 @@ mod tests {
                 (&session, None, gate),
                 (&prepare, mirror, "cannot refresh the mirror of api"),
                 (&push, handed_over, "cannot push api"),
+                (&in_clone, clone, "repository web"),
             ] {
                 let carried_out = &carried_out;
                 scope.spawn(move || carried_out(order, first_git, at));

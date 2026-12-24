@@ -657,7 +657,8 @@ mod tests {
             repositories: vec![RepositoryToPrepare {
                 name: "web".into(),
                 address: "github:owner/web".into(),
-                base: Some("main".into()),
+                // as once the start commit is recorded, when the mirror is refreshed all the same
+                base: None,
             }],
             toolchains: Vec::new(),
             host_tools: Vec::new(),

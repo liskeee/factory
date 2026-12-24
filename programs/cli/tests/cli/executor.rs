@@ -758,7 +758,11 @@ fn a_work_goes_on_from_its_recorded_commit_where_its_clone_is_broken_and_its_bas
     let looks = r#"cd "$(repository api)"
 { git status --short --branch; git log --format=%s; } > "$scenes/$session.api"
 "#;
-    scene(&factory, 1, "rm -rf \"$(repository api)/.git\"\nexit 4\n");
+    scene(
+        &factory,
+        1,
+        "cd \"$(repository api)\"\ntouch left.rs\nrm -rf .git\nexit 4\n",
+    );
     scene(
         &factory,
         2,
@@ -766,10 +770,13 @@ fn a_work_goes_on_from_its_recorded_commit_where_its_clone_is_broken_and_its_bas
     );
     scene(&factory, 3, &format!("{looks}{PASSED}\n"));
 
-    factory.note("The first session removes the repository of its clone and ends with no result. The fresh one commits, leaves its clone as a bare repository and passes.");
+    factory.note("The first session leaves a file in its clone, removes the repository of the clone and ends with no result. The fresh one finds the file, commits, leaves its clone as a bare repository and passes.");
     let run = file_asking_work(&factory);
     assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
-    assert_eq!(scene_file(&factory, "2.api"), "## factory/main/w1\nbase\n");
+    assert_eq!(
+        scene_file(&factory, "2.api"),
+        "## factory/main/w1\n?? left.rs\nbase\n"
+    );
 
     factory.note("The base branch of the work has another name on the hosting since, and the owner sends the work back. The commit, which no push took anywhere, is in the clone of the next session.");
     factory.git(&mirror("api"), &["branch", "--move", "main", "trunk"]);
@@ -786,8 +793,12 @@ fn a_work_goes_on_from_its_recorded_commit_where_its_clone_is_broken_and_its_bas
         "## factory/main/w1\nfix the alert\nbase\n"
     );
     let log = read(&factory.path("factory-executor.log"));
-    let told = "w1 Note visit 2: the clone of api is made anew: git checkout ";
-    assert!(log.contains(told), "{log}");
+    for told in [
+        "w1 Note visit 1: the clone of api gets a new repository: it held none",
+        "w1 Note visit 2: the clone of api is made anew: git checkout ",
+    ] {
+        assert!(log.contains(told), "{told} in {log}");
+    }
 }
 
 #[test]

@@ -1180,12 +1180,21 @@ fn prepare_clones(
                 clone.put_back_read_only(&start)
             }
         };
+        // after an unfinished step and after a question the clone stays as the session left it
+        let kept = !first || !order.answered.is_empty();
         let make_anew = || {
             let draft = {
                 let _mirror = locks::lock(&mirror);
                 clone.draft(&start)?
             };
             check_out(&draft)?;
+            // what a session left in a clone that is to be kept stays, around the new repository
+            let left = fs::read_dir(clone.path()).is_ok_and(|mut left| left.next().is_some());
+            if kept && left {
+                make_writable(clone.path())?;
+                fs::rename(draft.path().join(".git"), clone.path().join(".git"))?;
+                return fs::remove_dir_all(draft.path());
+            }
             // the old one goes only now that the recorded commit, which may be nowhere else, is in the new one
             fresh_directory(clone.path()).map_err(io::Error::other)?;
             fs::rename(draft.path(), clone.path())
@@ -1208,8 +1217,11 @@ fn prepare_clones(
             .symlink_metadata()
             .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
         if gone {
+            if clone.path().is_dir() {
+                log("gets a new repository", &io::Error::other("it held none"));
+            }
             make_anew()
-        } else if first && order.answered.is_empty() {
+        } else if !kept {
             let put_back = || {
                 fetch()?;
                 check_out(&clone)
@@ -1241,8 +1253,7 @@ fn prepare_clones(
                 })
             })
         } else {
-            // after an unfinished step and after a question the clone stays as the session left it, also where Git no
-            // longer runs in it
+            // also where Git no longer runs in it
             fetch().or_else(|error| match sandbox::unresolved(&error) {
                 Some(_) => Err(error),
                 None => {
@@ -1777,6 +1788,10 @@ exit 1
             "cd .git; : > HEAD; : > index".to_string(),
             ": > .git/refs/heads/factory/main/w1".to_string(),
             format!("cd .git/objects; {empty}"),
+            // in the history behind the recorded commit, which a checkout does not read
+            format!(
+                "tree=.git/objects/$(git rev-parse {start}^{{tree}} | sed 's,^..,&/,'); chmod u+w $tree; : > $tree"
+            ),
         ];
         for broken in left_by_a_session
             .map(String::from)
@@ -1786,15 +1801,17 @@ exit 1
             shell(&api, &format!("echo left > left.txt; {broken}"));
             // Git syncs the objects of the verification repository alone, so the same loss may empty the rest of it
             fs::write(verification.join("HEAD"), "").unwrap();
-            if let Err(error) = prepare(&order, true) {
-                panic!("{broken}: {error:?}");
-            }
+            let clones =
+                prepare(&order, true).unwrap_or_else(|error| panic!("{broken}: {error:?}"));
             is_put_back(broken);
+            let handed = clones[0].clone.handed_back(&order.branch, &start);
+            let whole = Handed::Descends(built.clone());
+            assert_eq!(handed.unwrap(), whole, "{broken}");
         }
         let outside = work.join("repositories/outside/HEAD");
         assert!(outside.exists(), "a link out of the clone was followed");
 
-        // a clone that is to be kept stays as the session left it, unless there is none
+        // a clone that is to be kept stays as the session left it, also around a new repository where it holds none
         let answered = SessionOrder {
             answered: vec!["Email.".into()],
             ..order.clone()
@@ -1803,9 +1820,17 @@ exit 1
             shell(&api, "echo left > left.txt; git config core.bare true");
             prepare(order, first).unwrap();
             assert!(api.join("left.txt").exists());
-            shell(&api, "rm -rf .git");
+            shell(&api, "rm -rf .git; chmod a-w .");
             prepare(order, first).unwrap();
-            is_put_back("a clone to be kept that is gone");
+            let state = "git status --porcelain --branch; git rev-parse HEAD";
+            let kept = format!("## factory/main/w1\n?? left.txt\n{built}\n");
+            assert_eq!(shell(&api, state), kept);
+            // a session can take away all that is in the directory of its clone, and another executor has no directory
+            for gone in ["find . -mindepth 1 -delete", "rm -rf ../api"] {
+                shell(&api, gone);
+                prepare(order, first).unwrap();
+                is_put_back(gone);
+            }
         }
 
         // a commit that nothing but the clone holds leaves both where they are
