@@ -15,6 +15,10 @@ pub const FACTORY_PART: &str = "factory/";
 pub const FRESH_STARTS: u32 = 2;
 // the seconds a harness counts as limited where it does not say when its limit passes
 const LIMIT_PAUSE: u64 = 900;
+// the seconds of the longest window a harness reports, which is seven days
+// shortcut: the reset of a longer limit, such as one of a month, counts as unknown, so the harness is tried again after
+// each LIMIT_PAUSE; raise this once a harness is seen to name such a reset
+const LONGEST_WINDOW: u64 = 7 * 86_400;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Project {
@@ -744,19 +748,20 @@ impl State {
             .filter(|work| work.status.is_ended() && work.cleanup.is_none())
     }
 
-    // The limit of the harness cut a session, whose report names these resets: the first one that is still ahead holds.
+    // The limit of the harness cut a session: the reset `named` with the cut holds where it is still ahead, or else the
+    // latest one ahead among its `spent` windows, since the harness is free again once the last of them resets.
+    // One further ahead than the longest window counts as unknown: a session may write any number where its adapter
+    // reads the reset, and nothing ends a limit before that.
     // Sessions that ran side by side are cut one after another, and not each of them names a reset, so the latest one
     // known holds for the harness.
-    // shortcut: a reset is believed however far ahead it lies, and nothing ends a limit before it, so after a wrong one
-    // no session starts on the harness until then; read one past the longest window as unknown once a harness names one
-    fn limited(&mut self, harness: String, named: [Option<u64>; 2]) {
+    fn limited(&mut self, harness: String, named: Option<u64>, spent: Vec<u64>) {
         let at = self.at;
-        let ahead = |resets_at: &u64| *resets_at > at;
+        let ahead = |resets_at: &u64| *resets_at > at && *resets_at <= at + LONGEST_WINDOW;
         let known = self.limits.get(&harness).and_then(|limit| limit.resets_at);
-        let named = named.into_iter().flatten().find(ahead);
-        let resets_at = named.max(known.filter(ahead));
+        let spent = spent.into_iter().filter(ahead).max();
+        let resets_at = named.filter(ahead).or(spent).max(known.filter(ahead));
         // one second past the reset, since the harness names it to the second
-        let over_at = resets_at.unwrap_or(at + LIMIT_PAUSE).saturating_add(1);
+        let over_at = resets_at.unwrap_or(at + LIMIT_PAUSE) + 1;
         self.limits.insert(harness, Limit { resets_at, over_at });
     }
 
@@ -969,13 +974,12 @@ impl State {
                 lost,
             } => {
                 let at = self.at;
-                // the harness is free again once the last of its spent windows resets
                 let spent = usage
                     .iter()
                     .flat_map(|usage| &usage.limits)
                     .filter(|window| window.used_percent >= 100)
                     .map(|window| window.resets_at)
-                    .max();
+                    .collect();
                 if let Some(work) = self.work_mut(&work) {
                     let mut session = work.end_session(step, usage, at);
                     // shortcut: a session lost with the engine counts no time, though it may have run until the engine went; record it with no duration once the reply `work` can hold one.
@@ -1001,7 +1005,7 @@ impl State {
                     }
                     let harness = work.harness_at(step).map(str::to_string);
                     if let (Some(Cause::Limit { resets_at }), Some(harness)) = (cause, harness) {
-                        self.limited(harness, [resets_at, spent]);
+                        self.limited(harness, resets_at, spent);
                     }
                 }
             }
@@ -2308,6 +2312,12 @@ mod tests {
             // a reset of 0 and one that has passed are unknown
             (Some(0), &[(100, 0), (100, 1000)], None),
             (Some(999), &[(100, 5000)], Some(5000)),
+            // so is one more than seven days ahead, which no window has: a session may write any number there
+            (Some(605_800), &[(100, 5000)], Some(605_800)),
+            (Some(605_801), &[(100, 5000)], Some(5000)),
+            (Some(u64::MAX), &[(100, u64::MAX)], None),
+            // and such a window does not hide the reset of another
+            (None, &[(100, 5000), (100, u64::MAX)], Some(5000)),
             (None, &[], None),
         ] {
             let state = cut(&[(1000, resets_at, windows)]);

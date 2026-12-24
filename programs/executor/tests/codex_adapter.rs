@@ -1,11 +1,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sandbox::{Execution, Exit, Grant, Mediation};
 use serde_json::{Value, json};
 use sessions::{
-    Codex, CodexLaunch, CodexSession, HarnessSession, Limit, LiveQuestion, Observation,
+    Cause, Codex, CodexLaunch, CodexSession, Cut, HarnessSession, Limit, LiveQuestion, Observation,
 };
 
 const ROLES: &str = env!("CARGO_BIN_EXE_factory-executor");
@@ -316,6 +316,58 @@ fn a_turn_failed_as_unauthorized_ends_the_session_as_a_login_that_does_not_work(
         format!("Codex has no working login on this machine: {SENTENCE}")
     );
     assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
+}
+
+#[test]
+fn the_error_of_a_spent_limit_cuts_the_session_and_any_other_ends_the_turn() {
+    let Some(root) = root("limit", None) else {
+        return;
+    };
+    let mut session = start(&root, None).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    assert_eq!(session.turn_error(), None);
+    session.remark("Fail with serverOverloaded").unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    assert_eq!(session.turn_error(), Some("You've hit your usage limit."));
+
+    session.remark("Fail with usageLimitExceeded").unwrap();
+    assert_eq!(
+        sessions::cut(&session.observe().unwrap_err()),
+        Some(&Cut {
+            reason: "Codex has reached its usage limit: You've hit your usage limit.".into(),
+            cause: Cause::Limit { resets_at: None },
+        })
+    );
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
+    // the report of the session carries the reset with the window that is spent
+    let spent = Limit {
+        window: "five_hour".into(),
+        used_percent: 100,
+        resets_at: 4_102_444_800,
+    };
+    let limits = session.usage().limits;
+    assert!(limits.contains(&spent), "{limits:?}");
+}
+
+#[test]
+fn a_limit_codex_names_right_before_it_exits_is_read() {
+    let Some(root) = root("limit-exit", None) else {
+        return;
+    };
+    let mut session = start(&root, None).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    session
+        .remark("Fail with usageLimitExceeded and exit.")
+        .unwrap();
+    // the adapter looks at the session only after its end: the fake told it, and its log is whole once it is gone
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while root.lines("ended").is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!root.lines("ended").is_empty(), "the fake runs on");
+    session.log_file().unwrap();
+    let cut = session.observe().unwrap_err();
+    assert!(sessions::cut(&cut).is_some(), "{cut}");
 }
 
 #[test]

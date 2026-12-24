@@ -3,7 +3,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use sandbox::{Execution, Exit, Grant, Mediation};
-use sessions::{ClaudeCode, ClaudeCodeSession, ClaudeLaunch, HarnessSession, Observation};
+use sessions::{
+    Cause, ClaudeCode, ClaudeCodeSession, ClaudeLaunch, Cut, HarnessSession, Observation,
+};
 
 const ROLES: &str = env!("CARGO_BIN_EXE_factory-executor");
 const FOLDER: &str = "/factory/folder";
@@ -245,6 +247,47 @@ sleep 60
                 .into()
         )
     );
+}
+
+#[test]
+fn a_spent_limit_in_the_transcript_cuts_the_session_though_its_turn_ended() {
+    // Claude Code writes the end of the turn right behind the entry of the limit
+    let script = r#"mkdir -p "$HOME/.claude/projects/-factory-folder"
+cat > "$HOME/.claude/projects/-factory-folder/$2.jsonl" << 'END'
+{"type":"assistant","error":"rate_limit","apiError":"usage_limit_reached","apiErrorParams":{"rate_limit_info":{"resetsAt":1798092000}},"message":{"model":"<synthetic>","content":[{"type":"text","text":"You've hit your weekly limit · resets 7am (Europe/Warsaw)"}]}}
+{"type":"system","subtype":"turn_duration"}
+END
+sleep 60
+"#;
+    let Some(root) = root("limit", script) else {
+        return;
+    };
+    let mut session = start(&root, None, "Write the result file.").unwrap();
+    assert_eq!(
+        sessions::cut(&session.observe().unwrap_err()),
+        Some(&Cut {
+            reason: "Claude Code has reached its usage limit: You've hit your weekly limit · resets 7am (Europe/Warsaw)".into(),
+            cause: Cause::Limit {
+                resets_at: Some(1_798_092_000)
+            },
+        })
+    );
+}
+
+#[test]
+fn a_limit_that_only_a_subagent_met_does_not_cut_the_session() {
+    // the subagent wrote before the main conversation did, so the poll that finds the main transcript reads both
+    let script = r#"transcript="$HOME/.claude/projects/-factory-folder/$2"
+mkdir -p "$transcript/subagents"
+echo '{"type":"assistant","apiError":"usage_limit_reached"}' > "$transcript/subagents/agent-a.jsonl"
+echo '{"type":"system","subtype":"turn_duration"}' > "$transcript.jsonl"
+sleep 60
+"#;
+    let Some(root) = root("subagent-limit", script) else {
+        return;
+    };
+    let mut session = start(&root, None, "Write the result file.").unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
 }
 
 #[test]

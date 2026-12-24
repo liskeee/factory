@@ -7,7 +7,7 @@ use sandbox::{Execution, Grant, SESSION_HOME};
 use serde_json::{Value, json};
 
 use crate::app_server::{AppServer, said};
-use crate::harness::{Capability, HarnessSession, Observation, Usage, ended};
+use crate::harness::{Capability, HarnessSession, Observation, Usage, ended, limited};
 use crate::json_lines::{CAPS, JsonLines};
 use crate::transcript::plain;
 
@@ -310,6 +310,11 @@ impl HarnessSession for CodexSession {
             if let Some(said) = &self.server.login_refused {
                 return Err(io::Error::other(format!("{NO_LOGIN}: {said}")));
             }
+            // the error names no reset: that of a spent window the adapter knows travels with the usage of the report
+            if let Some(said) = &self.server.limited {
+                let reason = format!("Codex has reached its usage limit: {said}");
+                return Err(limited(reason, None));
+            }
             if self.server.turns_ended > self.turns_reported {
                 self.turns_reported += 1;
                 return Ok(Observation::TurnEnded);
@@ -323,6 +328,10 @@ impl HarnessSession for CodexSession {
             }
             if let Some(end) = self.lines.isolated.try_wait()? {
                 self.pump_until_closed()?;
+                // the turn that names the limit may have stood behind other output
+                if self.server.limited.is_some() {
+                    continue;
+                }
                 return Ok(ended(end));
             }
             if self.lines.quiet() > self.silence {
@@ -361,6 +370,10 @@ impl HarnessSession for CodexSession {
 
     fn log_file(&mut self) -> Option<PathBuf> {
         self.lines.log_file()
+    }
+
+    fn turn_error(&self) -> Option<&str> {
+        self.server.failure.as_deref()
     }
 
     fn usage(&mut self) -> Usage {

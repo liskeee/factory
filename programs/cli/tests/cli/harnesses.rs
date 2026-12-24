@@ -11,6 +11,7 @@ use workflow::{StepEnd, StepOutcome};
 use crate::executor::{
     hold_session, mediator_of, origin, program, show_until, show_work_until, wait_for_file,
 };
+use crate::hold::{seconds_ahead, utc};
 use crate::support::{Factory, file, passed, read};
 
 pub const KILO: &str = r#"{"name": "kilo", "title": "Kilo", "program": "kilo", "arguments": ["acp"],
@@ -1297,6 +1298,65 @@ fn a_work_waits_for_the_limit_its_configuration_names_and_any_other_error_stands
         );
         assert!(stopped.contains(&told), "{stopped}");
     }
+}
+
+#[test]
+fn a_work_on_codex_or_claude_code_waits_until_the_reset_of_the_limit_that_cut_its_session() {
+    let Some(factory) = start_with_script("limit", "codex", "") else {
+        return;
+    };
+    // the fake app-server of the executor's tests, which renews its login
+    let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/../executor/tests/fake-codex");
+    factory.write("home/login/auth.json", r#"{"tokens": {}}"#);
+    factory.ok(&["harness", "program", "codex", fake]);
+    let resets_at = seconds_ahead(3 * 86_400);
+    // a script stands in for Claude Code and writes the entry of a spent limit into its transcript
+    let script = r#"mkdir -p "$HOME/.claude/projects/-factory-folder"
+cat > "$HOME/.claude/projects/-factory-folder/$2.jsonl" << 'END'
+{"type":"assistant","error":"rate_limit","apiError":"usage_limit_reached","apiErrorParams":{"rate_limit_info":{"resetsAt":RESET}},"message":{"model":"<synthetic>","content":[{"type":"text","text":"You've hit your weekly limit · resets 1am (Europe/Warsaw)"}]}}
+END"#;
+    let script = script.replace("RESET", &resets_at.to_string());
+    program(&factory, "claude", &script);
+    std::fs::create_dir(factory.path("home/.claude")).unwrap();
+    factory.write("home/.claude/.credentials.json", "{}");
+    factory.ok(&["harness", "program", "claude-code", "bin/claude"]);
+
+    for (work, harness, cut) in [
+        (
+            "w1",
+            "codex",
+            "Codex has reached its usage limit: You've hit your usage limit.",
+        ),
+        (
+            "w2",
+            "claude-code",
+            "Claude Code has reached its usage limit: You've hit your weekly limit · resets 1am (Europe/Warsaw)",
+        ),
+    ] {
+        factory.note(&format!("The limit of {harness} is spent."));
+        factory.ok(&[
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "note",
+            "--harness",
+            harness,
+            "--read-only",
+            "api",
+            &format!("Fail with usageLimitExceeded until {resets_at}"),
+        ]);
+        let waits = format!(
+            "status: waiting for the limit of {harness} to pass at Write, resets {}\n",
+            utc(resets_at)
+        );
+        let show = show_work_until(&factory, work, &waits);
+        let cut = format!("  Write visit 1: a session did not finish: {cut}; session fast");
+        assert_eq!(show.matches(&cut).count(), 1, "{show}");
+        assert!(!show.contains("fresh start"), "{show}");
+    }
+    let log = read(&factory.path("factory-executor.log"));
+    assert!(!log.contains("reminded"), "{log}");
 }
 
 #[test]

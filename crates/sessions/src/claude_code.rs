@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::beneath::{names_beneath, open_beneath};
 use crate::harness::{
-    Capability, HarnessSession, Observation, OverLimit, Usage, ended, exceeded, over_limit,
+    Capability, HarnessSession, Observation, OverLimit, Usage, ended, exceeded, limited, over_limit,
 };
 use crate::transcript::{QUESTION_TOOL, Transcript, limits};
 
@@ -476,6 +476,11 @@ impl HarnessSession for ClaudeCodeSession {
                 return Err(io::Error::other(format!(
                     "Claude Code has no working login on this machine: {said}"
                 )));
+            }
+            // its turn ends right behind the entry of a spent limit, so the limit is looked for first
+            if let Some((said, resets_at)) = &self.transcript.limited {
+                let reason = format!("Claude Code has reached its usage limit: {said}");
+                return Err(limited(reason, *resets_at));
             }
             if let Some(end) = end {
                 return Ok(ended(end));

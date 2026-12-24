@@ -19,6 +19,8 @@ pub(crate) struct Transcript {
     pub(crate) version: Option<String>,
     // Claude Code's own sentence of a call its login was refused for
     pub(crate) login_refused: Option<String>,
+    // and of a call refused at a spent limit, with the reset of the limit where the entry names it
+    pub(crate) limited: Option<(String, Option<u64>)>,
     // the input of the first model call of the main conversation, cache included
     pub(crate) context_at_start: Option<u64>,
     tokens: BTreeMap<String, u64>,
@@ -46,15 +48,14 @@ impl Transcript {
             }
             Some("assistant") => {
                 if record["error"] == "authentication_failed" {
-                    let said = blocks(&record)
-                        .iter()
-                        .find_map(|block| block["text"].as_str());
-                    self.login_refused = Some(
-                        said.unwrap_or("authentication failed")
-                            .chars()
-                            .take(SAID_CHARS)
-                            .collect(),
-                    );
+                    self.login_refused = Some(said(&record, "authentication failed"));
+                }
+                // shortcut: a limit of one model alone, whose entry names it as `limit_model`, holds the whole harness,
+                // here as on Codex, since the factory knows a limit by harness; keep it by model once works are seen to
+                // wait that another model could do
+                if record["apiError"] == "usage_limit_reached" {
+                    let resets_at = &record["apiErrorParams"]["rate_limit_info"]["resetsAt"];
+                    self.limited = Some((said(&record, "no reason given"), resets_at.as_u64()));
                 }
                 if let Some(model) = record["message"]["model"]
                     .as_str()
@@ -95,6 +96,7 @@ impl Transcript {
         }
     }
 
+    // a limit that a subagent met does not cut the session: its main conversation goes on or meets the limit itself
     pub(crate) fn read_subagent(&mut self, line: &str) {
         if let Ok(record) = serde_json::from_str::<Value>(line)
             && record["type"] == "assistant"
@@ -152,6 +154,14 @@ fn blocks(record: &Value) -> &[Value] {
         .unwrap_or_default()
 }
 
+// The sentence of Claude Code in the entry of a refused call, bounded: the factory shows it to the owner.
+fn said(record: &Value, otherwise: &str) -> String {
+    let said = blocks(record)
+        .iter()
+        .find_map(|block| block["text"].as_str());
+    said.unwrap_or(otherwise).chars().take(SAID_CHARS).collect()
+}
+
 pub(crate) fn limits(status: &str) -> Vec<Limit> {
     let Ok(status) = serde_json::from_str::<Value>(status) else {
         return Vec::new();
@@ -201,6 +211,40 @@ mod tests {
             transcript.login_refused.as_deref(),
             Some("Login expired · Please run /login")
         );
+        assert_eq!(transcript.limited, None, "a login is no limit");
+    }
+
+    #[test]
+    fn an_entry_of_a_spent_limit_carries_the_sentence_of_claude_code_and_the_reset() {
+        // as Claude Code 2.1.356 wrote it once the limit of the week was spent, and once that of one model was
+        let week = r#"{"type":"assistant","isApiErrorMessage":true,"error":"rate_limit","apiError":"usage_limit_reached","apiErrorStatus":429,"apiErrorType":"rate_limit_error","apiErrorParams":{"rate_limit_info":{"status":"rejected","resetsAt":1798092000,"rateLimitType":"seven_day"},"limit_kind":"weekly"},"quotaLimits":{"status":"rejected","resetsAt":1798092000,"rateLimitType":"seven_day"},"message":{"model":"<synthetic>","role":"assistant","stop_reason":"stop_sequence","content":[{"type":"text","text":"You've hit your weekly limit · resets 7am (Europe/Warsaw)"}]}}"#;
+        let model = week
+            .replace("seven_day", "seven_day_overage_included")
+            .replace(r#""weekly""#, r#""model","limit_model":"Fable""#)
+            .replace("weekly", "Fable");
+        let said = "You've hit your weekly limit · resets 7am (Europe/Warsaw)";
+        let said_of_model = "You've hit your Fable limit · resets 7am (Europe/Warsaw)";
+        // the longest sentence that a reason quotes
+        let longest = "é".repeat(300);
+        for (entry, limited) in [
+            (week.to_string(), Some((said, Some(1_798_092_000)))),
+            (model, Some((said_of_model, Some(1_798_092_000)))),
+            (
+                week.replace(said, &format!("{longest}é")),
+                Some((&longest, Some(1_798_092_000))),
+            ),
+            (week.replace("resetsAt", "until"), Some((said, None))),
+            (week.replace("usage_limit_reached", "overloaded"), None),
+            (week.replace("apiError\"", "other\""), None),
+        ] {
+            let mut transcript = Transcript::default();
+            transcript.read_subagent(&entry);
+            assert_eq!(transcript.limited, None, "a subagent was cut: {entry}");
+            transcript.read_main(&entry);
+            let limited = limited.map(|(said, resets_at)| (said.to_string(), resets_at));
+            assert_eq!(transcript.limited, limited, "{entry}");
+            assert_eq!(transcript.login_refused, None, "a limit is no login");
+        }
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -50,6 +51,15 @@ pub fn seconds_ahead(seconds: u64) -> u64 {
     now.as_secs() + seconds
 }
 
+// a time in seconds since the Unix epoch as the owner reads it
+pub fn utc(seconds: u64) -> String {
+    let date = Command::new("date")
+        .args(["--utc", &format!("--date=@{seconds}"), "+%FT%TZ"])
+        .output()
+        .unwrap();
+    String::from_utf8(date.stdout).unwrap().trim_end().into()
+}
+
 #[test]
 fn every_session_on_a_limited_harness_waits_for_its_reset_and_nothing_else_does() {
     let factory = Factory::start("hold-limit");
@@ -57,8 +67,8 @@ fn every_session_on_a_limited_harness_waits_for_its_reset_and_nothing_else_does(
     let stand_in = &factory.stand_in;
     let [limited, waiting, other, operating] =
         ["w1", "w2", "w3", "w4"].map(|work| stand_in.of(work));
-    // 2100-01-01T00:00:00Z
-    limited.then_end("Build", cut(Some(4_102_444_800)));
+    let resets_at = seconds_ahead(3 * 86_400);
+    limited.then_end("Build", cut(Some(resets_at)));
     other.then("Build", passed(Vec::new()));
     operating.then("wait-for-checks", passed(Vec::new()));
     // the stand-in sees no order it has no result for: these would let it see a session that starts within the limit
@@ -67,9 +77,11 @@ fn every_session_on_a_limited_harness_waits_for_its_reset_and_nothing_else_does(
 
     factory.note("The limit of the stand-in harness cuts the session of w1. The work waits for the reset the harness named, and uses no round.");
     factory.ok(&filing("quick", "stand-in", false));
-    const WAITS: &str =
-        "waiting for the limit of stand-in to pass at Build, resets 2100-01-01T00:00:00Z\n";
-    let show = show_until(&factory, &format!("status: {WAITS}rounds used: 0 of 1\n"));
+    let waits = format!(
+        "waiting for the limit of stand-in to pass at Build, resets {}\n",
+        utc(resets_at)
+    );
+    let show = show_until(&factory, &format!("status: {waits}rounds used: 0 of 1\n"));
     assert!(
         show.contains(&format!(
             "  Build visit 1: a session did not finish: {SPENT}; session standard, first, "
@@ -78,9 +90,9 @@ fn every_session_on_a_limited_harness_waits_for_its_reset_and_nothing_else_does(
     );
     let shown = factory.ok(&["--json", "work", "show", "w1"]);
     assert!(
-        shown.contains(
-            r#""status":{"state":"waiting-for-limit","step":"Build","harness":"stand-in","resets_at":4102444800}"#
-        ),
+        shown.contains(&format!(
+            r#""status":{{"state":"waiting-for-limit","step":"Build","harness":"stand-in","resets_at":{resets_at}}}"#
+        )),
         "{shown}"
     );
     let list = factory.ok(&["harness", "list"]);
@@ -94,7 +106,7 @@ fn every_session_on_a_limited_harness_waits_for_its_reset_and_nothing_else_does(
     let list = factory.ok(&["work", "list"]);
     assert!(
         list.starts_with(&format!(
-            "w1  bookshop  quick  stand-in  {WAITS}w2  bookshop  quick  stand-in  {WAITS}w3  "
+            "w1  bookshop  quick  stand-in  {waits}w2  bookshop  quick  stand-in  {waits}w3  "
         )),
         "{list}"
     );
@@ -622,8 +634,8 @@ fn a_work_that_waits_for_a_limit_or_for_a_place_starts_at_once_on_the_harness_th
     set_up(&factory);
     let stand_in = &factory.stand_in;
     let [running, placeless, limited] = ["w1", "w2", "w3"].map(|work| stand_in.of(work));
-    // 2100-01-01T00:00:00Z
-    limited.then_end("Build", cut(Some(4_102_444_800)));
+    let reset = seconds_ahead(3600);
+    limited.then_end("Build", cut(Some(reset)));
     for work in [&running, &placeless, &limited] {
         work.then("Build", passed(Vec::new()));
     }
@@ -634,12 +646,13 @@ fn a_work_that_waits_for_a_limit_or_for_a_place_starts_at_once_on_the_harness_th
     factory.ok(&filing("quick", "stand-in", false));
 
     factory.note("w2 waits for the place of w1 on solo, and w3 for the limit of the stand-in harness. The owner puts both on codex.");
+    let limit = format!(
+        "the limit of stand-in to pass at Build, resets {}",
+        utc(reset)
+    );
     for (work, waits) in [
         ("w2", "a free place on solo at Build"),
-        (
-            "w3",
-            "the limit of stand-in to pass at Build, resets 2100-01-01T00:00:00Z",
-        ),
+        ("w3", limit.as_str()),
     ] {
         show_work_until(&factory, work, &format!("status: waiting for {waits}\n"));
         change_harness(&factory, work, "codex");

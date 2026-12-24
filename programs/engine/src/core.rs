@@ -1205,13 +1205,8 @@ exit 1";
         for wake in looks("limit-near", Some(now() + 40)) {
             assert!(seconds(20, 41).contains(&wake), "{wake:?}");
         }
-        // it reads the clock of the machine again each minute, which a sleeping machine does not hold up; a harness may
-        // name any reset
-        for (name, resets_at) in [
-            ("limit-far", Some(now() + 18_000)),
-            ("limit-never", Some(u64::MAX)),
-            ("limit-unknown", None),
-        ] {
+        // it reads the clock of the machine again each minute, which a sleeping machine does not hold up
+        for (name, resets_at) in [("limit-far", Some(now() + 18_000)), ("limit-unknown", None)] {
             for wake in looks(name, resets_at) {
                 assert!(seconds(40, 60).contains(&wake), "{name}: {wake:?}");
             }
