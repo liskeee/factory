@@ -126,6 +126,11 @@ pub enum Event {
     HarnessResumed {
         harness: String,
     },
+    // the owner's session limit of a harness in place of that of its configuration; `None` withdraws it
+    HarnessLimitSet {
+        harness: String,
+        limit: Option<u32>,
+    },
     // the owner's default flow, which a work of a project with none runs
     DefaultFlowSet {
         flow: String,

@@ -22,6 +22,7 @@ fn a_bare_invocation_prints_help_without_an_engine() {
     let help = String::from_utf8_lossy(&output.stdout);
     assert!(help.contains("factory pending"));
     for line in [
+        "factory harness limit <harness> <number>|--default",
         "factory harness resume <harness>         end the hold of a harness after a login",
         "factory check                            the readiness of this machine",
     ] {

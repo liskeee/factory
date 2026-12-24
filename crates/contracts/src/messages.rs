@@ -1,7 +1,9 @@
+use std::num::NonZeroU32;
+
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 19;
-pub const PROTOCOL_MAX: u32 = 19;
+pub const PROTOCOL_MIN: u32 = 20;
+pub const PROTOCOL_MAX: u32 = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -235,6 +237,11 @@ pub enum Request {
     // ends the hold of the harness, whose login the owner made work again
     ResumeHarness {
         harness: String,
+    },
+    // with no `limit` the owner withdraws the one set before
+    SetHarnessLimit {
+        harness: String,
+        limit: Option<NonZeroU32>,
     },
     // the three requests of the executor's control channel, which the engine refuses
     NameHarnessProgram {
@@ -733,6 +740,19 @@ mod tests {
         assert!(serde_json::from_str::<Request>(unknown_command).is_err());
         let unknown_field = r#"{"command":"show-work","work":"w1","force":true}"#;
         assert!(serde_json::from_str::<Request>(unknown_field).is_err());
+    }
+
+    #[test]
+    fn a_session_limit_is_a_whole_number_from_1() {
+        let read = |limit: &str| {
+            let request =
+                format!(r#"{{"command":"set-harness-limit","harness":"codex","limit":{limit}}}"#);
+            serde_json::from_str::<Request>(&request).is_ok()
+        };
+        assert_eq!(
+            ["1", "null", "0", "1.5"].map(read),
+            [true, true, false, false]
+        );
     }
 
     #[test]

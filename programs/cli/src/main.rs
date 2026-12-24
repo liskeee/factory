@@ -5,6 +5,7 @@ mod output;
 
 use std::fs;
 use std::io::{self, Write};
+use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -29,6 +30,7 @@ Entry points:
   factory harness add <file>
   factory harness program <harness> <path>  the program of a harness on this machine
   factory harness list|show [<harness>]
+  factory harness limit <harness> <number>|--default
   factory harness resume <harness>         end the hold of a harness after a login
   factory flow add <file> [--project <project>]
   factory flow default <flow>
@@ -199,7 +201,7 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
             }
         }
         "harness" => {
-            let action = arguments.word("add, program, list, show or resume")?;
+            let action = arguments.word("add, program, list, show, limit or resume")?;
             match action.as_str() {
                 "program" => {
                     let harness = arguments.word("a harness")?;
@@ -222,6 +224,23 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
                     },
                     String::new(),
                 ),
+                "limit" => {
+                    let default = arguments.flag("--default");
+                    let harness = arguments.word("a harness")?;
+                    let (limit, done) = if default {
+                        let done =
+                            format!("returned the session limit of {harness} to its default");
+                        (None, done)
+                    } else {
+                        let limit: NonZeroU32 = arguments
+                            .word("a number of sessions or --default")?
+                            .parse()
+                            .map_err(|_| "the session limit is a whole number from 1")?;
+                        let done = format!("set the session limit of {harness} to {limit}");
+                        (Some(limit), done)
+                    };
+                    send(Request::SetHarnessLimit { harness, limit }, done)
+                }
                 "resume" => {
                     let harness = arguments.word("a harness")?;
                     let done = format!("resumed {harness}");

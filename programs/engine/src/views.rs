@@ -255,7 +255,7 @@ pub fn harness_view(
         reason: hold.cloned(),
         program: None,
         session_limit: harness.session_limit,
-        session_limit_default: harness.session_limit,
+        session_limit_default: harness.session_limit_default,
         sessions_running: taken.iter().filter(|place| **place == harness.name).count() as u32,
         classes: harness
             .models

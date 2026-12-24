@@ -3,7 +3,7 @@ use std::time::Duration;
 use workflow::StepEnd;
 
 use crate::executor::{show_until, show_work_until};
-use crate::support::{Factory, passed, question};
+use crate::support::{Factory, passed, question, read};
 
 // a harness of the owner that runs one session at a time
 pub const SOLO: &str = r#"{"name": "solo", "title": "Solo", "program": "solo", "login": [],
@@ -374,4 +374,168 @@ fn three_sessions_of_a_built_in_harness_run_at_once_and_a_fourth_work_waits() {
     let run = last.finish(&factory);
     assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
     assert!(stand_in.faults().is_empty());
+}
+
+#[test]
+fn a_session_limit_the_owner_sets_holds_at_once_for_the_works_that_wait() {
+    let factory = Factory::start("session-limit-set");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    let [first, second, third, fourth] = ["w1", "w2", "w3", "w4"].map(|work| stand_in.of(work));
+    for work in [&first, &second, &third, &fourth] {
+        work.then("Build", passed(Vec::new()));
+        work.hold();
+    }
+    let set = |limit: &str| {
+        assert_eq!(
+            factory.ok(&["harness", "limit", "stand-in", limit]),
+            format!("set the session limit of stand-in to {limit}\n")
+        );
+    };
+    let shows = |sessions: &str, limit: &str| {
+        let show = factory.ok(&["harness", "show", "stand-in"]);
+        assert!(
+            show.contains(&format!("\nsessions: {sessions}\nsession limit: {limit}\n")),
+            "{show}"
+        );
+    };
+    let waits = |work: &str| {
+        let show = factory.ok(&["work", "show", work]);
+        assert!(
+            show.contains("status: waiting for a free place on stand-in at Build\n"),
+            "{show}"
+        );
+    };
+    let passes = |work: &str| {
+        let consent = "status: waiting for the owner's consent at Approve\n";
+        show_work_until(&factory, work, consent);
+    };
+
+    factory.note("The owner lets the stand-in harness run one session at a time: that of w1 runs, and w2 waits.");
+    set("1");
+    shows("0 of 1", "1 (default 3)");
+    let shown = factory.ok(&["--json", "harness", "show", "stand-in"]);
+    assert!(
+        shown.contains(r#""session_limit":1,"session_limit_default":3,"#),
+        "{shown}"
+    );
+    factory.ok(&filing("quick", "stand-in", false));
+    first.wait_running("Build");
+    factory.ok(&filing("quick", "stand-in", false));
+    waits("w2");
+
+    factory.note(
+        "The owner raises the limit to 2, and the session of w2 starts with no other command.",
+    );
+    set("2");
+    second.wait_running("Build");
+
+    factory.note("The owner lowers the limit to 1 while two sessions run. Neither is stopped, and w3 waits until both have ended.");
+    set("1");
+    factory.ok(&filing("quick", "stand-in", false));
+    waits("w3");
+    let list = factory.ok(&["harness", "list"]);
+    assert!(
+        list.contains("stand-in     ready  2 of 1  limits unknown\n")
+            && list.contains("codex        ready  0 of 3  limits unknown\n"),
+        "{list}"
+    );
+    first.release();
+    passes("w1");
+    shows("1 of 1", "1 (default 3)");
+    waits("w3");
+    assert!(third.seen().is_empty(), "w3 ran beside w2");
+    second.release();
+    third.wait_running("Build");
+    passes("w2");
+    assert!(!stand_in.stopped("w1") && !stand_in.stopped("w2"));
+
+    factory.note("With --default the limit is that of the harness again, and w4, which waits, starts with no other command.");
+    factory.ok(&filing("quick", "stand-in", false));
+    waits("w4");
+    assert_eq!(
+        factory.ok(&["harness", "limit", "--default", "stand-in"]),
+        "returned the session limit of stand-in to its default\n"
+    );
+    fourth.wait_running("Build");
+    shows("2 of 3", "3 (default 3)");
+
+    third.release();
+    fourth.release();
+    passes("w3");
+    passes("w4");
+    assert!(stand_in.script_is_spent());
+    assert!(stand_in.faults().is_empty());
+}
+
+fn events(factory: &Factory) -> String {
+    read(&factory.path("data/factory/workspace/events.jsonl"))
+}
+
+#[test]
+fn a_session_limit_the_owner_set_stays_in_the_store_until_the_owner_withdraws_it() {
+    let factory = Factory::start("session-limit-store");
+    set_up(&factory);
+    let shows = |limit: &str| {
+        let show = factory.ok(&["harness", "show", "solo"]);
+        assert!(
+            show.contains(&format!("\nsession limit: {limit}\n")),
+            "{show}"
+        );
+    };
+    // the event log after the command, to which the same command adds nothing
+    let twice = |word: &str, said: &str, limit: &str| {
+        let [first, second] = [(); 2].map(|()| {
+            assert_eq!(factory.ok(&["harness", "limit", "solo", word]), said);
+            shows(limit);
+            events(&factory)
+        });
+        assert_eq!(first, second);
+        first
+    };
+
+    factory.note("The owner sets the number the configuration of solo has too. It is a limit of the owner all the same, and holds once the configuration is added again with another one.");
+    let set = twice("1", "set the session limit of solo to 1\n", "1 (default 1)");
+    assert!(
+        set.contains(r#"{"event":"harness-limit-set","harness":"solo","limit":1}"#),
+        "{set}"
+    );
+    let four = SOLO.replace(r#""session_limit": 1"#, r#""session_limit": 4"#);
+    factory.write("solo.json", &four);
+    factory.ok(&["harness", "add", "solo.json"]);
+    shows("1 (default 4)");
+
+    factory.note("--default withdraws it, and changes nothing where there is nothing to withdraw.");
+    let said = "returned the session limit of solo to its default\n";
+    let withdrawn = twice("--default", said, "4 (default 4)");
+    assert!(
+        withdrawn.contains(r#"{"event":"harness-limit-set","harness":"solo","limit":null}"#),
+        "{withdrawn}"
+    );
+}
+
+#[test]
+fn a_session_limit_that_is_no_whole_number_from_1_or_of_no_harness_is_refused() {
+    let factory = Factory::start("session-limit-refused");
+    set_up(&factory);
+    let recorded = events(&factory);
+    let whole = "the session limit is a whole number from 1";
+    for (words, usage) in [
+        (&["0"][..], whole),
+        (&["two"], whole),
+        (&["2", "--default"], "unexpected `2`"),
+        (&[], "expected a number of sessions or --default"),
+    ] {
+        let run = factory.run(&[&["harness", "limit", "codex"], words].concat());
+        assert_eq!(run.status, 2, "{words:?}: {}{}", run.stdout, run.stderr);
+        let usage = format!("factory: {usage}\n");
+        assert!(run.stderr.starts_with(&usage), "{}", run.stderr);
+    }
+    for word in ["2", "--default"] {
+        let run = factory.run(&["harness", "limit", "kilo", word]);
+        assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+        let refused = "factory: refused (unknown-harness): no harness `kilo`\n";
+        assert!(run.stderr.starts_with(refused), "{}", run.stderr);
+    }
+    assert_eq!(events(&factory), recorded);
 }

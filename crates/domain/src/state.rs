@@ -650,6 +650,8 @@ pub struct State {
     pub standing_answers: Vec<StandingAnswer>,
     // the configurations the owner added, each by its name, as the text was added
     pub harnesses: BTreeMap<String, String>,
+    // the session limits the owner set in place of those of the configurations, each by the name of its harness
+    pub session_limits: BTreeMap<String, u32>,
     // the last limit of each harness that cut a session, by its name; it may be over
     pub limits: BTreeMap<String, Limit>,
     // why each held harness is held, by its name
@@ -806,6 +808,12 @@ impl State {
             Event::HarnessResumed { harness } => {
                 self.held.remove(&harness);
                 self.resumed.insert(harness, self.record);
+            }
+            Event::HarnessLimitSet { harness, limit } => {
+                match limit {
+                    Some(limit) => self.session_limits.insert(harness, limit),
+                    None => self.session_limits.remove(&harness),
+                };
             }
             Event::SkillAdded { project, skill } => {
                 self.skills.insert((project, skill));
@@ -1855,6 +1863,31 @@ mod tests {
                 .map(|(record, event)| (record as u64, 0, event)),
         );
         assert_eq!(state.harnesses["kilo"], "second");
+    }
+
+    #[test]
+    fn the_last_session_limit_the_owner_set_for_a_harness_holds_until_it_is_withdrawn() {
+        let set = |harness: &str, limit| Event::HarnessLimitSet {
+            harness: harness.into(),
+            limit,
+        };
+        let limits = |events: &[Event]| {
+            let records = events.iter().enumerate();
+            State::fold(records.map(|(record, event)| (record as u64, 0, event))).session_limits
+        };
+        let mut events = vec![
+            set("kilo", Some(1)),
+            set("codex", Some(5)),
+            set("kilo", Some(2)),
+            Event::HarnessAdded {
+                harness: "kilo".into(),
+                text: "again".into(),
+            },
+        ];
+        let (codex, kilo) = (("codex".to_string(), 5), ("kilo".to_string(), 2));
+        assert_eq!(limits(&events), BTreeMap::from([codex.clone(), kilo]));
+        events.push(set("kilo", None));
+        assert_eq!(limits(&events), BTreeMap::from([codex]));
     }
 
     #[test]

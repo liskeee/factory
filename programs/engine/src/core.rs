@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
+use std::num::NonZeroU32;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use contracts::{
@@ -52,6 +53,8 @@ pub struct Core {
     // the harness kept with it until its thread returns, also where the owner ended the work meanwhile
     // shortcut: an engine that starts again counts the places from zero, while the executor may still be ending the
     // sessions of the engine before it; count those the executor says it runs once a harness is seen past its limit
+    // shortcut: a step that is being prepared when the owner lowers the session limit keeps its place and starts its
+    // session over the new limit; refuse that start, as on a harness in its limit, once an owner meets it
     in_flight: BTreeMap<String, Option<String>>,
     // those of them whose start was refused, as their harness was held or in its limit
     limited: BTreeSet<String>,
@@ -685,6 +688,10 @@ impl Core {
             }
             Request::ResumeHarness { harness } => {
                 factory.resume_harness(&harness)?;
+                Reply::Done
+            }
+            Request::SetHarnessLimit { harness, limit } => {
+                factory.set_harness_limit(&harness, limit.map(NonZeroU32::get))?;
                 Reply::Done
             }
             Request::NameHarnessProgram { .. }

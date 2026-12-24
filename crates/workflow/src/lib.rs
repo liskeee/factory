@@ -441,6 +441,31 @@ impl<S: Store> Factory<S> {
         self.record(&[], &[event], &format!("resume harness {harness}"))
     }
 
+    // The session limit of a harness in place of that of its configuration; `None` returns it to that one.
+    pub fn set_harness_limit(&self, harness: &str, limit: Option<u32>) -> Result<(), Refusal> {
+        let state = self.state()?;
+        if !known_harness(&state, harness) {
+            return Err(Refusal::one(
+                "unknown-harness",
+                "harness",
+                format!("no harness `{harness}`"),
+            ));
+        }
+        // what the owner set already is not recorded again
+        if state.session_limits.get(harness) == limit.as_ref() {
+            return Ok(());
+        }
+        let message = match limit {
+            Some(limit) => format!("set the session limit of {harness} to {limit}"),
+            None => format!("return the session limit of {harness} to its default"),
+        };
+        let event = Event::HarnessLimitSet {
+            harness: harness.to_string(),
+            limit,
+        };
+        self.record(&[], &[event], &message)
+    }
+
     pub fn set_default_flow(&self, flow: &str) -> Result<(), Refusal> {
         if !self.state()?.owner_flows.contains_key(flow) {
             return Err(Refusal::one(
@@ -1826,7 +1851,7 @@ pub fn known_harness(state: &State, harness: &str) -> bool {
     sessions::BUILT_IN.contains(&harness) || state.harnesses.contains_key(harness)
 }
 
-// Every harness, built in first, then those the owner added, in the order of their names.
+// Every harness with what is in force for it, built in first, then those the owner added, in the order of their names.
 pub fn harness_descriptions(state: &State) -> Vec<sessions::Description> {
     let mut described = sessions::built_in();
     described.extend(
@@ -1836,6 +1861,11 @@ pub fn harness_descriptions(state: &State) -> Vec<sessions::Description> {
             .filter_map(|text| AcpConfiguration::read(text).ok())
             .map(|configuration| configuration.describe(false)),
     );
+    for harness in &mut described {
+        if let Some(limit) = state.session_limits.get(&harness.name) {
+            harness.session_limit = *limit;
+        }
+    }
     described
 }
 
@@ -2101,6 +2131,34 @@ mod tests {
         assert_eq!(
             decided(&state, &["w2"], &["solo", "codex", "codex", "codex"], 0),
             (vec![solo, None, codex], None)
+        );
+    }
+
+    #[test]
+    fn the_session_limit_the_owner_set_holds_in_place_of_that_of_the_configuration() {
+        let set = |limit| Event::HarnessLimitSet {
+            harness: "solo".into(),
+            limit,
+        };
+        let limits = |state: &State| {
+            let mut described = harness_descriptions(state).into_iter();
+            let solo = described.find(|harness| harness.name == "solo").unwrap();
+            (solo.session_limit, solo.session_limit_default)
+        };
+        let solo = Some(Wait::Place { harness: "solo" });
+        let mut events = vec![filed("w1", "solo"), filed("w2", "solo"), set(Some(2))];
+        let raised = state(&events);
+        assert_eq!(limits(&raised), (2, 1));
+        assert_eq!(
+            decided(&raised, &[], &["solo"], 0),
+            (vec![None, solo], Some("w1"))
+        );
+        events.push(set(None));
+        let returned = state(&events);
+        assert_eq!(limits(&returned), (1, 1));
+        assert_eq!(
+            decided(&returned, &[], &["solo"], 0),
+            (vec![solo, solo], None)
         );
     }
 

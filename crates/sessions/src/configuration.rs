@@ -216,7 +216,9 @@ pub struct Description {
     pub configured: bool,
     // none: the sessions run on the default model of the harness
     pub models: Option<BTreeMap<String, ClassEntry>>,
+    // the limit in force, and that of the configuration, which the owner may override
     pub session_limit: u32,
+    pub session_limit_default: u32,
     pub versions: Vec<String>,
     pub capabilities: Vec<Capability>,
 }
@@ -247,6 +249,7 @@ impl AcpConfiguration {
             configured: true,
             models: self.models.clone(),
             session_limit: self.session_limit,
+            session_limit_default: self.session_limit,
             versions: self.versions.clone(),
             capabilities: self.capabilities(),
         }
@@ -281,6 +284,7 @@ pub fn built_in() -> Vec<Description> {
                     .collect(),
             ),
             session_limit: SESSION_LIMIT,
+            session_limit_default: SESSION_LIMIT,
             versions: versions.iter().map(|version| version.to_string()).collect(),
             capabilities: capabilities.to_vec(),
         }
@@ -309,6 +313,7 @@ pub fn built_in() -> Vec<Description> {
             configured: false,
             models: None,
             session_limit: SESSION_LIMIT,
+            session_limit_default: SESSION_LIMIT,
             versions: Vec::new(),
             capabilities: crate::STAND_IN_CAPABILITIES.to_vec(),
         },
