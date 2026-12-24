@@ -752,6 +752,41 @@ done"#;
 }
 
 #[test]
+fn a_mediator_that_may_open_no_more_files_takes_the_next_connection_once_it_may() {
+    let Some(root) = root("no-file") else {
+        return;
+    };
+    let script = r#"while read -r line; do
+    curl -s -o /dev/null -w '%{http_code}\n' http://refresh.invalid/
+done"#;
+    let mut isolated = sandbox::start(&session(&root, script)).unwrap();
+    let mut input = isolated.take_stdin().unwrap();
+    let mut output = BufReader::new(isolated.take_stdout().unwrap());
+    let mut answer = || {
+        let _ = writeln!(input);
+        let mut answer = String::new();
+        output.read_line(&mut answer).unwrap();
+        answer
+    };
+    assert_eq!(answer(), "405\n");
+    let mediator = Pid::from_raw(isolated.mediator_id().unwrap() as i32);
+    let own = getrlimit(Resource::Nofile);
+    // its three streams and its socket: the connection it waits for already has its number, and no other gets one
+    let current = Some(4);
+    prlimit(mediator, Resource::Nofile, Rlimit { current, ..own }).unwrap();
+    assert_eq!(answer(), "405\n");
+    thread::sleep(Duration::from_millis(500));
+    prlimit(mediator, Resource::Nofile, own).unwrap();
+    assert_eq!(answer(), "405\n");
+
+    drop(input);
+    let ended = isolated.wait().unwrap();
+    assert_eq!((ended.exit, ended.lost), (Exit::Code(0), None));
+    let refusals = root.mediator_log().matches("Too many open files").count();
+    assert!((1..20).contains(&refusals), "{refusals} lines");
+}
+
+#[test]
 fn a_mirror_and_a_push_reach_the_hosting_through_the_mediator_alone_and_tell_a_refusal() {
     let Some(root) = root("hosting-git") else {
         return;

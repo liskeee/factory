@@ -214,7 +214,15 @@ pub fn serve(socket: &Path, parent: &str, refused: Vec<String>) -> io::Result<()
     let listener = UnixListener::bind(socket)?;
     let refused = Arc::new(refused);
     for client in listener.incoming() {
-        let client = client?;
+        let client = match client {
+            Ok(client) => client,
+            // one that may open no more files is told so at once and again, until some of its connections have ended
+            Err(error) => {
+                crate::log(&format!("cannot take a connection: {error}"));
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
         let refused = Arc::clone(&refused);
         // `thread::spawn` would panic where the system refuses a thread, and end the mediator and the session with it
         let served = thread::Builder::new().spawn(move || handle(client, &refused));
