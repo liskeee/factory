@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::io::{self, Write};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,8 +19,8 @@ use crate::views;
 
 // how long the engine waits where it could not read its state, or the system refused a thread for a task
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
-// how long a work whose step failed with no session started waits at most for the next try: doubled at each failure in
-// a row
+// how long a work whose step failed with no session started, or whose cleanup the store refused to record, waits at
+// most for the next try: doubled at each failure in a row
 const FIRST_WAIT: Duration = Duration::from_secs(1);
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
 // how long the engine waits at most before it reads the clock again while a harness is limited: the limit passes at a time
@@ -41,15 +41,17 @@ pub struct Core {
     // the name of the instance in the branch of every work
     instance: String,
     factory: Factory<GitStore>,
-    // works whose step failed with no session started: why, which their status shows until the next try is due, and
-    // the longest wait before that one
+    // works whose step failed with no session started, and those of `unrecorded`: why, which the status of a work that
+    // has not ended shows until the next try is due, and the longest wait before that one
     waiting: BTreeMap<String, (String, Duration)>,
-    // when a work comes back to its step, for its next try or the next poll of an operation; kept in memory
+    // when a work comes back to its step, for its next try or the next poll of an operation, or to the record of its
+    // cleanup; kept in memory
     later: BTreeMap<String, Instant>,
     // when to look for a task again after a look that failed, or whether the limit of a harness has passed
     look_again: Option<Instant>,
-    // cleanups that ran and could not be recorded; tried again when the engine starts again
-    unrecorded: BTreeSet<String>,
+    // what each cleanup left that ran and whose record the store refused: the record alone is tried again, and the
+    // cleanup runs once more only where the engine starts again before that
+    unrecorded: BTreeMap<String, Vec<String>>,
     // works whose step or cleanup a thread carries out: a work has one task at a time. A session step has a place on
     // the harness kept with it until its thread returns, also where the owner ended the work meanwhile
     // shortcut: an engine that starts again counts the places from zero, while the executor may still be ending the
@@ -86,7 +88,7 @@ impl Core {
             waiting: BTreeMap::new(),
             later: BTreeMap::new(),
             look_again: None,
-            unrecorded: BTreeSet::new(),
+            unrecorded: BTreeMap::new(),
             in_flight: BTreeMap::new(),
             limited: BTreeSet::new(),
             stop_session,
@@ -123,7 +125,6 @@ impl Core {
 
     // The next task that can start now, with its work marked as in flight until `finish`, `cleaned` or `hand_back`.
     pub fn next_task(&mut self) -> Option<Task> {
-        let state = self.factory.state();
         let (clock, now) = (now(), Instant::now());
         // the works whose orders failed are tried again together once the wait of one is over, so that a free place
         // goes to the one that became ready first and not to the one with the shortest wait
@@ -134,9 +135,18 @@ impl Core {
         }
         // on every look, one that returns a cleanup too: a time that has passed would keep the engine from waiting
         self.later.retain(|_, at| *at > now);
+        let due: Vec<_> = self
+            .unrecorded
+            .extract_if(.., |work, _| !self.later.contains_key(work))
+            .collect();
+        for (work, left) in due {
+            self.cleaned(&work, left);
+        }
+        // read after these records, or it would owe their cleanups still
+        let state = self.factory.state();
         if let Ok(state) = &state
             && let Some(work) = state.owed_cleanups().find(|work| {
-                !self.unrecorded.contains(&work.id) && !self.in_flight.contains_key(&work.id)
+                !self.unrecorded.contains_key(&work.id) && !self.in_flight.contains_key(&work.id)
             })
         {
             self.in_flight.insert(work.id.clone(), None);
@@ -327,12 +337,20 @@ impl Core {
 
     pub fn cleaned(&mut self, work: &str, left: Vec<String>) {
         self.in_flight.remove(work);
-        if let Err(refusal) = self.factory.record_cleanup(work, left) {
-            eprintln!(
-                "factory-engine: cannot record the cleanup of {work}: {}",
-                failure(refusal).description
-            );
-            self.unrecorded.insert(work.to_string());
+        match self.factory.record_cleanup(work, left.clone()) {
+            Ok(()) => {
+                self.waiting.remove(work);
+            }
+            Err(refusal) => {
+                let reason = failure(refusal).description;
+                // `eprintln` would panic on a full log, and a full disk refuses the record and the line alike
+                let _ = writeln!(
+                    io::stderr(),
+                    "factory-engine: cannot record the cleanup of {work}: {reason}"
+                );
+                self.unrecorded.insert(work.to_string(), left);
+                self.try_later(work, reason);
+            }
         }
     }
 
@@ -474,21 +492,28 @@ impl Core {
             Request::AddStandingAnswer { project, text } => Reply::StandingAnswerAdded {
                 id: factory.add_standing_answer(project.as_deref(), &text)?,
             },
-            Request::ListStandingAnswers { project } => Reply::StandingAnswers {
-                answers: factory
-                    .state()?
-                    .standing_answers
-                    .into_iter()
-                    .filter(|answer| {
-                        project.is_none() || answer.project.is_none() || answer.project == project
-                    })
-                    .map(|answer| StandingAnswerView {
-                        id: answer.id,
-                        project: answer.project,
-                        text: answer.text,
-                    })
-                    .collect(),
-            },
+            Request::ListStandingAnswers { project } => {
+                let state = factory.state()?;
+                if let Some(project) = &project {
+                    workflow::known_project(&state, project)?;
+                }
+                Reply::StandingAnswers {
+                    answers: state
+                        .standing_answers
+                        .into_iter()
+                        .filter(|answer| {
+                            project.is_none()
+                                || answer.project.is_none()
+                                || answer.project == project
+                        })
+                        .map(|answer| StandingAnswerView {
+                            id: answer.id,
+                            project: answer.project,
+                            text: answer.text,
+                        })
+                        .collect(),
+                }
+            }
             Request::RemoveStandingAnswer { id } => {
                 factory.remove_standing_answer(id)?;
                 Reply::Done
@@ -651,6 +676,9 @@ impl Core {
             }
             Request::Pending { project } => {
                 let state = factory.state()?;
+                if let Some(project) = &project {
+                    workflow::known_project(&state, project)?;
+                }
                 Reply::Pending {
                     decisions: state
                         .works
@@ -1749,6 +1777,33 @@ exit 1";
             "{next:?}"
         );
         assert_eq!(after("killed", Ok(killed(None)), 2).1, None);
+    }
+
+    #[test]
+    fn a_cleanup_the_store_refuses_to_record_is_recorded_later_and_does_not_run_again() {
+        let (root, mut core) = core_with_w1("refused-cleanup");
+        core.handle(Request::End { work: "w1".into() });
+        assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
+        let left = ["the branch factory/main/w1 of api stayed: refused".to_string()];
+        refuse_records(&root, 2);
+        core.cleaned("w1", left.to_vec());
+        for _ in 0..2 {
+            assert!(core.next_task().is_none(), "the cleanup of w1 runs again");
+            assert_eq!(w1(&mut core).cleanup_left, [""; 0]);
+            assert!(core.next_wake().is_some(), "nothing records it later");
+            // the wait is over
+            core.later.clear();
+        }
+        assert!(core.next_task().is_none(), "the cleanup of w1 runs again");
+        let shown = w1(&mut core);
+        assert!(
+            matches!(shown.status, StatusView::Ended { cleaned: true, .. }),
+            "{:?}",
+            shown.status
+        );
+        assert_eq!(shown.cleanup_left, left);
+        assert_eq!(core.next_wake(), None);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

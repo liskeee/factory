@@ -1060,8 +1060,9 @@ impl State {
                             let more = rounds.unwrap_or(1);
                             let rounds = if more == 1 { "round" } else { "rounds" };
                             work.command(Command::Retry, step, format!("{more} more {rounds}"));
-                            // the way back the limit held is taken now and uses one of the new rounds
-                            work.flow.rounds = work.flow.rounds.saturating_add(more);
+                            // counted from the rounds used, which can lie above the limit of a flow the owner
+                            // changed to; the way back the limit held is taken now and uses one of the new rounds
+                            work.flow.rounds = work.rounds_used.saturating_add(more);
                             work.rounds_used += 1;
                             work.enter(back);
                         }
@@ -2887,6 +2888,29 @@ mod tests {
                 visit: 1
             }
         );
+    }
+
+    #[test]
+    fn a_retry_gives_the_rounds_it_names_also_where_the_new_flow_has_fewer_than_were_used() {
+        let shorter = FLOW.replace("rounds 2", "rounds 1");
+        for given in [4, 1] {
+            let mut events = reviews_not_passed(3);
+            events.extend([flow_changed(&shorter, 1), ended(1, not_passed())]);
+            assert_eq!(fold(&events).status, stopped(1, StopReason::RoundLimit));
+            events.push(Event::WorkRetried {
+                work: "w1".into(),
+                rounds: Some(given),
+            });
+            let mut ways_back = 0;
+            while fold(&events).status == (Status::Ready { step: 0 }) {
+                ways_back += 1;
+                events.extend([ended(0, PASSED), ended(1, not_passed())]);
+            }
+            assert_eq!(ways_back, given);
+            let work = fold(&events);
+            assert_eq!(work.status, stopped(1, StopReason::RoundLimit));
+            assert_eq!((work.rounds_used, work.flow.rounds), (2 + given, 2 + given));
+        }
     }
 
     #[test]

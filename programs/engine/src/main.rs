@@ -10,8 +10,9 @@ fn main() -> ExitCode {
     });
     match started {
         Ok(engine) => {
+            // over only where the thread that takes the clients died
             engine.wait();
-            ExitCode::SUCCESS
+            ExitCode::FAILURE
         }
         Err(error) => {
             eprintln!("factory-engine: {error}");

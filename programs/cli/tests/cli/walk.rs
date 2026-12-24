@@ -787,6 +787,72 @@ session Check class=strong back=Build
 ";
 
 #[test]
+fn a_retry_after_a_question_still_says_why_the_work_came_back_to_the_step() {
+    let factory = Factory::start("retry-after-question");
+    set_up(&factory);
+    factory.write("fix.flow", FIX_FLOW);
+    factory.ok(&["flow", "add", "fix.flow"]);
+    let stand_in = &factory.stand_in;
+    let killed = || StepEnd::Unfinished {
+        reason: "killed by SIGKILL".into(),
+        known: false,
+        usage: None,
+        stop: None,
+        cause: None,
+    };
+    let faults = vec![file("check.md", "The typo stands twice.\n")];
+    let another = vec![file("proposal.md", "The build flow suits it.\n")];
+    stand_in
+        .then("Build", passed(Vec::new()))
+        .then("Check", not_passed("check.md", faults))
+        .then("Build", question("Which page?", "the price page"))
+        .then_end("Build", killed())
+        .then("Build", proposal("proposal.md", another))
+        .then_end("Build", killed())
+        .then("Build", passed(Vec::new()))
+        .then("Check", passed(Vec::new()));
+    factory.note("Check sends the work back to Build, which asks. The session after the answer is killed, and the owner retries. Then the same happens after a flow proposal that the owner declines.");
+    let filing = ["work", "file", "bookshop", "--flow", "fix", "--harness"];
+    let filing = [&filing[..], &["stand-in", "--wait", "Fix the typo."]].concat();
+    factory.exits(10, &filing);
+    factory.exits(11, &["answer", "--wait", "w1", "The price page."]);
+    factory.exits(10, &["work", "retry", "--wait", "w1"]);
+    factory.exits(11, &["answer", "--wait", "w1", "Stay with this flow."]);
+    factory.exits(0, &["work", "retry", "--wait", "w1"]);
+
+    let page = "Question: Which page?\n\nAnswer: The price page.\n";
+    let flow = "Proposal: steps/proposal.md\n\nAnswer: Stay with this flow.\n";
+    let mut builds = stand_in.seen();
+    builds.retain(|request| request.step == "Build");
+    let answered: Vec<_> = builds.iter().map(|b| (b.visit, &b.answered[..])).collect();
+    assert_eq!(
+        answered,
+        [
+            (1, &[][..]),
+            (2, &[]),
+            (2, &[page.to_string()]),
+            // the answers of an earlier visit are files of the factory
+            (3, &[]),
+            (3, &[flow.to_string()]),
+            (4, &[]),
+        ]
+    );
+    assert_eq!(builds[0].reason, None);
+    for build in &builds[1..] {
+        assert_eq!(
+            build.reason.as_deref(),
+            Some(
+                "The step Check did not pass and sent the work back; its report is steps/check.md in the work folder."
+            ),
+            "visit {} after {:?}",
+            build.visit,
+            build.answered
+        );
+    }
+    assert!(stand_in.script_is_spent());
+}
+
+#[test]
 fn a_step_proposes_a_change_of_the_flow_the_owner_declines_it_and_then_changes_the_flow() {
     let factory = Factory::start("proposal");
     set_up(&factory);

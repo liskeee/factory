@@ -721,7 +721,10 @@ impl<S: Store> Factory<S> {
             .filter(|harness| !harness.trim().is_empty())
             .or_else(|| project.and_then(|project| project.data.harness.clone()));
         match &harness {
-            None => problem("no-harness", "harness", "a work needs a harness".into()),
+            None if project.is_some() => {
+                problem("no-harness", "harness", "a work needs a harness".into())
+            }
+            None => {}
             Some(name) => {
                 if let Err(unknown) = known_harness(&state, "harness", name) {
                     problem(unknown.code, "harness", unknown.description)
@@ -1662,7 +1665,8 @@ fn visit<'a>(moves: &'a [&'a Entry], step: &str) -> (Option<&'a Entry>, Vec<&'a 
         rest = finished(earlier);
     }
     answers.reverse();
-    // a stop and the retry that answered it began nothing: the visit began with what stopped
+    // a stop and the retry that answered it began nothing: the visit began with what stopped, and the answers of the
+    // one before stay in the files
     while let [
         earlier @ ..,
         Entry::Stop { .. }
@@ -1670,7 +1674,8 @@ fn visit<'a>(moves: &'a [&'a Entry], step: &str) -> (Option<&'a Entry>, Vec<&'a 
             command: Command::Retry,
             ..
         },
-    ] = rest
+    ]
+    | [earlier @ .., Entry::Step(_), Entry::Answer { .. }] = rest
     {
         rest = finished(earlier);
     }

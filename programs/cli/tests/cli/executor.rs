@@ -3541,6 +3541,53 @@ fn a_session_whose_order_dies_on_the_executor_starts_fresh() {
     started_fresh_once(&factory, "the executor stopped during the session");
 }
 
+#[test]
+fn an_engine_that_cannot_write_its_log_outlives_a_refused_thread_and_refused_records() {
+    let Some(mut factory) = Factory::start_processes("engine-refused") else {
+        return;
+    };
+    set_up(&factory);
+    factory.kill("factory-engine");
+    let log = factory.path("factory-engine.log");
+    fs::remove_file(&log).unwrap();
+    std::os::unix::fs::symlink("/dev/full", &log).unwrap();
+    factory.start_again("factory-engine");
+    // once it answers, its own threads run
+    factory.ok(&["work", "list"]);
+
+    factory.note("The system gives the engine no thread for a client, as where a session has taken every process the owner may have. Then it gives one again.");
+    let before = factory.limit_threads("factory-engine", 1);
+    let refused = factory.run(&["work", "list"]);
+    factory.limit_threads("factory-engine", before);
+    assert_eq!(refused.status, 1, "{}", refused.stdout);
+    let told = &refused.stderr;
+    assert!(
+        told.starts_with("factory: refused (engine-unreachable): "),
+        "{told}"
+    );
+
+    factory.note("The owner ends a work that no executor takes, and the store refuses the record of its cleanup twice.");
+    factory.kill("factory-executor");
+    // a shell writes the hook: had this process written it, a program that another scenario starts meanwhile would hold
+    // it open, and Git could not run it
+    let hook = r#"mkdir -p .git/hooks && cat > .git/hooks/commit-msg << 'end' && chmod +x .git/hooks/commit-msg
+#!/bin/sh
+grep -q 'cleaned up' "$1" || exit 0
+! { mkdir .git/once || mkdir .git/twice; }
+end"#;
+    let store = factory.path("data/factory/workspace");
+    let mut shell = Command::new("sh");
+    let written = shell.args(["-c", hook]).current_dir(&store).status();
+    assert!(written.unwrap().success());
+    assert_eq!(file_build_work(&factory, REQUEST).status, 12);
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    assert!(store.join(".git/twice").exists());
+    assert!(
+        ended.contains("\ncleanup left: the files of the work stayed on the executor"),
+        "{ended}"
+    );
+}
+
 pub fn hold_session(factory: &Factory, work: &str) -> bool {
     hold_execution(factory, &format!("state/factory/works/{work}/folder"))
 }

@@ -382,13 +382,24 @@ fn the_works_are_listed_in_the_order_of_filing_and_the_ended_ones_only_with_all(
         json,
         "{\"ok\":{\"reply\":\"works\",\"works\":[{\"work\":\"w3\",\"project\":\"client\",\"flow\":\"one\",\"harness\":\"stand-in\",\"parent\":null,\"status\":{\"state\":\"waiting-answer\",\"step\":\"Build\",\"questions\":[{\"question\":\"Which?\",\"recommendation\":\"this one\"}]}}]}}\n"
     );
-    let unknown = factory.run(&["work", "list", "--project", "clinet"]);
-    assert_eq!(unknown.status, 1);
-    assert!(
-        unknown.stderr.contains("unknown-project"),
-        "{}",
-        unknown.stderr
-    );
+    for line in [
+        &["work", "list", "--project", "clinet"][..],
+        &["pending", "--project", "clinet"],
+        &["answers", "list", "--project", "clinet"],
+        // names no flow and no harness, which the project would give
+        &["work", "file", "clinet", "A request."],
+    ] {
+        let unknown = factory.run(line);
+        assert_eq!(
+            (unknown.status, unknown.stderr.as_str()),
+            (
+                1,
+                "factory: refused (unknown-project): no project `clinet`\n  project: no project `clinet` (unknown-project)\n"
+            ),
+            "{line:?}: {}",
+            unknown.stdout
+        );
+    }
 
     assert_eq!(
         factory.ok(&["work", "read", "w1", "steps/plan.md", "--json"]),
@@ -445,13 +456,14 @@ fn a_refused_filing_names_every_problem_at_once() {
             run.stdout
         );
     }
+    // neither the filing nor its project names a flow and a harness
+    let line = ["work", "file", "bookshop", "A request."];
+    let bare = factory.run(&line).stderr;
+    assert!(bare.contains("(no-flow)\n"), "{bare}");
+    assert!(bare.contains("(no-harness)\n"), "{bare}");
     // the lines of the problems that cannot be written leave the refusal its status
     let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
-    let unwritten = factory
-        .command(&["work", "file", "bookshop", "A request."])
-        .stderr(full)
-        .status()
-        .unwrap();
+    let unwritten = factory.command(&line).stderr(full).status().unwrap();
     assert_eq!(unwritten.code(), Some(1));
 }
 

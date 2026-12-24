@@ -655,6 +655,20 @@ impl Factory {
         self.process(name).child = child;
     }
 
+    // The program gets one more thread or process only while its user has fewer than this many; gives the limit it had.
+    pub fn limit_threads(&mut self, name: &str, most: u64) -> u64 {
+        let pid = self.process(name).child.id() as libc::pid_t;
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let exchange = |new, old| unsafe { libc::prlimit(pid, libc::RLIMIT_NPROC, new, old) };
+        assert_eq!(exchange(std::ptr::null(), &mut limit), 0);
+        let before = std::mem::replace(&mut limit.rlim_cur, most);
+        assert_eq!(exchange(&limit, std::ptr::null_mut()), 0);
+        before
+    }
+
     fn process(&mut self, name: &str) -> &mut Process {
         self.processes
             .iter_mut()
