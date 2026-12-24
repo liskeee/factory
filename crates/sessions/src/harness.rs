@@ -51,6 +51,8 @@ pub enum Observation {
     RoleLost(Role),
     // the harness sent no event at all for the silence limit
     Silent,
+    // the harness refused the login the session began with, and the machine holds another by now
+    LoginReplaced,
 }
 
 // The silence limit of part 2: fixed, set by no flow; a harness struct carries it only so a test can shorten it.

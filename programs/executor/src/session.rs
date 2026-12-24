@@ -26,6 +26,7 @@ use sessions::{
 use crate::{Options, locks, readiness};
 
 const SILENT: &str = "the session showed no sign of life for 30 minutes";
+const LOGIN_REPLACED: &str = "the login of the harness on this machine was replaced while the session ran, and the one it began with was refused";
 const STEPS: &str = "steps";
 const FACTORY_FILES: &str = "factory";
 const REQUEST: &str = "factory/request.md";
@@ -886,11 +887,9 @@ impl Supervised<'_> {
                     )));
                 }
                 Observation::Exited(Exit::Signal(signal)) => return Ok(self.killed(signal)),
-                Observation::Silent => {
-                    self.stop()?;
-                    self.log(&format!("ended the session: {SILENT}"));
-                    return Ok(self.unfinished(SILENT.into(), true));
-                }
+                Observation::Silent => return self.given_up(SILENT),
+                // the harness is not held: a fresh session begins with the login the machine has now
+                Observation::LoginReplaced => return self.given_up(LOGIN_REPLACED),
                 Observation::RoleLost(role) => return Ok(self.lost(role)),
                 Observation::Question(_) | Observation::Unreadable(_) | Observation::Working => {}
             }
@@ -981,6 +980,12 @@ impl Supervised<'_> {
         }
         // the stop may be what failed, so the session is stopped once more
         stopped(cut, self.session)
+    }
+
+    fn given_up(&mut self, reason: &str) -> Result<SessionReport, Failed> {
+        self.stop()?;
+        self.log(&format!("ended the session: {reason}"));
+        Ok(self.unfinished(reason.into(), true))
     }
 
     // where the last turn ended in an error, the reason ends with what the harness said of it

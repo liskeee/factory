@@ -393,8 +393,10 @@ impl HarnessSession for CodexSession {
 
     fn usage(&mut self) -> Usage {
         let _ = self.pump_available();
+        // a reader that failed takes no further update of the tokens, which leaves the sum short
+        let whole = self.server.thread.is_some() && self.lines.check().is_ok();
         Usage {
-            tokens: self.server.thread.as_ref().map(|_| self.server.tokens()),
+            tokens: whole.then(|| self.server.tokens()),
             context_at_start: self.server.context_at_start,
             model: self.server.model.clone(),
             harness_version: self.version.clone(),

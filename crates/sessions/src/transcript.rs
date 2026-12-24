@@ -35,6 +35,8 @@ pub(crate) struct Transcript {
     pub(crate) login_refused: Option<String>,
     // and of a call refused at a spent limit, with the reset of the limit where the entry names it
     pub(crate) limited: Option<(String, Option<u64>)>,
+    // and of the last turn that ended, where an error of the API ended it
+    pub(crate) failure: Option<String>,
     // the input of the first model call of the main conversation, cache included
     pub(crate) context_at_start: Option<u64>,
     // by the message or the request of each model call
@@ -62,8 +64,10 @@ impl Transcript {
                 .map(str::to_string);
         }
         match record["type"].as_str() {
+            // behind an error of the API it is the end that the error told already
             Some("system")
                 if record["subtype"] == "turn_duration"
+                    && self.failure.is_none()
                     && ["pendingBackgroundAgentCount", "pendingWorkflowCount"]
                         .iter()
                         .all(|pending| record[*pending].as_u64().unwrap_or(0) == 0) =>
@@ -73,6 +77,10 @@ impl Transcript {
             Some("system") if record["subtype"] == COMPACTION => self.compactions += 1,
             Some("cost-state") => self.own_total = own_total(&record),
             Some("assistant") => {
+                // an error of the API ends the turn, mostly with no `turn_duration` behind it
+                let failed = record["isApiErrorMessage"] == true;
+                self.turns_ended += u32::from(failed);
+                self.failure = failed.then(|| said(&record, "no reason given"));
                 if record["error"] == "authentication_failed" {
                     self.login_refused = Some(said(&record, "authentication failed"));
                 }
@@ -96,6 +104,7 @@ impl Transcript {
                 self.count(&record);
             }
             Some("user") => {
+                self.failure = None;
                 for block in blocks(&record) {
                     if block["type"] == "tool_result"
                         && let Some(id) = block["tool_use_id"].as_str()
@@ -287,6 +296,31 @@ mod tests {
             let limited = limited.map(|(said, resets_at)| (said.to_string(), resets_at));
             assert_eq!(transcript.limited, limited, "{entry}");
             assert_eq!(transcript.login_refused, None, "a limit is no login");
+        }
+    }
+
+    #[test]
+    fn an_api_error_ends_the_turn_once_and_its_sentence_stays_until_the_next_one() {
+        let error = r#"{"type":"assistant","isApiErrorMessage":true,"error":"server_error","message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error: Overloaded"}]}}"#;
+        let end = r#"{"type":"system","subtype":"turn_duration"}"#;
+        let request = r#"{"type":"user","message":{"content":"Go on."}}"#;
+        let said = Some("API Error: Overloaded");
+        let mut transcript = Transcript::default();
+        transcript.read_subagent(error);
+        assert_eq!(transcript.turns_ended, 0, "a subagent ended the turn");
+        for (entry, turns_ended, failure) in [
+            (error, 1, said),
+            (request, 1, None),
+            (error, 2, said),
+            // of the same turn: Claude Code writes it behind some of these errors
+            (end, 2, said),
+            (request, 2, None),
+            (&assistant("m1", 5, "[]"), 2, None),
+            (end, 3, None),
+        ] {
+            transcript.read_main(entry);
+            let told = (transcript.turns_ended, transcript.failure.as_deref());
+            assert_eq!(told, (turns_ended, failure), "{entry}");
         }
     }
 

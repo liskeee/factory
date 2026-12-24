@@ -438,6 +438,19 @@ fn a_turn_codex_refuses_to_start_has_ended_with_its_sentence() {
 }
 
 #[test]
+fn a_session_past_a_cap_has_an_unknown_total() {
+    let Some(root) = root("cap", None) else {
+        return;
+    };
+    let mut session = start(&root, None).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    // the update of its tokens stands before the line that ends the reading
+    session.remark("Write too much.").unwrap();
+    assert!(sessions::over_limit(&session.observe().unwrap_err()).is_some());
+    assert_eq!(session.usage().tokens, None);
+}
+
+#[test]
 fn an_app_server_that_sends_nothing_for_the_silence_limit_is_silent() {
     let Some(root) = root("silent", None) else {
         return;

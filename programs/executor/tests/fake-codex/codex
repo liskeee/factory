@@ -85,6 +85,9 @@ for line in sys.stdin:
         if "Work on." in text:
             # no end of the turn follows
             usage("main", 700)
+        elif "Write too much." in text:
+            usage("main", 700)
+            send("x" * 4_000_001)
         elif "Fail with " in text:
             # the turn ends in the error of that name, with a spent window and one that is not and resets later; the
             # spent one resets at the time after `until`, where that follows the name

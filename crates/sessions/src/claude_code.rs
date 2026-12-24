@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -305,6 +306,9 @@ pub struct ClaudeCodeSession {
     isolated: Isolated,
     terminal: File,
     home: PathBuf,
+    login: PathBuf,
+    // the file that was the login as the session began
+    login_file: Option<(u64, u64)>,
     login_directory: PathBuf,
     project: String,
     session_id: String,
@@ -380,8 +384,11 @@ impl ClaudeCodeSession {
         // Two sessions that renew the one login at once lose it. So all of them share a directory that holds the login
         // too, and Claude Code takes the lock of a renewal in the directory that this variable names.
         // shortcut: the variable and the lock are in no documentation, and a Claude Code without them renews in each
-        // session alone; the owner's own windows and another instance of the factory keep locks of their own, so a
-        // renewal there can still meet one here; use what Claude Code documents for this once it does
+        // session alone; use what Claude Code documents for this once it does
+        // shortcut: the owner's own windows and another instance of the factory keep locks of their own, so a renewal
+        // there can still meet one here; and a window writes the login as a new file, while a session that runs keeps
+        // the old one, so whichever of the two renews second is refused; bind a directory that holds the login alone,
+        // as on Codex, once the owner keeps the login in one
         execution.environment.push((
             "CLAUDE_SECURESTORAGE_CONFIG_DIR".into(),
             LOGIN_DIRECTORY.into(),
@@ -429,6 +436,8 @@ impl ClaudeCodeSession {
         execution.program = PROGRAM.into();
         execution.arguments = arguments;
         execution.directory = launch.directory.to_path_buf();
+        // before the start, so that a login replaced in between counts as replaced
+        let login_file = file_at(launch.login);
         let (isolated, terminal) = sandbox::start_on_terminal(&execution, ROWS, COLUMNS)?;
         let screen = terminal.try_clone()?;
         let log = File::create(launch.private.join("terminal.log"))?;
@@ -439,6 +448,8 @@ impl ClaudeCodeSession {
             isolated,
             terminal,
             home: launch.home.to_path_buf(),
+            login: launch.login.to_path_buf(),
+            login_file,
             login_directory: launch.login_directory.to_path_buf(),
             project: project
                 .chars()
@@ -569,6 +580,11 @@ impl HarnessSession for ClaudeCodeSession {
             self.read()?;
             // Claude Code sits at its prompt on a refused login, so the session is ended here
             if let Some(said) = &self.transcript.login_refused {
+                // the session keeps the file it began with, so this says nothing of another that is the login by now
+                let now = file_at(&self.login);
+                if now.is_some() && now != self.login_file {
+                    return Ok(Observation::LoginReplaced);
+                }
                 return Err(no_login("Claude Code", Some(said)));
             }
             // its turn ends right behind the entry of a spent limit, so the limit is looked for first
@@ -628,6 +644,10 @@ impl HarnessSession for ClaudeCodeSession {
         self.isolated.killer()
     }
 
+    fn turn_error(&self) -> Option<&str> {
+        self.transcript.failure.as_deref()
+    }
+
     fn usage(&mut self) -> Usage {
         let _ = self.read();
         // a transcript past its cap, or one that cannot be read, leaves the count short
@@ -641,6 +661,12 @@ impl HarnessSession for ClaudeCodeSession {
             limits: self.limits.clone(),
         }
     }
+}
+
+// which file is at the path, by its device and its inode
+fn file_at(path: &Path) -> Option<(u64, u64)> {
+    let file = fs::metadata(path).ok()?;
+    Some((file.dev(), file.ino()))
 }
 
 fn session_id() -> io::Result<String> {

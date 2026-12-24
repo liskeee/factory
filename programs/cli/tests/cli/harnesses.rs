@@ -1564,6 +1564,52 @@ sleep 60"#;
 }
 
 #[test]
+fn a_session_refused_on_a_login_that_was_replaced_outside_it_starts_fresh_and_holds_nothing() {
+    let Some(factory) = start_with_fake_agent("claude-login-replaced") else {
+        return;
+    };
+    // a script stands in for Claude Code: once `go` is there it is refused on the first login and sits at its prompt
+    // until a key stops it, and on another login it does its work
+    let script = r#"if [ "$(cat "$HOME/.claude/.credentials.json")" = first ]; then
+  touch steps/began
+  for i in $(seq 600); do [ -e go ] && break; sleep 0.05; done
+  mkdir -p "$HOME/.claude/projects/-factory-folder"
+  echo '{"type":"assistant","error":"authentication_failed","isApiErrorMessage":true,"message":{"model":"<synthetic>","content":[{"type":"text","text":"Login expired · Please run /login"}]}}' > "$HOME/.claude/projects/-factory-folder/$2.jsonl"
+  stty raw
+  head -c 1 > /dev/null
+else
+  printf '{"verdict":"passed"}' > /factory/result/result.json
+fi"#;
+    program(&factory, "claude", script);
+    std::fs::create_dir(factory.path("home/.claude")).unwrap();
+    let login = factory.path("home/.claude/.credentials.json");
+    std::fs::write(&login, "first").unwrap();
+    factory.ok(&["harness", "program", "claude-code", "bin/claude"]);
+
+    factory.note("The Claude Code of the owner renews the login while a session runs on it: a staged file, renamed over the login.");
+    let work = factory.begin(&filing("claude-code"));
+    let folder = factory.path("state/factory/works/w1/folder");
+    let began = (0..500).any(|_| {
+        thread::sleep(Duration::from_millis(20));
+        folder.join("steps/began").exists()
+    });
+    assert!(began, "{}", factory.ok(&["work", "show", "w1"]));
+    factory.write("home/.claude/staged", "renewed");
+    std::fs::rename(factory.path("home/.claude/staged"), login).unwrap();
+    std::fs::write(folder.join("go"), "").unwrap();
+
+    let ended = work.finish(&factory);
+    assert_eq!(ended.status, 0, "{}{}", ended.stdout, ended.stderr);
+    for told in [
+        "  Write visit 1: a session did not finish: the login of the harness on this machine was replaced while the session ran, and the one it began with was refused; session fast, first, ",
+        "  Write visit 1: passed (steps/began); session fast, fresh start, ",
+    ] {
+        assert!(ended.stdout.contains(told), "{told} in {}", ended.stdout);
+    }
+    assert_eq!(factory.ok(&["pending"]), "nothing waits for the owner\n");
+}
+
+#[test]
 fn the_screen_of_a_killed_claude_code_reaches_neither_the_owner_nor_the_store() {
     let Some(factory) = start_with_fake_agent("harness-killed-screen") else {
         return;

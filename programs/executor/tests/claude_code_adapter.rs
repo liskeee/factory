@@ -351,23 +351,60 @@ sleep 60
 }
 
 #[test]
-fn a_refused_login_in_the_transcript_cuts_the_session() {
-    // Claude Code sits at its prompt after it
-    let script = r#"mkdir -p "$HOME/.claude/projects/-factory-folder"
+fn a_refused_login_cuts_the_session_unless_the_machine_holds_another_by_now() {
+    // the script tells that it began, and is refused once the test has done its part; Claude Code sits at its prompt
+    // after it
+    let script = r#"cp "$HOME/.claude/.credentials.json" /factory/folder/began
+read -r
+mkdir -p "$HOME/.claude/projects/-factory-folder"
 echo '{"type":"assistant","error":"authentication_failed","isApiErrorMessage":true,"message":{"model":"<synthetic>","content":[{"type":"text","text":"Login expired · Please run /login"}]}}' > "$HOME/.claude/projects/-factory-folder/$2.jsonl"
 sleep 60
 "#;
-    let Some(root) = root("login", script) else {
+    let no_login = Err(Some(Cut {
+        reason: "Claude Code has no working login on this machine: Login expired · Please run /login; log in with Claude Code itself".into(),
+        cause: Cause::Login,
+    }));
+    for (meanwhile, told) in [
+        ("nothing", no_login.clone()),
+        ("renewed", Ok(Observation::LoginReplaced)),
+        ("gone", no_login),
+    ] {
+        let Some(root) = root("login", script) else {
+            return;
+        };
+        let login = root.path("credentials.json");
+        let mut session = start(&root, None, "Write the result file.").unwrap();
+        wait_for(&root.path("folder/began"), "{}");
+        match meanwhile {
+            // as the Claude Code of the owner writes it: a staged file, renamed over the login
+            "renewed" => {
+                fs::write(root.path("staged"), "{}").unwrap();
+                fs::rename(root.path("staged"), login).unwrap();
+            }
+            "gone" => fs::remove_file(login).unwrap(),
+            _ => {}
+        }
+        session.remark("Go on.").unwrap();
+        let observed = session.observe();
+        let observed = observed.map_err(|error| sessions::cut(&error).cloned());
+        assert_eq!(observed, told, "{meanwhile}");
+    }
+}
+
+#[test]
+fn a_turn_that_an_api_error_ended_is_observed_with_the_sentence_of_claude_code() {
+    // Claude Code sits at its prompt after it, mostly with no other sign of the end
+    let script = r#"mkdir -p "$HOME/.claude/projects/-factory-folder"
+echo '{"type":"assistant","error":"server_error","isApiErrorMessage":true,"message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error: Overloaded"}]}}' > "$HOME/.claude/projects/-factory-folder/$2.jsonl"
+sleep 60
+"#;
+    let Some(root) = root("api-error", script) else {
         return;
     };
-    let mut session = start(&root, None, "Write the result file.").unwrap();
-    assert_eq!(
-        sessions::cut(&session.observe().unwrap_err()),
-        Some(&Cut {
-            reason: "Claude Code has no working login on this machine: Login expired · Please run /login; log in with Claude Code itself".into(),
-            cause: Cause::Login,
-        })
-    );
+    let silence = Duration::from_secs(4);
+    let mut session = start_within(&root, None, "Write the result file.", silence).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    assert_eq!(session.turn_error(), Some("API Error: Overloaded"));
 }
 
 #[test]
