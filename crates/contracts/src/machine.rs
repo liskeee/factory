@@ -42,13 +42,20 @@ pub enum StepResult {
 }
 
 fn one_or_more<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Vec<Asked>, D::Error> {
-    let questions = Vec::<Asked>::deserialize(reader)?;
+    // serde reads a question out of a list of its fields too, and a form with a flattened field out of an object alone
+    #[derive(Deserialize)]
+    #[serde(expecting = "a map")]
+    struct Object {
+        #[serde(flatten)]
+        asked: Asked,
+    }
+    let questions = Vec::<Object>::deserialize(reader)?;
     match questions.is_empty() {
         true => Err(serde::de::Error::invalid_length(
             0,
             &"one or more questions",
         )),
-        false => Ok(questions),
+        false => Ok(questions.into_iter().map(|object| object.asked).collect()),
     }
 }
 
@@ -474,6 +481,21 @@ mod tests {
                 .unwrap()
                 .starts_with("the result file is not valid: missing field `questions`")
         );
+        for (asked, problem) in [
+            (r#"["a?","b"]"#, "invalid type: sequence, expected a map"),
+            (
+                r#"{"question":"a?","question":"b?"}"#,
+                "duplicate field `question`",
+            ),
+        ] {
+            assert_eq!(
+                fault(&format!(
+                    r#"{{"verdict":"question","questions":[{asked}]}}"#
+                )),
+                Some(format!("the result file is not valid: {problem}")),
+                "{asked}"
+            );
+        }
         for list in [
             r#"["not-passed","steps/review.md"]"#,
             r#"["passed",null]"#,

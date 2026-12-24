@@ -1889,6 +1889,26 @@ exit 1";
     }
 
     #[test]
+    fn a_project_added_under_a_name_that_is_refused_now_still_takes_a_change() {
+        let (root, core) = core_with_w1("old-name");
+        let state = core.factory.state().unwrap();
+        drop(core);
+        let mut data = state.projects["bookshop"].data.clone();
+        data.project = "book/shop".into();
+        let store = workspace::Store::open(&root).unwrap();
+        let added = [domain::Event::ProjectSet(data)];
+        store.record(&[], &[], &added, "add project").unwrap();
+        drop(store);
+
+        let changed = started(&root).unwrap().handle(Request::SetForbidden {
+            project: "book/shop".into(),
+            forbidden: vec!["merge".into()],
+        });
+        assert_eq!(changed, Response::Ok(Reply::Done));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn an_error_of_the_store_is_told_in_one_line() {
         let error = "git add failed: error: invalid path 'git~1'\nfatal: adding files failed";
         assert_eq!(
