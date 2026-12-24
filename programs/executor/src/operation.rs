@@ -41,7 +41,7 @@ fn hosting_token() -> Result<String, String> {
 // The question alone, which the readiness check asks too and whose answer it words itself.
 pub fn gh_auth_token() -> io::Result<Output> {
     let arguments = ["auth", "token", "--hostname", HOST];
-    sandbox::run_unisolated(Command::new("gh").args(arguments))
+    sandbox::run_unisolated_within(Command::new("gh").args(arguments), readiness::ANSWER)
 }
 
 // The checks of the harness and of the machine before a session of the work, then the refresh of its mirrors.
@@ -57,7 +57,6 @@ pub fn prepare(options: &Options, order: &PrepareOrder) -> PrepareReport {
             };
         }
     }
-    // before the identity is read: the owner of a machine with no Git would be told to set one
     if let Err(error) = readiness::gate() {
         let error = failed(&order.work, readiness::NO_EXECUTION.into(), &error);
         return PrepareReport::Refused {
@@ -65,8 +64,14 @@ pub fn prepare(options: &Options, order: &PrepareOrder) -> PrepareReport {
         };
     }
     let stopped = |stop| PrepareReport::Stopped { stop };
-    if crate::session::identity().is_none() {
-        return stopped(MachineStop::NoCommitIdentity);
+    match session::identity() {
+        Ok(Some(_)) => {}
+        Ok(None) => return stopped(MachineStop::NoCommitIdentity),
+        Err(fault) => {
+            return PrepareReport::Refused {
+                failure: refusal(format!("the commit identity {fault}")),
+            };
+        }
     }
     // a tool of the host is a program in /usr/bin, which every session sees
     if let Some(tool) = order
@@ -118,13 +123,11 @@ fn heads(options: &Options, order: &PrepareOrder) -> Result<Heads, (&'static str
                 runtime: work.join("session").join("run"),
                 refused: Vec::new(),
             },
+            options.git_limit,
         )
-        .or_else(|error| match sandbox::not_ready(&error) {
-            // the Git behind it never ran, so the hosting has refused nothing and a later order may pass
-            // shortcut: a mediator that can never be ready, as with a socket path over 107 bytes, is ordered again for
-            // good and the work shows no more than `running`; count it as an unfinished step once the owner decides so
-            Some(_) => Ok(Fetched::Failed(error.to_string())),
-            None => {
+        .or_else(|error| match may_pass_later(&error) {
+            true => Ok(Fetched::Failed(error.to_string())),
+            false => {
                 let context = format!("cannot refresh the mirror of {}", repository.name);
                 Err(failed(&order.work, context, &error))
             }
@@ -149,7 +152,7 @@ fn heads(options: &Options, order: &PrepareOrder) -> Result<Heads, (&'static str
                 }));
             }
         }
-        match repositories::base_head(&mirror, &repository.base) {
+        match repositories::base_head(&mirror, &repository.base, options.git_limit) {
             Ok(Some(commit)) => heads.push(RepositoryCommit {
                 repository: repository.name.clone(),
                 commit,
@@ -223,12 +226,12 @@ fn pushed(options: &Options, order: &PushOrder) -> Result<Pushed, (&'static str,
             runtime: work.join("operation").join("run"),
             refused: Vec::new(),
         },
+        limit: options.git_limit,
     }
     .run()
-    .or_else(|error| match sandbox::not_ready(&error) {
-        // as at a refresh
-        Some(_) => Ok(Pushed::Failed(error.to_string())),
-        None => {
+    .or_else(|error| match may_pass_later(&error) {
+        true => Ok(Pushed::Failed(error.to_string())),
+        false => {
             let context = format!("cannot push {}", order.repository);
             Err(failed(&order.work, context, &error))
         }
@@ -348,6 +351,15 @@ fn failure((code, description): (&str, String)) -> Failure {
     }
 }
 
+// Whether a later refresh or push may pass where this one failed with the error: the Git behind a mediator that was not
+// ready never ran, and one past its limit was ended by force, so the hosting has refused nothing.
+// shortcut: a mediator that can never be ready, as with a socket path over 107 bytes, and a repository whose mirror is
+// never made within the limit are ordered again for good, and the work shows no more than `running`; count such a
+// failure as an unfinished step once the owner decides so
+fn may_pass_later(error: &io::Error) -> bool {
+    sandbox::not_ready(error).is_some() || error.kind() == io::ErrorKind::TimedOut
+}
+
 // The refusal for an error of the gate or of an isolated Git. An end that could not be confirmed is told by its type
 // alone and names the work.
 fn failed(work: &str, context: String, error: &io::Error) -> (&'static str, String) {
@@ -419,7 +431,9 @@ mod tests {
         }
         let options = crate::tests::options("mirror-lock");
         let api = crate::tests::mirror(&options);
-        let head = repositories::base_head(&api, "main").unwrap().unwrap();
+        let head = repositories::base_head(&api, "main", options.git_limit)
+            .unwrap()
+            .unwrap();
         let web = api.with_file_name("web.git");
         std::os::unix::fs::symlink(&api, &web).unwrap();
         let repository = |name: &str| RepositoryToPrepare {
@@ -622,7 +636,9 @@ mod tests {
         let handed = PushOrder {
             work: "w1".into(),
             repository: "api".into(),
-            commit: repositories::base_head(&api, "main").unwrap().unwrap(),
+            commit: repositories::base_head(&api, "main", options.git_limit)
+                .unwrap()
+                .unwrap(),
             slug: "owner/api".into(),
             branch: "factory/main/w1".into(),
         };
@@ -644,16 +660,34 @@ mod tests {
         ));
 
         // a push of a commit that is not here and one with no login are refused, since neither passes by itself
-        let refused = |order: &PushOrder| {
-            let pushed = push(&options, order);
+        let refused = |options: &Options, order: &PushOrder| {
+            let pushed = push(options, order);
             assert!(matches!(pushed, PushReport::Rejected { .. }), "{pushed:?}");
         };
-        refused(&PushOrder {
+        let unknown = PushOrder {
             commit: "1".repeat(40),
             ..handed.clone()
-        });
+        };
+        refused(&options, &unknown);
+
+        // a Git that waits for good, here at a configuration that is a pipe, is ended by force and has told nothing
+        let _ = crate::tests::hold_git(&api);
+        options.git_limit = Duration::from_secs(1);
+        let ended = "/usr/bin/git ran for 1 s and was ended by force";
+        let mut refresh = refresh;
+        refresh.repositories[0].name = "api".into();
+        refresh.repositories[0].address = "github:owner/api".into();
+        let failed = PrepareReport::Failed {
+            reason: format!("api: {ended}"),
+        };
+        assert_eq!(heads(&options, &refresh), Ok(Err(failed)));
+        let failed = PushReport::Failed {
+            reason: ended.into(),
+        };
+        assert_eq!(push(&options, &handed), failed);
+
         crate::tests::program(Path::new(&bin), "gh", "#!/bin/sh\nexit 1\n");
-        refused(&handed);
+        refused(&options, &handed);
         fs::remove_dir_all(&options.state).unwrap();
     }
 

@@ -626,7 +626,7 @@ impl Factory {
                     .map(|(variable, value)| (variable.to_string(), PathBuf::from(value))),
             )
             .collect();
-        let child = self.launch(name, &variables, channel);
+        let child = self.launch(&[], name, &variables, channel);
         self.processes.push(Process {
             name: name.into(),
             variables,
@@ -643,10 +643,15 @@ impl Factory {
     }
 
     pub fn start_again(&mut self, name: &str) {
+        self.start_again_behind(name, &[]);
+    }
+
+    // the same with the words of another program in front, which starts it, as bubblewrap does on a changed machine
+    pub fn start_again_behind(&mut self, name: &str, front: &[&str]) {
         let process = self.process(name);
         let (variables, channel) = (process.variables.clone(), process.channel.clone());
         let _ = fs::remove_file(self.root.join(&channel));
-        let child = self.launch(name, &variables, &channel);
+        let child = self.launch(front, name, &variables, &channel);
         self.process(name).child = child;
     }
 
@@ -657,7 +662,13 @@ impl Factory {
             .unwrap()
     }
 
-    fn launch(&self, name: &str, variables: &[(String, PathBuf)], channel: &str) -> Child {
+    fn launch(
+        &self,
+        front: &[&str],
+        name: &str,
+        variables: &[(String, PathBuf)],
+        channel: &str,
+    ) -> Child {
         let log = self.root.join(format!("{name}.log"));
         // the Git identity of the machine, which the commits of a session carry
         let identity = self.root.join("gitconfig");
@@ -666,8 +677,11 @@ impl Factory {
             "[user]\n\tname = owner\n\temail = owner@localhost\n",
         )
         .unwrap();
-        let mut command = Command::new(program(name));
+        let program = program(name);
+        let mut words = front.iter().map(Path::new).chain([program.as_path()]);
+        let mut command = Command::new(words.next().unwrap());
         command
+            .args(words)
             .current_dir(&self.root)
             .env("GIT_CONFIG_GLOBAL", identity)
             .env("XDG_RUNTIME_DIR", self.root.join("run"))

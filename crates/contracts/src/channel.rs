@@ -57,6 +57,7 @@ pub fn hosting_token(host: &str) -> Result<String, String> {
 // The token in the answer of `gh auth token`.
 pub fn login_token(output: io::Result<Output>) -> Result<String, String> {
     let cause = match output {
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => format!("`gh` gave {error}"),
         Err(error) => format!("`gh` cannot be started: {error}"),
         Ok(output) if !output.status.success() => format!(
             "`gh auth token` said: {}",
@@ -189,6 +190,13 @@ mod tests {
             answered(1, "", "no oauth token found for github.com")
                 .unwrap_err()
                 .contains("no oauth token found")
+        );
+        // one that ran to its time limit did start
+        let ran = io::Error::new(io::ErrorKind::TimedOut, "no answer within 60 s");
+        let said = login_token(Err(ran)).unwrap_err();
+        assert!(
+            said.contains(": `gh` gave no answer within 60 s; "),
+            "{said}"
         );
     }
 }

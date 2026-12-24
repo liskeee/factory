@@ -30,6 +30,9 @@ pub struct Options {
     pub scenes: Option<PathBuf>,
     // the stand-in harness of the tests may shorten the silence limit; no real harness can
     pub stand_in_silence: Duration,
+    // past which every isolated Git is ended by force: a session may leave a clone in which Git waits for good, and so
+    // does a push whose answer ends whole, but inside its report. Fixed; it stands here only so a test can shorten it.
+    pub git_limit: Duration,
     pub owner_home: Option<PathBuf>,
     pub roles: PathBuf,
 }
@@ -58,6 +61,7 @@ impl Options {
                 })?),
                 Err(_) => sessions::SILENCE,
             },
+            git_limit: sessions::SILENCE,
             owner_home: path("HOME").map(PathBuf::from),
             roles: std::env::current_exe().map_err(|error| error.to_string())?,
         })
@@ -275,6 +279,7 @@ mod tests {
             harness: Some("/usr/bin/true".into()),
             scenes: None,
             stand_in_silence: Duration::ZERO,
+            git_limit: sessions::SILENCE,
             owner_home: None,
             roles: PathBuf::new(),
         }
@@ -339,11 +344,11 @@ mod tests {
         assert!(install.current_dir(directory).status().unwrap().success());
     }
 
-    // Makes the next Git in the mirror stand at the configuration it reads, which is a pipe until then. The call this
-    // gives waits for that Git, has another order ask for the mirror and lets Git go on. It tells whether that order
-    // entered beside Git, and gives the channel on which the order says that it entered.
-    pub fn hold_next_git(mirror: &Path) -> impl FnOnce() -> (bool, mpsc::Receiver<()>) {
-        let (mirror, config) = (mirror.to_path_buf(), mirror.join(".git/config"));
+    // Makes every Git in the repository stand at the configuration it reads, which is a pipe from now on. The call this
+    // gives waits for the first of them, puts the file back for those after it, and gives the end of the pipe at which
+    // that Git waits, with the content it waits for.
+    pub fn hold_git(repository: &Path) -> impl FnOnce() -> (File, Vec<u8>) + use<> {
+        let config = repository.join(".git/config");
         let content = fs::read(&config).unwrap();
         fs::remove_file(&config).unwrap();
         let mode = Mode::RUSR | Mode::WUSR;
@@ -358,10 +363,19 @@ mod tests {
                 thread::sleep(Duration::from_millis(20));
                 writes.open(&config).ok()
             });
-            // every later read finds the file again
             fs::remove_file(&config).unwrap();
             fs::write(&config, &content).unwrap();
-            let mut pipe = pipe.expect("no Git came into the mirror");
+            (pipe.expect("no Git came into the repository"), content)
+        }
+    }
+
+    // Holds the next Git in the mirror. The call this gives waits for that Git, has another order ask for the mirror
+    // and lets Git go on. It tells whether that order entered beside Git, and gives the channel on which the order says
+    // that it entered.
+    pub fn hold_next_git(mirror: &Path) -> impl FnOnce() -> (bool, mpsc::Receiver<()>) {
+        let (mirror, held) = (mirror.to_path_buf(), hold_git(mirror));
+        move || {
+            let (mut pipe, content) = held();
             let (says, entered) = mpsc::channel();
             thread::spawn(move || {
                 let _held = locks::lock(&mirror);
@@ -371,6 +385,23 @@ mod tests {
             pipe.write_all(&content).unwrap();
             (beside_git, entered)
         }
+    }
+
+    // Runs a test of this program once more, on this machine as the arguments of bubblewrap change it and with the
+    // directory alone on the PATH, and gives what the test printed.
+    pub fn on_a_machine(directory: &Path, arguments: &[&str], test: &str) -> String {
+        let ran = Command::new(sandbox::BUBBLEWRAP)
+            .current_dir(directory)
+            .args(["--dev-bind", "/", "/"])
+            .args(arguments)
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "--show-output", test])
+            .env("FACTORY_TEST_MACHINE", "")
+            .env("GIT_DIR", "/nowhere")
+            .env("PATH", directory)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&ran.stdout).into_owned()
     }
 
     #[test]
@@ -563,18 +594,13 @@ mod tests {
         let handed_over = options.state.join("works/w1/verification/api.git");
         fs::create_dir_all(&handed_over).unwrap();
         fs::write(handed_over.join("HEAD"), "").unwrap();
-        if std::env::var_os("FACTORY_TEST_OLD_GIT").is_none() {
-            // this test once more, in a process that finds this `git` and no other program
+        if std::env::var_os("FACTORY_TEST_MACHINE").is_none() {
+            // the Git of the operations is the old one, and the PATH holds none
             let git = "#!/bin/sh\n[ \"$*\" = --version ] && echo git version 2.30.0\n";
-            program(&options.state, "git", git);
-            let name = "tests::a_machine_that_is_not_ready_refuses_the_orders_of_an_isolated_execution_and_no_other";
-            let ran = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", name])
-                .env("FACTORY_TEST_OLD_GIT", "")
-                .env("PATH", &options.state)
-                .output()
-                .unwrap();
-            let told = String::from_utf8_lossy(&ran.stdout);
+            program(&options.state, "old-git", git);
+            let machine = ["--ro-bind", "old-git", repositories::GIT];
+            let test = "tests::a_machine_that_is_not_ready_refuses_the_orders_of_an_isolated_execution_and_no_other";
+            let told = on_a_machine(&options.state, &machine, test);
             assert!(told.contains("test result: ok. 1 passed"), "{told}");
             return fs::remove_dir_all(&options.state).unwrap();
         }

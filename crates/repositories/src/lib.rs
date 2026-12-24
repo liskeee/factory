@@ -1,6 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use sandbox::{Execution, Exit, Grant, Mediation};
 
@@ -27,7 +28,7 @@ const GIT_SETTINGS: [&str; 10] = [
     "-c",
     "core.commitGraph=false",
     // the maintenance that a fetch starts ends before the fetch does: one left in the background is killed with the
-    // execution, and the lock of a reference that it held refuses every later refresh that changes that reference
+    // execution, before it packed anything
     "-c",
     "gc.autoDetach=false",
 ];
@@ -35,8 +36,6 @@ const GIT_SETTINGS: [&str; 10] = [
 // second for 60 seconds, so that a hosting that stalls holds no mirror for good.
 // shortcut: a hosting that prepares a pack for longer than that sends 5 bytes every 5 seconds, which count as less at
 // times, so the mirror of such a repository may take several tries; ask the hosting for its progress once one does
-// shortcut: a push whose answer ends whole, but inside its report, leaves Git waiting for good, and nothing is
-// transferred then that these settings could see; give the push a time limit once one is met
 const HOSTING_SETTINGS: [&str; 10] = [
     "-c",
     "credential.helper=",
@@ -55,6 +54,8 @@ pub struct WorkClone {
     path: PathBuf,
     verification: PathBuf,
     bundle: PathBuf,
+    // past which each of its Gits is ended by force
+    limit: Duration,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,7 +75,7 @@ enum Access {
 }
 
 impl WorkClone {
-    pub fn ensure(origin: &Path, path: &Path) -> io::Result<WorkClone> {
+    pub fn ensure(origin: &Path, path: &Path, limit: Duration) -> io::Result<WorkClone> {
         let name = path
             .file_name()
             .ok_or_else(|| io::Error::other("a clone needs a name"))?
@@ -84,19 +85,25 @@ impl WorkClone {
             .parent()
             .and_then(Path::parent)
             .ok_or_else(|| io::Error::other("a clone needs a work directory"))?;
-        let clone = WorkClone {
+        let mut clone = WorkClone {
             origin: origin.to_path_buf(),
-            path: path.to_path_buf(),
+            // made beside its place and moved there, since what a Git ended by force leaves would pass for a clone
+            path: work.join("verification").join(format!("{name}.clone")),
             verification: verification(work, &name),
             bundle: work.join("verification").join(format!("{name}.bundle")),
+            limit,
         };
         if !path.join(".git").exists() {
-            fs::create_dir_all(path)?;
+            fresh_directory(&clone.path)?;
             clone.git(
                 Access::WriteFromOrigin,
                 &["clone", "--quiet", "--no-hardlinks", ORIGIN, CLONE],
             )?;
+            fs::create_dir_all(path)?;
+            fs::rename(&clone.path, path)
+                .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?;
         }
+        clone.path = path.to_path_buf();
         Ok(clone)
     }
 
@@ -124,11 +131,8 @@ impl WorkClone {
 
     pub fn handed_back(&self, branch: &str, start: &str) -> io::Result<Handed> {
         let start = object_id(start)?;
-        match fs::remove_dir_all(&self.bundle) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-        fs::create_dir_all(&self.bundle)?;
+        fresh_directory(&self.bundle)?;
+        remove_locks(&self.verification);
         if !self.verification.join("HEAD").exists() {
             fs::create_dir_all(&self.verification)?;
             self.git(Access::Verify, &["init", "--quiet", "--bare", VERIFICATION])?;
@@ -306,7 +310,7 @@ impl WorkClone {
                 format!("{VERIFICATION}/objects"),
             ));
         }
-        sandbox::run(&git)
+        sandbox::run(&git, self.limit)
     }
 }
 
@@ -325,6 +329,8 @@ pub struct Push<'a> {
     // the token of the hosting, handed into the execution from memory
     pub token: &'a str,
     pub mediation: Mediation,
+    // past which each of its Gits is ended by force
+    pub limit: Duration,
 }
 
 impl Push<'_> {
@@ -333,23 +339,25 @@ impl Push<'_> {
         let target = format!("{commit}:refs/heads/{}", self.branch);
         let verification = vec![Grant::read_only(self.verification, VERIFICATION)];
         let object = format!("{commit}^{{commit}}");
-        let known = sandbox::run(&isolated_git(
+        let git = isolated_git(
             VERIFICATION,
             &["cat-file", "-e", &object],
             verification.clone(),
             None,
-        ))?;
+        );
+        let known = sandbox::run(&git, self.limit)?;
         if known.ended.exit != Exit::Code(0) {
             return Ok(Pushed::Rejected(format!(
                 "the verified commit {commit} is not on this machine"
             )));
         }
-        let ran = sandbox::run(&isolated_git(
+        let git = isolated_git(
             VERIFICATION,
             &["push", "--porcelain", self.remote, &target],
             verification,
             Some((self.token.to_string(), self.mediation.clone())),
-        ))?;
+        );
+        let ran = sandbox::run(&git, self.limit)?;
         let stdout = String::from_utf8_lossy(&ran.stdout);
         let stderr = String::from_utf8_lossy(&ran.stderr);
         let told = format!("{} {}", stdout.trim(), stderr.trim());
@@ -372,12 +380,13 @@ pub enum Fetched {
 // Makes the mirror of a repository from the hosting when it is missing and brings it up to date
 // otherwise, under the isolation and through the mediator. A mirror with no remote stays as it is,
 // and asks no token. The caller sees to it that nothing else makes, refreshes, clones or fetches
-// from the mirror meanwhile.
+// from the mirror meanwhile. Past the limit each Git is ended by force.
 pub fn mirror(
     mirror: &Path,
     remote: &str,
     token: impl FnOnce() -> Result<String, String>,
     mediation: Mediation,
+    limit: Duration,
 ) -> io::Result<Fetched> {
     fs::create_dir_all(mirror)?;
     // the place of a mirror stays empty until one was made whole
@@ -385,12 +394,8 @@ pub fn mirror(
     if made {
         // with a default, no remote is an answer of Git, and a Git that fails is no mirror that is up to date
         let named = ["config", "--default", "", "--get", "remote.origin.url"];
-        let ran = sandbox::run(&isolated_git(
-            ORIGIN,
-            &named,
-            vec![Grant::read_only(mirror, ORIGIN)],
-            None,
-        ))?;
+        let git = isolated_git(ORIGIN, &named, vec![Grant::read_only(mirror, ORIGIN)], None);
+        let ran = sandbox::run(&git, limit)?;
         if ran.ended.exit != Exit::Code(0) {
             return Err(failure(&named, &ran.stderr));
         }
@@ -405,24 +410,19 @@ pub fn mirror(
     // made beside its place and moved there, since what a clone ended by force leaves would pass for a mirror
     let draft = mirror.with_extension("new");
     let (place, arguments): (&Path, &[&str]) = if made {
-        // shortcut: a refresh ended by force, with the executor or the machine, may leave a lock in the mirror: that of
-        // a reference refuses every later refresh that changes it, that of the maintenance keeps the mirror from being
-        // packed; remove the locks before a refresh once one is met
+        remove_locks(mirror);
         (mirror, &["fetch", "--quiet", "--prune", "origin"])
     } else {
-        match fs::remove_dir_all(&draft) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-        fs::create_dir(&draft)?;
+        fresh_directory(&draft)?;
         (&draft, &["clone", "--quiet", "--mirror", remote, ORIGIN])
     };
-    let ran = sandbox::run(&isolated_git(
+    let git = isolated_git(
         ORIGIN,
         arguments,
         vec![Grant::writable(place, ORIGIN)],
         Some((token, mediation)),
-    ))?;
+    );
+    let ran = sandbox::run(&git, limit)?;
     if !made && ran.ended.exit == Exit::Code(0) {
         fs::rename(&draft, mirror)?;
     }
@@ -435,14 +435,15 @@ pub fn mirror(
 }
 
 // The head of a base branch in a mirror, which is the start commit of a work.
-pub fn base_head(mirror: &Path, base: &str) -> io::Result<Option<String>> {
+pub fn base_head(mirror: &Path, base: &str, limit: Duration) -> io::Result<Option<String>> {
     let reference = format!("refs/heads/{base}^{{commit}}");
-    let ran = sandbox::run(&isolated_git(
+    let git = isolated_git(
         ORIGIN,
         &["rev-parse", "--verify", "--quiet", &reference],
         vec![Grant::read_only(mirror, ORIGIN)],
         None,
-    ))?;
+    );
+    let ran = sandbox::run(&git, limit)?;
     match ran.ended.exit {
         Exit::Code(0) => object_id(&String::from_utf8_lossy(&ran.stdout)).map(Some),
         _ => Ok(None),
@@ -486,6 +487,33 @@ fn isolated_git(
 
 pub fn verification(work: &Path, name: &str) -> PathBuf {
     work.join("verification").join(format!("{name}.git"))
+}
+
+fn fresh_directory(directory: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(directory) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => fs::create_dir_all(directory),
+    }
+}
+
+// Removes the locks that a Git ended by force left in a Git directory, each of which refuses every later Git that takes
+// it; no reference may have a name that ends so. The caller sees to it that no Git writes there meanwhile. A session
+// may have written the directory, so no link is followed, also not one in place of the directory itself. A lock that
+// stays is told by the next Git that takes it.
+pub fn remove_locks(path: &Path) {
+    let Ok(found) = path.symlink_metadata() else {
+        return;
+    };
+    if found.is_dir() {
+        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+            remove_locks(&entry.path());
+        }
+    } else if path
+        .extension()
+        .is_some_and(|extension| extension == "lock")
+    {
+        let _ = fs::remove_file(path);
+    }
 }
 
 const REFUSALS: [&str; 5] = [
@@ -541,6 +569,8 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+
+    const LIMIT: Duration = Duration::from_secs(600);
 
     fn host_git(directory: &Path, arguments: &[&str]) -> io::Result<String> {
         let mut git = Command::new("git");
@@ -603,22 +633,29 @@ mod tests {
         let asked =
             || -> Result<String, String> { panic!("a mirror with no remote asked a token") };
         assert_eq!(
-            mirror(&origin, remote, asked, mediation.clone()).unwrap(),
+            mirror(&origin, remote, asked, mediation.clone(), LIMIT).unwrap(),
             Fetched::Done
         );
         let head = host_git(&origin, &["rev-parse", "HEAD"]).unwrap();
         assert_eq!(
-            base_head(&origin, "main").unwrap(),
+            base_head(&origin, "main", LIMIT).unwrap(),
             Some(head.trim().into())
         );
-        assert_eq!(base_head(&origin, "gone").unwrap(), None);
+        assert_eq!(base_head(&origin, "gone", LIMIT).unwrap(), None);
         assert_eq!(
-            mirror(&root.join("missing.git"), remote, none, mediation.clone()).unwrap(),
+            mirror(
+                &root.join("missing.git"),
+                remote,
+                none,
+                mediation.clone(),
+                LIMIT
+            )
+            .unwrap(),
             Fetched::Rejected("no login".into())
         );
         // where Git cannot say whether there is a remote, the mirror is not taken as one that is up to date
         fs::write(origin.join(".git/config"), "[core\n").unwrap();
-        assert!(mirror(&origin, remote, asked, mediation).is_err());
+        assert!(mirror(&origin, remote, asked, mediation, LIMIT).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -731,8 +768,9 @@ mod tests {
             return;
         };
         let origin = origin(&root);
-        let clone = WorkClone::ensure(&origin, &root.join("work/repositories/clone")).unwrap();
-        let base = base_head(&origin, "main").unwrap().unwrap();
+        let clone =
+            WorkClone::ensure(&origin, &root.join("work/repositories/clone"), LIMIT).unwrap();
+        let base = base_head(&origin, "main", LIMIT).unwrap().unwrap();
         clone.put_back("factory/w1", &base).unwrap();
         fs::write(clone.path().join("readme.md"), "built\n").unwrap();
         commit_all(clone.path(), "build");
@@ -803,14 +841,14 @@ mod tests {
             return;
         };
         let origin = origin(&root);
-        let start = base_head(&origin, "main").unwrap().unwrap();
+        let start = base_head(&origin, "main", LIMIT).unwrap().unwrap();
         let commit_as = |directory: &Path, name: &str| {
             let author = format!("--author={name} <{name}@localhost>");
             let commit = ["commit", "--quiet", "--allow-empty", &author, "-m", name];
             host_git(directory, &commit).unwrap();
         };
         commit_as(&origin, "colleague");
-        let clone = WorkClone::ensure(&origin, &root.join("work/repositories/api")).unwrap();
+        let clone = WorkClone::ensure(&origin, &root.join("work/repositories/api"), LIMIT).unwrap();
         clone.put_back("factory/w1", &start).unwrap();
         commit_as(clone.path(), "test");
         let merge = ["merge", "--quiet", "--no-edit", "origin/main"];
@@ -844,7 +882,7 @@ mod tests {
             return;
         };
         let origin = origin(&root);
-        let clone = WorkClone::ensure(&origin, &root.join("work/repositories/api")).unwrap();
+        let clone = WorkClone::ensure(&origin, &root.join("work/repositories/api"), LIMIT).unwrap();
         // each fetch leaves a pack, and the second one makes the clone due for a maintenance, which packs all into one
         for limit in ["fetch.unpackLimit", "gc.autoPackLimit"] {
             host_git(clone.path(), &["config", limit, "1"]).unwrap();
@@ -865,8 +903,9 @@ mod tests {
             return;
         };
         let origin = origin(&root);
-        let clone = WorkClone::ensure(&origin, &root.join("work/repositories/clone")).unwrap();
-        let base = base_head(&origin, "main").unwrap().unwrap();
+        let clone =
+            WorkClone::ensure(&origin, &root.join("work/repositories/clone"), LIMIT).unwrap();
+        let base = base_head(&origin, "main", LIMIT).unwrap().unwrap();
         clone.put_back("factory/w1", &base).unwrap();
         let marker = root.join("written-by-a-filter");
         fs::write(clone.path().join(".gitattributes"), "*.md filter=planted\n").unwrap();
@@ -893,11 +932,63 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn the_locks_of_a_git_directory_are_removed_and_nothing_outside_it() {
+        let root = std::env::temp_dir().join(format!("repositories-locks-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (git, outside) = (root.join("clone/.git"), root.join("outside"));
+        let link = |to: &Path, at: &Path| std::os::unix::fs::symlink(to, at).unwrap();
+        for directory in [&git.join("refs/heads/factory"), &outside] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        for file in ["index.lock", "refs/heads/factory/w1.lock", "HEAD"] {
+            fs::write(git.join(file), "").unwrap();
+        }
+        // what a session may leave there
+        fs::write(outside.join("index.lock"), "").unwrap();
+        link(&outside.join("index.lock"), &git.join("HEAD.lock"));
+        link(&outside, &git.join("refs/remotes"));
+        link(&outside, &root.join("linked"));
+        remove_locks(&git);
+        remove_locks(&root.join("linked"));
+        for lock in ["index.lock", "refs/heads/factory/w1.lock", "HEAD.lock"] {
+            assert!(git.join(lock).symlink_metadata().is_err(), "{lock} stayed");
+        }
+        assert!(git.join("HEAD").exists());
+        assert!(outside.join("index.lock").exists(), "a link was followed");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_commit_is_handed_back_also_where_a_killed_git_left_its_locks_in_the_verification_repository()
+     {
+        let Some(root) = root("verification-locks") else {
+            return;
+        };
+        let origin = origin(&root);
+        let clone = WorkClone::ensure(&origin, &root.join("work/repositories/api"), LIMIT).unwrap();
+        let base = base_head(&origin, "main", LIMIT).unwrap().unwrap();
+        clone.put_back("factory/w1", &base).unwrap();
+        let handed_back = || clone.handed_back("factory/w1", &base).unwrap();
+        let verification = verification(&root.join("work"), "api");
+        // killed as it made the repository
+        fs::create_dir_all(&verification).unwrap();
+        fs::write(verification.join("HEAD.lock"), "").unwrap();
+        assert_eq!(handed_back(), Handed::Descends(base.clone()));
+        // killed as it took the branch
+        fs::write(clone.path().join("readme.md"), "built\n").unwrap();
+        commit_all(clone.path(), "build");
+        fs::write(verification.join("refs/handed/factory/w1.lock"), "").unwrap();
+        let built = clone.branch_commit("factory/w1").unwrap();
+        assert_eq!(handed_back(), Handed::Descends(built));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     fn rewritten_history(name: &str) -> Option<(PathBuf, WorkClone, String, String)> {
         let root = root(name)?;
         let origin = origin(&root);
-        let clone = WorkClone::ensure(&origin, &root.join("work/repositories/api")).unwrap();
-        let base = base_head(&origin, "main").unwrap().unwrap();
+        let clone = WorkClone::ensure(&origin, &root.join("work/repositories/api"), LIMIT).unwrap();
+        let base = base_head(&origin, "main", LIMIT).unwrap().unwrap();
         clone.put_back("factory/w1", &base).unwrap();
         fs::write(clone.path().join("readme.md"), "built\n").unwrap();
         commit_all(clone.path(), "build");

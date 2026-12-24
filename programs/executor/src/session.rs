@@ -384,16 +384,26 @@ fn acp_harness<'a>(
     Ok(Harness::Acp(Box::new(configuration), release, home.into()))
 }
 
-// The global Git identity of the machine, read before every session and recorded nowhere.
-pub fn identity() -> Option<(String, String)> {
+// The global Git identity of the machine, read before every session and recorded nowhere. The error is that of a Git
+// that told nothing, so that no owner is asked to set an identity that may be there.
+pub fn identity() -> Result<Option<(String, String)>, String> {
     let read = |key: &str| {
-        let arguments = ["config", "--global", "--get", key];
-        let output = sandbox::run_unisolated(Command::new("git").args(arguments)).ok()?;
-        let value = String::from_utf8(output.stdout).ok()?.trim().to_string();
-        (output.status.success() && !value.is_empty() && !value.contains(char::is_control))
-            .then_some(value)
+        let mut git = Command::new("git");
+        git.args(["config", "--global", "--get", key]);
+        let output = match sandbox::run_unisolated_within(&mut git, readiness::ANSWER) {
+            Ok(output) => output,
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                return Err(format!("cannot be read: `git` gave {error}"));
+            }
+            Err(_) => return Err("cannot be read without git".to_string()),
+        };
+        let value = String::from_utf8(output.stdout).unwrap_or_default();
+        let value = value.trim();
+        let plain =
+            output.status.success() && !value.is_empty() && !value.contains(char::is_control);
+        Ok(plain.then(|| value.to_string()))
     };
-    Some((read("user.name")?, read("user.email")?))
+    Ok(read("user.name")?.zip(read("user.email")?))
 }
 
 // Installs with mise, on the host and into a directory of the factory's own, what is not there
@@ -456,7 +466,9 @@ fn run_session(
     }
     let harness = harness(options, &order.harness, order.configuration.as_deref())?;
     readiness::gate().map_err(|error| failed(readiness::NO_EXECUTION, error))?;
-    let identity = identity().ok_or("this machine has no commit identity")?;
+    let identity = identity()
+        .map_err(|fault| format!("the commit identity {fault}"))?
+        .ok_or("this machine has no commit identity")?;
     let toolchains = toolchains(&options.state, &order.toolchains)
         .map_err(|(toolchain, cause)| format!("the install of {toolchain} failed: {cause}"))?;
     let harness_tools = match &harness {
@@ -1139,11 +1151,9 @@ fn prepare_clones(
         // after a question the clone stays as the session left it; one that is gone starts from the recorded commit
         let left = !order.answered.is_empty() && place.exists();
         // the mirror is held for a clone or a fetch and no longer: a checkout runs what a session left in its clone
-        // shortcut: a fetch reads the configuration of the clone too, and one that a session made to hang holds the
-        // mirror for good; give it a time limit once a session is seen to do that
         let clone = {
             let _mirror = locks::lock(&mirror);
-            WorkClone::ensure(&mirror, &place).map_err(in_repository)?
+            WorkClone::ensure(&mirror, &place, options.git_limit).map_err(in_repository)?
         };
         let fetch = || {
             let _mirror = locks::lock(&mirror);
@@ -1162,12 +1172,16 @@ fn prepare_clones(
                     clone.put_back_read_only(&start)
                 }
             };
-            // a directory with no write permission holds Git, and so does the lock of the index that a
-            // killed Git left; Git then runs once more
+            // a directory with no write permission holds Git, and so do the locks that a Git killed with its session,
+            // or with the executor, left behind; Git then runs once more, but not where it ran past its limit, since it
+            // would hold the mirror for as long again
             match put_back() {
-                Err(error) if sandbox::unresolved(&error).is_none() => {
+                Err(error)
+                    if sandbox::unresolved(&error).is_none()
+                        && error.kind() != io::ErrorKind::TimedOut =>
+                {
                     let writable = make_writable(clone.path());
-                    remove_index_lock(clone.path());
+                    repositories::remove_locks(&clone.path().join(".git"));
                     writable.and_then(|()| put_back())
                 }
                 put => put,
@@ -1289,17 +1303,6 @@ fn make_writable(path: &Path) -> io::Result<()> {
         make_writable(&entry?.path())?;
     }
     Ok(())
-}
-
-// The lock of the index that a Git killed with its session, or with the executor, left behind; no Git
-// of the work runs now. A session may have put a link in place of `.git`, and nothing outside the
-// clone is removed.
-// shortcut: the lock of a reference still refuses the start, remove those too once one is met.
-fn remove_index_lock(clone: &Path) {
-    let git = clone.join(".git");
-    if git.symlink_metadata().is_ok_and(|found| found.is_dir()) {
-        let _ = fs::remove_file(git.join("index.lock"));
-    }
 }
 
 fn remove_file(path: &Path) -> Result<(), String> {
@@ -1536,7 +1539,9 @@ exit 1
         }
         let options = crate::tests::options("clone-lock");
         let mirror = crate::tests::mirror(&options);
-        let start = repositories::base_head(&mirror, "main").unwrap().unwrap();
+        let start = repositories::base_head(&mirror, "main", options.git_limit)
+            .unwrap()
+            .unwrap();
         let order =
             crate::tests::session_order(serde_json::json!([{"name": "api", "writable": true,
             "address": "github:owner/api", "start": start, "commit": null}]));
@@ -1579,6 +1584,48 @@ exit 1
                 "the checkout of one work held the mirror"
             );
         });
+        fs::remove_dir_all(&options.state).unwrap();
+    }
+
+    #[test]
+    fn a_git_that_waits_for_good_holds_the_mirror_for_one_limit_and_leaves_nothing_that_passes_for_a_clone()
+     {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let options = crate::tests::options("git-limit");
+        let mirror = crate::tests::mirror(&options);
+        let start = repositories::base_head(&mirror, "main", options.git_limit);
+        let start = start.unwrap().unwrap();
+        let order =
+            crate::tests::session_order(serde_json::json!([{"name": "api", "writable": true,
+            "address": "github:owner/api", "start": start, "commit": null}]));
+        let places = options.state.join("works/w1/repositories");
+        let passes = || prepare_clones(&options, &order, &places, true).unwrap();
+        let short = Options {
+            state: options.state.clone(),
+            git_limit: Duration::from_secs(1),
+            ..crate::tests::options("git-limit-short")
+        };
+        // only the first Git in the repository waits, so a second one after its limit would pass
+        let is_ended = |repository: &Path| {
+            let first = thread::spawn(crate::tests::hold_git(repository));
+            let Err(Failed::Other(told)) = prepare_clones(&short, &order, &places, true) else {
+                panic!("the preparation went past a Git that waits for good");
+            };
+            let ended = "repository api: /usr/bin/git ran for 1 s and was ended by force";
+            assert_eq!(told, ended);
+            drop(first.join().unwrap());
+        };
+
+        is_ended(&mirror);
+        let api = places.join("api");
+        assert!(!api.exists(), "a making ended by force passes for a clone");
+        passes();
+        // a session leaves such a configuration in its clone
+        is_ended(&api);
+        passes();
         fs::remove_dir_all(&options.state).unwrap();
     }
 
@@ -1724,7 +1771,7 @@ exit 1
             name: "api".into(),
             writable: true,
             start: "0".repeat(40),
-            clone: WorkClone::ensure(&at("mirror"), &api).unwrap(),
+            clone: WorkClone::ensure(&at("mirror"), &api, sessions::SILENCE).unwrap(),
         }];
         // a file in the place where the executor checks the commits of api, so the check itself fails
         fs::write(at("verification"), "").unwrap();
@@ -1854,25 +1901,6 @@ exit 1
         fs::write(&steps, "").unwrap();
         clear_root(&folder).unwrap();
         assert!(left().is_empty(), "a file in place of steps/ stayed");
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn the_lock_of_an_index_is_removed_only_where_git_is_a_directory_and_no_link() {
-        let root = std::env::temp_dir().join(format!("index-lock-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let (clone, linked, outside) = (root.join("clone"), root.join("linked"), root.join("out"));
-        for directory in [&clone.join(".git"), &linked, &outside] {
-            fs::create_dir_all(directory).unwrap();
-        }
-        std::os::unix::fs::symlink(&outside, linked.join(".git")).unwrap();
-        for directory in [&clone.join(".git"), &outside] {
-            fs::write(directory.join("index.lock"), "").unwrap();
-        }
-        remove_index_lock(&clone);
-        remove_index_lock(&linked);
-        assert!(!clone.join(".git/index.lock").exists());
-        assert!(outside.join("index.lock").exists());
         fs::remove_dir_all(&root).unwrap();
     }
 

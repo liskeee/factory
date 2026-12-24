@@ -8,7 +8,7 @@ use std::process::{Command, Output};
 use std::time::Duration;
 
 use contracts::{ReadinessCheck, Reply};
-use sandbox::{BUBBLEWRAP, Execution, Exit, Ran, run_unisolated, run_unisolated_within};
+use sandbox::{BUBBLEWRAP, Execution, Exit, Ran, run_unisolated_within};
 
 use crate::operation::{HOST, gh_auth_token};
 use crate::{Options, programs, session};
@@ -19,6 +19,9 @@ const MINIMUM_KERNEL: &str = "6.8";
 const MINIMUM_BUBBLEWRAP: &str = "0.9.0";
 const MINIMUM_GIT: &str = "2.32.0";
 
+// the time that a program of the machine has for its answer to the check or to an order
+pub const ANSWER: Duration = Duration::from_secs(60);
+
 // the words before the error of the gate in the refusal of an order
 pub const NO_EXECUTION: &str = "this machine runs no isolated execution";
 
@@ -26,23 +29,23 @@ pub const NO_EXECUTION: &str = "this machine runs no isolated execution";
 type Subject = (&'static str, Result<String, String>);
 
 pub fn check(options: &Options) -> Reply {
-    let git = answer("git");
-    let identity = match session::identity() {
+    let identity = session::identity().and_then(|identity| match identity {
         Some((name, email)) => Ok(format!("{name} <{email}>")),
-        None if git.is_err() => Err("cannot be read without git".into()),
         None => Err(
             "none on this machine: set user.name and user.email in the global Git configuration"
                 .into(),
         ),
-    };
+    });
     // outside CI mise looks on the network for a newer version of itself and writes down what it found
-    let mise = run_unisolated(Command::new("mise").arg("--version").env("CI", "1"));
+    let mut mise = Command::new("mise");
+    let mise = run_unisolated_within(mise.arg("--version").env("CI", "1"), ANSWER);
     let gh = login(gh_auth_token(), || {
         // a request that costs nothing of the budget, and to which `gh` itself sets no time limit
         let arguments = ["api", "--hostname", HOST, "--silent", "rate_limit"];
-        run_unisolated_within(Command::new("gh").args(arguments), Duration::from_secs(60))
+        run_unisolated_within(Command::new("gh").args(arguments), ANSWER)
     });
-    let subjects = isolation(empty_execution, git).into_iter().chain([
+    let isolation = isolation(|| empty_execution(ANSWER), ANSWER);
+    let subjects = isolation.into_iter().chain([
         // any version of mise will do
         ("mise", installed(mise, "0")),
         ("gh", gh),
@@ -74,8 +77,9 @@ pub fn check(options: &Options) -> Reply {
 // not be confirmed keeps its type instead, by which the order is refused and the executor ends.
 pub fn gate() -> io::Result<()> {
     let mut unresolved = None;
-    let probe = || empty_execution().inspect_err(|error| unresolved = sandbox::unresolved(error));
-    for (subject, found) in isolation(probe, answer("git")) {
+    let probe =
+        || empty_execution(ANSWER).inspect_err(|error| unresolved = sandbox::unresolved(error));
+    for (subject, found) in isolation(probe, ANSWER) {
         if let Err(fault) = found {
             return Err(match unresolved {
                 Some(unresolved) => io::Error::other(unresolved),
@@ -86,37 +90,40 @@ pub fn gate() -> io::Result<()> {
     Ok(())
 }
 
-// What every isolated execution needs of this machine. `git` is what its Git answered to `--version`.
-fn isolation(probe: impl FnOnce() -> io::Result<Ran>, git: io::Result<Output>) -> [Subject; 3] {
+// What every isolated execution needs of this machine. `limit` is the time that each program has for its answer.
+fn isolation(probe: impl FnOnce() -> io::Result<Ran>, limit: Duration) -> [Subject; 3] {
     let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     [
         ("user namespaces", user_namespaces(&release, probe)),
         (
             "bubblewrap",
             present("bubblewrap", BUBBLEWRAP)
-                .and_then(|()| installed(answer(BUBBLEWRAP), MINIMUM_BUBBLEWRAP)),
+                .and_then(|()| installed(answer(BUBBLEWRAP, limit), MINIMUM_BUBBLEWRAP)),
         ),
         (
             "git",
             // the one that every operation on a repository runs
-            present("git", repositories::GIT).and_then(|()| installed(git, MINIMUM_GIT)),
+            present("git", repositories::GIT)
+                .and_then(|()| installed(answer(repositories::GIT, limit), MINIMUM_GIT)),
         ),
     ]
 }
 
-fn empty_execution() -> io::Result<Ran> {
-    sandbox::run(&Execution {
+fn empty_execution(limit: Duration) -> io::Result<Ran> {
+    let empty = Execution {
         program: "/usr/bin/true".into(),
         ..Execution::default()
-    })
+    };
+    sandbox::run(&empty, limit)
 }
 
-// shortcut: a program of the machine that does not end holds its check or its order, and a thread of the executor, for
-// good; give these programs a time limit once one is seen to hang
-fn answer(program: &str) -> io::Result<Output> {
+fn answer(program: &str, limit: Duration) -> io::Result<Output> {
     // with a fault in the owner's configuration Git tells no version, and no operation on a repository reads that file
     let environment = repositories::GIT_ENVIRONMENT;
-    run_unisolated(Command::new(program).arg("--version").envs(environment))
+    run_unisolated_within(
+        Command::new(program).arg("--version").envs(environment),
+        limit,
+    )
 }
 
 // `probe` runs an empty isolated execution, which bubblewrap starts in a user namespace of its own.
@@ -157,7 +164,7 @@ fn present(program: &str, path: &str) -> Result<(), String> {
 
 // The version a program answers to `--version`, which is not below the minimum.
 fn installed(answer: io::Result<Output>, minimum: &str) -> Result<String, String> {
-    let output = answer.map_err(not_started)?;
+    let output = answer.map_err(untold)?;
     let text = String::from_utf8_lossy(&output.stdout);
     let version = version(&text)
         .filter(|_| output.status.success())
@@ -174,7 +181,7 @@ fn login(
     token: io::Result<Output>,
     ask: impl FnOnce() -> io::Result<Output>,
 ) -> Result<String, String> {
-    let token = token.map_err(not_started)?;
+    let token = token.map_err(untold)?;
     contracts::login_token(Ok(token)).map_err(|_| "not logged in on this machine")?;
     let said = match ask() {
         Ok(answer) if answer.status.success() => return Ok("logged in on this machine".into()),
@@ -190,8 +197,12 @@ fn login(
     ))
 }
 
-fn not_started(error: io::Error) -> String {
-    format!("cannot be started: {error}")
+// Why a program of the machine told nothing.
+fn untold(error: io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::TimedOut => format!("gave {error}"),
+        _ => format!("cannot be started: {error}"),
+    }
 }
 
 // The first word that begins with a digit, a version with whatever follows its numbers. OpenCode writes a `v` before it.
@@ -221,6 +232,7 @@ mod tests {
     use sandbox::Ended;
 
     use super::*;
+    use crate::tests::on_a_machine;
 
     fn answered(status: i32, stdout: &str) -> io::Result<Output> {
         Ok(Output {
@@ -356,24 +368,6 @@ mod tests {
     const BWRAP: [&str; 3] = ["--ro-bind", "bwrap", BUBBLEWRAP];
     const NO_GIT: [&str; 3] = ["--ro-bind", "/dev/null", repositories::GIT];
 
-    // Runs a test of this file once more, on this machine as the arguments of bubblewrap change it and with the
-    // directory alone on the PATH, and gives what the test printed.
-    fn on_a_machine(directory: &Path, arguments: &[&str], test: &str) -> String {
-        let ran = Command::new(BUBBLEWRAP)
-            .current_dir(directory)
-            .args(["--dev-bind", "/", "/"])
-            .args(arguments)
-            .arg(std::env::current_exe().unwrap())
-            .args(["--exact", "--nocapture"])
-            .arg(format!("readiness::tests::{test}"))
-            .env("FACTORY_TEST_MACHINE", "")
-            .env("GIT_DIR", "/nowhere")
-            .env("PATH", directory)
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&ran.stdout).into_owned()
-    }
-
     #[test]
     fn the_check_judges_the_machine_it_runs_on() {
         let options = crate::tests::options("machine");
@@ -398,7 +392,7 @@ mod tests {
         ] {
             fs::write(state.join("osrelease"), release).unwrap();
             let machine = [KERNEL, BWRAP, NO_GIT].concat();
-            let test = "the_check_judges_the_machine_it_runs_on";
+            let test = "readiness::tests::the_check_judges_the_machine_it_runs_on";
             let told = on_a_machine(&state, &machine, test);
             for (subject, description) in [
                 ("user namespaces", fault),
@@ -446,7 +440,7 @@ mod tests {
         );
         crate::tests::program(&state, "bwrap", &bwrap);
         let old = [["--ro-bind", BUBBLEWRAP, own], BWRAP, NO_GIT].concat();
-        let test = "the_gate_names_the_first_subject_that_fails_and_passes_where_all_three_hold";
+        let test = "readiness::tests::the_gate_names_the_first_subject_that_fails_and_passes_where_all_three_hold";
         let no_user_namespaces = ["--unshare-user", "--disable-userns"];
         let kernel = "user namespaces: kernel 6.7 is older than the minimum 6.8";
         // the rest is told by bubblewrap, and each version has its own words
@@ -468,12 +462,43 @@ mod tests {
                 );
             }
         }
-        // the Git of this machine, whose owner left a fault in the global configuration
-        std::os::unix::fs::symlink(repositories::GIT, state.join("git")).unwrap();
+        // the Git of the operations alone is asked, also where the owner left a fault in the global configuration
         fs::write(state.join("gitconfig"), "[alias\n").unwrap();
         let owner = ["--setenv", "GIT_CONFIG_GLOBAL", "gitconfig"];
         let told = on_a_machine(&state, &owner, test);
         assert_eq!(told.matches("Ok(())").count(), 4, "{told}");
+        fs::remove_dir_all(&state).unwrap();
+    }
+
+    #[test]
+    fn a_program_that_gives_no_answer_within_its_limit_fails_its_subject() {
+        if std::env::var_os("FACTORY_TEST_MACHINE").is_some() {
+            let limit = Duration::from_secs(1);
+            return println!("{:?}", isolation(|| empty_execution(limit), limit));
+        }
+        if !sandbox::available() {
+            eprintln!("skipped: {BUBBLEWRAP} is missing");
+            return;
+        }
+        let state = crate::tests::options("no-answer").state;
+        fs::create_dir_all(&state).unwrap();
+        crate::tests::program(&state, "hangs", "#!/bin/sh\nexec /usr/bin/sleep 600\n");
+        let [bubblewrap, git] =
+            [BUBBLEWRAP, repositories::GIT].map(|at| ["--ro-bind", "hangs", at]);
+        let test =
+            "readiness::tests::a_program_that_gives_no_answer_within_its_limit_fails_its_subject";
+        let told = on_a_machine(&state, &[bubblewrap, git].concat(), test);
+        for (subject, fault) in [
+            (
+                "user namespaces",
+                "an empty isolated execution failed: bubblewrap started nothing within 1 s",
+            ),
+            ("bubblewrap", "gave no answer within 1 s"),
+            ("git", "gave no answer within 1 s"),
+        ] {
+            let failed = format!(r#"("{subject}", Err("{fault}"#);
+            assert!(told.contains(&failed), "{failed} is missing in {told}");
+        }
         fs::remove_dir_all(&state).unwrap();
     }
 

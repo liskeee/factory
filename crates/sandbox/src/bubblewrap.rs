@@ -8,7 +8,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -41,6 +41,8 @@ const READY_ATTEMPTS: u32 = 250;
 const CONFIRM_ATTEMPTS: u32 = 250;
 const REAP_ATTEMPTS: u32 = 50;
 const POLL: Duration = Duration::from_millis(20);
+// the time that bubblewrap has to report a session it started
+const REPORT: Duration = Duration::from_secs(60);
 
 static SPAWNING: Mutex<()> = Mutex::new(());
 
@@ -94,7 +96,7 @@ pub struct Isolated {
 }
 
 pub fn start(execution: &Execution) -> io::Result<Isolated> {
-    launch(execution, |command| {
+    launch(execution, REPORT, |command| {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -103,7 +105,7 @@ pub fn start(execution: &Execution) -> io::Result<Isolated> {
 }
 
 pub fn start_piped(execution: &Execution) -> io::Result<Isolated> {
-    launch(execution, |command| {
+    launch(execution, REPORT, |command| {
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -143,39 +145,56 @@ pub fn start_on_terminal(
         session_end.try_clone()?,
         session_end,
     );
-    let isolated = launch(execution, |command| {
+    let isolated = launch(execution, REPORT, |command| {
         command.stdin(input).stdout(output).stderr(errors);
     })?;
     Ok((isolated, fs::File::from(terminal)))
 }
 
-pub fn run(execution: &Execution) -> io::Result<Ran> {
-    let mut isolated = launch(execution, |command| {
+// Runs an execution to its end. One that runs past the limit is ended by force, which is an error of the kind
+// `TimedOut`, unless that end cannot be confirmed.
+pub fn run(execution: &Execution, limit: Duration) -> io::Result<Ran> {
+    let mut isolated = launch(execution, limit, |command| {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
     })?;
+    let mut stdout = isolated
+        .take_stdout()
+        .ok_or_else(|| io::Error::other("the execution has no output"))?;
     let mut stderr = isolated
-        .child
-        .stderr
-        .take()
+        .take_stderr()
         .ok_or_else(|| io::Error::other("the execution has no error output"))?;
     let errors = thread::spawn(move || {
         let mut content = Vec::new();
         stderr.read_to_end(&mut content).map(|_| content)
     });
-    let mut stdout = Vec::new();
-    if let Some(mut output) = isolated.take_stdout() {
-        output.read_to_end(&mut stdout)?;
-    }
-    let stderr = errors
-        .join()
-        .map_err(|_| io::Error::other("the error output reader failed"))??;
+    let (says, heard) = mpsc::channel();
+    thread::spawn(move || {
+        let mut content = Vec::new();
+        let output = stdout.read_to_end(&mut content).map(|_| content);
+        says.send((output, errors.join()))
+    });
+    // this thread launched the execution, which dies with it, so it is the one that waits; both outputs end with
+    // bubblewrap and not before
+    let Ok((stdout, stderr)) = heard.recv_timeout(limit) else {
+        isolated.kill()?;
+        isolated.wait()?;
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "{} ran for {} s and was ended by force",
+                execution.program.display(),
+                limit.as_secs()
+            ),
+        ));
+    };
+    let stderr = stderr.map_err(|_| io::Error::other("the error output reader failed"))??;
     let ended = isolated.wait()?;
     Ok(Ran {
         ended,
-        stdout,
+        stdout: stdout?,
         stderr,
     })
 }
@@ -245,7 +264,11 @@ impl Drop for Isolated {
     }
 }
 
-fn launch(execution: &Execution, stdio: impl FnOnce(&mut Command)) -> io::Result<Isolated> {
+fn launch(
+    execution: &Execution,
+    limit: Duration,
+    stdio: impl FnOnce(&mut Command),
+) -> io::Result<Isolated> {
     let mediator = execution
         .mediation
         .as_ref()
@@ -266,7 +289,13 @@ fn launch(execution: &Execution, stdio: impl FnOnce(&mut Command)) -> io::Result
         drop(info.1);
         spawned?
     };
-    let started = read_info(info.0).and_then(|reported| {
+    let (says, heard) = mpsc::channel();
+    thread::spawn(move || says.send(read_info(info.0)));
+    let reported = heard.recv_timeout(limit).unwrap_or_else(|_| {
+        let told = format!("bubblewrap started nothing within {} s", limit.as_secs());
+        Err(io::Error::other(told))
+    });
+    let started = reported.and_then(|reported| {
         let Some((pid, namespace)) = reported else {
             return Err(io::Error::other("bubblewrap did not start the execution"));
         };

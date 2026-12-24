@@ -191,7 +191,8 @@ pub fn run_unisolated_within(command: &mut Command, limit: Duration) -> io::Resu
     thread::spawn(move || says.send(child.wait_with_output()));
     heard.recv_timeout(limit).unwrap_or_else(|_| {
         bubblewrap::signal(&program)?;
-        Err(io::ErrorKind::TimedOut.into())
+        let told = format!("no answer within {} s", limit.as_secs());
+        Err(io::Error::new(io::ErrorKind::TimedOut, told))
     })
 }
 

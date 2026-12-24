@@ -36,14 +36,16 @@ fn the_check_tells_each_subject_of_the_machine_and_whether_it_is_ready_and_needs
     let Some(mut factory) = start("check") else {
         return;
     };
-    let bubblewrap = Command::new("/usr/bin/bwrap").arg("--version").output();
-    let bubblewrap = String::from_utf8(bubblewrap.unwrap().stdout).unwrap();
-    let bubblewrap = bubblewrap.trim().trim_start_matches("bubblewrap ");
-    let shown = |[git, gh, identity, last]: [&str; 4]| {
+    let [bubblewrap, git] = ["/usr/bin/bwrap", "/usr/bin/git"].map(|program| {
+        let told = Command::new(program).arg("--version").output().unwrap();
+        let told = String::from_utf8(told.stdout).unwrap();
+        told.split_whitespace().last().unwrap().to_string()
+    });
+    let shown = |[gh, identity, last]: [&str; 3]| {
         format!(
             "ok       user namespaces: the kernel allows them\n\
              ok       bubblewrap: {bubblewrap}\n\
-             {git}\n\
+             ok       git: {git}\n\
              ok       mise: 2026.11.4\n\
              {gh}\n\
              {identity}\n\
@@ -55,7 +57,6 @@ fn the_check_tells_each_subject_of_the_machine_and_whether_it_is_ready_and_needs
     factory.note("The engine is gone; the owner checks a machine on which gh has no login.");
     factory.kill("factory-engine");
     let not_ready = shown([
-        "ok       git: 2.47.3",
         "failed   gh: not logged in on this machine",
         owner,
         "not ready",
@@ -81,29 +82,29 @@ fn the_check_tells_each_subject_of_the_machine_and_whether_it_is_ready_and_needs
         });
     assert_eq!(lines.collect::<String>() + "not ready\n", not_ready);
 
-    factory.note("gh is not installed, Git is too old and has no identity.");
+    factory.note("gh is not installed, and Git has no identity.");
     let identity = read(&factory.path("gitconfig"));
     fs::remove_file(factory.path("bin/gh")).unwrap();
-    program(&factory, "git", &GIT.replace("2.47.3", "2.30.0"));
     factory.write("gitconfig", "");
     assert_eq!(
         factory.ok(&["check"]),
         shown([
-            "failed   git: 2.30.0 is older than the minimum 2.32.0",
             "failed   gh: cannot be started: No such file or directory (os error 2)",
             "failed   commit identity: none on this machine: set user.name and user.email in the global Git configuration",
             "not ready"
         ])
     );
 
-    factory.note("Git is not found either, so nothing is told of its identity.");
+    factory.note("The PATH has no Git either, so nothing is told of its identity.");
     fs::remove_file(factory.path("bin/git")).unwrap();
     factory.write("gitconfig", &identity);
-    let check = factory.ok(&["check"]);
-    assert!(
-        check.contains("failed   git: cannot be started: No such file or directory (os error 2)\n")
-            && check.contains("failed   commit identity: cannot be read without git\n"),
-        "{check}"
+    assert_eq!(
+        factory.ok(&["check"]),
+        shown([
+            "failed   gh: cannot be started: No such file or directory (os error 2)",
+            "failed   commit identity: cannot be read without git",
+            "not ready"
+        ])
     );
 
     factory.note("The owner mends all but the login of gh, whose token the hosting refuses.");
@@ -115,7 +116,6 @@ exit 1"#;
     assert_eq!(
         factory.ok(&["check"]),
         shown([
-            "ok       git: 2.47.3",
             "failed   gh: the hosting refuses the login on this machine",
             owner,
             "not ready"
@@ -145,12 +145,7 @@ exit 1";
     factory.write("go", "");
     assert_eq!(
         check.finish(&factory).stdout,
-        shown([
-            "ok       git: 2.47.3",
-            "ok       gh: logged in on this machine",
-            owner,
-            "ready"
-        ])
+        shown(["ok       gh: logged in on this machine", owner, "ready"])
     );
     // no check started an engine
     factory.exits(1, &["pending"]);

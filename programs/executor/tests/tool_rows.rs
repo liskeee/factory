@@ -54,7 +54,7 @@ impl Root {
     }
 
     fn run(&self, name: &str, execution: &Execution) -> Ended {
-        let ran = sandbox::run(execution).unwrap();
+        let ran = sandbox::run(execution, sessions::SILENCE).unwrap();
         let log = fs::read_to_string(self.path("run").join(MEDIATOR_LOG)).unwrap_or_default();
         record(
             name,

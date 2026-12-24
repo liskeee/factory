@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use repositories::{Fetched, Push, Pushed};
 use sandbox::{Ended, Execution, Exit, Grant, MEDIATOR_LOG, Mediation, Role, SESSION_HOME};
+use sessions::SILENCE;
 
 const ROLES: &str = env!("CARGO_BIN_EXE_factory-executor");
 const PUBLIC_PROBE: &str = "registry.npmjs.org:443";
@@ -78,6 +79,19 @@ fn session(root: &Root, script: &str) -> Execution {
     }
 }
 
+// the roles of the executor, with a script in the place of its session entry
+fn roles(root: &Root, entry: &str) -> PathBuf {
+    let script = format!(
+        "#!/bin/sh\n[ \"$2\" = session-entry ] || exec '{ROLES}' \"$@\"\nshift 2\n{entry}\n"
+    );
+    fs::write(root.path("script"), script).unwrap();
+    // `install` writes the program, so no other test of this process holds it open while it is started
+    let mut install = Command::new("install");
+    install.args(["-m", "755", "script", "roles"]);
+    assert!(install.current_dir(&root.0).status().unwrap().success());
+    root.path("roles")
+}
+
 fn record(name: &str, command: &str, output: &str) {
     if let Some(directory) = std::env::var_os("FACTORY_TRANSCRIPT") {
         let mut file = OpenOptions::new()
@@ -90,7 +104,7 @@ fn record(name: &str, command: &str, output: &str) {
 }
 
 fn run(name: &str, root: &Root, execution: &Execution) -> (Ended, String) {
-    let ran = sandbox::run(execution).unwrap();
+    let ran = sandbox::run(execution, SILENCE).unwrap();
     let output = format!(
         "{}{}",
         String::from_utf8_lossy(&ran.stdout),
@@ -207,7 +221,7 @@ fn a_session_environment_holds_only_the_fixed_set_and_no_privilege() {
     execution
         .environment
         .push(("GIT_AUTHOR_NAME".into(), "other".into()));
-    assert!(sandbox::run(&execution).is_err());
+    assert!(sandbox::run(&execution, SILENCE).is_err());
 
     let (_, output) = run(
         "environment",
@@ -529,19 +543,45 @@ fn an_empty_execution_ends_with_its_program_and_one_bubblewrap_gives_up_tells_wh
         program: "/usr/bin/true".into(),
         ..Execution::default()
     };
-    let ran = sandbox::run(&execution).unwrap();
+    let ran = sandbox::run(&execution, SILENCE).unwrap();
     let told = String::from_utf8_lossy(&ran.stderr);
     assert_eq!(ran.ended.exit, Exit::Code(0), "{told}");
 
     // a name bubblewrap cannot set, at which it ends before it makes a namespace
     execution.environment.push(("A=B".into(), String::new()));
-    let error = sandbox::run(&execution).err().unwrap().to_string();
+    let error = sandbox::run(&execution, SILENCE).err().unwrap().to_string();
     assert!(
         error.starts_with(
             "bubblewrap did not start the execution (exit status: 1): bwrap: setenv failed"
         ),
         "{error}"
     );
+}
+
+#[test]
+fn an_execution_that_runs_past_its_limit_is_ended_by_force_with_all_its_processes() {
+    let Some(root) = root("limit") else {
+        return;
+    };
+    // no process of it holds an output, and one is no child of the program
+    let script = "readlink /proc/self/ns/pid > /factory/work/namespace
+exec > /dev/null 2>&1
+setsid --fork sleep 600
+sleep 600";
+    let execution = Execution {
+        mediation: None,
+        ..session(&root, script)
+    };
+    let ran = sandbox::run(&execution, Duration::from_secs(1));
+    let error = ran.err().unwrap();
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    assert_eq!(
+        error.to_string(),
+        "/usr/bin/bash ran for 1 s and was ended by force"
+    );
+    let namespace = fs::read_to_string(root.path("work/namespace")).unwrap();
+    let namespace = namespace.trim().trim_matches(|c: char| !c.is_ascii_digit());
+    assert!(!alive(namespace.parse().unwrap()), "a process runs on");
 }
 
 #[test]
@@ -597,7 +637,7 @@ fn a_mirror_and_a_push_reach_the_hosting_through_the_mediator_alone_and_tell_a_r
     };
     let refresh = |mirror: &str| {
         let token = || Ok("token".to_string());
-        repositories::mirror(&root.path(mirror), remote, token, mediation()).unwrap()
+        repositories::mirror(&root.path(mirror), remote, token, mediation(), SILENCE).unwrap()
     };
     let refused = || {
         let log = root.mediator_log();
@@ -626,6 +666,7 @@ fn a_mirror_and_a_push_reach_the_hosting_through_the_mediator_alone_and_tell_a_r
         branch: "factory/main/w1",
         token: "token",
         mediation: mediation(),
+        limit: SILENCE,
     };
     let pushed = push.run().unwrap();
     assert!(matches!(pushed, Pushed::Failed(_)), "{pushed:?}");
@@ -648,6 +689,27 @@ fn a_mirror_and_a_push_reach_the_hosting_through_the_mediator_alone_and_tell_a_r
     git(&["remote", "set-url", "origin", gone]);
     let refreshed = refresh("work");
     assert!(matches!(refreshed, Fetched::Rejected(_)), "{refreshed:?}");
+
+    // a hosting that never answers, in the place of the ssh of the execution
+    let silent = "ssh://git.invalid/owner/api.git";
+    let roles = roles(&root, "GIT_SSH_COMMAND='sleep 600;' exec \"$@\"");
+    let mediation = || Mediation {
+        roles: roles.clone(),
+        ..mediation()
+    };
+    let limit = Duration::from_secs(1);
+    let push = Push {
+        remote: silent,
+        mediation: mediation(),
+        limit,
+        ..push
+    };
+    git(&["remote", "set-url", "origin", silent]);
+    let token = || Ok("token".to_string());
+    let refreshed = repositories::mirror(&root.path("work"), silent, token, mediation(), limit);
+    for error in [push.run().unwrap_err(), refreshed.unwrap_err()] {
+        assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+    }
 }
 
 #[test]
@@ -655,44 +717,41 @@ fn a_mirror_is_made_whole_or_not_at_all_and_a_refresh_brings_what_changed_since(
     let Some(root) = root("making") else {
         return;
     };
-    // the roles of the executor, with a hosting inside the execution; its ssh kills the Git that asks it for the
-    // branches, when the configuration names the hosting and no branch yet. Once a mirror is there, the hosting has
-    // moved its base and deleted its branch `gone`
-    let roles = format!(
-        r#"#!/bin/sh
-[ "$2" = session-entry ] || exec '{ROLES}' "$@"
-shift 2
-git init --quiet --initial-branch=main /tmp/api
+    // a hosting inside the execution; its ssh kills the Git that asks it for the branches, when the configuration names
+    // the hosting and no branch yet. Once a mirror is there, the hosting has moved its base and deleted its branch
+    // `gone`
+    let roles = roles(
+        &root,
+        r#"git init --quiet --initial-branch=main /tmp/api
 commit='git -C /tmp/api -c user.name=test -c user.email=test@localhost commit --quiet --allow-empty -m'
 $commit base
 if [ -e HEAD ]; then $commit moved; else git -C /tmp/api branch gone; fi
-GIT_SSH_COMMAND='kill -KILL $PPID;' exec "$@"
-"#
+GIT_SSH_COMMAND='kill -KILL $PPID;' exec "$@""#,
     );
-    fs::write(root.path("script"), roles).unwrap();
-    // `install` writes the program, so no other test of this process holds it open while it is started
-    let mut install = Command::new("install");
-    install.args(["-m", "755", "script", "roles"]);
-    assert!(install.current_dir(&root.0).status().unwrap().success());
     let mirror = root.path("api.git");
     let make = |remote: &str| {
         let mediation = Mediation {
-            roles: root.path("roles"),
+            roles: roles.clone(),
             runtime: root.path("run"),
             refused: Vec::new(),
         };
-        repositories::mirror(&mirror, remote, || Ok("token".into()), mediation).unwrap()
+        repositories::mirror(&mirror, remote, || Ok("token".into()), mediation, SILENCE).unwrap()
     };
 
     let killed = make("ssh://git.invalid/owner/api.git");
     assert!(matches!(killed, Fetched::Failed(_)), "{killed:?}");
     let left = fs::read_dir(&mirror).unwrap().count();
     assert_eq!(left, 0, "a making ended by force passes for a mirror");
-    let heads = || ["main", "gone"].map(|of| repositories::base_head(&mirror, of).unwrap());
+    let heads =
+        || ["main", "gone"].map(|of| repositories::base_head(&mirror, of, SILENCE).unwrap());
     assert_eq!(make("/tmp/api"), Fetched::Done);
     let [made, gone] = heads();
     assert!(made.is_some() && gone == made);
 
+    // what a refresh ended by force leaves holds no later one
+    for lock in ["refs/heads/main.lock", "HEAD.lock", "packed-refs.lock"] {
+        fs::write(mirror.join(lock), "").unwrap();
+    }
     assert_eq!(make("/tmp/api"), Fetched::Done);
     let [moved, gone] = heads();
     assert!(
