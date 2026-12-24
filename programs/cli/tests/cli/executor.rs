@@ -2653,6 +2653,92 @@ printf 'HTTP/1.1 200 OK\r\n\r\n%s' "$found""#,
 }
 
 #[test]
+fn a_work_whose_pull_request_conflicts_once_that_of_another_is_merged_stops_for_the_owner() {
+    let root =
+        std::env::temp_dir().join(format!("factory-executor-conflict-{}", std::process::id()));
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let Some(factory) = Factory::start_processes_with(
+        "executor-conflict",
+        &[],
+        &[("PATH", path), ("FACTORY_POLL_SECONDS", "1".into())],
+    ) else {
+        return;
+    };
+    program(&factory, "gh", "echo token");
+    // the pull request #1 of w1 and #2 of w2 on the commits of their sessions, in the states that the scenes hold
+    program(
+        &factory,
+        "curl",
+        r#"request=$(cat)
+case $request in *%2Fw1*|*pulls/1*) n=1 ;; *) n=2 ;; esac
+pull='{"number":'$n',"html_url":"https://hosting/pull/'$n'","head":{"sha":"'$(cat scenes/w$n/commit)'"},'$(cat scenes/w$n/pull)'}'
+case $request in
+*pulls\?*) found="[$pull]" ;;
+*pulls/*) found=$pull ;;
+*heads/main*) found='{"object":{"sha":"2222222222222222222222222222222222222222"}}' ;;
+esac
+printf 'HTTP/1.1 200 OK\r\n\r\n%s' "$found""#,
+    );
+    set_up(&factory);
+    factory.write(
+        "merged.flow",
+        "flow merged\nrounds 1\nsession Build class=standard\noperation wait-for-merge\n",
+    );
+    factory.ok(&["flow", "add", "merged.flow"]);
+    let commit = "git rev-parse HEAD > \"$scenes/commit\"\n";
+    for work in WORKS {
+        scene_of(&factory, work, 1, &format!("{COMMITTED}{commit}"));
+        let open = r#""state":"open","mergeable":true"#;
+        factory.write(&format!("scenes/{work}/pull"), open);
+    }
+    // the pull request is merged once the session has taken in the base
+    let taken_in = r#"cp "$folder/factory/conflicts/api.md" "$scenes/report"
+cd "$(repository api)"
+git commit --quiet --allow-empty --message 'take in the base'
+printf '"state":"closed","merged":true' > "$scenes/pull"
+printf '{"verdict":"passed"}' > "$result"
+"#;
+    scene_of(&factory, "w2", 2, &format!("{taken_in}{commit}"));
+
+    factory.note("Two works of the owner wait side by side for the merge of their pull requests.");
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "merged"];
+    filing.extend(["--harness", "stand-in", "--repository", "api"]);
+    filing.push("Fix the alert.");
+    for work in WORKS {
+        factory.ok(&filing);
+        show_work_until(&factory, work, "status: running wait-for-merge\n");
+    }
+
+    factory
+        .note("The owner merges that of w1, and that of w2 conflicts with its base branch since.");
+    factory.write("scenes/w2/pull", r#""state":"open","mergeable":false"#);
+    factory.write("scenes/w1/pull", r#""state":"closed","merged":true"#);
+    show_work_until(&factory, "w1", "status: ended\n");
+    let stopped =
+        "stopped at wait-for-merge: a step did not pass and the flow names no step to go back to\n";
+    let status = format!("status: {stopped}takes: retry, back, end\n");
+    let show = show_work_until(&factory, "w2", &status);
+    assert!(show.contains("rounds used: 0 of 1"), "{show}");
+    let pending = factory.ok(&["pending"]);
+    assert!(
+        pending.contains(&format!("bookshop w2: {stopped}")),
+        "{pending}"
+    );
+
+    factory.note("The owner sends w2 back, and its session finds the report of the conflict.");
+    let mut back = vec!["work", "back", "w2", "--to", "Build", "--wait"];
+    back.extend(["--remark", "Take in the base."]);
+    let shown = factory.exits(0, &back);
+    assert!(shown.contains("status: ended\n"), "{shown}");
+    let report = scene_file(&factory, "w2/report");
+    let heading =
+        "# api: the pull request https://hosting/pull/2 conflicts with its base branch main\n";
+    assert!(report.starts_with(heading), "{report}");
+    let files = factory.ok(&["work", "files", "w2"]);
+    assert!(!files.contains("factory/conflicts/"), "{files}");
+}
+
+#[test]
 fn no_work_sends_a_request_before_the_reset_of_a_spent_budget_and_an_end_does_not_wait_for_it() {
     let root = std::env::temp_dir().join(format!("factory-executor-budget-{}", std::process::id()));
     let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
