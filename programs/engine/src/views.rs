@@ -273,20 +273,9 @@ pub fn harness_view(
     }
 }
 
-// the warning for an installed version the adapter or the configuration was not run against
 fn another_version(harness: &sessions::Description, installed: &str) -> Option<String> {
-    if harness.versions.is_empty() || harness.versions.iter().any(|version| version == installed) {
-        return None;
-    }
-    let by = match harness.configured {
-        true => "the configuration",
-        false => "the adapter",
-    };
-    Some(format!(
-        "{} {installed} is installed and {by} was run against {}",
-        harness.name,
-        harness.versions.join(", ")
-    ))
+    let warning = harness.another_version(installed)?;
+    Some(format!("{} {warning}", harness.name))
 }
 
 fn running_session(work: &Work, tokens: Option<u64>, now: u64) -> Option<RunningSessionView> {

@@ -98,7 +98,7 @@ pub fn over_limit(error: &io::Error) -> Option<&OverLimit> {
 }
 
 // A version as a harness prints it: short, and nothing a log or a view must escape.
-pub(crate) fn plain_version(version: &str) -> bool {
+pub fn plain_version(version: &str) -> bool {
     !version.is_empty() && version.len() <= 64 && version.chars().all(|c| c.is_ascii_graphic())
 }
 

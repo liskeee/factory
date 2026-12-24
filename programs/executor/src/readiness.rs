@@ -65,19 +65,19 @@ pub fn check(options: &Options) -> Reply {
         ("commit identity", identity),
     ];
     let checks: Vec<ReadinessCheck> = subjects
-        .map(|(subject, found)| (subject.to_string(), found))
-        .into_iter()
-        .chain(programs::checked(options))
         .map(|(subject, found)| {
-            let (outcome, description) = match found {
+            let told = match found {
                 Ok(description) => ("ok", description),
                 Err(fault) => ("failed", fault),
             };
-            ReadinessCheck {
-                subject,
-                outcome: outcome.into(),
-                description: contracts::escaped(&description),
-            }
+            (subject.to_string(), told)
+        })
+        .into_iter()
+        .chain(programs::checked(options))
+        .map(|(subject, (outcome, description))| ReadinessCheck {
+            subject,
+            outcome: outcome.into(),
+            description: contracts::escaped(&description),
         })
         .collect();
     Reply::Readiness {
@@ -160,12 +160,16 @@ fn not_started(error: io::Error) -> String {
     format!("cannot be started: {error}")
 }
 
+// The first word that begins with a digit, a version with whatever follows its numbers. OpenCode writes a `v` before it.
+pub fn version_word(text: &str) -> Option<&str> {
+    text.split_whitespace()
+        .map(|word| word.strip_prefix('v').unwrap_or(word))
+        .find(|word| word.starts_with(|c: char| c.is_ascii_digit()))
+}
+
 fn version(text: &str) -> Option<&str> {
-    let digit = |c: char| c.is_ascii_digit();
-    let word = text
-        .split_whitespace()
-        .find(|word| word.starts_with(digit))?;
-    let end = word.find(|c: char| !digit(c) && c != '.');
+    let word = version_word(text)?;
+    let end = word.find(|c: char| !c.is_ascii_digit() && c != '.');
     Some(word[..end.unwrap_or(word.len())].trim_end_matches('.'))
 }
 
@@ -207,6 +211,22 @@ mod tests {
             ("no version", None),
         ] {
             assert_eq!(version(said), read, "{said}");
+        }
+    }
+
+    #[test]
+    fn the_version_of_a_harness_is_that_whole_word() {
+        for (said, read) in [
+            // what the four real programs answer
+            ("2.1.357 (Claude Code)\n", Some("2.1.357")),
+            ("codex-cli 0.170.0\n", Some("0.170.0")),
+            ("opencode v2.4.1\n", Some("2.4.1")),
+            ("1.6.2\n", Some("1.6.2")),
+            // no 0.170.0
+            ("codex-cli 0.170.0-alpha.1\n", Some("0.170.0-alpha.1")),
+            ("no version", None),
+        ] {
+            assert_eq!(version_word(said), read, "{said}");
         }
     }
 

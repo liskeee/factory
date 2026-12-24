@@ -2839,15 +2839,23 @@ fn a_session_whose_order_dies_on_the_executor_starts_fresh() {
     started_fresh_once(&factory, "the executor stopped during the session");
 }
 
-// Keeps the end of the session of the work from being confirmed: it traces the first process of its namespace, as
-// bubblewrap started it, and a traced process stays there after its end until the thread that traces it ends too.
 pub fn hold_session(factory: &Factory, work: &str) -> bool {
-    let folder = factory.path(&format!("state/factory/works/{work}/folder"));
+    hold_execution(factory, &format!("state/factory/works/{work}/folder"))
+}
+
+// Keeps the end of the execution that is granted the path from being confirmed: it traces the first process of its
+// namespace, as bubblewrap started it, and a traced process stays there after its end until the thread that traces it
+// ends too.
+pub fn hold_execution(factory: &Factory, granted: &str) -> bool {
+    let granted = factory.path(granted);
     let own = fs::read_link("/proc/self/ns/pid").unwrap();
-    let init = fs::read_dir("/proc").unwrap().flatten().find(|process| {
-        let command = fs::read(process.path().join("cmdline")).unwrap_or_default();
-        String::from_utf8_lossy(&command).contains(folder.to_string_lossy().as_ref())
-            && fs::read_link(process.path().join("ns/pid")).is_ok_and(|of| of != own)
+    let init = (0..500).find_map(|_| {
+        thread::sleep(Duration::from_millis(10));
+        fs::read_dir("/proc").unwrap().flatten().find(|process| {
+            let command = fs::read(process.path().join("cmdline")).unwrap_or_default();
+            String::from_utf8_lossy(&command).contains(granted.to_string_lossy().as_ref())
+                && fs::read_link(process.path().join("ns/pid")).is_ok_and(|of| of != own)
+        })
     });
     let init: i32 = init.unwrap().file_name().to_str().unwrap().parse().unwrap();
     let none = std::ptr::null_mut::<u8>();

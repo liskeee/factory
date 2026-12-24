@@ -28,7 +28,7 @@ pub use configuration::{
 pub use first_message::{FirstMessage, REMINDER, SessionRepository, SkillDelivery};
 pub use harness::{
     Capability, HANDSHAKE, HarnessSession, Limit, LiveQuestion, Observation, OverLimit, SILENCE,
-    Usage, over_limit,
+    Usage, over_limit, plain_version,
 };
 pub use opencode::opencode;
 pub use stand_in::{STAND_IN_CAPABILITIES, StandInHarness, StandInSession};

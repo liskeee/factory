@@ -243,3 +243,13 @@ pub fn a_remark_of_the_owner_is_in_the_first_message(factory: &Factory, harness:
         "hello\nremarked\n"
     );
 }
+
+// asks the program alone, with no session, no login and no network
+pub fn the_check_tells_the_version_of_the_installed_program(factory: &Factory, harness: &str) {
+    let check = factory.ok(&["check"]);
+    let told = check.split_once(&format!("  {harness}: "));
+    assert!(
+        told.is_some_and(|(_, told)| told.starts_with(|c: char| c.is_ascii_digit())),
+        "{check}"
+    );
+}

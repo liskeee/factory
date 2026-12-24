@@ -3,9 +3,11 @@
 // check.
 
 use std::fs;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Read};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::session::{CLAUDE_CODE, CODEX, STAND_IN};
 use crate::{Options, locks, readiness};
@@ -13,6 +15,9 @@ use contracts::{
     Failure, Hello, MachineGreeting, ProtocolRange, Reply, Request, Response, read_message,
     write_message,
 };
+use rustix::fs::{Mode, OFlags, ResolveFlags};
+use rustix::io::Errno;
+use sandbox::{Execution, Exit, Grant};
 
 // What a location names: the program file itself, or the directory that holds the named file;
 // an added harness holds the file its configuration names, which only an order carries.
@@ -53,6 +58,20 @@ fn file(state: &Path, harness: &str) -> PathBuf {
     state.join("harness-programs").join(harness)
 }
 
+// Whether the directory holds the program also for an execution, which has the directory alone and at another place: no
+// link on the way to the program leads out of it, as every absolute one does.
+fn has(directory: &Path, program: &str) -> io::Result<bool> {
+    let (flags, mode) = (OFlags::PATH | OFlags::CLOEXEC, Mode::empty());
+    let directory = rustix::fs::open(directory, flags, mode)?;
+    loop {
+        match rustix::fs::openat2(&directory, program, flags, mode, ResolveFlags::BENEATH) {
+            // the kernel asks for another try where something on the machine was renamed or mounted meanwhile
+            Err(Errno::AGAIN) => {}
+            found => return Ok(fs::File::from(found?).metadata()?.is_file()),
+        }
+    }
+}
+
 // The program at a location, its links resolved; `program` is the file an added harness names.
 fn holds(
     options: &Options,
@@ -71,15 +90,23 @@ fn holds(
     }
     let held = match (names, program) {
         (Names::File, _) => resolved.is_file(),
-        (Names::Holding(file), _) => resolved.join(file).is_file(),
-        (Names::Added, Some(file)) => resolved.join(file).is_file(),
+        (Names::Holding(file), _) => has(&resolved, file).unwrap_or(false),
+        (Names::Added, Some(file)) => has(&resolved, file).unwrap_or(false),
         (Names::Added, None) => resolved.is_dir(),
+    };
+    // where a link leads out of the location, the owner still sees a file there
+    let lacks = |file: &str| {
+        let seen = resolved.join(file);
+        match seen.is_symlink() && seen.is_file() {
+            true => format!("{shown} holds {file} only as a link that a session cannot follow"),
+            false => format!("{shown} holds no {file}"),
+        }
     };
     match (held, names, program) {
         (true, ..) => Ok(resolved),
         (false, Names::File, _) => Err(format!("{shown} is no program file")),
-        (false, Names::Holding(file), _) => Err(format!("{shown} holds no {file}")),
-        (false, Names::Added, Some(file)) => Err(format!("{shown} holds no {file}")),
+        (false, Names::Holding(file), _) => Err(lacks(file)),
+        (false, Names::Added, Some(file)) => Err(lacks(file)),
         (false, Names::Added, None) => Err(format!("{shown} is no directory")),
     }
 }
@@ -130,7 +157,7 @@ pub fn located(options: &Options, harness: &str, program: Option<&str>) -> Resul
 
 // What the readiness check finds at each named location, first those of the built-in harnesses in their order, then the
 // others by name.
-pub fn checked(options: &Options) -> Vec<(String, Result<String, String>)> {
+pub fn checked(options: &Options) -> Vec<(String, (&'static str, String))> {
     let files = fs::read_dir(options.state.join("harness-programs"));
     let files = files.into_iter().flatten().flatten();
     let mut harnesses: Vec<String> = files
@@ -144,18 +171,81 @@ pub fn checked(options: &Options) -> Vec<(String, Result<String, String>)> {
         // a draft that was left there has the name of no harness
         let names = names(&harness).ok()?;
         let location = named(&options.state, &harness)?;
-        let program = holds(options, Path::new(&location), &names, None);
-        let told = program.map(|_| match names {
-            // shortcut: the directory alone is verified, as the configuration that names the program rests in the store
-            // of the engine; have the CLI hand it over once a location without its program is met
-            Names::Added => format!(
-                "the directory {location} exists, and its program is tested when a session starts"
+        let told = match (holds(options, Path::new(&location), &names, None), &names) {
+            (Err(fault), _) => ("failed", fault),
+            // shortcut: the directory alone is verified, with no version, as the configuration that names the program
+            // and the versions rests in the store of the engine; have the CLI hand it over once a location without its
+            // program is met
+            (Ok(_), Names::Added) => (
+                "ok",
+                format!(
+                    "the directory {location} exists, and its program is tested when a session starts"
+                ),
             ),
-            _ => "version unknown".into(),
-        });
+            (Ok(program), _) => match version(&harness, &names, program) {
+                // an end that cannot be confirmed is only told here too
+                Err(error) if sandbox::unresolved(&error).is_some() => {
+                    ("ok", format!("version unknown: {error}"))
+                }
+                Err(_) | Ok(None) => ("ok", "version unknown".into()),
+                Ok(Some(installed)) => sessions::built_in()
+                    .iter()
+                    .find(|built_in| built_in.name == harness)
+                    .and_then(|built_in| built_in.another_version(&installed))
+                    .map_or(("ok", installed), |warning| ("warning", warning)),
+            },
+        };
         Some((harness, told))
     };
     harnesses.into_iter().filter_map(found).collect()
+}
+
+// What a harness answers to `--version`, in an isolated execution of its own with an empty home, no login and no
+// network. One that has not ended after the time a harness has to stop is ended by force and has no version.
+// shortcut: the answer is read after the end, so a harness that writes more than a pipe holds has no version either;
+// read it while the harness runs once one is met that does
+fn version(harness: &str, names: &Names, location: PathBuf) -> io::Result<Option<String>> {
+    // the place at which a session has it
+    let inside = format!("/factory/harness/{harness}");
+    let program = match names {
+        Names::Holding(file) => format!("{inside}/{file}"),
+        _ => inside.clone(),
+    };
+    let limit = Duration::from_secs(10);
+    // An executor that dies as it launches an execution can leave it running, so this one also ends by itself, a second
+    // after the executor would have ended it.
+    let own_limit = (limit.as_secs() + 1).to_string();
+    let mut asked = sandbox::start_piped(&Execution {
+        program: "/usr/bin/timeout".into(),
+        arguments: vec![
+            "--signal=KILL".into(),
+            own_limit,
+            program,
+            "--version".into(),
+        ],
+        grants: vec![Grant::read_only(location, inside)],
+        ..Execution::default()
+    })?;
+    // the end of its input, for which a harness may wait
+    drop(asked.take_stdin());
+    let deadline = Instant::now() + limit;
+    let ended = loop {
+        match asked.try_wait()? {
+            Some(ended) => break ended,
+            None if Instant::now() >= deadline => {
+                asked.kill()?;
+                break asked.wait()?;
+            }
+            None => thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let mut answer = String::new();
+    if let Some(mut output) = asked.take_stdout() {
+        output.read_to_string(&mut answer)?;
+    }
+    let version = readiness::version_word(&answer)
+        .filter(|version| ended.exit == Exit::Code(0) && sessions::plain_version(version));
+    Ok(version.map(str::to_string))
 }
 
 pub fn serve(options: &Options, stream: UnixStream) -> io::Result<()> {
@@ -273,6 +363,72 @@ mod tests {
     }
 
     #[test]
+    fn a_program_behind_a_link_is_there_only_where_the_link_stays_in_its_location() {
+        let (root, options) = root("links");
+        let release = root.join("release");
+        let path = release.to_str().unwrap();
+        for directory in [&root, &release] {
+            fs::create_dir(directory.join("bin")).unwrap();
+            fs::write(directory.join("bin/codex"), "").unwrap();
+        }
+        // as a release of Codex has it
+        std::os::unix::fs::symlink("bin/codex", release.join("codex")).unwrap();
+        for harness in ["codex", "kilo"] {
+            name(&options, harness, path).unwrap();
+            assert_eq!(located(&options, harness, Some("codex")).unwrap(), release);
+        }
+        let said = format!("{path} holds codex only as a link that a session cannot follow");
+        for leads in [
+            "../bin/codex".into(),
+            root.join("bin/codex"),
+            release.join("bin/codex"),
+        ] {
+            fs::remove_file(release.join("codex")).unwrap();
+            std::os::unix::fs::symlink(&leads, release.join("codex")).unwrap();
+            let refused = name(&options, "codex", path).unwrap_err();
+            assert_eq!(refused.description, said, "{leads:?}");
+            for harness in ["codex", "kilo"] {
+                assert_eq!(
+                    located(&options, harness, Some("codex")).unwrap_err(),
+                    format!("the program of {harness}: {said}")
+                );
+            }
+            assert_eq!(checked(&options)[0].1, ("failed", said.clone()));
+        }
+        // a link that can be followed, but to a directory, and a path outside that a configuration names with no link
+        fs::remove_file(release.join("codex")).unwrap();
+        std::os::unix::fs::symlink("bin", release.join("codex")).unwrap();
+        for program in ["codex", root.join("bin/codex").to_str().unwrap()] {
+            assert_eq!(
+                located(&options, "kilo", Some(program)).unwrap_err(),
+                format!("the program of kilo: {path} holds no {program}")
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_program_behind_a_link_is_there_also_while_files_are_renamed_elsewhere() {
+        let (root, _) = root("renames");
+        let release = root.join("release");
+        fs::create_dir(release.join("bin")).unwrap();
+        fs::write(release.join("bin/codex"), "").unwrap();
+        // only at a `..` does the kernel ask for another try
+        std::os::unix::fs::symlink("bin/../bin/codex", release.join("codex")).unwrap();
+        let [one, other] = ["one", "other"].map(|name| root.join(name));
+        fs::write(&one, "").unwrap();
+        thread::scope(|scope| {
+            let looks = scope.spawn(|| (0..20_000).all(|_| has(&release, "codex").unwrap()));
+            while !looks.is_finished() {
+                fs::rename(&one, &other).unwrap();
+                fs::rename(&other, &one).unwrap();
+            }
+            assert!(looks.join().unwrap());
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn two_commands_that_name_a_location_at_once_leave_one_of_the_two() {
         let (root, options) = root("at-once");
         let locations = [root.join("release"), root.join("release/other")];
@@ -341,15 +497,17 @@ mod tests {
         fs::write(root.join("state/harness-programs/kilo.new"), "/opt").unwrap();
         fs::write(root.join("state/harness-programs/claude-code.new"), "/opt").unwrap();
         fs::remove_file(release.join("codex")).unwrap();
-        let version = || Ok("version unknown".to_string());
+        // no file of the release can be started
+        let version = || ("ok", "version unknown".to_string());
         let shown = release.display();
         let directory = || {
-            Ok(format!(
+            let told = format!(
                 "the directory {shown} exists, and its program is tested when a session starts"
-            ))
+            );
+            ("ok", told)
         };
         let expected = [
-            ("codex", Err(format!("{shown} holds no codex"))),
+            ("codex", ("failed", format!("{shown} holds no codex"))),
             ("opencode", version()),
             ("antigravity", version()),
             ("kilo", directory()),

@@ -221,6 +221,23 @@ pub struct Description {
     pub capabilities: Vec<Capability>,
 }
 
+impl Description {
+    // the warning for an installed version the adapter or the configuration was not run against
+    pub fn another_version(&self, installed: &str) -> Option<String> {
+        if self.versions.is_empty() || self.versions.iter().any(|version| version == installed) {
+            return None;
+        }
+        let by = match self.configured {
+            true => "the configuration",
+            false => "the adapter",
+        };
+        Some(format!(
+            "{installed} is installed and {by} was run against {}",
+            self.versions.join(", ")
+        ))
+    }
+}
+
 impl AcpConfiguration {
     pub fn describe(&self, built_in: bool) -> Description {
         Description {
@@ -426,6 +443,27 @@ mod tests {
             built_in()[1].models.as_ref().unwrap()["fast"].model,
             "gpt-6-luna"
         );
+    }
+
+    #[test]
+    fn a_version_that_is_not_named_is_told_beside_those_that_are() {
+        let mut harness = built_in().remove(0);
+        harness.versions = vec!["1.0.0".into(), "1.1.0".into()];
+        assert_eq!(harness.another_version("1.1.0"), None);
+        let told = |by| {
+            Some(format!(
+                "1.1.0-rc.1 is installed and {by} was run against 1.0.0, 1.1.0"
+            ))
+        };
+        assert_eq!(harness.another_version("1.1.0-rc.1"), told("the adapter"));
+        harness.configured = true;
+        assert_eq!(
+            harness.another_version("1.1.0-rc.1"),
+            told("the configuration")
+        );
+        // the stand-in harness names none
+        harness.versions.clear();
+        assert_eq!(harness.another_version("1.1.0"), None);
     }
 
     #[test]

@@ -219,3 +219,11 @@ fn a_remark_of_the_owner_is_in_the_first_message() {
     };
     throwaway::a_remark_of_the_owner_is_in_the_first_message(&factory, HARNESS);
 }
+
+#[test]
+fn the_check_tells_the_version_of_the_installed_program() {
+    let Some(factory) = start("claude-check") else {
+        return;
+    };
+    throwaway::the_check_tells_the_version_of_the_installed_program(&factory, HARNESS);
+}
