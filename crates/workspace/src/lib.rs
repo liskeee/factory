@@ -40,7 +40,12 @@ impl Store {
         if !root.join(".git").exists() {
             git(root, &["init", "--quiet", "--initial-branch=main"])?;
         }
-        let lock = File::create(root.join(".git").join(LOCK_FILE))?;
+        let lock_file = root.join(".git").join(LOCK_FILE);
+        // not emptied: an engine that is refused here leaves what the owner of the store wrote
+        let lock = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&lock_file)?;
         lock.try_lock().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -52,6 +57,13 @@ impl Store {
             lock,
             torn: Cell::new(false),
         };
+        // The file tells in which start of the machine the last owner ran. After another start no Git of that time
+        // lives, so the locks a power cut left go; one made since may have its Git yet, and refuses the store.
+        let boot = fs::read("/proc/sys/kernel/random/boot_id")?;
+        if fs::read(&lock_file)? != boot {
+            remove_locks(&root.join(".git"))?;
+            fs::write(lock_file, boot)?;
+        }
         // an attributes file among the files of a work or a skill changes no byte the store keeps: this one outranks it
         fs::create_dir_all(root.join(".git/info"))?;
         fs::write(
@@ -77,6 +89,10 @@ impl Store {
                     "record 0: open the store",
                 ],
             )?;
+            // Git syncs no HEAD, and one before 2.36 no reference; with an empty one the store opens no more
+            for path in [".git/HEAD", ".git/refs/heads/main"] {
+                File::open(root.join(path))?.sync_all()?;
+            }
         }
         Ok(store)
     }
@@ -89,6 +105,8 @@ impl Store {
         message: &str,
     ) -> io::Result<Option<String>> {
         self.put_back()?;
+        // opened ahead: once Git made the commit, only a disk that fails refuses the record
+        let references = File::open(self.root.join(".git/refs/heads"))?;
         let log = OpenOptions::new()
             .create(true)
             .append(true)
@@ -101,6 +119,9 @@ impl Store {
             let _ = self.put_back();
             return Err(error);
         }
+        // Git syncs no directory, so until this one is on the disk a power cut takes back the reference it renamed,
+        // and with it a record the engine has answered for
+        references.sync_all()?;
         // asked once the record is made: a failure here refuses nothing and leaves the revision untold
         let revision = git(&self.root, &["rev-parse", "HEAD"]).ok();
         Ok(revision.map(|revision| revision.trim().to_string()))
@@ -267,13 +288,31 @@ fn checked(path: &str) -> io::Result<&Path> {
 // Puts the working tree back to what the last record left; a repository and what an ignore file names go too.
 // The hard reset comes last: it also takes back what a `git add` that outlived its engine staged meanwhile.
 fn restore(root: &Path) -> io::Result<()> {
+    // After a power cut the index may be cut short, or vouch for a file that kept its length and its time and lost its
+    // content. One made anew vouches for none.
+    let anew = git(root, &["read-tree", "HEAD"]);
     // The hard reset removes each file whose time or staged content changed and writes it anew, for which a full disk
     // has no room. The reset of the index before it compares contents, so a log whose line is gone already is left
     // alone; with `--quiet` a Git before 2.36 compares nothing.
-    let index = git(root, &["reset", "HEAD", "--", "."]);
+    let index = anew.and_then(|_| git(root, &["reset", "HEAD", "--", "."]));
     let clean = git(root, &["clean", "--quiet", "-ffdx"]);
     let reset = index.and_then(|_| git(root, &["reset", "--quiet", "--hard", "HEAD"]));
     clean.and(reset).map(drop)
+}
+
+// Removes every lock of Git in the directory and below it: one left there refuses each record, or ends the packing of
+// the objects for good and says nothing. The lock of the engine stays.
+fn remove_locks(directory: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if entry.file_type()?.is_dir() {
+            remove_locks(&entry.path())?;
+        } else if name.as_encoded_bytes().ends_with(b".lock") && name != LOCK_FILE {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn git_command(root: &Path, arguments: &[&str]) -> Command {
@@ -289,7 +328,17 @@ fn git_command(root: &Path, arguments: &[&str]) -> Command {
         .env("GIT_AUTHOR_EMAIL", "factory@localhost")
         .env("GIT_COMMITTER_NAME", "factory")
         .env("GIT_COMMITTER_EMAIL", "factory@localhost")
+        // the store syncs the files of its references, which the other format does not have
+        .env("GIT_DEFAULT_REF_FORMAT", "files")
         .args(["-c", "commit.gpgsign=false"])
+        // By itself Git syncs neither a loose object nor a reference, and a power cut left HEAD at an empty object. The
+        // index stays out: `restore` makes it anew.
+        .args(["-c", "core.fsync=loose-object,reference"])
+        // shortcut: a Git before 2.36 knows this setting alone and syncs no reference. ext4 writes a file out where it
+        // takes the place of another, so the maintenance leaves the reference there; sync the file in `record` once
+        // such a Git keeps a store on a file system that does not
+        .args(["-c", "core.fsyncObjectFiles=true"])
+        .args(["-c", "gc.packRefs=false"])
         .args(arguments);
     // the repository is the one at the root or none: Git never works in that of a directory above
     let real = fs::canonicalize(root).ok();
@@ -314,10 +363,14 @@ fn git_command(root: &Path, arguments: &[&str]) -> Command {
 fn git(root: &Path, arguments: &[&str]) -> io::Result<String> {
     let output = git_command(root, arguments).output()?;
     if !output.status.success() {
+        // since 2.36 Git says this of the older setting at every call
+        let deprecated = "warning: core.fsyncObjectFiles is deprecated; use core.fsync instead\n";
         return Err(io::Error::other(format!(
             "git {} failed: {}",
             arguments.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
+            String::from_utf8_lossy(&output.stderr)
+                .replace(deprecated, "")
+                .trim()
         )));
     }
     String::from_utf8(output.stdout).map_err(io::Error::other)
@@ -665,10 +718,7 @@ mod tests {
     #[test]
     fn a_store_that_cannot_put_its_tree_back_does_not_open() {
         let root = temporary("stale");
-        fs::create_dir_all(&root).unwrap();
-        git(&root, &["init", "--quiet", "--initial-branch=main"]).unwrap();
-        let record_0 = ["commit", "--quiet", "--allow-empty", "--message", "0"];
-        git(&root, &record_0).unwrap();
+        drop(Store::open(&root).unwrap());
         // the lock a git killed in the store left
         fs::write(root.join(".git/index.lock"), "").unwrap();
         assert!(Store::open(&root).is_err());
@@ -790,6 +840,119 @@ mod tests {
     }
 
     #[test]
+    fn git_syncs_every_object_of_a_record_and_the_reference_that_names_it() {
+        // the child this test starts below: an engine that opens its store and records
+        if let Some(root) = std::env::var_os("FACTORY_TEST_SYNCED") {
+            let store = Store::open(Path::new(&root)).unwrap();
+            let files = [("works/w1/steps/plan.md".to_string(), b"plan".to_vec())];
+            store.record(&files, &[], &[removed(1)], "first").unwrap();
+            return;
+        }
+        let root = temporary("synced");
+        let trace = temporary("synced-trace");
+        let name = "tests::git_syncs_every_object_of_a_record_and_the_reference_that_names_it";
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("FACTORY_TEST_SYNCED", &root)
+            // the format whose files the store does not sync
+            .env("GIT_DEFAULT_REF_FORMAT", "reftable")
+            // where each Git tells how many files it synced; 2.43 does so and 2.36 does not
+            .env("GIT_TRACE2_EVENT", &trace)
+            .output()
+            .unwrap();
+        let told = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{told}");
+        let synced: u64 = fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .map(|event| serde_json::from_str::<serde_json::Value>(event).unwrap())
+            .filter(|event| event["event"] == "counter" && event["name"] == "hardware-flush")
+            .map(|event| event["count"].as_u64().unwrap())
+            .sum();
+        // `9 objects, 36 kilobytes`
+        let counted = git(&root, &["count-objects"]).unwrap();
+        let objects: u64 = counted.split(' ').next().unwrap().parse().unwrap();
+        assert!(
+            synced >= objects + 2,
+            "{synced} syncs for {objects} objects and the two moves of the reference"
+        );
+        fs::remove_file(trace).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_a_power_cut_left_with_its_length_and_its_time_alone_gets_its_content_back() {
+        let root = temporary("power");
+        let store = Store::open(&root).unwrap();
+        store.record(&[], &[], &[removed(1)], "first").unwrap();
+        drop(store);
+        // Git compares the time of the last change as well, which a power cut keeps and no test can set
+        git(&root, &["config", "core.trustctime", "false"]).unwrap();
+        let mut log = OpenOptions::new()
+            .write(true)
+            .open(root.join(EVENTS_FILE))
+            .unwrap();
+        log.set_modified(UNIX_EPOCH).unwrap();
+        git(&root, &["update-index", "--refresh"]).unwrap();
+        // what ext4 keeps of a line whose bytes it had not yet written: its length, as zeros
+        let length = log.metadata().unwrap().len();
+        log.write_all(&vec![0; length as usize]).unwrap();
+        log.set_modified(UNIX_EPOCH).unwrap();
+        let store = Store::open(&root).unwrap();
+        assert_eq!(numbers(&store), [1]);
+        // and the index itself, cut short
+        drop(store);
+        fs::write(root.join(".git/index"), "").unwrap();
+        let store = Store::open(&root).unwrap();
+        store.record(&[], &[], &[removed(2)], "second").unwrap();
+        assert_eq!(numbers(&store), [1, 2]);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_locks_that_a_power_cut_left_go_as_the_store_opens() {
+        let root = temporary("locks");
+        drop(Store::open(&root).unwrap());
+        let locks = [
+            "index.lock",
+            "HEAD.lock",
+            "refs/heads/main.lock",
+            "logs/HEAD.lock",
+            "objects/maintenance.lock",
+        ]
+        .map(|lock| root.join(".git").join(lock));
+        for lock in &locks {
+            fs::write(lock, "").unwrap();
+        }
+        // the machine has started again since the store was open
+        fs::write(root.join(".git").join(LOCK_FILE), "another start").unwrap();
+        let store = Store::open(&root).unwrap();
+        for lock in &locks {
+            assert!(!lock.exists(), "{}", lock.display());
+        }
+        store.record(&[], &[], &[removed(1)], "first").unwrap();
+        // the lock of the engine stays, and with it which start of the machine this is
+        assert!(Store::open(&root).is_err());
+        let told = fs::read(root.join(".git").join(LOCK_FILE)).unwrap();
+        assert_eq!(told, fs::read("/proc/sys/kernel/random/boot_id").unwrap());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // a Git before 2.36 syncs no reference, and ext4 writes a new file out only where it takes the place of another
+    #[test]
+    fn the_maintenance_of_git_leaves_the_reference_whose_place_the_next_one_takes() {
+        let root = temporary("maintenance");
+        let store = Store::open(&root).unwrap();
+        store.record(&[], &[], &[removed(1)], "first").unwrap();
+        git(&root, &["gc", "--quiet"]).unwrap();
+        assert!(root.join(".git/refs/heads/main").exists());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_refused_record_leaves_no_line_in_the_log_where_git_cannot_put_the_tree_back() {
         let root = temporary("locked");
         let store = Store::open(&root).unwrap();
@@ -802,7 +965,10 @@ mod tests {
             &[removed(2)],
             "second",
         );
-        assert!(refused.is_err());
+        // the fault that Git names comes first
+        let told = refused.unwrap_err().to_string();
+        let fault = "git add --all --force failed: fatal: Unable to create ";
+        assert!(told.starts_with(fault), "{told}");
         assert_eq!(numbers(&store), [1]);
         fs::remove_file(root.join(".git/index.lock")).unwrap();
         store.record(&[], &[], &[removed(2)], "second").unwrap();
