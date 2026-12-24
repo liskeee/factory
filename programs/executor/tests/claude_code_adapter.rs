@@ -408,6 +408,34 @@ sleep 60
 }
 
 #[test]
+fn a_turn_that_an_api_error_cut_while_a_workflow_runs_has_not_ended() {
+    // the entry that tells of the workflow stands milliseconds behind the error, and here the adapter looks in between
+    let script = r#"transcript="$HOME/.claude/projects/-factory-folder/$2.jsonl"
+mkdir -p "$HOME/.claude/projects/-factory-folder"
+echo '{"type":"assistant","error":"server_error","isApiErrorMessage":true,"message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error: Overloaded"}]}}' > "$transcript"
+echo failed > /factory/folder/failed
+read -r
+sleep 0.02
+echo '{"type":"system","subtype":"turn_duration","pendingWorkflowCount":1}' >> "$transcript"
+sleep 1
+touch /factory/folder/went-on
+echo '{"type":"user","message":{"content":"The workflow is done."}}' >> "$transcript"
+echo '{"type":"system","subtype":"turn_duration"}' >> "$transcript"
+sleep 60
+"#;
+    let Some(root) = root("api-error-workflow", script) else {
+        return;
+    };
+    let mut session = start(&root, None, "Write the result file.").unwrap();
+    wait_for(&root.path("folder/failed"), "failed");
+    session.remark("Go on.").unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    let went_on = root.path("folder/went-on").exists();
+    assert!(went_on, "the error was taken for the end");
+    assert_eq!(session.turn_error(), None);
+}
+
+#[test]
 fn sessions_side_by_side_renew_their_one_login_one_after_another() {
     // as Claude Code renews an expired login: in place, once it has the lock and unless another renewed it meanwhile
     let script = r#"cd "${CLAUDE_SECURESTORAGE_CONFIG_DIR:-$HOME/.claude}"

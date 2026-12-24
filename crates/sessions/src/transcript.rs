@@ -28,6 +28,8 @@ type Asked = (String, Result<Vec<LiveQuestion>, String>);
 #[derive(Default)]
 pub(crate) struct Transcript {
     pub(crate) turns_ended: u32,
+    // those the adapter has reported, which no entry takes back
+    pub(crate) turns_reported: u32,
     pub(crate) model: Option<String>,
     // the version of Claude Code every entry names
     pub(crate) version: Option<String>,
@@ -64,21 +66,29 @@ impl Transcript {
                 .map(str::to_string);
         }
         match record["type"].as_str() {
-            // behind an error of the API it is the end that the error told already
-            Some("system")
-                if record["subtype"] == "turn_duration"
-                    && self.failure.is_none()
-                    && ["pendingBackgroundAgentCount", "pendingWorkflowCount"]
-                        .iter()
-                        .all(|pending| record[*pending].as_u64().unwrap_or(0) == 0) =>
-            {
-                self.turns_ended += 1
+            Some("system") if record["subtype"] == "turn_duration" => {
+                let pending = ["pendingBackgroundAgentCount", "pendingWorkflowCount"]
+                    .iter()
+                    .any(|pending| record[*pending].as_u64().unwrap_or(0) > 0);
+                // an error of the API before it told the end of this turn already, and wrongly where work is pending
+                if self.failure.is_none() {
+                    self.turns_ended += u32::from(!pending);
+                } else if pending && self.turns_ended > self.turns_reported {
+                    self.turns_ended -= 1;
+                    self.failure = None;
+                }
             }
             Some("system") if record["subtype"] == COMPACTION => self.compactions += 1,
             Some("cost-state") => self.own_total = own_total(&record),
             Some("assistant") => {
-                // an error of the API ends the turn, mostly with no `turn_duration` behind it
-                let failed = record["isApiErrorMessage"] == true;
+                // An error of the API ends the turn, mostly with no `turn_duration` behind it. The turn goes on after two:
+                // that of an image or a document which the next try leaves out, and that of a response which broke off
+                // behind a tool call, since the call runs all the same.
+                // shortcut: where one of the two ended the turn after all and no `turn_duration` follows, the session
+                // sits until the silence limit; read the hook `StopFailure` of Claude Code once that is seen
+                let failed = record["isApiErrorMessage"] == true
+                    && record["apiError"] != "media_removed"
+                    && record["failedResponseHadNoToolCall"] != false;
                 self.turns_ended += u32::from(failed);
                 self.failure = failed.then(|| said(&record, "no reason given"));
                 if record["error"] == "authentication_failed" {
@@ -301,7 +311,7 @@ mod tests {
 
     #[test]
     fn an_api_error_ends_the_turn_once_and_its_sentence_stays_until_the_next_one() {
-        let error = r#"{"type":"assistant","isApiErrorMessage":true,"error":"server_error","message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error: Overloaded"}]}}"#;
+        let error = r#"{"type":"assistant","isApiErrorMessage":true,"error":"server_error","failedResponseHadNoToolCall":true,"message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error: Overloaded"}]}}"#;
         let end = r#"{"type":"system","subtype":"turn_duration"}"#;
         let request = r#"{"type":"user","message":{"content":"Go on."}}"#;
         let said = Some("API Error: Overloaded");
@@ -321,6 +331,43 @@ mod tests {
             transcript.read_main(entry);
             let told = (transcript.turns_ended, transcript.failure.as_deref());
             assert_eq!(told, (turns_ended, failure), "{entry}");
+        }
+    }
+
+    #[test]
+    fn an_api_error_in_a_turn_that_goes_on_is_no_end_of_it() {
+        // of an image the API refused, which the next try leaves out, and of a response that broke off behind a tool
+        // call, which runs all the same
+        for told in [
+            r#""apiError":"media_removed","failedResponseHadNoToolCall":true"#,
+            r#""apiError":"connection_failed","failedResponseHadNoToolCall":false"#,
+        ] {
+            let mut transcript = Transcript::default();
+            transcript.read_main(&format!(
+                r#"{{"type":"assistant","isApiErrorMessage":true,{told},"message":{{"model":"<synthetic>","content":[]}}}}"#
+            ));
+            assert_eq!(transcript.turns_ended, 0, "{told}");
+            assert_eq!(transcript.failure, None, "{told}");
+            transcript.read_main(r#"{"type":"system","subtype":"turn_duration"}"#);
+            assert_eq!(transcript.turns_ended, 1, "{told}");
+        }
+    }
+
+    #[test]
+    fn an_api_error_is_no_end_while_work_in_the_background_is_pending() {
+        let error = r#"{"type":"assistant","isApiErrorMessage":true,"message":{"model":"<synthetic>","content":[]}}"#;
+        for pending in ["pendingBackgroundAgentCount", "pendingWorkflowCount"] {
+            let pending = format!(r#"{{"type":"system","subtype":"turn_duration","{pending}":2}}"#);
+            let mut transcript = Transcript::default();
+            transcript.read_main(error);
+            transcript.read_main(&pending);
+            assert_eq!(transcript.turns_ended, 0, "{pending}");
+            assert_eq!(transcript.failure, None, "{pending}");
+            // too late for an end that is reported: taken back, it would hide the next one
+            transcript.read_main(error);
+            transcript.turns_reported = 1;
+            transcript.read_main(&pending);
+            assert_eq!(transcript.turns_ended, 1, "{pending}");
         }
     }
 

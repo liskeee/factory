@@ -320,7 +320,6 @@ pub struct ClaudeCodeSession {
     terminal_over: Arc<AtomicBool>,
     failure: Option<OverLimit>,
     caps: Caps,
-    turns_reported: u32,
     question_reported: Option<String>,
     started: Instant,
     silence: Duration,
@@ -463,7 +462,6 @@ impl ClaudeCodeSession {
             terminal_over,
             failure: None,
             caps: CAPS,
-            turns_reported: 0,
             question_reported: None,
             started: Instant::now(),
             silence: harness.silence,
@@ -575,6 +573,7 @@ impl Drop for ClaudeCodeSession {
 impl HarnessSession for ClaudeCodeSession {
     fn observe(&mut self) -> io::Result<Observation> {
         let begun = Instant::now();
+        let mut seen = false;
         loop {
             let end = self.isolated.try_wait()?;
             self.read()?;
@@ -595,10 +594,14 @@ impl HarnessSession for ClaudeCodeSession {
             if let Some(end) = end {
                 return Ok(ended(end));
             }
-            if self.transcript.turns_ended > self.turns_reported {
-                self.turns_reported += 1;
+            // an end that an error told waits for one more look: the entry that tells of work still running, and so
+            // takes the end back, stands milliseconds behind the error
+            let turn_ended = self.transcript.turns_ended > self.transcript.turns_reported;
+            if turn_ended && (seen || self.transcript.failure.is_none()) {
+                self.transcript.turns_reported += 1;
                 return Ok(Observation::TurnEnded);
             }
+            seen = turn_ended;
             if let Some((id, question)) = self.transcript.pending_question()
                 && self.question_reported.as_ref() != Some(id)
             {
