@@ -234,7 +234,10 @@ impl WorkClone {
         )?)
     }
 
-    // Before every session, so that `origin/<base>` in the clone is the base as the origin has it today.
+    // Before every session, so that the clone has the branches of the origin as they are today, `origin/<base>` among
+    // them. One that is gone goes here too, since Git makes no `release/1.0` beside a `release`.
+    // shortcut: a tag stays, since a session may have made it, so one that the hosting replaced by a tag below its name
+    // still refuses the fetch; take away the tags that the hosting no longer has once that is met
     pub fn fetch(&self) -> io::Result<()> {
         self.git(
             Access::WriteFromOrigin,
@@ -243,6 +246,7 @@ impl WorkClone {
                 CLONE,
                 "fetch",
                 "--quiet",
+                "--prune",
                 ORIGIN,
                 "+refs/heads/*:refs/remotes/origin/*",
             ],
@@ -500,19 +504,21 @@ fn fresh_directory(directory: &Path) -> io::Result<()> {
 // it; no reference may have a name that ends so. The caller sees to it that no Git writes there meanwhile. A session
 // may have written the directory, so no link is followed, also not one in place of the directory itself. A lock that
 // stays is told by the next Git that takes it.
-pub fn remove_locks(path: &Path) {
-    let Ok(found) = path.symlink_metadata() else {
-        return;
-    };
-    if found.is_dir() {
-        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
-            remove_locks(&entry.path());
+pub fn remove_locks(git: &Path) {
+    // Git writes the packed references anew into this file and only where it is not there, so one that is left refuses
+    // as a lock does; a branch may have the name, so none goes from a directory below
+    let packed = git.join("packed-refs.new");
+    let mut paths = vec![git.to_path_buf()];
+    while let Some(path) = paths.pop() {
+        let Ok(found) = path.symlink_metadata() else {
+            continue;
+        };
+        if found.is_dir() {
+            let entries = fs::read_dir(path).into_iter().flatten().flatten();
+            paths.extend(entries.map(|entry| entry.path()));
+        } else if path == packed || path.extension().is_some_and(|ending| ending == "lock") {
+            let _ = fs::remove_file(path);
         }
-    } else if path
-        .extension()
-        .is_some_and(|extension| extension == "lock")
-    {
-        let _ = fs::remove_file(path);
     }
 }
 
@@ -941,7 +947,14 @@ mod tests {
         for directory in [&git.join("refs/heads/factory"), &outside] {
             fs::create_dir_all(directory).unwrap();
         }
-        for file in ["index.lock", "refs/heads/factory/w1.lock", "HEAD"] {
+        let left = [
+            "index.lock",
+            "refs/heads/factory/w1.lock",
+            "packed-refs.new",
+        ];
+        // a branch may have the name of the new packed references
+        let kept = ["HEAD", "refs/heads/packed-refs.new"];
+        for file in left.iter().chain(&kept) {
             fs::write(git.join(file), "").unwrap();
         }
         // what a session may leave there
@@ -951,10 +964,12 @@ mod tests {
         link(&outside, &root.join("linked"));
         remove_locks(&git);
         remove_locks(&root.join("linked"));
-        for lock in ["index.lock", "refs/heads/factory/w1.lock", "HEAD.lock"] {
-            assert!(git.join(lock).symlink_metadata().is_err(), "{lock} stayed");
+        for file in left.iter().chain(&["HEAD.lock"]) {
+            assert!(git.join(file).symlink_metadata().is_err(), "{file} stayed");
         }
-        assert!(git.join("HEAD").exists());
+        for file in kept {
+            assert!(git.join(file).exists(), "{file} is gone");
+        }
         assert!(outside.join("index.lock").exists(), "a link was followed");
         fs::remove_dir_all(&root).unwrap();
     }

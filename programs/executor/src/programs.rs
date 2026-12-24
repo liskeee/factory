@@ -285,7 +285,7 @@ pub fn serve(options: &Options, stream: UnixStream) -> io::Result<()> {
         Request::ShowHarnessProgram { harness } => Response::Ok(Reply::HarnessProgram {
             program: named(&options.state, &harness),
         }),
-        Request::CheckReadiness => Response::Ok(readiness::check(options)),
+        Request::CheckReadiness => Response::Ok(readiness::check(options, readiness::ANSWER)),
         _ => Response::Refused(refused(
             "wrong-channel",
             "the control channel of the executor takes only the location of a harness program and the readiness check",

@@ -749,8 +749,13 @@ GIT_SSH_COMMAND='kill -KILL $PPID;' exec "$@""#,
     assert!(made.is_some() && gone == made);
 
     // what a refresh ended by force leaves holds no later one
-    for lock in ["refs/heads/main.lock", "HEAD.lock", "packed-refs.lock"] {
-        fs::write(mirror.join(lock), "").unwrap();
+    for left in [
+        "refs/heads/main.lock",
+        "HEAD.lock",
+        "packed-refs.lock",
+        "packed-refs.new",
+    ] {
+        fs::write(mirror.join(left), "").unwrap();
     }
     assert_eq!(make("/tmp/api"), Fetched::Done);
     let [moved, gone] = heads();

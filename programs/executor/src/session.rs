@@ -386,11 +386,11 @@ fn acp_harness<'a>(
 
 // The global Git identity of the machine, read before every session and recorded nowhere. The error is that of a Git
 // that told nothing, so that no owner is asked to set an identity that may be there.
-pub fn identity() -> Result<Option<(String, String)>, String> {
+pub fn identity(limit: Duration) -> Result<Option<(String, String)>, String> {
     let read = |key: &str| {
         let mut git = Command::new("git");
         git.args(["config", "--global", "--get", key]);
-        let output = match sandbox::run_unisolated_within(&mut git, readiness::ANSWER) {
+        let output = match sandbox::run_unisolated_within(&mut git, limit) {
             Ok(output) => output,
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                 return Err(format!("cannot be read: `git` gave {error}"));
@@ -466,7 +466,7 @@ fn run_session(
     }
     let harness = harness(options, &order.harness, order.configuration.as_deref())?;
     readiness::gate().map_err(|error| failed(readiness::NO_EXECUTION, error))?;
-    let identity = identity()
+    let identity = identity(readiness::ANSWER)
         .map_err(|fault| format!("the commit identity {fault}"))?
         .ok_or("this machine has no commit identity")?;
     let toolchains = toolchains(&options.state, &order.toolchains)
@@ -1626,6 +1626,37 @@ exit 1
         // a session leaves such a configuration in its clone
         is_ended(&api);
         passes();
+        fs::remove_dir_all(&options.state).unwrap();
+    }
+
+    #[test]
+    fn a_clone_takes_a_branch_below_the_name_of_one_that_is_gone() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let options = crate::tests::options("branch-below");
+        let mirror = crate::tests::mirror(&options);
+        let start = repositories::base_head(&mirror, "main", options.git_limit);
+        let start = start.unwrap().unwrap();
+        let order =
+            crate::tests::session_order(serde_json::json!([{"name": "api", "writable": true,
+            "address": "github:owner/api", "start": start, "commit": null}]));
+        let places = options.state.join("works/w1/repositories");
+        let prepare = || prepare_clones(&options, &order, &places, true).unwrap();
+        let release = mirror.join(".git/refs/heads/release");
+        fs::write(&release, &start).unwrap();
+        prepare();
+        // the hosting has `release/1.0` in place of `release` since
+        fs::remove_file(&release).unwrap();
+        fs::create_dir(&release).unwrap();
+        fs::write(release.join("1.0"), &start).unwrap();
+        // and the end of a session killed a Git that wrote the packed references anew
+        let git = places.join("api/.git");
+        fs::write(git.join("packed-refs.new"), "").unwrap();
+        prepare();
+        let taken = fs::read_to_string(git.join("refs/remotes/origin/release/1.0")).unwrap();
+        assert_eq!(taken.trim(), start);
         fs::remove_dir_all(&options.state).unwrap();
     }
 

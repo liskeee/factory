@@ -503,21 +503,23 @@ mod tests {
             };
             match std::env::var_os("FACTORY_TEST_FIRST_GIT") {
                 None => take_orphans(),
-                // only from the first Git of the order on, which waits at its configuration, a pipe until then
+                // only from the first Git of the order on, which waits at its configuration, a pipe; its bubblewrap is
+                // stopped there, so it runs past its limit, and nothing reaps the init that is then ended by force
                 Some(config) => {
                     thread::spawn(move || {
-                        let pipe = File::options().write(true).open(&config).unwrap();
-                        // every later read finds a file
-                        fs::remove_file(&config).unwrap();
-                        fs::write(&config, "").unwrap();
+                        let _pipe = File::options().write(true).open(config).unwrap();
                         take_orphans();
-                        drop(pipe);
+                        let own = std::process::id().to_string();
+                        let mut stop = Command::new("pkill");
+                        stop.args(["-STOP", "-x", "-P", &own, "bwrap"]);
+                        assert!(stop.status().unwrap().success());
                     });
                 }
             }
             let state = std::env::current_dir().unwrap();
             let options = Options {
                 state,
+                git_limit: Duration::from_secs(2),
                 ..options("unconfirmed")
             };
             let (_engine, connection) = UnixStream::pair().unwrap();

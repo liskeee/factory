@@ -2,6 +2,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::time::Duration;
 
 use contracts::{
     EndOrder, EndReport, FOLDER_LIMIT, Failure, FolderFile, MachineStop, PrepareOrder,
@@ -35,13 +36,13 @@ pub fn mirror_of(state: &Path, address: &str) -> Result<(std::path::PathBuf, Str
 
 // The token of the login of `gh` on this machine, asked at every use and kept nowhere.
 fn hosting_token() -> Result<String, String> {
-    contracts::login_token(gh_auth_token())
+    contracts::login_token(gh_auth_token(readiness::ANSWER))
 }
 
 // The question alone, which the readiness check asks too and whose answer it words itself.
-pub fn gh_auth_token() -> io::Result<Output> {
+pub fn gh_auth_token(limit: Duration) -> io::Result<Output> {
     let arguments = ["auth", "token", "--hostname", HOST];
-    sandbox::run_unisolated_within(Command::new("gh").args(arguments), readiness::ANSWER)
+    sandbox::run_unisolated_within(Command::new("gh").args(arguments), limit)
 }
 
 // The checks of the harness and of the machine before a session of the work, then the refresh of its mirrors.
@@ -64,7 +65,7 @@ pub fn prepare(options: &Options, order: &PrepareOrder) -> PrepareReport {
         };
     }
     let stopped = |stop| PrepareReport::Stopped { stop };
-    match session::identity() {
+    match session::identity(readiness::ANSWER) {
         Ok(Some(_)) => {}
         Ok(None) => return stopped(MachineStop::NoCommitIdentity),
         Err(fault) => {
@@ -417,7 +418,6 @@ pub fn branch(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::thread;
-    use std::time::Duration;
 
     use contracts::RepositoryToPrepare;
 

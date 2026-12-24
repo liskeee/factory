@@ -28,8 +28,9 @@ pub const NO_EXECUTION: &str = "this machine runs no isolated execution";
 // a subject of the check, with what it told or its fault
 type Subject = (&'static str, Result<String, String>);
 
-pub fn check(options: &Options) -> Reply {
-    let identity = session::identity().and_then(|identity| match identity {
+// `limit` is the time that each program of the machine has for its answer.
+pub fn check(options: &Options, limit: Duration) -> Reply {
+    let identity = session::identity(limit).and_then(|identity| match identity {
         Some((name, email)) => Ok(format!("{name} <{email}>")),
         None => Err(
             "none on this machine: set user.name and user.email in the global Git configuration"
@@ -38,13 +39,13 @@ pub fn check(options: &Options) -> Reply {
     });
     // outside CI mise looks on the network for a newer version of itself and writes down what it found
     let mut mise = Command::new("mise");
-    let mise = run_unisolated_within(mise.arg("--version").env("CI", "1"), ANSWER);
-    let gh = login(gh_auth_token(), || {
+    let mise = run_unisolated_within(mise.arg("--version").env("CI", "1"), limit);
+    let gh = login(gh_auth_token(limit), || {
         // a request that costs nothing of the budget, and to which `gh` itself sets no time limit
         let arguments = ["api", "--hostname", HOST, "--silent", "rate_limit"];
-        run_unisolated_within(Command::new("gh").args(arguments), ANSWER)
+        run_unisolated_within(Command::new("gh").args(arguments), limit)
     });
-    let isolation = isolation(|| empty_execution(ANSWER), ANSWER);
+    let isolation = isolation(|| empty_execution(limit), limit);
     let subjects = isolation.into_iter().chain([
         // any version of mise will do
         ("mise", installed(mise, "0")),
@@ -372,7 +373,8 @@ mod tests {
     fn the_check_judges_the_machine_it_runs_on() {
         let options = crate::tests::options("machine");
         if std::env::var_os("FACTORY_TEST_MACHINE").is_some() {
-            return println!("{}", serde_json::to_string(&check(&options)).unwrap());
+            let told = check(&options, ANSWER);
+            return println!("{}", serde_json::to_string(&told).unwrap());
         }
         if !sandbox::available() {
             eprintln!("skipped: {BUBBLEWRAP} is missing");
@@ -472,17 +474,20 @@ mod tests {
 
     #[test]
     fn a_program_that_gives_no_answer_within_its_limit_fails_its_subject() {
+        let options = crate::tests::options("no-answer");
         if std::env::var_os("FACTORY_TEST_MACHINE").is_some() {
-            let limit = Duration::from_secs(1);
-            return println!("{:?}", isolation(|| empty_execution(limit), limit));
+            let told = check(&options, Duration::from_secs(1));
+            return println!("{}", serde_json::to_string(&told).unwrap());
         }
         if !sandbox::available() {
             eprintln!("skipped: {BUBBLEWRAP} is missing");
             return;
         }
-        let state = crate::tests::options("no-answer").state;
+        let state = options.state;
         fs::create_dir_all(&state).unwrap();
-        crate::tests::program(&state, "hangs", "#!/bin/sh\nexec /usr/bin/sleep 600\n");
+        for program in ["hangs", "mise", "gh", "git"] {
+            crate::tests::program(&state, program, "#!/bin/sh\nexec /usr/bin/sleep 600\n");
+        }
         let [bubblewrap, git] =
             [BUBBLEWRAP, repositories::GIT].map(|at| ["--ro-bind", "hangs", at]);
         let test =
@@ -495,8 +500,16 @@ mod tests {
             ),
             ("bubblewrap", "gave no answer within 1 s"),
             ("git", "gave no answer within 1 s"),
+            ("mise", "gave no answer within 1 s"),
+            ("gh", "gave no answer within 1 s"),
+            // read with the `git` of the PATH
+            (
+                "commit identity",
+                "cannot be read: `git` gave no answer within 1 s",
+            ),
         ] {
-            let failed = format!(r#"("{subject}", Err("{fault}"#);
+            let failed =
+                format!(r#"{{"subject":"{subject}","outcome":"failed","description":"{fault}"#);
             assert!(told.contains(&failed), "{failed} is missing in {told}");
         }
         fs::remove_dir_all(&state).unwrap();

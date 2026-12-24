@@ -175,12 +175,12 @@ impl CodexSession {
         if let Some(effort) = launch.effort {
             let not_taken = format!("Codex did not take the effort {effort}");
             // Codex 0.170.0 turns an `ultra` that the model lacks into its default and reads any other word back as
-            // given, which then runs as another or fails the turn unnamed: the list tells what the model takes in both
+            // given, which then runs as another or fails the turn: the list tells what the model takes in both
             let models = json!({ "includeHidden": true, "limit": 100 });
             let models = self.request("model/list", models)?;
             let models = self.answer(models, "the list of its models")?;
-            // shortcut: an effort on a model that this one page of 100 does not name goes on as given, and a turn that
-            // fails for it ends the step with a reason that names no effort; read the error of the turn once one is met
+            // shortcut: an effort on a model that this one page of 100 does not name goes on as given, and nobody is
+            // told where Codex runs it as another; read the next pages too once a model in use is missing here
             if let Some(efforts) = efforts(&models, launch.model)
                 && !efforts.contains(&effort)
             {
