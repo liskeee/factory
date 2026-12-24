@@ -2436,6 +2436,91 @@ printf '{"verdict":"question","questions":[{"question":"Which alert?"}]}' > "$re
     assert!(log.contains(line), "{log}");
 }
 
+#[test]
+fn a_wait_for_checks_stops_at_each_close_of_its_pull_request_and_ends_between_two_polls() {
+    let root = std::env::temp_dir().join(format!("factory-executor-polls-{}", std::process::id()));
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let Some(factory) = Factory::start_processes_with(
+        "executor-polls",
+        &[],
+        &[
+            ("PATH", path),
+            ("FACTORY_POLL_SECONDS", "1".into()),
+            ("FACTORY_CHECKS_SECONDS", "40".into()),
+        ],
+    ) else {
+        return;
+    };
+    program(&factory, "gh", "echo token");
+    // the pull request on the commit of the session and its one check, in the states that the test leaves them in
+    program(
+        &factory,
+        "curl",
+        r#"request=$(cat)
+case $request in *PATCH*) echo open > scenes/pull ;; esac
+case $request in
+*pulls\?*) found='[{"number":7}]' ;;
+*pulls/7*) found='{"number":7,"state":"'$(cat scenes/pull)'","mergeable":true,"head":{"sha":"'$(cat scenes/commit)'"}}' ;;
+*check-runs*) found='{"total_count":1,"check_runs":[{"id":1,"status":"'$(cat scenes/check)'","conclusion":"success"}]}' ;;
+*/status*) found='{"statuses":[]}' ;;
+esac
+echo "$request" >> asked
+printf 'HTTP/1.1 200 OK\r\n\r\n%s' "$found""#,
+    );
+    set_up(&factory);
+    factory.write(
+        "checked.flow",
+        "flow checked\nrounds 1\nsession Build class=standard\noperation wait-for-checks back=Build\n",
+    );
+    factory.ok(&["flow", "add", "checked.flow"]);
+    for session in [1, 2] {
+        let commit = "git rev-parse HEAD > \"$scenes/commit\"\n";
+        scene(&factory, session, &format!("{COMMITTED}{commit}"));
+    }
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "checked"];
+    filing.extend(["--harness", "stand-in", "--repository", "api"]);
+    filing.push("Fix the alert.");
+    let asked = |what: &str| read(&factory.path("asked")).matches(what).count();
+    let closed =
+        "status: stopped at wait-for-checks: the pull request of api was closed without a merge\n";
+
+    factory.note("The pull request of w1 is closed on the hosting, and its check still runs.");
+    factory.write("scenes/pull", "closed\n");
+    factory.write("scenes/check", "in_progress\n");
+    let shown = factory.exits(11, &[&filing[..], &["--wait"]].concat());
+    assert!(shown.contains(closed), "{shown}");
+
+    factory.note("The retry opens it again, and the owner closes it once more.");
+    let waiting = factory.begin(&["work", "retry", "w1", "--wait"]);
+    let opened = (0..1500).any(|_| {
+        thread::sleep(Duration::from_millis(20));
+        asked("\"PATCH\"") > 0
+    });
+    assert!(opened, "the retry did not open the pull request again");
+    factory.write("scenes/pull", "closed\n");
+    let run = waiting.finish(&factory);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains(closed), "{}", run.stdout);
+    assert_eq!(asked("\"PATCH\""), 1);
+
+    factory.note("The next retry opens it again too, and two polls in a row find the check green.");
+    factory.write("scenes/check", "completed\n");
+    let shown = factory.exits(0, &["work", "retry", "w1", "--wait"]);
+    assert!(shown.contains("status: ended\n"), "{shown}");
+    assert_eq!(asked("\"PATCH\""), 2);
+    assert_eq!(asked("/status?"), 2);
+
+    factory.note("The check of w2 does not end, and the owner ends the work between two polls.");
+    factory.write("scenes/check", "in_progress\n");
+    factory.ok(&filing);
+    show_work_until(&factory, "w2", "status: running wait-for-checks\n");
+    let asked_at = std::time::Instant::now();
+    let ended = factory.exits(0, &["work", "end", "--wait", "w2"]);
+    assert!(ended.contains("status: ended by the owner\n"), "{ended}");
+    let took = asked_at.elapsed();
+    assert!(took < Duration::from_secs(20), "the end took {took:?}");
+}
+
 const NO_IDENTITY: &str = "status: stopped at Note: the machine has no commit identity";
 
 #[test]
@@ -3067,8 +3152,9 @@ printf '{"verdict":"passed"}' > "$result"
     );
     let log = read(&factory.path("factory-engine.log"));
     for visit in 1..=2 {
-        let line =
-            format!("factory-engine: w1 open-pull-request visit {visit}: 0 hosting requests in ");
+        let line = format!(
+            "factory-engine: w1 open-pull-request visit {visit}: 0 hosting requests in its last turn, rate limit unknown\n"
+        );
         assert!(log.contains(&line), "{log}");
     }
 }

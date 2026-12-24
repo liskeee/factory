@@ -874,6 +874,15 @@ mod tests {
         }
     }
 
+    // the places taken on the stand-in harness, which has three
+    fn taken(core: &mut Core) -> u32 {
+        let harness = "stand-in".to_string();
+        match core.handle(Request::ShowHarness { harness }) {
+            Response::Ok(Reply::Harness(view)) => view.sessions_running,
+            other => panic!("{other:?}"),
+        }
+    }
+
     // a time no test reaches, however slow its machine is
     fn in_an_hour() -> Instant {
         Instant::now() + Duration::from_secs(3600)
@@ -1083,14 +1092,6 @@ exit 1";
         for _ in 0..5 {
             core.handle(filing());
         }
-        // the places taken on the stand-in harness, which has three
-        let taken = |core: &mut Core| {
-            let harness = "stand-in".to_string();
-            match core.handle(Request::ShowHarness { harness }) {
-                Response::Ok(Reply::Harness(view)) => view.sessions_running,
-                other => panic!("{other:?}"),
-            }
-        };
         let waits_for_place = |core: &mut Core, work: &str| {
             let status = view(core, work).status;
             matches!(status, StatusView::WaitingForPlace { harness, .. } if harness == "stand-in")
@@ -1132,6 +1133,28 @@ exit 1";
         assert_eq!(taken(&mut core), 2);
         assert_eq!(next(&mut core).as_deref(), Some("w3"));
         assert_eq!(next(&mut core), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_session_step_whose_turn_ends_before_its_session_has_no_place_until_it_is_taken_again() {
+        let (root, mut core) = core_with_w1("place-back");
+        let request = step(&mut core).unwrap();
+        assert_eq!(taken(&mut core), 1);
+
+        // the refresh of a mirror failed for a while
+        let after = Duration::from_secs(3600);
+        core.finish(&request, Ok(StepEnd::NotYet { after }));
+        assert!(step(&mut core).is_none());
+        assert_eq!(taken(&mut core), 0);
+        let shown = w1(&mut core);
+        let step_of_w1 = "Build".to_string();
+        assert_eq!(shown.status, StatusView::Running { step: step_of_w1 });
+        assert!(shown.history.is_empty(), "{:?}", shown.history);
+
+        core.later.clear();
+        assert_eq!(step(&mut core).unwrap().visit, request.visit);
+        assert_eq!(taken(&mut core), 1);
         fs::remove_dir_all(root).unwrap();
     }
 

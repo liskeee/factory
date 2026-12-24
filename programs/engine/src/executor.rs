@@ -4,7 +4,7 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use contracts::{
     EndOrder, EndReport, FILE_LIMIT, Failure, FolderFile, Hello, MachineGreeting, MachineStop,
@@ -21,7 +21,7 @@ use integrations::GitHub;
 use serde::de::DeserializeOwned;
 use workflow::{
     Budget, Clock, FileEntry, HostedRepository, HostingError, Machine, Operations, Publisher,
-    RunningTotal, Start, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper,
+    Remembered, RunningTotal, Start, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper,
     UnfinishedFiles, Waiting,
 };
 
@@ -39,6 +39,8 @@ pub struct LocalExecutor {
     // the work that waits out a spent request budget, and the reset
     // shortcut: one slot, so of two works that wait out the budget only the last shows it, and the first that wakes clears it; one reset for the whole engine comes with the one request budget of the factory
     budget: Arc<Mutex<Option<(String, u64)>>>,
+    // what the turns of an operation leave for the next one, by work, step and visit: a retry is a visit of its own
+    remembered: Mutex<BTreeMap<(String, String, u32), Remembered>>,
 }
 
 // A running session: the connection, which stops it once the engine closes its writing half, and its last running total.
@@ -72,6 +74,7 @@ impl LocalExecutor {
             },
             running: Arc::default(),
             budget: Arc::default(),
+            remembered: Mutex::default(),
         }
     }
 
@@ -82,23 +85,25 @@ impl LocalExecutor {
     fn operate(&self, operation: Operation, request: &StepRequest) -> Result<StepEnd, String> {
         let branch = self.branch(&request.work);
         let github = hosting();
-        let mut clock = SystemClock {
-            start: Instant::now(),
-            work: &request.work,
-            budget: &self.budget,
-        };
+        let visit = (request.work.clone(), request.step.clone(), request.visit);
+        let mut remembered = lock(&self.remembered).remove(&visit).unwrap_or_default();
         let end = Operations {
             hosting: &github,
             publisher: &mut ExecutorPublisher {
                 channel: &self.channel,
             },
-            clock: &mut clock,
+            clock: &mut SystemClock {
+                work: &request.work,
+                budget: &self.budget,
+            },
+            remembered: &mut remembered,
             waiting: self.waiting,
             branch: &branch,
             log: &|problem| self.log_failure(request, problem),
         }
         .run(operation, request)
         .map(escaped_end);
+        lock(&self.remembered).insert(visit, remembered);
         // a turn that only waits says nothing new, and a failure has its own line
         if !matches!(end, Ok(StepEnd::Handed(_) | StepEnd::Stopped(_))) {
             return end;
@@ -113,13 +118,11 @@ impl LocalExecutor {
             },
         );
         eprintln!(
-            "factory-engine: {} {} visit {}: {} hosting requests in {} s at an interval of {} s, rate limit {rate}",
+            "factory-engine: {} {} visit {}: {} hosting requests in its last turn, rate limit {rate}",
             request.work,
             request.step,
             request.visit,
-            github.requests(),
-            clock.elapsed().as_secs(),
-            self.waiting.interval.as_secs()
+            github.requests()
         );
         end
     }
@@ -257,20 +260,11 @@ fn connect(channel: &Path) -> Result<Connection, String> {
 }
 
 struct SystemClock<'a> {
-    start: Instant,
     work: &'a str,
     budget: &'a Mutex<Option<(String, u64)>>,
 }
 
 impl Clock for SystemClock<'_> {
-    fn elapsed(&self) -> Duration {
-        self.start.elapsed()
-    }
-
-    fn sleep(&mut self, duration: Duration) {
-        std::thread::sleep(duration);
-    }
-
     fn wait_for_budget(&mut self, resets_at: u64) {
         *lock(self.budget) = Some((self.work.to_string(), resets_at));
         let now = SystemTime::now()
@@ -359,6 +353,7 @@ impl Machine for LocalExecutor {
         repositories: &[StepRepository],
         cancelled: bool,
     ) -> Vec<String> {
+        lock(&self.remembered).retain(|(of, ..), _| of != work);
         let mut left = Vec::new();
         let order = Order::EndWork(EndOrder { work: work.into() });
         match self.exchange::<EndReport>(&order) {
@@ -378,10 +373,10 @@ impl Machine for LocalExecutor {
                     channel: &self.channel,
                 },
                 clock: &mut SystemClock {
-                    start: Instant::now(),
                     work,
                     budget: &self.budget,
                 },
+                remembered: &mut Remembered::default(),
                 waiting: self.waiting,
                 branch: &branch,
                 // what the cleanup could not do stands in the view of the work
@@ -1112,6 +1107,32 @@ mod tests {
     }
 
     #[test]
+    fn what_a_turn_leaves_is_that_of_its_work_step_and_visit_until_the_cleanup_of_the_work() {
+        let channel = PathBuf::from("/nonexistent/executor.sock");
+        let executor = LocalExecutor::from_env(channel, "main".into());
+        let visits = [
+            ("w1", "wait-for-checks", 1),
+            ("w1", "wait-for-checks", 2),
+            ("w1", "wait-for-merge", 2),
+            ("w2", "wait-for-checks", 1),
+        ]
+        .map(|(work, step, visit)| (work.to_string(), step.to_string(), visit));
+        for (work, step, visit) in visits.clone() {
+            // with no repository a turn passes and asks the hosting for nothing
+            let turn = StepRequest {
+                step,
+                visit,
+                ..request(&work)
+            };
+            executor.operate(Operation::WaitForMerge, &turn).unwrap();
+        }
+        assert!(lock(&executor.remembered).keys().eq(&visits));
+
+        executor.end_work("w1", &[], false);
+        assert!(lock(&executor.remembered).keys().eq(&visits[3..]));
+    }
+
+    #[test]
     fn a_spent_request_budget_marks_its_work_alone_until_one_second_past_the_reset() {
         let seconds = || {
             let since = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -1123,7 +1144,6 @@ mod tests {
         let resets_at = seconds() + 1;
         let shown = std::thread::scope(|scope| {
             let mut clock = SystemClock {
-                start: Instant::now(),
                 work: "w1",
                 budget: &executor.budget,
             };

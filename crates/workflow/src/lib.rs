@@ -2,7 +2,7 @@ mod operations;
 
 pub use operations::{
     Checks, Clock, HostedRepository, Hosting, HostingError, Operations, PULL_REQUESTS_FILE,
-    Publisher, PullRequest, PullState, Waiting,
+    Publisher, PullRequest, PullState, Remembered, Waiting,
 };
 
 use std::sync::Arc;
@@ -117,8 +117,8 @@ pub enum StepEnd {
     },
     // an operation met a cause outside the change
     Stopped(StopReason),
-    // the aim of an operation with no time limit does not hold yet, or the hosting failed for a while at an operation or
-    // before a session: the engine comes back to the step after this long
+    // the aim of an operation does not hold yet, or the hosting failed for a while at an operation or before a session:
+    // the engine comes back to the step after this long
     NotYet {
         after: Duration,
     },
