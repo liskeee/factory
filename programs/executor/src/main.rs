@@ -93,6 +93,8 @@ fn run() -> Result<(), String> {
             options.state.display()
         )
     })?;
+    // no session runs yet, so a lock in there was left by one that ended with the executor before this one
+    let _ = session::remove_tree(&options.state.join(session::LOGIN_DIRECTORY));
     let options = Arc::new(options);
     let control = contracts::bind_private(&options.control).map_err(|error| error.to_string())?;
     let of_control = Arc::clone(&options);

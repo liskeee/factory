@@ -51,6 +51,8 @@ const CACHES: [(&str, &str); 4] = [
     ("npm_config_cache", "npm"),
     ("CARGO_HOME", "cargo"),
 ];
+// in the state directory: where the sessions of Claude Code renew their one login, one after another
+pub const LOGIN_DIRECTORY: &str = "login/claude-code";
 pub const STAND_IN: &str = "stand-in";
 pub const CLAUDE_CODE: &str = "claude-code";
 pub const CODEX: &str = "codex";
@@ -657,6 +659,7 @@ fn run_session(
                 model: model(order)?,
                 effort: order.effort.as_deref(),
                 login: &login,
+                login_directory: &options.state.join(LOGIN_DIRECTORY),
                 directory: Path::new(FOLDER),
                 added: &added,
                 home: &layout.home,

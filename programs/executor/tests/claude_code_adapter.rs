@@ -72,29 +72,78 @@ fn start_on(
     effort: Option<&str>,
     first_message: &str,
 ) -> std::io::Result<ClaudeCodeSession> {
-    let home = root.path("home");
-    let launch = ClaudeLaunch {
-        first_message,
-        model: "claude-haiku-5-5",
-        effort,
+    let login = (login, &*root.path("login"));
+    start_beside(
+        root,
+        claude_code,
         login,
-        directory: Path::new(FOLDER),
-        added: &[],
-        home: &home,
-        private: &root.path("private"),
-        skills: None,
-    };
-    let execution = Execution {
-        grants: vec![Grant::writable(root.path("folder"), FOLDER)],
-        home: Some(home.clone()),
+        effort,
+        first_message,
+        mediated(root),
+    )
+}
+
+// the execution of a session as the executor starts it, on the network of the mediator
+fn mediated(root: &Root) -> Execution {
+    Execution {
         mediation: Some(Mediation {
             roles: ROLES.into(),
             runtime: root.path("run"),
             refused: Vec::new(),
         }),
         ..Execution::default()
+    }
+}
+
+// a session on a login and a directory of its lock that other sessions may use at the same time
+fn start_beside(
+    root: &Root,
+    claude_code: &ClaudeCode,
+    (login, login_directory): (&Path, &Path),
+    effort: Option<&str>,
+    first_message: &str,
+    mut execution: Execution,
+) -> std::io::Result<ClaudeCodeSession> {
+    let home = root.path("home");
+    let launch = ClaudeLaunch {
+        first_message,
+        model: "claude-haiku-5-5",
+        effort,
+        login,
+        login_directory,
+        directory: Path::new(FOLDER),
+        added: &[],
+        home: &home,
+        private: &root.path("private"),
+        skills: None,
     };
+    let folder = Grant::writable(root.path("folder"), FOLDER);
+    execution.grants.push(folder);
+    execution.home = Some(home.clone());
     ClaudeCodeSession::start(claude_code, &launch, execution)
+}
+
+// a session of the script of `root` on the login of `owner`
+fn start_on_login_of(owner: &Root, root: &Root, execution: Execution) -> ClaudeCodeSession {
+    let claude_code = ClaudeCode {
+        program: root.path("claude"),
+        silence: sessions::SILENCE,
+    };
+    let login = (&*owner.path("credentials.json"), &*owner.path("login"));
+    let message = "Write the result file.";
+    start_beside(root, &claude_code, login, None, message, execution).unwrap()
+}
+
+// what the file holds once the text is in it
+fn wait_for(path: &Path, text: &str) -> String {
+    for _ in 0..1500 {
+        std::thread::sleep(Duration::from_millis(20));
+        let held = fs::read_to_string(path).unwrap_or_default();
+        if held.contains(text) {
+            return held;
+        }
+    }
+    panic!("{} never held {text}", path.display());
 }
 
 // what the session tells next, other than that its turn goes on
@@ -224,15 +273,18 @@ printf '{"effort":{"level":"medium"}}' > "$HOME/.claude/factory-status.json"
     }
 }
 
+fn installed() -> Option<PathBuf> {
+    let program = std::env::var_os("FACTORY_CLAUDE_CODE").filter(|value| !value.is_empty());
+    if program.is_none() {
+        eprintln!("skipped: FACTORY_CLAUDE_CODE must name the Claude Code program");
+    }
+    program.map(PathBuf::from)
+}
+
 // gated: one short session of the installed harness on its own login
 #[test]
 fn a_session_with_an_effort_does_its_work_on_the_real_claude_code() {
-    let program = std::env::var_os("FACTORY_CLAUDE_CODE").filter(|value| !value.is_empty());
-    let Some(program) = program else {
-        eprintln!("skipped: FACTORY_CLAUDE_CODE must name the Claude Code program");
-        return;
-    };
-    let Some(root) = root("real-effort", "") else {
+    let (Some(program), Some(root)) = (installed(), root("real-effort", "")) else {
         return;
     };
     let login = std::env::home_dir()
@@ -241,7 +293,7 @@ fn a_session_with_an_effort_does_its_work_on_the_real_claude_code() {
     let message =
         "Write the word done to the file done.txt in your working directory, then end your turn.";
     let claude_code = ClaudeCode {
-        program: program.into(),
+        program,
         silence: sessions::SILENCE,
     };
     let mut session = start_on(&root, &claude_code, &login, Some("low"), message).unwrap();
@@ -316,6 +368,118 @@ sleep 60
             cause: Cause::Login,
         })
     );
+}
+
+#[test]
+fn sessions_side_by_side_renew_their_one_login_one_after_another() {
+    // as Claude Code renews an expired login: in place, once it has the lock and unless another renewed it meanwhile
+    let script = r#"cd "${CLAUDE_SECURESTORAGE_CONFIG_DIR:-$HOME/.claude}"
+until mkdir .oauth_refresh.lock 2> /dev/null; do sleep 0.02; done
+if [ "$(cat .credentials.json)" = '{}' ]; then
+    sleep 1
+    printf renewed > .credentials.json
+    touch /factory/folder/renewed
+fi
+rmdir .oauth_refresh.lock
+cp "$HOME/.claude/.credentials.json" /factory/folder/login
+"#;
+    let (Some(one), Some(other)) = (root("renews", script), root("waits", script)) else {
+        return;
+    };
+    let sessions = [&one, &other].map(|root| start_on_login_of(&one, root, mediated(root)));
+    for mut session in sessions {
+        let ended = Observation::Exited(Exit::Code(0));
+        assert_eq!(observed(&mut session), ended);
+    }
+    let renewed = [&one, &other].map(|root| root.path("folder/renewed").exists());
+    assert_eq!(renewed.iter().filter(|renewed| **renewed).count(), 1);
+    // each session reads it at the place of a Claude Code that does not know the variable too
+    for place in [
+        one.path("credentials.json"),
+        one.path("folder/login"),
+        other.path("folder/login"),
+    ] {
+        assert_eq!(fs::read_to_string(place).unwrap(), "renewed");
+    }
+}
+
+// takes the lock of the login as Claude Code 2.1.358 does, whose record names the holder, and keeps it
+const HOLDS_THE_LOCK: &str = r#"cd "${CLAUDE_SECURESTORAGE_CONFIG_DIR:-$HOME/.claude}"
+mkdir .oauth_refresh.lock
+echo "{\"pid\":2,\"pidDomain\":\"linux::$(readlink /proc/self/ns/pid)\"}" > .oauth_refresh.lock.owner
+sleep 60
+"#;
+
+#[test]
+fn the_lock_of_a_killed_session_goes_with_it_and_that_of_a_session_that_lives_stays() {
+    let (Some(holds), Some(other)) = (root("holds", HOLDS_THE_LOCK), root("beside", "sleep 60"))
+    else {
+        return;
+    };
+    let lock = holds.path("login/.oauth_refresh.lock");
+    let holder = start_on_login_of(&holds, &holds, mediated(&holds));
+    wait_for(&holds.path("login/.oauth_refresh.lock.owner"), "pid:[");
+    // a session that is dropped is killed
+    drop(start_on_login_of(&holds, &other, mediated(&other)));
+    assert!(lock.exists(), "a session took the lock of one that lives");
+    drop(holder);
+    assert!(!lock.exists(), "a killed session left its lock");
+}
+
+#[test]
+fn a_session_takes_no_lock_that_is_younger_than_its_own_record() {
+    let Some(root) = root("younger-lock", HOLDS_THE_LOCK) else {
+        return;
+    };
+    let session = start_on_login_of(&root, &root, mediated(&root));
+    wait_for(&root.path("login/.oauth_refresh.lock.owner"), "pid:[");
+    // Claude Code that Ctrl-C ends gives up its lock and leaves its record, and another session takes the lock
+    let lock = root.path("login/.oauth_refresh.lock");
+    fs::remove_dir(&lock).unwrap();
+    // the times of files are some milliseconds coarse
+    std::thread::sleep(Duration::from_millis(50));
+    fs::create_dir(&lock).unwrap();
+    drop(session);
+    assert!(lock.exists(), "a session took the lock of another");
+}
+
+// gated: sessions of the installed harness on a login of the test, which is no login anywhere, and with no network
+#[test]
+fn the_real_claude_code_renews_an_expired_login_once_for_all_its_sessions() {
+    let through_the_endpoints = r#"exec /factory/endpoints/claude "$@""#;
+    let (Some(program), Some(killed), Some(one), Some(other)) = (
+        installed(),
+        root("real-killed", through_the_endpoints),
+        root("real-one", through_the_endpoints),
+        root("real-other", through_the_endpoints),
+    ) else {
+        return;
+    };
+    let endpoints = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-endpoints");
+    let start = |root: &Root| {
+        let execution = Execution {
+            grants: vec![
+                Grant::read_only(endpoints, "/factory/endpoints"),
+                Grant::read_only(&program, "/factory/claude-code"),
+            ],
+            ..Execution::default()
+        };
+        start_on_login_of(&killed, root, execution)
+    };
+    let login = killed.path("credentials.json");
+    let expired = r#"{"claudeAiOauth":{"accessToken":"expired","refreshToken":"first","expiresAt":1,"scopes":["user:inference"]}}"#;
+    fs::write(&login, expired).unwrap();
+    // the first session is killed before the endpoint answers it, and holds up neither of the others
+    let renews = start(&killed);
+    wait_for(&killed.path("login/.oauth_refresh.lock.owner"), "pid:[");
+    let _sessions = [&one, &other].map(start);
+    drop(renews);
+    // each asks the model on the renewed login
+    let requests =
+        [&one, &other].map(|root| wait_for(&root.path("folder/requests"), "Bearer renewed"));
+    let requests = requests.concat();
+    assert_eq!(requests.matches("renewal").count(), 1, "{requests}");
+    assert!(fs::read_to_string(&login).unwrap().contains("renewed"));
 }
 
 #[test]

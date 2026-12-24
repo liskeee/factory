@@ -30,6 +30,10 @@ pub const CLAUDE_CODE_VERSIONS: &[&str] = &["2.1.358"];
 const PROGRAM: &str = "/factory/harness/claude-code";
 const CONFIGURATION: &str = ".claude";
 pub const CLAUDE_CODE_LOGIN: &str = ".claude/.credentials.json";
+const LOGIN_DIRECTORY: &str = "/factory/login/claude-code";
+// the lock that Claude Code holds in the directory of the login while it renews it, and what it writes of the holder
+const LOCK: &str = ".oauth_refresh.lock";
+const LOCK_RECORD: &str = ".oauth_refresh.lock.owner";
 const SKILLS: &str = "skills";
 const STATUS: &str = "factory-status.json";
 const QUESTION: &str = "factory-question.json";
@@ -62,6 +66,8 @@ pub struct ClaudeLaunch<'a> {
     // none: the default of the harness
     pub effort: Option<&'a str>,
     pub login: &'a Path,
+    // the same for every session on the login, and for nothing else
+    pub login_directory: &'a Path,
     pub directory: &'a Path,
     pub added: &'a [PathBuf],
     pub home: &'a Path,
@@ -299,6 +305,7 @@ pub struct ClaudeCodeSession {
     isolated: Isolated,
     terminal: File,
     home: PathBuf,
+    login_directory: PathBuf,
     project: String,
     session_id: String,
     transcript: Transcript,
@@ -359,6 +366,7 @@ impl ClaudeCodeSession {
             .to_string(),
         )?;
         fs::create_dir_all(launch.private)?;
+        fs::create_dir_all(launch.login_directory)?;
         execution
             .environment
             .extend(SWITCHES.map(|(key, value)| (key.to_string(), value.to_string())));
@@ -368,6 +376,22 @@ impl ClaudeCodeSession {
         execution.grants.push(Grant::writable(
             launch.login,
             inside_home.join(CLAUDE_CODE_LOGIN),
+        ));
+        // Two sessions that renew the one login at once lose it. So all of them share a directory that holds the login
+        // too, and Claude Code takes the lock of a renewal in the directory that this variable names.
+        // shortcut: the variable and the lock are in no documentation, and a Claude Code without them renews in each
+        // session alone; the owner's own windows and another instance of the factory keep locks of their own, so a
+        // renewal there can still meet one here; use what Claude Code documents for this once it does
+        execution.environment.push((
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR".into(),
+            LOGIN_DIRECTORY.into(),
+        ));
+        execution
+            .grants
+            .push(Grant::writable(launch.login_directory, LOGIN_DIRECTORY));
+        execution.grants.push(Grant::writable(
+            launch.login,
+            Path::new(LOGIN_DIRECTORY).join(".credentials.json"),
         ));
         if let Some(skills) = launch.skills {
             execution.grants.push(Grant::read_only(
@@ -415,6 +439,7 @@ impl ClaudeCodeSession {
             isolated,
             terminal,
             home: launch.home.to_path_buf(),
+            login_directory: launch.login_directory.to_path_buf(),
             project: project
                 .chars()
                 .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
@@ -504,12 +529,35 @@ impl ClaudeCodeSession {
         self.terminal.write_all(text)?;
         self.terminal.flush()
     }
+
+    // Removes the lock that this session left where it was killed while it renewed the login. Until such a lock is a
+    // minute old, every other session gives up on it.
+    fn remove_lock(&self) -> io::Result<()> {
+        let record = open_beneath(&self.login_directory, &[], LOCK_RECORD)?;
+        let written = record.metadata()?.modified()?;
+        let record = read_capped(record, LOCK_RECORD, self.caps.status)?;
+        let lock = self.login_directory.join(LOCK);
+        // The record names the holder by its process namespace. Ctrl-C takes the lock and leaves the record, so a lock
+        // younger than the record is that of a session that has yet to write its own.
+        let own = format!("pid:[{}]", self.isolated.namespace());
+        if String::from_utf8_lossy(&record).contains(&own)
+            && fs::symlink_metadata(&lock)?.created()? <= written
+        {
+            // the record first, as Claude Code does, so that the next holder keeps its own
+            fs::remove_file(self.login_directory.join(LOCK_RECORD))?;
+            fs::remove_dir(lock)?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for ClaudeCodeSession {
     fn drop(&mut self) {
         let _ = self.isolated.kill();
-        let _ = self.isolated.wait();
+        // a session whose end is not confirmed may still renew the login
+        if self.isolated.wait().is_ok() {
+            let _ = self.remove_lock();
+        }
     }
 }
 

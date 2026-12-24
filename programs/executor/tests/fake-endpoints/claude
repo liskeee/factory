@@ -1,0 +1,60 @@
+#!/usr/bin/python3 -I
+# Runs the installed Claude Code in a session with no network: this script stands at the address of the proxy and
+# answers for every host itself, as the token endpoint and as a model that refuses each request.
+import http.server
+import json
+import os
+import ssl
+import subprocess
+import sys
+import time
+
+CERTIFICATE, KEY = "/tmp/certificate.pem", "/tmp/key.pem"
+
+
+class Endpoints(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def do_CONNECT(self):
+        self.send_response(200)
+        self.end_headers()
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(CERTIFICATE, KEY)
+        self.connection = context.wrap_socket(self.connection, server_side=True)
+        self.rfile = self.connection.makefile("rb")
+        self.wfile = self.connection.makefile("wb", 0)
+        self.close_connection = False
+
+    def do_GET(self):
+        # the account has no profile and no settings; after another refusal Claude Code asks again for 20 seconds
+        self.send_error(404)
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["content-length"]))
+        renewal = self.path == "/v1/oauth/token"
+        with open("/factory/folder/requests", "a") as file:
+            file.write(("renewal" if renewal else self.headers["authorization"]) + "\n")
+        status, answer = 400, {"type": "error", "error": {"type": "invalid_request_error", "message": "no model"}}
+        if renewal:
+            # as long as it takes for the renewals of two sessions to meet
+            time.sleep(2)
+            status, answer = 200, {"access_token": "renewed", "refresh_token": "second", "expires_in": 28800, "scope": "user:inference"}
+        body = json.dumps(answer).encode()
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+names = "subjectAltName=DNS:api.anthropic.com,DNS:platform.claude.com"
+new = ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes"]
+subprocess.run([*new, "-subj", "/CN=endpoints", "-addext", names, "-keyout", KEY, "-out", CERTIFICATE], check=True, capture_output=True)
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 8124), Endpoints)
+if os.fork() == 0:
+    server.serve_forever()
+os.environ["NODE_EXTRA_CA_CERTS"] = CERTIFICATE
+os.execv("/factory/claude-code", ["claude", *sys.argv[1:]])

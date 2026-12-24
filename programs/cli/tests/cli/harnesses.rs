@@ -1512,6 +1512,58 @@ sleep 60"#;
 }
 
 #[test]
+fn sessions_on_claude_code_meet_at_the_lock_of_their_login_and_a_lost_executor_leaves_none_there() {
+    let Some(mut factory) = start_with_fake_agent("claude-login-lock") else {
+        return;
+    };
+    // a script stands in for Claude Code: it takes the lock of the login or meets that of another, and works on
+    let script = r#"cd "${CLAUDE_SECURESTORAGE_CONFIG_DIR:-$HOME/.claude}"
+mkdir .oauth_refresh.lock && lock=taken || lock=met
+echo $lock >> /factory/folder/steps/lock
+sleep 60"#;
+    program(&factory, "claude", script);
+    std::fs::create_dir(factory.path("home/.claude")).unwrap();
+    factory.write("home/.claude/.credentials.json", "{}");
+    factory.ok(&["harness", "program", "claude-code", "bin/claude"]);
+    // what the session of the work told of the lock, the first or the one after it
+    let told = |factory: &Factory, work: &str, session: usize| {
+        let file = factory.path(&format!("state/factory/works/{work}/folder/steps/lock"));
+        for _ in 0..500 {
+            thread::sleep(Duration::from_millis(20));
+            let told = std::fs::read_to_string(&file).unwrap_or_default();
+            if let Some(lock) = told.lines().nth(session) {
+                return lock.to_string();
+            }
+        }
+        panic!("session {session} of {work} never told of the lock");
+    };
+
+    factory.note("The sessions of two works run at once, and the first holds the lock.");
+    for (work, lock) in [("w1", "taken"), ("w2", "met")] {
+        factory.ok(&[
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "note",
+            "--harness",
+            "claude-code",
+            "--read-only",
+            "api",
+            "Write it down.",
+        ]);
+        assert_eq!(told(&factory, work, 0), lock);
+    }
+
+    factory.note("The executor is lost with both sessions, and both works start fresh.");
+    factory.kill("factory-executor");
+    factory.start_again("factory-executor");
+    let mut fresh = ["w1", "w2"].map(|work| told(&factory, work, 1));
+    fresh.sort();
+    assert_eq!(fresh, ["met", "taken"]);
+}
+
+#[test]
 fn the_screen_of_a_killed_claude_code_reaches_neither_the_owner_nor_the_store() {
     let Some(factory) = start_with_fake_agent("harness-killed-screen") else {
         return;
