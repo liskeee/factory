@@ -23,6 +23,8 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         Err(error) => {
+            // an error of the store takes several lines or quotes its log
+            let error = contracts::escaped(&error);
             contracts::log(&format!("factory-engine: {error}"));
             ExitCode::FAILURE
         }

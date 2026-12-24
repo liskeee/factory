@@ -598,6 +598,19 @@ fn a_limit_of_three_rounds_stops_at_the_fourth_red_and_the_owner_answers_the_sto
         Some("Plan the lint fix first.\n")
     );
 
+    factory.note("The owner changes to a flow with fewer rounds than the work has used, and then gives it two more.");
+    let short = BUILD_FLOW.replace("flow build\nrounds 3", "flow short\nrounds 1");
+    factory.write("short.flow", &short);
+    factory.ok(&["flow", "add", "short.flow"]);
+    red_round(stand_in);
+    let changed = ["work", "flow", "w1", "short", "--at", "Build", "--wait"];
+    let stopped = factory.exits(11, &changed);
+    assert!(stopped.contains("rounds used: 4 of 1"), "{stopped}");
+    red_round(stand_in);
+    red_round(stand_in);
+    let stopped = factory.exits(11, &["work", "retry", "w1", "--rounds", "2", "--wait"]);
+    assert!(stopped.contains("rounds used: 6 of 6"), "{stopped}");
+
     factory
         .note("The owner passes the step against its red checks, and the work walks to its end.");
     let run = factory.run(&["work", "pass", "w1", "--wait"]);

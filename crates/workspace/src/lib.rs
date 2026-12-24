@@ -1,16 +1,19 @@
 use std::cell::Cell;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use domain::Event;
+use domain::{Event, State};
 use serde::{Deserialize, Serialize};
 
 const EVENTS_FILE: &str = "events.jsonl";
 const LOCK_FILE: &str = "factory.lock";
+// the message of the commit that begins a store and holds no log
+const OPENING: &str = "record 0: open the store";
 
 #[derive(Serialize, Deserialize)]
 struct Record {
@@ -37,66 +40,65 @@ impl Drop for Store {
 
 impl Store {
     pub fn open(root: &Path) -> io::Result<Store> {
+        Store::opened(root).map_err(|error| {
+            let place = root.display();
+            let told = format!("cannot open the store at {place}: {error}");
+            io::Error::new(error.kind(), told)
+        })
+    }
+
+    // The store is locked, read, and then refused or mended: one that is refused keeps every byte.
+    fn opened(root: &Path) -> io::Result<Store> {
+        let repository = root.join(".git");
+        let lock_file = repository.join(LOCK_FILE);
+        // no engine has owned a directory without the lock file, and the file itself would change one that is refused
+        if root.exists() && !lock_file.exists() {
+            look(root)?;
+        }
         // no other user of the machine reads what the owner files; a directory that is there keeps its mode
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(root)?;
-        if !root.join(".git").exists() {
-            git(root, &["init", "--quiet", "--initial-branch=main"])?;
-        }
-        let lock_file = root.join(".git").join(LOCK_FILE);
-        // not emptied: an engine that is refused here leaves what the owner of the store wrote
+            .create(&repository)?;
         let lock = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&lock_file)?;
-        lock.try_lock().map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("another engine owns the store at {}", root.display()),
-            )
-        })?;
+        take(&lock)?;
+        // another directory may have taken the place of this one meanwhile, and the lock that left with it keeps no
+        // engine out of that one
+        let taken = lock.metadata()?;
+        let stands = fs::metadata(&lock_file);
+        if !stands.is_ok_and(|file| (file.dev(), file.ino()) == (taken.dev(), taken.ino())) {
+            drop(lock);
+            return Store::opened(root);
+        }
         let store = Store {
             root: root.to_path_buf(),
             lock,
             torn: Cell::new(false),
         };
-        // The file tells in which start of the machine the last owner ran. After another start no Git of that time
-        // lives, so the locks a power cut left go; one made since may have its Git yet, and refuses the store.
-        let boot = fs::read("/proc/sys/kernel/random/boot_id")?;
-        if fs::read(&lock_file)? != boot {
-            remove_locks(&root.join(".git"))?;
-            fs::write(lock_file, boot)?;
+        let recorded = look(root)?;
+        if !recorded {
+            // also over what a first start left that was killed; a HEAD that a power cut left empty would stay so
+            remove_locks(&repository)?;
+            let _ = fs::remove_file(repository.join("HEAD"));
+            store.git(&["init", "--quiet", "--initial-branch=main"])?;
         }
         // an attributes file among the files of a work or a skill changes no byte the store keeps: this one outranks it
-        fs::create_dir_all(root.join(".git/info"))?;
+        fs::create_dir_all(repository.join("info"))?;
         fs::write(
-            root.join(".git/info/attributes"),
+            repository.join("info/attributes"),
             "* -text -ident -filter -working-tree-encoding\n",
         )?;
-        let recorded = git_command(root, &["rev-parse", "--verify", "--quiet", "HEAD"])
-            .output()?
-            .status
-            .success();
         if recorded {
             // a record cut off before its commit never happened: its line and its files leave the working tree
-            restore(root)?;
+            store.restore()?;
         } else {
-            // also for a store whose engine was killed between `git init` and this commit
-            git(
-                root,
-                &[
-                    "commit",
-                    "--quiet",
-                    "--allow-empty",
-                    "--message",
-                    "record 0: open the store",
-                ],
-            )?;
+            store.git(&["commit", "--quiet", "--allow-empty", "--message", OPENING])?;
             // Git syncs no HEAD, and one before 2.36 no reference; with an empty one the store opens no more
-            for path in [".git/HEAD", ".git/refs/heads/main"] {
-                File::open(root.join(path))?.sync_all()?;
+            for path in ["HEAD", "refs/heads/main"] {
+                File::open(repository.join(path))?.sync_all()?;
             }
         }
         Ok(store)
@@ -128,7 +130,7 @@ impl Store {
         // and with it a record the engine has answered for
         references.sync_all()?;
         // asked once the record is made: a failure here refuses nothing and leaves the revision untold
-        let revision = git(&self.root, &["rev-parse", "HEAD"]).ok();
+        let revision = self.git(&["rev-parse", "HEAD"]).ok();
         Ok(revision.map(|revision| revision.trim().to_string()))
     }
 
@@ -136,10 +138,34 @@ impl Store {
     // record would keep what the refused one wrote, and a session would get it.
     fn put_back(&self) -> io::Result<()> {
         if self.torn.get() {
-            restore(&self.root)?;
+            self.restore()?;
             self.torn.set(false);
         }
         Ok(())
+    }
+
+    // Puts the working tree back to what the last record left; a repository and what an ignore file names go too.
+    fn restore(&self) -> io::Result<()> {
+        // No Git works in the store now: this engine has waited for each of its own, and one that an earlier engine
+        // left would hold the lock of the store. So one that was killed left what stands here.
+        remove_locks(&self.root.join(".git"))?;
+        // After a power cut the index may be cut short, or vouch for a file that kept its length and its time and lost its
+        // content. One made anew vouches for none.
+        let anew = self.git(&["read-tree", "HEAD"]);
+        // The hard reset removes each file whose time or staged content changed and writes it anew, for which a full disk
+        // has no room. The reset of the index before it compares contents, so a log whose line is gone already is left
+        // alone; with `--quiet` a Git before 2.36 compares nothing.
+        let index = anew.and_then(|_| self.git(&["reset", "HEAD", "--", "."]));
+        let clean = self.git(&["clean", "--quiet", "-ffdx"]);
+        let reset = index.and_then(|_| self.git(&["reset", "--quiet", "--hard", "HEAD"]));
+        clean.and(reset).map(drop)
+    }
+
+    // Each Git gets the lock as its input, of which it reads nothing: the lock falls as its last holder ends, so a Git
+    // that outlives this engine keeps the next one out until it writes no more.
+    fn git(&self, arguments: &[&str]) -> io::Result<String> {
+        let output = git_output(&self.root, self.lock.try_clone()?.into(), arguments)?;
+        String::from_utf8(output).map_err(io::Error::other)
     }
 
     fn write_record(
@@ -182,41 +208,24 @@ impl Store {
         })?;
         writeln!(log, "{line}")?;
         // an ignore file among the files of a work hides none of them from the store
-        git(&self.root, &["add", "--all", "--force"])?;
-        let commit = git(
-            &self.root,
-            &[
-                "commit",
-                "--quiet",
-                "--message",
-                &format!("record {record}: {message}"),
-            ],
-        );
+        self.git(&["add", "--all", "--force"])?;
+        let message = format!("record {record}: {message}");
+        let commit = self.git(&["commit", "--quiet", "--message", &message]);
         // a Git killed once it has made the commit refused nothing: the record is made where HEAD holds the new line
         commit.or_else(|error| {
-            git(&self.root, &["diff", "--quiet", "HEAD", "--", EVENTS_FILE]).map_err(|_| error)
+            let unchanged = self.git(&["diff", "--quiet", "HEAD", "--", EVENTS_FILE]);
+            unchanged.map_err(|_| error)
         })?;
         Ok(())
     }
 
     // each event with the number and the time of its record
     pub fn records(&self) -> io::Result<Vec<(u64, u64, Event)>> {
-        let file = match File::open(self.root.join(EVENTS_FILE)) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error),
-        };
-        let mut records = Vec::new();
-        for line in BufReader::new(file).lines() {
-            let record: Record = serde_json::from_str(&line?)?;
-            records.extend(
-                record
-                    .events
-                    .into_iter()
-                    .map(|event| (record.record, record.at, event)),
-            );
+        match fs::read(self.root.join(EVENTS_FILE)) {
+            Ok(log) => parsed(&log),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error),
         }
-        Ok(records)
     }
 
     // A path the store cannot hold, a directory and a path through a file name no file.
@@ -245,7 +254,7 @@ impl Store {
         if checked(path).is_err() {
             return Ok(None);
         }
-        let commits = git(&self.root, &["rev-list", "--reverse", "HEAD"])?;
+        let commits = self.git(&["rev-list", "--reverse", "HEAD"])?;
         let Some(commit) = commits.lines().nth(record as usize) else {
             return Ok(None);
         };
@@ -259,16 +268,103 @@ impl Store {
 
     pub fn list(&self, directory: &str) -> io::Result<Vec<String>> {
         let prefix = format!("{}/", checked(directory)?.display());
-        let listing = git(
-            &self.root,
-            &["ls-tree", "-r", "-z", "--name-only", "HEAD", "--", &prefix],
-        )?;
+        let listing = self.git(&["ls-tree", "-r", "-z", "--name-only", "HEAD", "--", &prefix])?;
         Ok(listing
             .split('\0')
             .filter_map(|path| path.strip_prefix(&prefix))
             .map(str::to_string)
             .collect())
     }
+}
+
+// Takes the lock of the store, for which a start waits up to a second: the last Git of an engine that was killed holds
+// it a moment longer.
+fn take(lock: &File) -> io::Result<()> {
+    let start = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(1) => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "another engine owns it, or a Git that one left still writes in it",
+                ));
+            }
+            Err(TryLockError::Error(error)) => {
+                let told = format!("its lock cannot be taken: {error}");
+                return Err(io::Error::new(error.kind(), told));
+            }
+        }
+    }
+}
+
+// Whether the directory holds a store with a commit, where this engine may take it. Nothing here changes a byte.
+fn look(root: &Path) -> io::Result<bool> {
+    seen(root).map_err(|error| match error.kind() {
+        // of a fault of the store alone: a system or a Git that did not do its part has another kind
+        io::ErrorKind::Other => io::Error::other(format!(
+            "{error}; nothing in it was changed, and the owner may move the directory away for the engine to start with a new store"
+        )),
+        _ => error,
+    })
+}
+
+fn seen(root: &Path) -> io::Result<bool> {
+    // Read before Git looks for the commit: another first start may make the store meanwhile, and its commit comes
+    // before its files. A reference of any name leads to a history, whatever HEAD names.
+    let references = root.join(".git/refs");
+    let mut empty = !root.join(".git/packed-refs").exists();
+    if references.exists() {
+        empty &= files(&references)?.iter().all(|path| is_lock(path));
+    }
+    for entry in fs::read_dir(root)? {
+        empty &= entry?.file_name() == ".git";
+    }
+    let message = match git(root, &["log", "-1", "--format=%s"]) {
+        // at most what a first start left that was killed before its record 0
+        Err(error) if empty && error.kind() == io::ErrorKind::Other => return Ok(false),
+        told => told?,
+    };
+    // the log of the last commit, since the file beside it may hold the line of a cut record; record 0 has none
+    if message.trim_end() != OPENING {
+        let log = format!("HEAD:{EVENTS_FILE}");
+        let events = parsed(&git_output(
+            root,
+            Stdio::null(),
+            &["cat-file", "blob", &log],
+        )?)?;
+        let events = events
+            .iter()
+            .map(|(record, at, event)| (*record, *at, event));
+        if let Some((record, fault)) = State::fold(events).fault {
+            return Err(io::Error::other(format!("record {record}: {fault}")));
+        }
+    }
+    Ok(true)
+}
+
+// The events of a log, each with the number and the time of its record.
+fn parsed(log: &[u8]) -> io::Result<Vec<(u64, u64, Event)>> {
+    let mut events = Vec::new();
+    let records = serde_json::Deserializer::from_slice(log).into_iter::<Record>();
+    for (record, number) in records.zip(1..) {
+        let fault = |told: String| io::Error::other(format!("record {number}: {told}"));
+        let record = record.map_err(|error| fault(error.to_string()))?;
+        if record.record != number {
+            let stands = record.record;
+            return Err(fault(format!("record {stands} stands in its place")));
+        }
+        // the next record would take the number of this one, since it counts on from the last event
+        if record.events.is_empty() {
+            return Err(fault("it holds no event".into()));
+        }
+        let recorded = record.events.into_iter();
+        events.extend(recorded.map(|event| (number, record.at, event)));
+    }
+    Ok(events)
 }
 
 fn checked(path: &str) -> io::Result<&Path> {
@@ -290,34 +386,34 @@ fn checked(path: &str) -> io::Result<&Path> {
     }
 }
 
-// Puts the working tree back to what the last record left; a repository and what an ignore file names go too.
-// The hard reset comes last: it also takes back what a `git add` that outlived its engine staged meanwhile.
-fn restore(root: &Path) -> io::Result<()> {
-    // After a power cut the index may be cut short, or vouch for a file that kept its length and its time and lost its
-    // content. One made anew vouches for none.
-    let anew = git(root, &["read-tree", "HEAD"]);
-    // The hard reset removes each file whose time or staged content changed and writes it anew, for which a full disk
-    // has no room. The reset of the index before it compares contents, so a log whose line is gone already is left
-    // alone; with `--quiet` a Git before 2.36 compares nothing.
-    let index = anew.and_then(|_| git(root, &["reset", "HEAD", "--", "."]));
-    let clean = git(root, &["clean", "--quiet", "-ffdx"]);
-    let reset = index.and_then(|_| git(root, &["reset", "--quiet", "--hard", "HEAD"]));
-    clean.and(reset).map(drop)
-}
-
 // Removes every lock of Git in the directory and below it: one left there refuses each record, or ends the packing of
 // the objects for good and says nothing. The lock of the engine stays.
 fn remove_locks(directory: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if entry.file_type()?.is_dir() {
-            remove_locks(&entry.path())?;
-        } else if name.as_encoded_bytes().ends_with(b".lock") && name != LOCK_FILE {
-            fs::remove_file(entry.path())?;
+    for path in files(directory)? {
+        if is_lock(&path) && !path.ends_with(LOCK_FILE) {
+            fs::remove_file(path)?;
         }
     }
     Ok(())
+}
+
+fn is_lock(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "lock")
+}
+
+// every file in the directory and below it
+fn files(directory: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            found.extend(files(&entry.path())?);
+        } else {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
 }
 
 fn git_command(root: &Path, arguments: &[&str]) -> Command {
@@ -344,6 +440,10 @@ fn git_command(root: &Path, arguments: &[&str]) -> Command {
         // such a Git keeps a store on a file system that does not
         .args(["-c", "core.fsyncObjectFiles=true"])
         .args(["-c", "gc.packRefs=false"])
+        // the maintenance that a commit starts by itself would leave it, and the lock of the store, and write on
+        // shortcut: the record that meets it, and every command with it, waits until Git has packed, about 4 s with a
+        // log of 1 MB and 16 to 19 s with one of 5 to 6 MB; pack beside the records once an owner meets the pause
+        .args(["-c", "gc.autoDetach=false"])
         .args(arguments);
     // the repository is the one at the root or none: Git never works in that of a directory above
     let real = fs::canonicalize(root).ok();
@@ -366,25 +466,48 @@ fn git_command(root: &Path, arguments: &[&str]) -> Command {
 }
 
 fn git(root: &Path, arguments: &[&str]) -> io::Result<String> {
-    let output = git_command(root, arguments).output()?;
-    if !output.status.success() {
-        // since 2.36 Git says this of the older setting at every call
-        let deprecated = "warning: core.fsyncObjectFiles is deprecated; use core.fsync instead\n";
-        return Err(io::Error::other(format!(
-            "git {} failed: {}",
-            arguments.join(" "),
-            String::from_utf8_lossy(&output.stderr)
-                .replace(deprecated, "")
-                .trim()
-        )));
+    let output = git_output(root, Stdio::null(), arguments)?;
+    String::from_utf8(output).map_err(io::Error::other)
+}
+
+// A Git that read the store and refused is an error of the kind `Other`; one that did not come to it has another.
+fn git_output(root: &Path, input: Stdio, arguments: &[&str]) -> io::Result<Vec<u8>> {
+    let ran = git_command(root, arguments).stdin(input).output();
+    let output = ran.map_err(|error| {
+        let told = format!("git does not start: {error}");
+        io::Error::new(error.kind(), told)
+    })?;
+    if output.status.success() {
+        return Ok(output.stdout);
     }
-    String::from_utf8(output.stdout).map_err(io::Error::other)
+    // since 2.36 Git says this of the older setting at every call
+    let deprecated = "warning: core.fsyncObjectFiles is deprecated; use core.fsync instead\n";
+    let told = String::from_utf8_lossy(&output.stderr).replace(deprecated, "");
+    let (kind, reason) = match output.status.code() {
+        // what a loader or a shell ends with that could not run it
+        Some(126 | 127) => (io::ErrorKind::NotFound, told),
+        // Git reads no repository of another user. The lines below the first offer an exception, in a configuration
+        // that this Git does not read.
+        Some(_) if told.contains("safe.directory") => {
+            let refusal = told.lines().next().unwrap_or_default();
+            (io::ErrorKind::PermissionDenied, refusal.to_string())
+        }
+        Some(_) => (io::ErrorKind::Other, told),
+        None => (io::ErrorKind::Interrupted, output.status.to_string()),
+    };
+    let (arguments, reason) = (arguments.join(" "), reason.trim());
+    Err(io::Error::new(
+        kind,
+        format!("git {arguments} failed: {reason}"),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+    use std::sync::Barrier;
 
     use super::*;
 
@@ -403,6 +526,39 @@ mod tests {
     fn numbers(store: &Store) -> Vec<u64> {
         let records = store.records().unwrap();
         records.iter().map(|(record, ..)| *record).collect()
+    }
+
+    // the root and every path below it with its mode, the time of its last change and its content
+    fn everything(root: &Path) -> BTreeMap<PathBuf, (u32, SystemTime, Vec<u8>)> {
+        let mut found = BTreeMap::new();
+        let mut paths = vec![root.to_path_buf()];
+        while let Some(path) = paths.pop() {
+            let metadata = fs::metadata(&path).unwrap();
+            let mut content = Vec::new();
+            if metadata.is_dir() {
+                let entries = fs::read_dir(&path).unwrap();
+                paths.extend(entries.map(|entry| entry.unwrap().path()));
+            } else {
+                content = fs::read(&path).unwrap();
+            }
+            found.insert(
+                path,
+                (metadata.mode(), metadata.modified().unwrap(), content),
+            );
+        }
+        found
+    }
+
+    fn refusal(root: &Path) -> String {
+        Store::open(root).err().unwrap().to_string()
+    }
+
+    // what a start tells that another owner keeps out
+    fn held(root: &Path) -> String {
+        format!(
+            "cannot open the store at {}: another engine owns it, or a Git that one left still writes in it",
+            root.display()
+        )
     }
 
     // What Git runs around the commit of each record from now on. A shell writes it: had this process written it,
@@ -722,36 +878,242 @@ mod tests {
     }
 
     #[test]
-    fn a_store_that_cannot_put_its_tree_back_does_not_open() {
-        let root = temporary("stale");
-        drop(Store::open(&root).unwrap());
-        // the lock a git killed in the store left
-        fs::write(root.join(".git/index.lock"), "").unwrap();
-        assert!(Store::open(&root).is_err());
+    fn a_store_that_no_engine_takes_is_told_with_its_fault_and_stays_as_it_is() {
+        let commit = |root: &Path, message: &str| {
+            git(root, &["add", "--all"]).unwrap();
+            let options = ["commit", "--quiet", "--allow-empty", "--message", message];
+            git(root, &options).unwrap();
+        };
+        let made = |name: &str, repository: bool| {
+            let root = temporary(name);
+            fs::create_dir_all(&root).unwrap();
+            if repository {
+                git(&root, &["init", "--quiet", "--initial-branch=main"]).unwrap();
+            }
+            root
+        };
+        let mut cases = Vec::new();
+
+        // the fault in the log of a store
+        let line = |record: u64, event: &str| {
+            format!("{{\"record\":{record},\"at\":5,\"events\":[{event}]}}\n")
+        };
+        let known = r#"{"event":"standing-answer-removed","id":1}"#;
+        let first = line(1, known);
+        for (name, log, fault) in [
+            (
+                "unknown-event",
+                first.clone() + &line(2, r#"{"event":"work-paused","work":"w1"}"#),
+                "record 2: unknown variant `work-paused`, expected one of `project-set`, ",
+            ),
+            (
+                "proof",
+                r#"{"record":1,"events":[{"event":"project-added","project":"shop"}]}"#.to_string()
+                    + "\n",
+                "record 1: unknown variant `project-added`, expected one of `project-set`, ",
+            ),
+            (
+                "no-time",
+                format!("{{\"record\":1,\"events\":[{known}]}}\n"),
+                "record 1: missing field `at` at line 1 column ",
+            ),
+            (
+                "gap",
+                first.clone() + &line(3, known),
+                "record 2: record 3 stands in its place;",
+            ),
+            (
+                "no-event",
+                first.clone() + &line(2, ""),
+                "record 2: it holds no event;",
+            ),
+            (
+                "cut-line",
+                first.clone() + &line(2, known)[..20],
+                "record 2: EOF while parsing ",
+            ),
+            (
+                "no-work",
+                first.clone() + &line(2, r#"{"event":"work-ended","work":"w9"}"#),
+                "record 2: no work `w9`;",
+            ),
+        ] {
+            let root = made(name, true);
+            commit(&root, OPENING);
+            fs::write(root.join(EVENTS_FILE), log).unwrap();
+            commit(&root, "record 1: by hand");
+            // what the engine that wrote it had not recorded yet
+            fs::write(root.join("notes.md"), "kept").unwrap();
+            cases.push((root, fault));
+        }
+
+        // no store at all, or one that lost its commits
+        let root = made("files", false);
+        fs::write(root.join("notes.md"), "kept").unwrap();
+        let no_store = "git log -1 --format=%s failed: fatal: not a git repository ";
+        cases.push((root, no_store));
+        let root = made("unborn-files", true);
+        fs::write(root.join("notes.md"), "kept").unwrap();
+        let no_commit = "git log -1 --format=%s failed: fatal: your current branch 'main' ";
+        cases.push((root, no_commit));
+        let root = made("foreign", true);
+        fs::write(root.join("notes.md"), "kept").unwrap();
+        commit(&root, "notes of the owner");
+        fs::write(root.join("notes.md"), "not yet committed").unwrap();
+        let fault = "git cat-file blob HEAD:events.jsonl failed: fatal: path 'events.jsonl' does not exist in 'HEAD';";
+        cases.push((root, fault));
+        let root = made("no-branch", true);
+        commit(&root, OPENING);
+        fs::write(root.join(".git/refs/heads/main"), "").unwrap();
+        let broken =
+            "git log -1 --format=%s failed: fatal: your current branch appears to be broken;";
+        cases.push((root, broken));
+        // a history that HEAD does not lead to, with nothing beside the repository
+        let root = made("elsewhere", true);
+        commit(&root, OPENING);
+        git(&root, &["branch", "--move", "trunk"]).unwrap();
+        git(&root, &["symbolic-ref", "HEAD", "refs/heads/next"]).unwrap();
+        let unborn = "git log -1 --format=%s failed: fatal: your current branch 'next' ";
+        cases.push((root, unborn));
+        let root = made("fetched", true);
+        commit(&root, OPENING);
+        git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
+        git(&root, &["update-ref", "-d", "refs/heads/main"]).unwrap();
+        cases.push((root, no_commit));
+        let root = made("packed", true);
+        commit(&root, OPENING);
+        git(&root, &["pack-refs", "--all"]).unwrap();
+        fs::remove_file(root.join(".git/HEAD")).unwrap();
+        cases.push((root, no_store));
+
+        for (root, fault) in cases {
+            // a store that an engine owned holds its lock file, and the other directories have none
+            for owned in [false, root.join(".git").exists()] {
+                if owned {
+                    // and one of a Git that was killed in it
+                    for lock in [LOCK_FILE, "index.lock"] {
+                        fs::write(root.join(".git").join(lock), "").unwrap();
+                    }
+                }
+                let before = everything(&root);
+                let told = refusal(&root);
+                let place = format!("cannot open the store at {}: ", root.display());
+                assert!(told.starts_with(&(place + fault)), "{told}");
+                let may = "; nothing in it was changed, and the owner may move the directory away for the engine to start with a new store";
+                assert!(told.ends_with(may), "{told}");
+                assert!(everything(&root) == before, "{told}");
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_git_that_cannot_do_its_part_is_no_fault_of_the_store() {
+        // the child this test starts below: an engine with another PATH
+        if let Some(root) = std::env::var_os("FACTORY_TEST_PATH") {
+            let reason = std::env::var("FACTORY_TEST_REASON").unwrap();
+            let root = Path::new(&root);
+            let place = format!("cannot open the store at {}: ", root.display());
+            assert_eq!(refusal(root), place + &reason);
+            return;
+        }
+        let root = temporary("no-git");
+        let store = Store::open(&root).unwrap();
+        store.record(&[], &[], &[removed(1)], "first").unwrap();
+        drop(store);
+        let path = std::env::var("PATH").unwrap();
+        // the Git of the machine in a directory of another user
+        let another =
+            format!("export GIT_TEST_ASSUME_DIFFERENT_OWNER=1 PATH='{path}'; exec git \"$@\"");
+        let foreign = format!(
+            "git log -1 --format=%s failed: fatal: detected dubious ownership in repository at '{}'",
+            fs::canonicalize(&root).unwrap().display()
+        );
+        for (git, reason) in [
+            (
+                None,
+                "git does not start: No such file or directory (os error 2)",
+            ),
+            (
+                Some("kill -KILL $$"),
+                "git log -1 --format=%s failed: signal: 9 (SIGKILL)",
+            ),
+            (
+                Some("echo 'git: error while loading shared libraries' >&2; exit 127"),
+                "git log -1 --format=%s failed: git: error while loading shared libraries",
+            ),
+            (Some(&another), &foreign),
+        ] {
+            if let Some(git) = git {
+                hook(&root, "git", git);
+            }
+            let before = everything(&root);
+            let name = "tests::a_git_that_cannot_do_its_part_is_no_fault_of_the_store";
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("FACTORY_TEST_PATH", &root)
+                .env("FACTORY_TEST_REASON", reason)
+                .env("PATH", root.join(".git/hooks"))
+                .output()
+                .unwrap();
+            let told = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success(), "{told}");
+            assert!(everything(&root) == before);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn a_store_cut_before_its_record_0_gets_it_when_it_opens_again() {
-        let root = temporary("unborn");
-        fs::create_dir_all(&root).unwrap();
-        git(&root, &["init", "--quiet", "--initial-branch=main"]).unwrap();
-        let store = Store::open(&root).unwrap();
-        store
-            .record(
-                &[("works/w1/steps/plan.md".into(), b"one".to_vec())],
+        for (name, repository, left, gone) in [
+            ("no-lock", false, &[][..], &[][..]),
+            ("lock-alone", false, &[LOCK_FILE][..], &[]),
+            // `git init` was killed on its way
+            (
+                "no-head",
+                true,
+                &[LOCK_FILE, "HEAD.lock", "config.lock"],
+                &["HEAD", "config"],
+            ),
+            ("unborn", true, &[LOCK_FILE], &[]),
+            // a power cut left it empty
+            ("empty-head", true, &[LOCK_FILE, "HEAD"], &[]),
+            // and here the commit of record 0
+            (
+                "uncommitted",
+                true,
+                &[LOCK_FILE, "HEAD.lock", "refs/heads/main.lock", "index.lock"],
                 &[],
-                &[removed(1)],
-                "first",
-            )
-            .unwrap();
-        assert_eq!(
-            store.read_at(1, "works/w1/steps/plan.md").unwrap().unwrap(),
-            b"one",
-            "the commit of record 1 is commit 1"
-        );
-        drop(store);
-        fs::remove_dir_all(root).unwrap();
+            ),
+        ] {
+            let root = temporary(name);
+            fs::create_dir_all(root.join(".git")).unwrap();
+            if repository {
+                git(&root, &["init", "--quiet", "--initial-branch=main"]).unwrap();
+            }
+            for path in gone {
+                fs::remove_file(root.join(".git").join(path)).unwrap();
+            }
+            for path in left {
+                fs::write(root.join(".git").join(path), "").unwrap();
+            }
+            let store = Store::open(&root).unwrap();
+            store
+                .record(
+                    &[("works/w1/steps/plan.md".into(), b"one".to_vec())],
+                    &[],
+                    &[removed(1)],
+                    "first",
+                )
+                .unwrap();
+            assert_eq!(
+                store.read_at(1, "works/w1/steps/plan.md").unwrap().unwrap(),
+                b"one",
+                "the commit of record 1 is commit 1"
+            );
+            drop(store);
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]
@@ -764,8 +1126,14 @@ mod tests {
         git(&above, &["commit", "--quiet", "--message", "above"]).unwrap();
         fs::write(above.join("kept.txt"), "not yet committed").unwrap();
         let root = above.join("workspace");
+        // a first start that was killed left no repository yet, and it is made here
         fs::create_dir_all(root.join(".git")).unwrap();
-        assert!(Store::open(&root).is_err());
+        let store = Store::open(&root).unwrap();
+        store.record(&[], &[], &[removed(1)], "first").unwrap();
+        drop(store);
+        fs::remove_file(root.join(".git/HEAD")).unwrap();
+        let told = refusal(&root);
+        assert!(told.contains("fatal: not a git repository"), "{told}");
         assert_eq!(
             fs::read_to_string(above.join("kept.txt")).unwrap(),
             "not yet committed"
@@ -944,9 +1312,11 @@ mod tests {
     }
 
     #[test]
-    fn the_locks_that_a_power_cut_left_go_as_the_store_opens() {
+    fn a_lock_that_a_killed_git_left_refuses_no_open() {
         let root = temporary("locks");
-        drop(Store::open(&root).unwrap());
+        let store = Store::open(&root).unwrap();
+        store.record(&[], &[], &[removed(1)], "first").unwrap();
+        drop(store);
         let locks = [
             "index.lock",
             "HEAD.lock",
@@ -958,17 +1328,186 @@ mod tests {
         for lock in &locks {
             fs::write(lock, "").unwrap();
         }
-        // the machine has started again since the store was open
-        fs::write(root.join(".git").join(LOCK_FILE), "another start").unwrap();
         let store = Store::open(&root).unwrap();
         for lock in &locks {
             assert!(!lock.exists(), "{}", lock.display());
         }
-        store.record(&[], &[], &[removed(1)], "first").unwrap();
-        // the lock of the engine stays, and with it which start of the machine this is
-        assert!(Store::open(&root).is_err());
-        let told = fs::read(root.join(".git").join(LOCK_FILE)).unwrap();
-        assert_eq!(told, fs::read("/proc/sys/kernel/random/boot_id").unwrap());
+        store.record(&[], &[], &[removed(2)], "second").unwrap();
+        assert_eq!(numbers(&store), [1, 2]);
+        // the lock of the engine stays
+        assert_eq!(refusal(&root), held(&root));
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_git_that_outlives_its_engine_keeps_the_next_one_out_until_it_ends() {
+        // the child this test starts below: an engine that is killed inside a record
+        if let Some(root) = std::env::var_os("FACTORY_TEST_OUTLIVED") {
+            let store = Store::open(Path::new(&root)).unwrap();
+            let _ = store.record(&[], &[], &[removed(1)], "first");
+            return;
+        }
+        // for ten seconds at most, so that nothing runs on where this test fails
+        let waits =
+            "touch .git/runs; for turn in $(seq 200); do [ -e .git/go ] && exit; sleep 0.05; done";
+        // `git init` takes the hook from here, so that it runs at record 0 as well
+        let template = temporary("outlived-template");
+        fs::create_dir_all(&template).unwrap();
+        hook(&template, "pre-commit", waits);
+        for (opened, log) in [
+            (false, "record 0: open the store\n"),
+            (true, "record 1: first\nrecord 0: open the store\n"),
+        ] {
+            let root = temporary("outlived");
+            if opened {
+                drop(Store::open(&root).unwrap());
+                hook(&root, "pre-commit", waits);
+            }
+            let name = "tests::a_git_that_outlives_its_engine_keeps_the_next_one_out_until_it_ends";
+            let mut engine = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("FACTORY_TEST_OUTLIVED", &root)
+                .env("GIT_TEMPLATE_DIR", template.join(".git"))
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            while !root.join(".git/runs").exists() {
+                assert_eq!(engine.try_wait().unwrap(), None);
+                thread::sleep(Duration::from_millis(10));
+            }
+            engine.kill().unwrap();
+            engine.wait().unwrap();
+            let before = everything(&root);
+            assert_eq!(refusal(&root), held(&root));
+            assert!(everything(&root) == before);
+            // the next one waits already as the Git ends, and reads only then what it left
+            let waiting = thread::scope(|scope| {
+                let next = scope.spawn(|| Store::open(&root).ok());
+                thread::sleep(Duration::from_millis(300));
+                fs::write(root.join(".git/go"), "").unwrap();
+                next.join().unwrap()
+            });
+            // a machine under load may need more than the second that one start waits
+            let store = waiting.or_else(|| (0..10).find_map(|_| Store::open(&root).ok()));
+            let told = git(&root, &["log", "--format=%s"]).unwrap();
+            assert_eq!(told, log, "the Git made the record it was at, once");
+            drop(store.unwrap());
+            fs::remove_dir_all(root).unwrap();
+        }
+        fs::remove_dir_all(template).unwrap();
+    }
+
+    #[test]
+    fn a_start_waits_a_moment_for_the_lock_of_an_engine_that_ends() {
+        let root = temporary("ending");
+        let store = Store::open(&root).unwrap();
+        let ending = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            drop(store);
+        });
+        drop(Store::open(&root).unwrap());
+        ending.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_start_that_waited_owns_the_store_that_took_the_place_of_the_one_it_waited_for() {
+        let names = ["exchanged", "exchanged-aside", "exchanged-new"];
+        let [root, aside, new] = names.map(temporary);
+        for opened in [true, false] {
+            let store = Store::open(&new).unwrap();
+            store.record(&[], &[], &[removed(1)], "first").unwrap();
+            drop(store);
+            // a store that no engine has opened yet holds no lock file
+            if !opened {
+                fs::remove_file(new.join(".git").join(LOCK_FILE)).unwrap();
+            }
+            let old = Store::open(&root).unwrap();
+            thread::scope(|scope| {
+                let waiting = scope.spawn(|| Store::open(&root));
+                thread::sleep(Duration::from_millis(100));
+                fs::rename(&root, &aside).unwrap();
+                fs::rename(&new, &root).unwrap();
+                drop(old);
+                let store = waiting.join().unwrap();
+                // a machine under load may need more than the second that one start waits
+                let store = store.or_else(|_| Store::open(&root)).unwrap();
+                assert_eq!(numbers(&store), [1]);
+                assert_eq!(refusal(&root), held(&root));
+            });
+            // and the one set aside is free
+            drop(Store::open(&aside).unwrap());
+            fs::remove_dir_all(&aside).unwrap();
+            fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_lock_that_the_system_refuses_is_told_as_what_it_is() {
+        let path = temporary("refused-lock");
+        fs::write(&path, "").unwrap();
+        // the descriptor of a path alone (`O_PATH`) takes no lock
+        let mut options = OpenOptions::new();
+        let file = options.read(true).custom_flags(0o10000000).open(&path);
+        assert_eq!(
+            take(&file.unwrap()).unwrap_err().to_string(),
+            "its lock cannot be taken: Bad file descriptor (os error 9)"
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn of_two_first_starts_at_once_one_gets_the_store() {
+        let roots = [1, 2, 3, 4].map(|turn| temporary(&format!("first-{turn}")));
+        thread::scope(|scope| {
+            for root in &roots {
+                scope.spawn(move || {
+                    let both = Barrier::new(2);
+                    let open = || {
+                        both.wait();
+                        Store::open(root)
+                    };
+                    let (one, other) = thread::scope(|scope| {
+                        let (one, other) = (scope.spawn(open), scope.spawn(open));
+                        (one.join().unwrap(), other.join().unwrap())
+                    });
+                    let (store, refused) = match (one, other) {
+                        (Ok(store), Err(refused)) | (Err(refused), Ok(store)) => (store, refused),
+                        (Ok(_), Ok(_)) => panic!("two engines own the store"),
+                        (Err(one), Err(other)) => {
+                            panic!("no engine owns the store: {one}, {other}")
+                        }
+                    };
+                    assert_eq!(refused.to_string(), held(root));
+                    store.record(&[], &[], &[removed(1)], "first").unwrap();
+                    assert_eq!(numbers(&store), [1]);
+                });
+            }
+        });
+        for root in roots {
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_maintenance_that_a_record_starts_has_ended_once_the_record_is_made() {
+        let root = temporary("maintained");
+        let store = Store::open(&root).unwrap();
+        // Two packs of nearly one size make it due: a Git before 2.54 goes by their number, a later one by their sizes.
+        // How many loose objects do depends on the version and on the hash.
+        git(&root, &["config", "gc.autoPackLimit", "1"]).unwrap();
+        for id in [1, 2] {
+            store.record(&[], &[], &[removed(id)], "packed").unwrap();
+            git(&root, &["repack", "--quiet", "-d"]).unwrap();
+        }
+        hook(&root, "pre-auto-gc", "sleep 0.5; touch .git/slept");
+        store.record(&[], &[], &[removed(3)], "third").unwrap();
+        assert!(root.join(".git/slept").exists(), "the maintenance runs on");
+        let counted = git(&root, &["count-objects"]).unwrap();
+        assert!(counted.starts_with("0 objects"), "{counted}");
+        store.record(&[], &[], &[removed(4)], "fourth").unwrap();
+        assert_eq!(numbers(&store), [1, 2, 3, 4]);
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }
@@ -986,12 +1525,30 @@ mod tests {
     }
 
     #[test]
+    fn a_git_killed_inside_a_record_refuses_that_record_alone() {
+        let root = temporary("killed");
+        let store = Store::open(&root).unwrap();
+        // it dies once, as it holds the locks of the branch
+        let kill =
+            "[ $1 != prepared ] || { rm .git/hooks/reference-transaction; kill -KILL $PPID; }";
+        hook(&root, "reference-transaction", kill);
+        let refused = store.record(&[], &[], &[removed(1)], "first");
+        let told = refused.unwrap_err().to_string();
+        assert!(told.ends_with("failed: signal: 9 (SIGKILL)"), "{told}");
+        assert!(numbers(&store).is_empty());
+        store.record(&[], &[], &[removed(1)], "first").unwrap();
+        assert_eq!(numbers(&store), [1]);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_refused_record_leaves_no_line_in_the_log_where_git_cannot_put_the_tree_back() {
         let root = temporary("locked");
         let store = Store::open(&root).unwrap();
         store.record(&[], &[], &[removed(1)], "first").unwrap();
-        // the lock a git killed in the store left
-        fs::write(root.join(".git/index.lock"), "").unwrap();
+        // a directory in the place of its lock keeps Git from the index, as a disk with no room does
+        fs::create_dir(root.join(".git/index.lock")).unwrap();
         let refused = store.record(
             &[("works/w1/a.md".into(), b"a".to_vec())],
             &[],
@@ -1003,7 +1560,7 @@ mod tests {
         let fault = "git add --all --force failed: fatal: Unable to create ";
         assert!(told.starts_with(fault), "{told}");
         assert_eq!(numbers(&store), [1]);
-        fs::remove_file(root.join(".git/index.lock")).unwrap();
+        fs::remove_dir(root.join(".git/index.lock")).unwrap();
         store.record(&[], &[], &[removed(2)], "second").unwrap();
         assert_eq!(numbers(&store), [1, 2]);
         assert!(
@@ -1049,15 +1606,15 @@ mod tests {
         store
             .record(&plan("one"), &[], &[removed(1)], "first")
             .unwrap();
-        // while the lock that a killed Git left stands, Git cannot put the tree back either
+        // while a directory stands in the place of its lock, Git cannot put the tree back either
         let lock = root.join(".git/index.lock");
         let refused = || {
-            fs::write(&lock, "").unwrap();
+            fs::create_dir(&lock).unwrap();
             let refused = store.record(&plan("two"), &[], &[removed(2)], "refused");
             assert!(refused.is_err());
             let read = store.read(path);
             assert!(read.is_err(), "the refused plan was read: {read:?}");
-            fs::remove_file(&lock).unwrap();
+            fs::remove_dir(&lock).unwrap();
         };
         refused();
         store.record(&[], &[], &[removed(2)], "second").unwrap();
@@ -1097,11 +1654,27 @@ mod tests {
     }
 
     #[test]
-    fn a_second_owner_of_the_store_is_refused() {
-        let root = temporary("owner");
+    fn a_second_owner_of_the_store_is_refused_and_changes_nothing() {
+        let (root, link) = (temporary("owner"), temporary("owner-link"));
+        let _ = fs::remove_file(&link);
+        symlink(&root, &link).unwrap();
         let store = Store::open(&root).unwrap();
-        assert!(Store::open(&root).is_err());
+        store.record(&[], &[], &[removed(1)], "first").unwrap();
+        // what the Git of the owner holds for a moment
+        let lock = root.join(".git/index.lock");
+        fs::write(&lock, "").unwrap();
+        let before = everything(&root);
+        for path in [&root, &link] {
+            let start = Instant::now();
+            assert_eq!(refusal(path), held(path));
+            assert!(start.elapsed() >= Duration::from_secs(1));
+        }
+        assert!(everything(&root) == before);
+        fs::remove_file(lock).unwrap();
+        store.record(&[], &[], &[removed(2)], "second").unwrap();
+        assert_eq!(numbers(&store), [1, 2]);
         drop(store);
+        fs::remove_file(link).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

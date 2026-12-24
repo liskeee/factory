@@ -1735,14 +1735,11 @@ exit 1";
         let (root, mut core) = core_with_w1("refused-end");
         let request = step(&mut core).unwrap();
         core.record_start(&request, &[]).unwrap();
-        // the store takes no record while a lock that another Git left stands
-        let lock = root.join(".git/index.lock");
-        std::fs::write(&lock, "").unwrap();
+        refuse_records(&root, 2);
         core.finish(&request, Err("the session was lost".into()));
-        std::fs::remove_file(&lock).unwrap();
 
         let reason = waits(&mut core).expect("w1 waits for an executor");
-        assert!(reason.contains("index.lock"), "{reason}");
+        assert!(reason.contains("refused for a moment"), "{reason}");
         core.later.clear();
         assert!(step(&mut core).is_none(), "w1 was started again");
         assert_eq!(core.next_wake(), None);

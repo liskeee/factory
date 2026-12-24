@@ -239,6 +239,9 @@ pub enum Event {
     WorkRetried {
         work: String,
         rounds: Option<u32>,
+        // the round limit from then on; the builds of stages 1 and 2 wrote none
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
     },
     WorkSentBack {
         work: String,

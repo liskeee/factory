@@ -14,6 +14,7 @@ mod projects;
 mod remarks;
 mod session_limit;
 mod side_by_side;
+mod store;
 mod support;
 mod throwaway;
 mod usage;

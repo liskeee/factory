@@ -4,15 +4,15 @@ mod programs;
 mod readiness;
 mod session;
 
-use std::fs::{self, File};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, BufReader};
 use std::net::Shutdown;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use contracts::{
     Failure, Hello, Instance, MachineGreeting, Order, PrepareReport, PushReport, SessionReport,
@@ -106,12 +106,7 @@ fn run() -> Result<(), String> {
         .create(&options.state)
         .map_err(|error| error.to_string())?;
     let lock = File::create(instance.executor_lock()?).map_err(|error| error.to_string())?;
-    lock.try_lock().map_err(|_| {
-        format!(
-            "another executor owns the state at {}",
-            options.state.display()
-        )
-    })?;
+    take(&lock, &options.state)?;
     // no session runs yet, so a lock in there was left by one that ended with the executor before this one
     let _ = sandbox::remove_tree(&options.state.join(session::LOGIN_DIRECTORY));
     let options = Arc::new(options);
@@ -124,6 +119,28 @@ fn run() -> Result<(), String> {
     let listener = contracts::bind_private(&options.channel).map_err(|error| error.to_string())?;
     listen(&listener, &options, "engine", serve);
     Ok(())
+}
+
+// Takes the lock of the state, for which a start waits up to a second, as the engine does for that of its store: an
+// executor that ends holds it a moment longer.
+fn take(lock: &File, state: &Path) -> Result<(), String> {
+    let (start, state) = (Instant::now(), state.display());
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(1) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(format!("another executor owns the state at {state}"));
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(format!(
+                    "the lock of the state at {state} cannot be taken: {error}"
+                ));
+            }
+        }
+    }
 }
 
 // One thread has an order or a readiness check from its connection to its report: an isolated execution dies with the
@@ -276,7 +293,6 @@ fn status_after(written: io::Result<()>, refused: Option<Failure>) -> Option<i32
 mod tests {
     use std::io::{BufRead, Read, Write};
     use std::os::unix::fs::OpenOptionsExt;
-    use std::path::Path;
     use std::process::Command;
     use std::sync::mpsc;
     use std::thread;
@@ -426,6 +442,18 @@ mod tests {
             .output()
             .unwrap();
         String::from_utf8_lossy(&ran.stdout).into_owned()
+    }
+
+    #[test]
+    fn a_lock_that_the_system_refuses_is_told_as_what_it_is() {
+        // the descriptor of a path alone takes no lock
+        let mut options = File::options();
+        let options = options.read(true).custom_flags(OFlags::PATH.bits() as i32);
+        let state = Path::new("/");
+        assert_eq!(
+            take(&options.open(state).unwrap(), state).unwrap_err(),
+            "the lock of the state at / cannot be taken: Bad file descriptor (os error 9)"
+        );
     }
 
     #[test]

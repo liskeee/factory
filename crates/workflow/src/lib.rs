@@ -887,17 +887,21 @@ impl<S: Store> Factory<S> {
 
     pub fn retry(&self, work_id: &str, rounds: Option<u32>) -> Result<(), Refusal> {
         let state = self.state()?;
-        let reason = stop_that_takes(known_work(&state, work_id)?, Command::Retry, "no-retry")?;
-        if rounds.is_some() && reason != StopReason::RoundLimit {
+        let work = known_work(&state, work_id)?;
+        let limited = stop_that_takes(work, Command::Retry, "no-retry")? == StopReason::RoundLimit;
+        if rounds.is_some() && !limited {
             return Err(Refusal::one(
                 "rounds-without-limit",
                 "rounds",
                 format!("work `{work_id}` is not stopped at its round limit"),
             ));
         }
+        // counted from the rounds used, which can lie above the limit of a flow the owner changed to
+        let limit = limited.then(|| work.rounds_used.saturating_add(rounds.unwrap_or(1)));
         let event = Event::WorkRetried {
             work: work_id.to_string(),
             rounds,
+            limit,
         };
         self.record(&[], &[event], &format!("retry {work_id}"))
     }
@@ -2211,11 +2215,15 @@ mod tests {
 
     // the state after these events, each a record of the same second
     fn state(events: &[Event]) -> State {
+        let bookshop = Event::ProjectSet(ProjectData {
+            project: "bookshop".into(),
+            ..ProjectData::default()
+        });
         let solo = Event::HarnessAdded {
             harness: "solo".into(),
             text: SOLO.into(),
         };
-        let records = [&solo].into_iter().chain(events).enumerate();
+        let records = [&bookshop, &solo].into_iter().chain(events).enumerate();
         State::fold(records.map(|(record, event)| (record as u64, 0, event)))
     }
 
@@ -2531,6 +2539,7 @@ operation merge back=Build
                 "retry" => vec![Event::WorkRetried {
                     work: work(),
                     rounds: None,
+                    limit: None,
                 }],
                 _ => vec![Event::WorkSentBack {
                     work: work(),

@@ -11,7 +11,8 @@ use std::thread;
 use std::time::Duration;
 
 use contracts::{Greeting, Hello, ProtocolRange, Request, Response};
-use domain::{Asked, StepKind, Usage, Verdict};
+use domain::{Asked, Event, State, StepKind, Usage, Verdict};
+use serde_json::Value;
 use workflow::{
     Budget, FileEntry, Machine, RunningTotal, StepEnd, StepOutcome, StepRepository, StepRequest,
     Stopper,
@@ -491,6 +492,21 @@ impl Drop for Factory {
         // no scenario expects a call yet: one that does takes the file away once it has read it
         let calls = fs::read_to_string(self.root.join("systemctl.log")).unwrap_or_default();
         assert!(calls.is_empty(), "the scenario called systemctl:\n{calls}");
+        // an engine starts on no log with an event that does not apply, so one that recorded such an event would shut
+        // the owner out of his store
+        let store = self.path(&format!("data/{}/workspace", self.directory()));
+        let log = host_git(&store)
+            .args(["cat-file", "blob", "HEAD:events.jsonl"])
+            .output();
+        if let Some(log) = log.ok().filter(|log| log.status.success()) {
+            let mut events: Vec<Event> = Vec::new();
+            for record in serde_json::Deserializer::from_slice(&log.stdout).into_iter::<Value>() {
+                let recorded = record.unwrap()["events"].take();
+                events.extend(serde_json::from_value::<Vec<Event>>(recorded).unwrap());
+            }
+            let state = State::fold(events.iter().map(|event| (0, 0, event)));
+            assert_eq!(state.fault, None, "no engine would start on the store");
+        }
         // The engine of `start` runs on in the test process and may record as the scenario ends, as it does the
         // cleanup of a work that walked its flow. So does the Git of an engine that was killed above. What they
         // write while the root is removed stays, and once the root is gone they write nothing: the root is removed
@@ -608,18 +624,21 @@ impl Factory {
         }
     }
 
-    fn spawn(&mut self, name: &str, settings: &[(&str, String)], channel: &str) {
+    // starts the program and gives its process id once it listens
+    pub fn spawn(&mut self, name: &str, settings: &[(&str, String)], channel: &str) -> u32 {
         let variables: Vec<(String, String)> = settings
             .iter()
             .map(|(variable, value)| (variable.to_string(), value.clone()))
             .collect();
         let child = self.launch(&[], name, &variables, channel);
+        let pid = child.id();
         self.processes.push(Process {
             name: name.into(),
             variables,
             channel: channel.into(),
             child,
         });
+        pid
     }
 
     // kills the program at once, as a crash would; a program that ended before gives the status it ended with

@@ -661,6 +661,18 @@ impl Work {
             description,
         });
     }
+
+    fn stands(&self) -> Result<usize, String> {
+        let step = self.status.step();
+        step.ok_or_else(|| format!("work `{}` has ended", self.id))
+    }
+
+    fn stopped(&self) -> Result<(usize, StopReason), String> {
+        match &self.status {
+            Status::Stopped { step, reason } => Ok((*step, reason.clone())),
+            _ => Err(format!("work `{}` is not stopped", self.id)),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -691,6 +703,8 @@ pub struct State {
     // the number of the record in which the owner last resumed each harness, by its name
     pub resumed: BTreeMap<String, u64>,
     pub works: Vec<Work>,
+    // the first event that does not apply, by the number of its record; no engine starts on a log with one
+    pub fault: Option<(u64, String)>,
     // the number and the time of the record being folded
     record: u64,
     at: u64,
@@ -709,7 +723,9 @@ impl State {
         }
         for (record, at, event) in records {
             (state.record, state.at) = (record, at);
-            state.apply(event);
+            if let Err(reason) = state.apply(event) {
+                state.fault.get_or_insert((record, reason));
+            }
         }
         state
     }
@@ -785,18 +801,40 @@ impl State {
         self.limits.insert(harness, Limit { resets_at, over_at });
     }
 
-    fn work_mut(&mut self, id: &str) -> Option<&mut Work> {
+    fn work_mut(&mut self, id: &str) -> Result<&mut Work, String> {
         let (record, at) = (self.record, self.at);
-        let work = self.works.iter_mut().find(|work| work.id == id)?;
+        let mut works = self.works.iter_mut();
+        let work = works.find(|work| work.id == id);
+        let work = work.ok_or_else(|| format!("no work `{id}`"))?;
         if !work.status.is_ended() {
             (work.last_record, work.last_at) = (record, at);
         }
-        Some(work)
+        Ok(work)
     }
 
-    fn apply(&mut self, event: &Event) {
+    // the work, where its flow has the step
+    fn work_at(&mut self, id: &str, step: usize) -> Result<&mut Work, String> {
+        let work = self.work_mut(id)?;
+        match step < work.flow.steps.len() {
+            true => Ok(work),
+            false => Err(format!("the flow of work `{id}` has no step {step}")),
+        }
+    }
+
+    // An event the engine recorded always applies. One that does not is told, and not passed over: this engine does not
+    // know what the one that wrote it meant.
+    fn apply(&mut self, event: &Event) -> Result<(), String> {
         match event.clone() {
             Event::ProjectSet(data) => {
+                let mut forbidden = Vec::new();
+                for id in &data.forbidden {
+                    forbidden.push(Operation::from_id(id).ok_or_else(|| {
+                        format!(
+                            "project `{}` forbids `{id}`, which is not an operation of the factory",
+                            data.project
+                        )
+                    })?);
+                }
                 let instructions = self
                     .projects
                     .remove(&data.project)
@@ -805,20 +843,15 @@ impl State {
                 self.projects.insert(
                     data.project.clone(),
                     Project {
-                        forbidden: data
-                            .forbidden
-                            .iter()
-                            .filter_map(|id| Operation::from_id(id))
-                            .collect(),
+                        forbidden,
                         instructions,
                         data,
                     },
                 );
             }
             Event::FlowAdded { project, text } => {
-                let Ok(flow) = Flow::parse(&text) else {
-                    return;
-                };
+                let flow = Flow::parse(&text)
+                    .map_err(|error| format!("the flow does not parse: {error}"))?;
                 let name = flow.name.clone();
                 let defined = DefinedFlow { flow, text };
                 match project {
@@ -831,6 +864,8 @@ impl State {
                 }
             }
             Event::DefaultFlowSet { flow } => self.default_flow = Some(flow),
+            // shortcut: the text is not read here, since its parser is in `sessions`, so one that a later parser
+            // refuses is missing from the lists without a word; raise the format of the store with such a parser
             Event::HarnessAdded { harness, text } => {
                 self.harnesses.insert(harness, text);
             }
@@ -865,10 +900,10 @@ impl State {
                 project,
                 repository,
             } => {
-                if let Some(project) = self.projects.get_mut(&project)
-                    && !project.instructions.contains(&repository)
-                {
-                    project.instructions.push(repository);
+                let known = self.projects.get_mut(&project);
+                let known = known.ok_or_else(|| format!("no project `{project}`"))?;
+                if !known.instructions.contains(&repository) {
+                    known.instructions.push(repository);
                 }
             }
             Event::StandingAnswerAdded { id, project, text } => {
@@ -888,9 +923,10 @@ impl State {
                 repositories,
                 toolchains,
             } => {
-                let Ok(flow) = Flow::parse(&flow) else {
-                    return;
-                };
+                if !self.projects.contains_key(&project) {
+                    return Err(format!("no project `{project}`"));
+                }
+                let flow = flow_of(&work, &flow)?;
                 let mut work = Work {
                     id: work,
                     project,
@@ -934,29 +970,28 @@ impl State {
                 usage,
             } => {
                 let (record, at) = (self.record, self.at);
-                if let Some(work) = self.work_mut(&work) {
-                    for mut pull in pull_requests {
-                        let known = work.pull_requests.get(&pull.repository);
-                        // Open pull request reads no checks
-                        pull.green = pull.green.or(known.and_then(|known| known.green));
-                        work.pull_requests.insert(pull.repository.clone(), pull);
-                    }
-                    let session = work.end_session(step, usage, at);
-                    work.end_step(
-                        step,
-                        StepRun {
-                            step: work.name(step),
-                            visit: work.visit(step),
-                            verdict,
-                            files,
-                            removed,
-                            commits,
-                            conflicts,
-                            record,
-                            session,
-                        },
-                    );
+                let work = self.work_at(&work, step)?;
+                for mut pull in pull_requests {
+                    let known = work.pull_requests.get(&pull.repository);
+                    // Open pull request reads no checks
+                    pull.green = pull.green.or(known.and_then(|known| known.green));
+                    work.pull_requests.insert(pull.repository.clone(), pull);
                 }
+                let session = work.end_session(step, usage, at);
+                work.end_step(
+                    step,
+                    StepRun {
+                        step: work.name(step),
+                        visit: work.visit(step),
+                        verdict,
+                        files,
+                        removed,
+                        commits,
+                        conflicts,
+                        record,
+                        session,
+                    },
+                );
             }
             Event::SessionStarted {
                 work,
@@ -965,22 +1000,21 @@ impl State {
                 ..
             } => {
                 let (record, at) = (self.record, self.at);
-                if let Some(work) = self.work_mut(&work) {
-                    for start in starts {
-                        work.starts.entry(start.repository).or_insert(start.commit);
-                    }
-                    work.session = Some(Running { reason, at, record });
-                    // a fresh start that met no working login is counted already
-                    let again = matches!(
-                        work.moves().last(),
-                        Some(Entry::Unfinished {
-                            cause: Some(Cause::Login),
-                            ..
-                        })
-                    );
-                    if reason == StartReason::FreshStart && !again {
-                        work.fresh_starts += 1;
-                    }
+                let work = self.work_mut(&work)?;
+                for start in starts {
+                    work.starts.entry(start.repository).or_insert(start.commit);
+                }
+                work.session = Some(Running { reason, at, record });
+                // a fresh start that met no working login is counted already
+                let again = matches!(
+                    work.moves().last(),
+                    Some(Entry::Unfinished {
+                        cause: Some(Cause::Login),
+                        ..
+                    })
+                );
+                if reason == StartReason::FreshStart && !again {
+                    work.fresh_starts += 1;
                 }
             }
             Event::StepUnfinished {
@@ -1000,157 +1034,151 @@ impl State {
                     .filter(|window| window.used_percent >= 100)
                     .map(|window| window.resets_at)
                     .collect();
-                if let Some(work) = self.work_mut(&work) {
-                    let mut session = work.end_session(step, usage, at);
-                    // shortcut: a session lost with the engine counts no time, though it may have run until the engine went; record it with no duration once the reply `work` can hold one.
-                    if let Some(session) = session.as_mut().filter(|_| lost) {
-                        session.seconds = 0;
-                    }
-                    work.history.push(Entry::Unfinished {
-                        step: work.name(step),
-                        visit: work.visit(step),
-                        fresh_starts: work.fresh_starts,
-                        reason,
-                        cause,
-                        session,
-                    });
-                    // the owner ended the work before its session ended: that is recorded, and nothing comes of it
-                    if work.status.is_ended() {
-                        return;
-                    }
-                    // with a known reason and a fresh start left the work stays ready at the step; a session its
-                    // harness cut needs none
-                    if let Some(stop) = stop {
-                        work.stop(step, stop);
-                    } else if !known {
-                        work.stop(step, StopReason::UnknownEnd);
-                    } else if cause.is_none() && work.fresh_starts >= FRESH_STARTS {
-                        work.stop(step, StopReason::Unfinished);
-                    }
-                    let harness = work.harness_at(step).map(str::to_string);
-                    if let (Some(Cause::Limit { resets_at }), Some(harness)) = (cause, harness) {
-                        self.limited(harness, resets_at, spent);
-                    }
+                let work = self.work_at(&work, step)?;
+                let mut session = work.end_session(step, usage, at);
+                // shortcut: a session lost with the engine counts no time, though it may have run until the engine went; record it with no duration once the reply `work` can hold one.
+                if let Some(session) = session.as_mut().filter(|_| lost) {
+                    session.seconds = 0;
+                }
+                work.history.push(Entry::Unfinished {
+                    step: work.name(step),
+                    visit: work.visit(step),
+                    fresh_starts: work.fresh_starts,
+                    reason,
+                    cause,
+                    session,
+                });
+                // the owner ended the work before its session ended: that is recorded, and nothing comes of it
+                if work.status.is_ended() {
+                    return Ok(());
+                }
+                // with a known reason and a fresh start left the work stays ready at the step; a session its
+                // harness cut needs none
+                if let Some(stop) = stop {
+                    work.stop(step, stop);
+                } else if !known {
+                    work.stop(step, StopReason::UnknownEnd);
+                } else if cause.is_none() && work.fresh_starts >= FRESH_STARTS {
+                    work.stop(step, StopReason::Unfinished);
+                }
+                let harness = work.harness_at(step).map(str::to_string);
+                if let (Some(Cause::Limit { resets_at }), Some(harness)) = (cause, harness) {
+                    self.limited(harness, resets_at, spent);
                 }
             }
             Event::StepStopped { work, step, reason } => {
-                if let Some(work) = self.work_mut(&work) {
-                    work.session = None;
-                    work.stop(step, reason);
-                }
+                let work = self.work_at(&work, step)?;
+                work.session = None;
+                work.stop(step, reason);
             }
             // an answer at a proposal declines it
             Event::QuestionAnswered { work, file } => {
-                if let Some(work) = self.work_mut(&work)
-                    && let Status::WaitingAnswer { step, .. } | Status::WaitingProposal { step, .. } =
-                        work.status
-                {
-                    work.history.push(Entry::Answer { file });
-                    work.status = Status::Ready { step };
-                    work.ready_at = work.last_at;
-                    work.ready_record = work.last_record;
-                }
+                let work = self.work_mut(&work)?;
+                let (Status::WaitingAnswer { step, .. } | Status::WaitingProposal { step, .. }) =
+                    work.status
+                else {
+                    return Err(format!("work `{}` waits for no answer", work.id));
+                };
+                work.history.push(Entry::Answer { file });
+                work.status = Status::Ready { step };
+                work.ready_at = work.last_at;
+                work.ready_record = work.last_record;
             }
-            Event::WorkRetried { work, rounds } => {
-                if let Some(work) = self.work_mut(&work)
-                    && let Status::Stopped { step, reason } = work.status.clone()
-                {
-                    match (reason, work.flow.steps[step].back) {
-                        (StopReason::RoundLimit, Some(back)) => {
-                            let more = rounds.unwrap_or(1);
-                            let rounds = if more == 1 { "round" } else { "rounds" };
-                            work.command(Command::Retry, step, format!("{more} more {rounds}"));
-                            // counted from the rounds used, which can lie above the limit of a flow the owner
-                            // changed to; the way back the limit held is taken now and uses one of the new rounds
-                            work.flow.rounds = work.rounds_used.saturating_add(more);
-                            work.rounds_used += 1;
-                            work.enter(back);
-                        }
-                        (reason, _) => {
-                            work.command(Command::Retry, step, String::new());
-                            // no session ran, so the visit goes on with its fresh starts
-                            if work.before_session(&work.name(step), &reason) {
-                                work.ready_at = work.last_at;
-                                work.ready_record = work.last_record;
-                                work.status = Status::Ready { step };
-                            } else {
-                                work.enter(step);
-                            }
+            Event::WorkRetried {
+                work,
+                rounds,
+                limit,
+            } => {
+                let work = self.work_mut(&work)?;
+                let (step, reason) = work.stopped()?;
+                match (reason, work.flow.steps[step].back) {
+                    (StopReason::RoundLimit, Some(back)) => {
+                        let more = rounds.unwrap_or(1);
+                        let rounds = if more == 1 { "round" } else { "rounds" };
+                        work.command(Command::Retry, step, format!("{more} more {rounds}"));
+                        // the builds that wrote no limit raised that of the flow by the rounds
+                        // shortcut: the last ones of stage 2 counted from the rounds used, so a work that came to a
+                        // flow with fewer rounds gets a lower limit here than there; drop this reading once a store
+                        // with no format number is refused
+                        let raised = work.flow.rounds.saturating_add(more);
+                        work.flow.rounds = limit.unwrap_or(raised);
+                        // the way back the limit held is taken now and uses one of the new rounds
+                        work.rounds_used += 1;
+                        work.enter(back);
+                    }
+                    (reason, _) => {
+                        work.command(Command::Retry, step, String::new());
+                        // no session ran, so the visit goes on with its fresh starts
+                        if work.before_session(&work.name(step), &reason) {
+                            work.ready_at = work.last_at;
+                            work.ready_record = work.last_record;
+                            work.status = Status::Ready { step };
+                        } else {
+                            work.enter(step);
                         }
                     }
                 }
             }
             Event::WorkSentBack { work, to, remark } => {
-                if let Some(work) = self.work_mut(&work)
-                    && let Status::Stopped { step, .. } = work.status
-                    && let Some(target) = work.flow.steps.get(to)
-                {
-                    let description = format!("to {}", target.name);
-                    work.command(Command::Back, step, description);
-                    work.history.push(Entry::Remark {
-                        file: remark,
-                        sent: false,
-                    });
-                    work.enter(to);
-                }
+                let work = self.work_at(&work, to)?;
+                let (step, _) = work.stopped()?;
+                work.command(Command::Back, step, format!("to {}", work.name(to)));
+                work.history.push(Entry::Remark {
+                    file: remark,
+                    sent: false,
+                });
+                work.enter(to);
             }
             Event::StepPassedByOwner { work } => {
-                if let Some(work) = self.work_mut(&work)
-                    && let Status::Stopped { step, .. } = work.status
-                {
-                    work.command(Command::Pass, step, String::new());
-                    work.enter(step + 1);
-                }
+                let work = self.work_mut(&work)?;
+                let (step, _) = work.stopped()?;
+                work.command(Command::Pass, step, String::new());
+                work.enter(step + 1);
             }
             Event::RemarkSent { work, file } => {
-                if let Some(work) = self.work_mut(&work) {
-                    work.history.push(Entry::Remark { file, sent: true });
-                }
+                let work = self.work_mut(&work)?;
+                work.history.push(Entry::Remark { file, sent: true });
             }
             Event::FilesAttached { work, to, files } => {
-                if let Some(work) = self.work_mut(&work) {
-                    work.attachments.insert(to, files);
-                }
+                self.work_mut(&work)?.attachments.insert(to, files);
             }
             Event::WorkEnded { work } => {
-                if let Some(work) = self.work_mut(&work)
-                    && let Some(step) = work.status.step()
-                {
-                    work.command(Command::End, step, String::new());
-                    // a session that runs stays open for the record of its end
-                    work.status = Status::Ended { by_owner: true };
-                }
+                let work = self.work_mut(&work)?;
+                let step = work.stands()?;
+                work.command(Command::End, step, String::new());
+                // a session that runs stays open for the record of its end
+                work.status = Status::Ended { by_owner: true };
             }
             Event::WorkCleanedUp { work, left } => {
-                if let Some(work) = self.work_mut(&work)
-                    && work.status.is_ended()
-                {
-                    work.cleanup = Some(left);
+                let work = self.work_mut(&work)?;
+                if !work.status.is_ended() {
+                    return Err(format!("work `{}` has not ended", work.id));
                 }
+                work.cleanup = Some(left);
             }
             Event::FlowChanged { work, flow, at } => {
-                if let Some(work) = self.work_mut(&work)
-                    && work.status.waits_for_owner()
-                    && let Some(step) = work.status.step()
-                    && let Ok(flow) = Flow::parse(&flow)
-                    && let Some(target) = flow.steps.get(at)
-                {
-                    let description = format!("to {} at {}", flow.name, target.name);
-                    work.command(Command::Flow, step, description);
-                    // the rounds used stay, the limit comes from the new flow
-                    work.flow = flow;
-                    work.enter(at);
-                }
+                let work = self.work_mut(&work)?;
+                let waits = work.status.waits_for_owner();
+                let Some(step) = work.status.step().filter(|_| waits) else {
+                    return Err(format!("work `{}` does not wait for the owner", work.id));
+                };
+                let flow = flow_of(&work.id, &flow)?;
+                let Some(target) = flow.steps.get(at) else {
+                    return Err(format!("flow `{}` has no step {at}", flow.name));
+                };
+                let description = format!("to {} at {}", flow.name, target.name);
+                work.command(Command::Flow, step, description);
+                // the rounds used stay, the limit comes from the new flow
+                work.flow = flow;
+                work.enter(at);
             }
             // the checking steps too, so that the work leaves a held harness, whichever of its two that is
             Event::HarnessChanged { work, harness } => {
-                if let Some(work) = self.work_mut(&work)
-                    && let Some(step) = work.status.step()
-                {
-                    work.command(Command::Harness, step, format!("to {harness}"));
-                    work.harness = harness;
-                    work.checking_harness = None;
-                }
+                let work = self.work_mut(&work)?;
+                let step = work.stands()?;
+                work.command(Command::Harness, step, format!("to {harness}"));
+                work.harness = harness;
+                work.checking_harness = None;
             }
             Event::ConsentGiven {
                 work,
@@ -1158,24 +1186,30 @@ impl State {
                 passed,
                 remark,
             } => {
-                if let Some(work) = self.work_mut(&work) {
-                    work.history.push(Entry::Consent {
-                        step: work.name(step),
-                        passed,
-                        remark,
-                    });
-                    match work.flow.steps[step].back {
-                        Some(back) if !passed => work.enter(back),
-                        _ => work.enter(step + 1),
-                    }
+                let work = self.work_at(&work, step)?;
+                work.history.push(Entry::Consent {
+                    step: work.name(step),
+                    passed,
+                    remark,
+                });
+                match work.flow.steps[step].back {
+                    Some(back) if !passed => work.enter(back),
+                    _ => work.enter(step + 1),
                 }
             }
         }
+        Ok(())
     }
+}
+
+fn flow_of(work: &str, text: &str) -> Result<Flow, String> {
+    Flow::parse(text).map_err(|error| format!("the flow of work `{work}` does not parse: {error}"))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use super::*;
     use crate::event::LimitWindow;
 
@@ -1225,6 +1259,15 @@ mod tests {
         events
     }
 
+    // as a build of stage 2 recorded it, with no limit
+    fn retried(rounds: Option<u32>) -> Event {
+        Event::WorkRetried {
+            work: "w1".into(),
+            rounds,
+            limit: None,
+        }
+    }
+
     fn stopped(step: usize, reason: StopReason) -> Status {
         Status::Stopped { step, reason }
     }
@@ -1243,15 +1286,26 @@ mod tests {
             .collect()
     }
 
+    // the state after these records in a factory that knows the project of their works
+    fn folded<'a>(records: impl IntoIterator<Item = (u64, u64, &'a Event)>) -> State {
+        static SHOP: LazyLock<Event> = LazyLock::new(|| {
+            Event::ProjectSet(ProjectData {
+                project: "shop".into(),
+                ..ProjectData::default()
+            })
+        });
+        State::fold([(0, 0, &*SHOP)].into_iter().chain(records))
+    }
+
     fn fold(events: &[Event]) -> Work {
-        State::fold(
+        let mut state = folded(
             events
                 .iter()
                 .enumerate()
                 .map(|(i, e)| (i as u64, 10 * i as u64, e)),
-        )
-        .works
-        .remove(0)
+        );
+        assert_eq!(state.fault, None);
+        state.works.remove(0)
     }
 
     fn not_passed() -> Verdict {
@@ -1303,10 +1357,7 @@ mod tests {
     #[test]
     fn a_retry_at_the_round_limit_gives_rounds_and_takes_the_way_back() {
         let mut events = reviews_not_passed(3);
-        events.push(Event::WorkRetried {
-            work: "w1".into(),
-            rounds: None,
-        });
+        events.push(retried(None));
         let work = fold(&events);
         assert_eq!(work.status, Status::Ready { step: 0 });
         assert_eq!((work.rounds_used, work.flow.rounds), (3, 3));
@@ -1319,10 +1370,7 @@ mod tests {
         events.push(ended(1, not_passed()));
         assert_eq!(fold(&events).status, stopped(1, StopReason::RoundLimit));
 
-        events.push(Event::WorkRetried {
-            work: "w1".into(),
-            rounds: Some(3),
-        });
+        events.push(retried(Some(3)));
         let work = fold(&events);
         assert_eq!((work.rounds_used, work.flow.rounds), (4, 6));
     }
@@ -1330,10 +1378,7 @@ mod tests {
     #[test]
     fn a_retry_with_more_rounds_than_the_limit_can_count_leaves_the_limit_at_its_top() {
         let mut events = reviews_not_passed(3);
-        events.push(Event::WorkRetried {
-            work: "w1".into(),
-            rounds: Some(u32::MAX),
-        });
+        events.push(retried(Some(u32::MAX)));
         let work = fold(&events);
         assert_eq!(work.status, Status::Ready { step: 0 });
         assert_eq!((work.rounds_used, work.flow.rounds), (3, u32::MAX));
@@ -1343,10 +1388,7 @@ mod tests {
     fn a_retry_at_another_stop_runs_the_stopped_step_in_a_new_visit() {
         let mut events = filed();
         events.push(ended(0, not_passed()));
-        events.push(Event::WorkRetried {
-            work: "w1".into(),
-            rounds: None,
-        });
+        events.push(retried(None));
         let work = fold(&events);
         assert_eq!(work.status, Status::Ready { step: 0 });
         assert_eq!(work.visit(0), 2);
@@ -1386,10 +1428,7 @@ mod tests {
             lost: false,
         });
         let mut retried = reviews_not_passed(3);
-        retried.push(Event::WorkRetried {
-            work: "w1".into(),
-            rounds: None,
-        });
+        retried.push(self::retried(None));
         let mut back = reviews_not_passed(3);
         back.push(Event::WorkSentBack {
             work: "w1".into(),
@@ -1455,14 +1494,14 @@ mod tests {
     fn an_ended_work_owes_its_cleanup_until_the_cleanup_is_recorded_with_what_it_left() {
         let mut events = filed();
         events.push(Event::WorkEnded { work: "w1".into() });
-        let state = State::fold(events.iter().enumerate().map(|(i, e)| (i as u64, 0, e)));
+        let state = folded(events.iter().enumerate().map(|(i, e)| (i as u64, 0, e)));
         let owed: Vec<&str> = state.owed_cleanups().map(|work| work.id.as_str()).collect();
         assert_eq!(owed, ["w1"]);
         events.push(Event::WorkCleanedUp {
             work: "w1".into(),
             left: vec!["the branch factory/w1 of api stayed: refused".into()],
         });
-        let state = State::fold(events.iter().enumerate().map(|(i, e)| (i as u64, 0, e)));
+        let state = folded(events.iter().enumerate().map(|(i, e)| (i as u64, 0, e)));
         assert_eq!(state.owed_cleanups().count(), 0);
         assert_eq!(
             state.work("w1").unwrap().cleanup.as_deref(),
@@ -1626,10 +1665,7 @@ mod tests {
             [Command::Retry, Command::Back, Command::End]
         );
 
-        events.push(Event::WorkRetried {
-            work: "w1".into(),
-            rounds: None,
-        });
+        events.push(retried(None));
         let work = fold(&events);
         assert_eq!(work.status, Status::Ready { step: 2 });
         assert_eq!(work.visit(2), 3, "the retry runs Wait for checks again");
@@ -1789,10 +1825,7 @@ mod tests {
         assert_eq!(work.rounds_used, 0);
         assert_eq!(work.visit(0), 1, "fresh starts belong to the visit");
 
-        events.push(Event::WorkRetried {
-            work: "w1".into(),
-            rounds: None,
-        });
+        events.push(retried(None));
         let work = fold(&events);
         assert_eq!(work.fresh_starts, 0, "a new visit has its own fresh starts");
         assert_eq!(work.start_reason(0), StartReason::OwnerCommand);
@@ -1926,10 +1959,6 @@ mod tests {
             work: work(),
             file: "factory/answers/1.md".into(),
         };
-        let retried = Event::WorkRetried {
-            work: work(),
-            rounds: None,
-        };
         let sent_back = Event::WorkSentBack {
             work: work(),
             to: 0,
@@ -1949,7 +1978,7 @@ mod tests {
             ),
             (vec![ended(0, asked()), answered], AfterAnswer),
             (vec![ended(0, PASSED), ended(1, not_passed())], Round),
-            (vec![ended(0, not_passed()), retried], OwnerCommand),
+            (vec![ended(0, not_passed()), retried(None)], OwnerCommand),
             (vec![ended(0, not_passed()), sent_back], OwnerCommand),
         ] {
             let mut events = filed_with(FLOW, Some("checking"));
@@ -2101,10 +2130,7 @@ mod tests {
                 cause: "none listed".into(),
             },
         });
-        events.push(Event::WorkRetried {
-            work: "w1".into(),
-            rounds: None,
-        });
+        events.push(retried(None));
         let work = fold(&events);
         assert_eq!(
             (work.status, work.ready_at),
@@ -2150,13 +2176,7 @@ mod tests {
                 },
                 false,
             ),
-            (
-                Event::WorkRetried {
-                    work: work(),
-                    rounds: None,
-                },
-                true,
-            ),
+            (retried(None), true),
             (ended(0, not_passed()), false),
             (
                 Event::WorkSentBack {
@@ -2212,10 +2232,7 @@ mod tests {
         assert_eq!(work.status, stopped(0, unknown.clone()));
         assert_eq!(work.fresh_starts, 0, "no fresh start was tried");
 
-        events.push(Event::WorkRetried {
-            work: "w1".into(),
-            rounds: None,
-        });
+        events.push(retried(None));
         let work = fold(&events);
         assert_eq!(work.status, Status::Ready { step: 0 });
         assert_eq!(work.visit(0), 2, "the retry begins a new visit");
@@ -2320,7 +2337,7 @@ mod tests {
             }
             records.push((*at, event));
         }
-        State::fold(
+        folded(
             records
                 .iter()
                 .enumerate()
@@ -2408,7 +2425,7 @@ mod tests {
                 of_w2(end),
             ];
             let records = events.iter().enumerate();
-            let state = State::fold(records.map(|(record, event)| (record as u64, 1000, event)));
+            let state = folded(records.map(|(record, event)| (record as u64, 1000, event)));
             assert_eq!(state.work("w2").unwrap().sessions().count(), 1);
             assert!(state.limit("harness", 5000).is_some());
             assert!(state.held.contains_key("harness"));
@@ -2419,7 +2436,7 @@ mod tests {
     fn a_session_that_ends_after_the_owner_ended_its_work_is_recorded_and_moves_nothing() {
         let fold = |events: &[Event]| {
             let records = events.iter().enumerate();
-            State::fold(records.map(|(record, event)| (record as u64, 10 * record as u64, event)))
+            folded(records.map(|(record, event)| (record as u64, 10 * record as u64, event)))
         };
         // the visit has no fresh start left, so the end of its session would stop a work that goes on
         let mut events = filed();
@@ -2480,7 +2497,7 @@ mod tests {
         let mut events = filed_with(FLOW, Some("checking"));
         events.extend([ended(0, PASSED), started(1, StartReason::FirstRun), cut]);
         let records = events.iter().enumerate();
-        let state = State::fold(records.map(|(record, event)| (record as u64, 1000, event)));
+        let state = folded(records.map(|(record, event)| (record as u64, 1000, event)));
         assert!(state.limit("checking", 5000).is_some());
         assert_eq!(state.limit("harness", 5000), None);
     }
@@ -2496,7 +2513,7 @@ mod tests {
     fn a_harness_is_held_with_the_reason_of_its_first_hold_until_the_owner_resumes_it() {
         let after = |events: &[Event]| {
             let records = events.iter().enumerate();
-            let state = State::fold(records.map(|(record, event)| (record as u64, 0, event)));
+            let state = folded(records.map(|(record, event)| (record as u64, 0, event)));
             state.held.into_iter().collect::<Vec<_>>()
         };
         let hold = |harness: &str, reason: &str| (harness.to_string(), reason.to_string());
@@ -2668,10 +2685,7 @@ mod tests {
                     file: "factory/remarks/9.md".into(),
                 });
                 events.push(harness_changed("kilo"));
-                events.push(Event::WorkRetried {
-                    work: "w1".into(),
-                    rounds: None,
-                });
+                events.push(retried(None));
                 let work = fold(&events);
                 assert_eq!(
                     (work.status.clone(), work.ready_at),
@@ -2710,10 +2724,7 @@ mod tests {
             },
             flow_changed(FIX, 0),
             ended(0, not_passed()),
-            Event::WorkRetried {
-                work: "w1".into(),
-                rounds: None,
-            },
+            retried(None),
         ]);
         assert_eq!(fold(&events).start_reason(0), StartReason::OwnerCommand);
     }
@@ -2730,10 +2741,7 @@ mod tests {
                 open: Vec::new(),
             },
         });
-        events.push(Event::WorkRetried {
-            work: "w1".into(),
-            rounds: None,
-        });
+        events.push(retried(None));
         let work = fold(&events);
         assert_eq!(work.status, Status::Ready { step: 1 });
         assert_eq!(work.visit(1), 2, "the operation ran and runs again");
@@ -2891,25 +2899,159 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_gives_the_rounds_it_names_also_where_the_new_flow_has_fewer_than_were_used() {
+    fn a_retry_sets_the_limit_it_names_and_one_of_an_older_build_raises_that_of_the_flow() {
+        // two rounds were used when the owner changed to a flow that allows one
         let shorter = FLOW.replace("rounds 2", "rounds 1");
-        for given in [4, 1] {
-            let mut events = reviews_not_passed(3);
-            events.extend([flow_changed(&shorter, 1), ended(1, not_passed())]);
+        let mut events = reviews_not_passed(3);
+        events.extend([flow_changed(&shorter, 1), ended(1, not_passed())]);
+        for (rounds, limit, counted) in [
+            (Some(2), None, (3, 3)),
+            (None, None, (4, 4)),
+            // the rounds alone would give 8
+            (Some(4), Some(9), (9, 9)),
+        ] {
             assert_eq!(fold(&events).status, stopped(1, StopReason::RoundLimit));
             events.push(Event::WorkRetried {
                 work: "w1".into(),
-                rounds: Some(given),
+                rounds,
+                limit,
             });
-            let mut ways_back = 0;
             while fold(&events).status == (Status::Ready { step: 0 }) {
-                ways_back += 1;
                 events.extend([ended(0, PASSED), ended(1, not_passed())]);
             }
-            assert_eq!(ways_back, given);
             let work = fold(&events);
-            assert_eq!(work.status, stopped(1, StopReason::RoundLimit));
-            assert_eq!((work.rounds_used, work.flow.rounds), (2 + given, 2 + given));
+            assert_eq!((work.rounds_used, work.flow.rounds), counted);
+        }
+    }
+
+    #[test]
+    fn the_first_event_that_does_not_apply_is_a_fault_with_the_number_of_its_record() {
+        let w1 = || "w1".to_string();
+        let file = || "factory/answers/1.md".to_string();
+        let answered = || Event::QuestionAnswered {
+            work: w1(),
+            file: file(),
+        };
+        let back = |to| Event::WorkSentBack {
+            work: w1(),
+            to,
+            remark: file(),
+        };
+        let passed = || Event::StepPassedByOwner { work: w1() };
+        let ended_by_owner = || Event::WorkEnded { work: w1() };
+        let cleaned = || Event::WorkCleanedUp {
+            work: w1(),
+            left: Vec::new(),
+        };
+        let stopped_at = |step| Event::StepStopped {
+            work: w1(),
+            step,
+            reason: StopReason::NoWayBack,
+        };
+        let consent = |step| Event::ConsentGiven {
+            work: w1(),
+            step,
+            passed: true,
+            remark: None,
+        };
+        let cut = "flow build";
+        let reason = "line 1: the flow has no `rounds <number>` line";
+        let unread = &format!("the flow of work `w1` does not parse: {reason}");
+        let unread_alone = &format!("the flow does not parse: {reason}");
+        let mut filed_cut = filed();
+        if let Event::WorkFiled { flow, .. } = &mut filed_cut[0] {
+            *flow = cut.into();
+        }
+        let mut filed_nowhere = filed();
+        if let Event::WorkFiled { project, .. } = &mut filed_nowhere[0] {
+            *project = "client".into();
+        }
+        let forbidding = Event::ProjectSet(ProjectData {
+            project: "client".into(),
+            forbidden: vec!["merge".into(), "deploy".into()],
+            ..ProjectData::default()
+        });
+        let instructions = Event::InstructionsSet {
+            project: "client".into(),
+            repository: "api".into(),
+        };
+        let added = Event::FlowAdded {
+            project: None,
+            text: cut.into(),
+        };
+        let (nothing, ready, stopped) = (Vec::new(), filed(), reviews_not_passed(3));
+        let ended_work = [filed(), vec![ended_by_owner()]].concat();
+        let mut cases = vec![
+            (&nothing, added, unread_alone.as_str()),
+            (&nothing, filed_cut.remove(0), unread),
+            (&stopped, flow_changed(cut, 0), unread),
+            (
+                &nothing,
+                forbidding,
+                "project `client` forbids `deploy`, which is not an operation of the factory",
+            ),
+            (&nothing, instructions, "no project `client`"),
+            (&nothing, filed_nowhere.remove(0), "no project `client`"),
+            (&ready, answered(), "work `w1` waits for no answer"),
+            (&ready, retried(None), "work `w1` is not stopped"),
+            (&ready, back(0), "work `w1` is not stopped"),
+            (&ready, passed(), "work `w1` is not stopped"),
+            (&ready, cleaned(), "work `w1` has not ended"),
+            (
+                &ready,
+                flow_changed(FIX, 0),
+                "work `w1` does not wait for the owner",
+            ),
+            (&stopped, flow_changed(FIX, 2), "flow `fix` has no step 2"),
+            (&ended_work, ended_by_owner(), "work `w1` has ended"),
+            (&ended_work, harness_changed("kilo"), "work `w1` has ended"),
+        ];
+        let no_step = "the flow of work `w1` has no step 3";
+        for event in [
+            ended(3, PASSED),
+            unfinished(3, true),
+            stopped_at(3),
+            consent(3),
+        ] {
+            cases.push((&ready, event, no_step));
+        }
+        cases.push((&stopped, back(3), no_step));
+        // each event of a work that the log does not file
+        for event in [
+            ended(0, PASSED),
+            started(0, StartReason::FirstRun),
+            unfinished(0, true),
+            stopped_at(0),
+            answered(),
+            retried(None),
+            back(0),
+            passed(),
+            Event::RemarkSent {
+                work: w1(),
+                file: file(),
+            },
+            Event::FilesAttached {
+                work: w1(),
+                to: file(),
+                files: Vec::new(),
+            },
+            ended_by_owner(),
+            cleaned(),
+            flow_changed(FIX, 0),
+            harness_changed("kilo"),
+            consent(0),
+        ] {
+            cases.push((&nothing, event, "no work `w1`"));
+        }
+        for (before, event, told) in cases {
+            let unknown = Event::RemarkSent {
+                work: "w9".into(),
+                file: file(),
+            };
+            let log = [&before[..], &[event, unknown]].concat();
+            let state = folded((1..).zip(&log).map(|(record, event)| (record, 0, event)));
+            let fault = (before.len() as u64 + 1, told.to_string());
+            assert_eq!(state.fault, Some(fault), "{log:?}");
         }
     }
 
@@ -2917,16 +3059,16 @@ mod tests {
     fn the_flow_changes_only_while_the_work_waits_for_the_owner() {
         let mut events = filed();
         events.push(flow_changed(FIX, 1));
-        let work = fold(&events);
-        assert_eq!(work.flow.name, "build");
-        assert!(commands(&work).is_empty());
+        let state = folded(events.iter().map(|event| (1, 0, event)));
+        assert_eq!(state.works[0].flow.name, "build");
+        assert!(commands(&state.works[0]).is_empty());
 
-        events.push(ended(
+        events[1] = ended(
             0,
             Verdict::FlowProposal {
                 report: "steps/proposal.md".into(),
             },
-        ));
+        );
         events.push(flow_changed(FIX, 1));
         let work = fold(&events);
         assert_eq!(work.flow.name, "fix");
@@ -3068,10 +3210,7 @@ mod tests {
         assert_eq!(left(&moved), build(1), "no session of Review started");
         moved.push(self::started(1, StartReason::FirstRun));
         assert_eq!(left(&moved), None);
-        events.push(Event::WorkRetried {
-            work: "w1".into(),
-            rounds: None,
-        });
+        events.push(retried(None));
         assert_eq!(
             left(&events),
             build(1),
