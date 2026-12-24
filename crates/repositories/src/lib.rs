@@ -11,7 +11,7 @@ const BUNDLE_DIRECTORY: &str = "/factory/bundle";
 const BUNDLE: &str = "/factory/bundle/handed.bundle";
 pub const GIT: &str = "/usr/bin/git";
 const CREDENTIAL: &str = "/factory/credential";
-const GIT_ENVIRONMENT: [(&str, &str); 4] = [
+pub const GIT_ENVIRONMENT: [(&str, &str); 4] = [
     ("GIT_CONFIG_NOSYSTEM", "1"),
     ("GIT_CONFIG_GLOBAL", "/dev/null"),
     ("GIT_TERMINAL_PROMPT", "0"),

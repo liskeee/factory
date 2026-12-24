@@ -1003,7 +1003,7 @@ mod tests {
     }
 
     #[test]
-    fn a_push_that_failed_for_a_while_is_no_refusal_of_the_hosting() {
+    fn a_push_that_failed_for_a_while_or_that_the_executor_refused_is_no_refusal_of_the_hosting() {
         let (root, listener, executor) = played("push");
         let repository = HostedRepository {
             name: "api".into(),
@@ -1032,6 +1032,14 @@ mod tests {
             pushed(PushReport::Rejected { reason: reason() }),
             Ok(Err(HostingError::Refused(reason())))
         );
+        // by this error the work waits for an executor
+        let failure = Failure {
+            code: "executor-failed".into(),
+            description: reason(),
+            retry_safe: false,
+            problems: Vec::new(),
+        };
+        assert_eq!(pushed(PushReport::Refused { failure }), Err(reason()));
         let _ = std::fs::remove_dir_all(root);
     }
 

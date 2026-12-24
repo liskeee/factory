@@ -68,6 +68,10 @@ pub fn program(factory: &Factory, name: &str, script: &str) {
     assert!(installed.unwrap().success());
 }
 
+// a `git` in `bin` that tells a version of the test; the executor also reads the commit identity with it
+pub const GIT: &str = r#"[ "$*" = --version ] && echo "git version 2.47.3" && exit
+exec /usr/bin/git "$@""#;
+
 fn scene_file(factory: &Factory, name: &str) -> String {
     read(&factory.path(&format!("scenes/{name}")))
 }
@@ -2188,6 +2192,7 @@ fn the_machine_stops_a_work_for_its_identity_a_host_tool_and_a_toolchain_until_t
     let ran = read(&factory.path("ran"));
     let started = [
         "none gh auth token --hostname github.com",
+        "none git --version",
         "none git config --global --get user.email",
         "none git config --global --get user.name",
         "none mise install --yes fake@1.0",
@@ -2205,6 +2210,72 @@ fn the_machine_stops_a_work_for_its_identity_a_host_tool_and_a_toolchain_until_t
             .contains(&format!("recorded api {base}; session strong, first, ")),
         "{show}"
     );
+}
+
+#[test]
+fn a_work_waits_on_a_machine_that_is_not_ready_and_walks_on_once_the_owner_mended_it() {
+    let root =
+        std::env::temp_dir().join(format!("factory-executor-not-ready-{}", std::process::id()));
+    let Some(factory) = Factory::start_processes_with(
+        "executor-not-ready",
+        &[("PATH", root.join("bin").display().to_string())],
+        &[],
+    ) else {
+        return;
+    };
+    let old_git = GIT.replace("2.47.3", "2.30.0");
+    program(&factory, "git", &old_git);
+    set_up(&factory);
+    scene(
+        &factory,
+        1,
+        r#"printf '{"verdict":"question","questions":[{"question":"Email or push?"}]}' > "$result""#,
+    );
+    let waiting = |fault: &str| {
+        format!(
+            "status: waiting for an executor at Plan: this machine runs no isolated execution: {fault}; see factory check\n"
+        )
+    };
+    let started = || {
+        let events = read(&factory.path("data/factory/workspace/events.jsonl"));
+        events.matches("session-started").count()
+    };
+
+    factory.note("The Git of the machine is older than the minimum, so the work waits for an executor and no session starts.");
+    let old = "git: 2.30.0 is older than the minimum 2.32.0";
+    let run = file_build_work(&factory, REQUEST);
+    assert_eq!(run.status, 12, "{}{}", run.stdout, run.stderr);
+    assert!(run.stdout.contains(&waiting(old)), "{}", run.stdout);
+
+    factory.note("The engine and the executor answer the owner meanwhile.");
+    let list = factory.ok(&["work", "list"]);
+    assert!(
+        list.starts_with("w1  bookshop  build  stand-in  "),
+        "{list}"
+    );
+    let check = factory.ok(&["check"]);
+    assert!(check.contains(&format!("failed   {old}\n")), "{check}");
+
+    factory.note("With no Git at all the work names that, and no commit identity.");
+    fs::remove_file(factory.path("bin/git")).unwrap();
+    show_until(
+        &factory,
+        &waiting("git: cannot be started: No such file or directory (os error 2)"),
+    );
+    assert!(!factory.path("scenes/sessions").exists());
+    assert_eq!(started(), 0);
+
+    factory.note("The owner installs a newer Git, and the work walks on with no other command and no program started again.");
+    program(&factory, "git", GIT);
+    let show = show_until(&factory, "status: waiting for the owner's answer at Plan\n");
+    assert!(show.contains("; session strong, first, "), "{show}");
+    assert_eq!(started(), 1, "{show}");
+
+    factory.note("The old Git is back as the owner answers, and no session starts on it.");
+    program(&factory, "git", &old_git);
+    let answered = factory.exits(12, &["answer", "--wait", "w1", "Email."]);
+    assert!(answered.contains(&waiting(old)), "{answered}");
+    assert_eq!(started(), 1, "{answered}");
 }
 
 #[test]

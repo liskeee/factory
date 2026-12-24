@@ -5,12 +5,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::executor::{hold_execution, program};
+use crate::executor::{GIT, hold_execution, program};
 use crate::support::{Factory, read};
-
-// the executor also reads the commit identity with it
-const GIT: &str = r#"[ "$*" = --version ] && echo "git version 2.47.3" && exit
-exec /usr/bin/git "$@""#;
 
 // an executor whose PATH is `bin` of the scenario alone, with a `gh` that has no login, and whose home is `home`
 fn start(name: &str) -> Option<Factory> {

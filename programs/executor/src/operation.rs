@@ -11,7 +11,7 @@ use contracts::{
 use repositories::{Fetched, Push, Pushed};
 use sandbox::Mediation;
 
-use crate::{Options, locks, session};
+use crate::{Options, locks, readiness, session};
 
 pub const HOST: &str = "github.com";
 
@@ -51,6 +51,13 @@ pub fn prepare(options: &Options, order: &PrepareOrder) -> PrepareReport {
             failure: refusal(missing),
         };
     }
+    // before the identity is read: the owner of a machine with no Git would be told to set one
+    if let Err(error) = readiness::gate() {
+        let error = failed(&order.work, readiness::NO_EXECUTION.into(), &error);
+        return PrepareReport::Refused {
+            failure: failure(error),
+        };
+    }
     let stopped = |stop| PrepareReport::Stopped { stop };
     if crate::session::identity().is_none() {
         return stopped(MachineStop::NoCommitIdentity);
@@ -71,11 +78,8 @@ pub fn prepare(options: &Options, order: &PrepareOrder) -> PrepareReport {
     match heads(options, order) {
         Ok(Ok(heads)) => PrepareReport::Prepared { heads },
         Ok(Err(report)) => report,
-        Err((code, description)) => PrepareReport::Refused {
-            failure: Failure {
-                code: code.into(),
-                ..refusal(description)
-            },
+        Err(error) => PrepareReport::Refused {
+            failure: failure(error),
         },
     }
 }
@@ -168,11 +172,8 @@ pub fn push(options: &Options, order: &PushOrder) -> PushReport {
         Ok(Pushed::Failed(reason)) => PushReport::Failed {
             reason: contracts::escaped(&reason),
         },
-        Err((code, description)) => PushReport::Refused {
-            failure: Failure {
-                code: code.into(),
-                ..refusal(description)
-            },
+        Err(error) => PushReport::Refused {
+            failure: failure(error),
         },
     }
 }
@@ -198,6 +199,8 @@ fn pushed(options: &Options, order: &PushOrder) -> Result<Pushed, (&'static str,
             contracts::escaped(&order.branch)
         )));
     }
+    readiness::gate()
+        .map_err(|error| failed(&order.work, readiness::NO_EXECUTION.into(), &error))?;
     let token = match hosting_token() {
         Ok(token) => token,
         Err(refusal) => return Ok(Pushed::Rejected(refusal)),
@@ -331,8 +334,16 @@ fn refusal(description: String) -> Failure {
     }
 }
 
-// The refusal for an error of an isolated Git. An end that could not be confirmed is told by its
-// type alone and names the work.
+// The refusal of an order with the code and the description that `failed` gives.
+fn failure((code, description): (&str, String)) -> Failure {
+    Failure {
+        code: code.into(),
+        ..refusal(description)
+    }
+}
+
+// The refusal for an error of the gate or of an isolated Git. An end that could not be confirmed is told by its type
+// alone and names the work.
 fn failed(work: &str, context: String, error: &io::Error) -> (&'static str, String) {
     match sandbox::unresolved(error) {
         Some(_) => (
@@ -435,6 +446,10 @@ mod tests {
 
     #[test]
     fn a_harness_with_no_program_or_no_login_here_is_refused_before_the_machine_is_asked() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
         if std::env::var_os("GIT_CONFIG_GLOBAL").is_none_or(|config| config != "/dev/null") {
             // this test once more, on a machine with no commit identity
             let name = "operation::tests::a_harness_with_no_program_or_no_login_here_is_refused_before_the_machine_is_asked";

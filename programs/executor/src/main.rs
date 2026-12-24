@@ -252,6 +252,7 @@ fn status_after(written: io::Result<()>, refused: Option<Failure>) -> Option<i32
 
 #[cfg(test)]
 mod tests {
+    use std::io::BufRead;
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::Path;
     use std::process::Command;
@@ -288,6 +289,19 @@ mod tests {
             "folder": [], "standing_answers": "", "instructions": [], "earlier": [],
         }))
         .unwrap()
+    }
+
+    // the orders that start an isolated execution: the preparation of a session, a push and a session of w1
+    fn isolated_orders() -> [serde_json::Value; 3] {
+        let session = Order::RunSession(Box::new(session_order(serde_json::json!([]))));
+        [
+            serde_json::json!({"order": "prepare-work", "work": "w1", "harness": session::STAND_IN,
+                "configuration": null, "toolchains": [], "host_tools": [],
+                "repositories": [{"name": "api", "address": "github:owner/api", "base": "main"}]}),
+            serde_json::json!({"order": "push-branch", "work": "w1", "repository": "api",
+                "commit": "0".repeat(40), "slug": "owner/api", "branch": "factory/main/w1"}),
+            serde_json::to_value(session).unwrap(),
+        ]
     }
 
     // the mirror of github:owner/api with one commit and no remote, which the executor takes as it is
@@ -452,7 +466,24 @@ mod tests {
     fn an_end_that_could_not_be_confirmed_counts_also_at_a_preparation_and_at_a_push() {
         if let Ok(order) = std::env::var("FACTORY_TEST_UNCONFIRMED") {
             // this process takes the orphans of its executions and reaps none, so the init of each stays there
-            rustix::process::set_child_subreaper(Some(rustix::process::getpid())).unwrap();
+            let take_orphans = || {
+                let own = Some(rustix::process::getpid());
+                rustix::process::set_child_subreaper(own).unwrap();
+            };
+            match std::env::var_os("FACTORY_TEST_FIRST_GIT") {
+                None => take_orphans(),
+                // only from the first Git of the order on, which waits at its configuration, a pipe until then
+                Some(config) => {
+                    thread::spawn(move || {
+                        let pipe = File::options().write(true).open(&config).unwrap();
+                        // every later read finds a file
+                        fs::remove_file(&config).unwrap();
+                        fs::write(&config, "").unwrap();
+                        take_orphans();
+                        drop(pipe);
+                    });
+                }
+            }
             let state = std::env::current_dir().unwrap();
             let options = Options {
                 state,
@@ -467,41 +498,120 @@ mod tests {
             return;
         }
         let state = options("unconfirmed").state;
-        // each order runs its first Git in one of these, without a network, and never gets past it
-        for place in [
+        // a preparation and a push run their first Git in one of these, without a network, and never get past it
+        let [mirror, handed_over] = [
             "mirrors/github/owner/api.git",
             "works/w1/verification/api.git",
-        ] {
-            fs::create_dir_all(state.join(place)).unwrap();
-            fs::write(state.join(place).join("HEAD"), "").unwrap();
-        }
+        ]
+        .map(|place| {
+            let place = state.join(place);
+            fs::create_dir_all(place.join("objects")).unwrap();
+            fs::create_dir(place.join("refs")).unwrap();
+            fs::write(place.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            let config = place.join("config");
+            let mode = Mode::RUSR | Mode::WUSR;
+            rustix::fs::mknodat(CWD, &config, FileType::Fifo, mode, 0).unwrap();
+            Some(config)
+        });
         let identity = "[user]\nname = test\nemail = test@localhost\n";
         fs::write(state.join("gitconfig"), identity).unwrap();
         program(&state, "gh", "#!/bin/sh\necho token\n");
         let name =
             "tests::an_end_that_could_not_be_confirmed_counts_also_at_a_preparation_and_at_a_push";
-        let carried_out = |order: serde_json::Value| {
+        let carried_out = |order: &serde_json::Value, first_git: Option<PathBuf>, at: &str| {
             // this test once more, in a process that ends as the executor does
             let ran = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", name])
                 .current_dir(&state)
                 .env("FACTORY_TEST_UNCONFIRMED", order.to_string())
+                .envs(first_git.map(|config| ("FACTORY_TEST_FIRST_GIT", config)))
                 .env("GIT_CONFIG_GLOBAL", state.join("gitconfig"))
                 .env("PATH", format!("{}:/usr/bin:/bin", state.display()))
                 .output()
                 .unwrap();
-            let told = String::from_utf8_lossy(&ran.stdout);
+            let told = String::from_utf8_lossy(&ran.stderr);
             assert_eq!(ran.status.code(), Some(10), "{order}: {told}");
+            let unconfirmed = format!("work w1: {at}: unresolved execution: ");
+            assert!(told.contains(&unconfirmed), "{order}: {told}");
         };
-        let prepare = serde_json::json!({"order": "prepare-work", "work": "w1", "harness": session::STAND_IN,
-            "configuration": null, "toolchains": [], "host_tools": [],
-            "repositories": [{"name": "api", "address": "github:owner/api", "base": "main"}]});
-        let push = serde_json::json!({"order": "push-branch", "work": "w1", "repository": "api",
-            "commit": "0".repeat(40), "slug": "owner/api", "branch": "factory/main/w1"});
+        let [prepare, push, session] = isolated_orders();
+        // where nothing is confirmed from the start on, the order is refused for the execution of its gate
+        let gate = "this machine runs no isolated execution";
         thread::scope(|scope| {
-            scope.spawn(|| carried_out(prepare));
-            carried_out(push);
+            for (order, first_git, at) in [
+                (&prepare, None, gate),
+                (&push, None, gate),
+                (&session, None, gate),
+                (&prepare, mirror, "cannot refresh the mirror of api"),
+                (&push, handed_over, "cannot push api"),
+            ] {
+                let carried_out = &carried_out;
+                scope.spawn(move || carried_out(order, first_git, at));
+            }
         });
         fs::remove_dir_all(&state).unwrap();
+    }
+
+    #[test]
+    fn a_machine_that_is_not_ready_refuses_the_orders_of_an_isolated_execution_and_no_other() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let options = options("old-git");
+        // without a commit that was handed over a push ends before it starts anything
+        let handed_over = options.state.join("works/w1/verification/api.git");
+        fs::create_dir_all(&handed_over).unwrap();
+        fs::write(handed_over.join("HEAD"), "").unwrap();
+        if std::env::var_os("FACTORY_TEST_OLD_GIT").is_none() {
+            // this test once more, in a process that finds this `git` and no other program
+            let git = "#!/bin/sh\n[ \"$*\" = --version ] && echo git version 2.30.0\n";
+            program(&options.state, "git", git);
+            let name = "tests::a_machine_that_is_not_ready_refuses_the_orders_of_an_isolated_execution_and_no_other";
+            let ran = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env("FACTORY_TEST_OLD_GIT", "")
+                .env("PATH", &options.state)
+                .output()
+                .unwrap();
+            let told = String::from_utf8_lossy(&ran.stdout);
+            assert!(told.contains("test result: ok. 1 passed"), "{told}");
+            return fs::remove_dir_all(&options.state).unwrap();
+        }
+        let report = |order| {
+            let (engine, connection) = UnixStream::pair().unwrap();
+            let order = serde_json::from_value(order).unwrap();
+            carry_out(&options, order, connection).unwrap();
+            let mut report = String::new();
+            BufReader::new(engine).read_line(&mut report).unwrap();
+            report
+        };
+        let refused = r#":"refused","failure":{"code":"executor-failed","description":"this machine runs no isolated execution: git: 2.30.0 is older than the minimum 2.32.0; see factory check""#;
+        for order in isolated_orders() {
+            let report = report(order);
+            assert!(report.contains(refused), "{report}");
+        }
+        // an order that lacks its harness or its commit names that, and not the machine
+        let [mut prepare, mut push, mut session] = isolated_orders();
+        prepare["harness"] = session::CLAUDE_CODE.into();
+        session["harness"] = session::CLAUDE_CODE.into();
+        push["repository"] = "web".into();
+        let no_program = "\"no location of the program of claude-code is named on this machine";
+        let no_commit = "\"no commit of web was handed over on this machine";
+        for (order, missing) in [
+            (prepare, no_program),
+            (session, no_program),
+            (push, no_commit),
+        ] {
+            let report = report(order);
+            assert!(report.contains(missing), "{report}");
+        }
+        let read = serde_json::json!({"order": "read-unfinished", "work": "w1", "path": null});
+        let found = "{\"unfinished\":\"found\",\"files\":[],\"asked\":null}\n";
+        assert_eq!(report(read), found);
+        let ended = report(serde_json::json!({"order": "end-work", "work": "w1"}));
+        assert_eq!(ended, "{\"end\":\"removed\"}\n");
+        assert!(!options.state.join("works/w1").exists());
+        fs::remove_dir_all(&options.state).unwrap();
     }
 }

@@ -1,5 +1,5 @@
 // The readiness check of this machine, `factory check`. It only reports: a fault it finds stops a work by a rule of its
-// own.
+// own. For its first three subjects that rule is the gate below, which every order of an isolated execution must pass.
 
 use std::fs;
 use std::io;
@@ -19,15 +19,13 @@ const MINIMUM_KERNEL: &str = "6.8";
 const MINIMUM_BUBBLEWRAP: &str = "0.9.0";
 const MINIMUM_GIT: &str = "2.32.0";
 
+// the words before the error of the gate in the refusal of an order
+pub const NO_EXECUTION: &str = "this machine runs no isolated execution";
+
+// a subject of the check, with what it told or its fault
+type Subject = (&'static str, Result<String, String>);
+
 pub fn check(options: &Options) -> Reply {
-    let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-    let empty = Execution {
-        program: "/usr/bin/true".into(),
-        ..Execution::default()
-    };
-    // shortcut: a program of the machine that does not end holds its check, and a thread of the executor, for good; give
-    // these programs a time limit once one is seen to hang
-    let answer = |program: &str| run_unisolated(Command::new(program).arg("--version"));
     let git = answer("git");
     let identity = match session::identity() {
         Some((name, email)) => Ok(format!("{name} <{email}>")),
@@ -44,26 +42,12 @@ pub fn check(options: &Options) -> Reply {
         let arguments = ["api", "--hostname", HOST, "--silent", "rate_limit"];
         run_unisolated_within(Command::new("gh").args(arguments), Duration::from_secs(60))
     });
-    let subjects = [
-        (
-            "user namespaces",
-            user_namespaces(&release, || sandbox::run(&empty)),
-        ),
-        (
-            "bubblewrap",
-            present("bubblewrap", BUBBLEWRAP)
-                .and_then(|()| installed(answer(BUBBLEWRAP), MINIMUM_BUBBLEWRAP)),
-        ),
-        (
-            "git",
-            // the one that every operation on a repository runs
-            present("git", repositories::GIT).and_then(|()| installed(git, MINIMUM_GIT)),
-        ),
+    let subjects = isolation(empty_execution, git).into_iter().chain([
         // any version of mise will do
         ("mise", installed(mise, "0")),
         ("gh", gh),
         ("commit identity", identity),
-    ];
+    ]);
     let checks: Vec<ReadinessCheck> = subjects
         .map(|(subject, found)| {
             let told = match found {
@@ -72,7 +56,6 @@ pub fn check(options: &Options) -> Reply {
             };
             (subject.to_string(), told)
         })
-        .into_iter()
         .chain(programs::checked(options))
         .map(|(subject, (outcome, description))| ReadinessCheck {
             subject,
@@ -84,6 +67,56 @@ pub fn check(options: &Options) -> Reply {
         ready: checks.iter().all(|check| check.outcome != "failed"),
         checks,
     }
+}
+
+// Asked at every order of an isolated execution, with nothing kept from the one before, so that a work walks on once
+// the owner mended the machine. The error names the first subject that fails. An end of the empty execution that could
+// not be confirmed keeps its type instead, by which the order is refused and the executor ends.
+pub fn gate() -> io::Result<()> {
+    let mut unresolved = None;
+    let probe = || empty_execution().inspect_err(|error| unresolved = sandbox::unresolved(error));
+    for (subject, found) in isolation(probe, answer("git")) {
+        if let Err(fault) = found {
+            return Err(match unresolved {
+                Some(unresolved) => io::Error::other(unresolved),
+                None => io::Error::other(format!("{subject}: {fault}; see factory check")),
+            });
+        }
+    }
+    Ok(())
+}
+
+// What every isolated execution needs of this machine. `git` is what its Git answered to `--version`.
+fn isolation(probe: impl FnOnce() -> io::Result<Ran>, git: io::Result<Output>) -> [Subject; 3] {
+    let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    [
+        ("user namespaces", user_namespaces(&release, probe)),
+        (
+            "bubblewrap",
+            present("bubblewrap", BUBBLEWRAP)
+                .and_then(|()| installed(answer(BUBBLEWRAP), MINIMUM_BUBBLEWRAP)),
+        ),
+        (
+            "git",
+            // the one that every operation on a repository runs
+            present("git", repositories::GIT).and_then(|()| installed(git, MINIMUM_GIT)),
+        ),
+    ]
+}
+
+fn empty_execution() -> io::Result<Ran> {
+    sandbox::run(&Execution {
+        program: "/usr/bin/true".into(),
+        ..Execution::default()
+    })
+}
+
+// shortcut: a program of the machine that does not end holds its check or its order, and a thread of the executor, for
+// good; give these programs a time limit once one is seen to hang
+fn answer(program: &str) -> io::Result<Output> {
+    // with a fault in the owner's configuration Git tells no version, and no operation on a repository reads that file
+    let environment = repositories::GIT_ENVIRONMENT;
+    run_unisolated(Command::new(program).arg("--version").envs(environment))
 }
 
 // `probe` runs an empty isolated execution, which bubblewrap starts in a user namespace of its own.
@@ -109,7 +142,8 @@ fn user_namespaces(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             Err("cannot be verified without bubblewrap".into())
         }
-        // an end that cannot be confirmed is only told too: the check has no order to refuse and stops nothing
+        // an end that cannot be confirmed is only told too: the check has no order to refuse and stops nothing, and the
+        // gate looks at the error itself
         Err(error) => Err(format!("an empty isolated execution failed: {error}")),
     }
 }
@@ -317,6 +351,29 @@ mod tests {
         }
     }
 
+    // arguments of bubblewrap that put a file in the place of one of this machine
+    const KERNEL: [&str; 3] = ["--ro-bind", "osrelease", "/proc/sys/kernel/osrelease"];
+    const BWRAP: [&str; 3] = ["--ro-bind", "bwrap", BUBBLEWRAP];
+    const NO_GIT: [&str; 3] = ["--ro-bind", "/dev/null", repositories::GIT];
+
+    // Runs a test of this file once more, on this machine as the arguments of bubblewrap change it and with the
+    // directory alone on the PATH, and gives what the test printed.
+    fn on_a_machine(directory: &Path, arguments: &[&str], test: &str) -> String {
+        let ran = Command::new(BUBBLEWRAP)
+            .current_dir(directory)
+            .args(["--dev-bind", "/", "/"])
+            .args(arguments)
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg(format!("readiness::tests::{test}"))
+            .env("FACTORY_TEST_MACHINE", "")
+            .env("GIT_DIR", "/nowhere")
+            .env("PATH", directory)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&ran.stdout).into_owned()
+    }
+
     #[test]
     fn the_check_judges_the_machine_it_runs_on() {
         let options = crate::tests::options("machine");
@@ -340,22 +397,9 @@ mod tests {
             ),
         ] {
             fs::write(state.join("osrelease"), release).unwrap();
-            // this test once more, on a machine where these files stand in for its own
-            let ran = Command::new(BUBBLEWRAP)
-                .current_dir(&state)
-                .args(["--dev-bind", "/", "/"])
-                .args(["--ro-bind", "osrelease", "/proc/sys/kernel/osrelease"])
-                .args(["--ro-bind", "bwrap", BUBBLEWRAP])
-                .args(["--ro-bind", "/dev/null", repositories::GIT])
-                .arg(std::env::current_exe().unwrap())
-                .args(["--exact", "--nocapture"])
-                .arg("readiness::tests::the_check_judges_the_machine_it_runs_on")
-                .env("FACTORY_TEST_MACHINE", "")
-                .env("GIT_DIR", "/nowhere")
-                .env("PATH", &state)
-                .output()
-                .unwrap();
-            let told = String::from_utf8_lossy(&ran.stdout);
+            let machine = [KERNEL, BWRAP, NO_GIT].concat();
+            let test = "the_check_judges_the_machine_it_runs_on";
+            let told = on_a_machine(&state, &machine, test);
             for (subject, description) in [
                 ("user namespaces", fault),
                 ("bubblewrap", "0.8.0 is older than the minimum 0.9.0"),
@@ -371,6 +415,65 @@ mod tests {
                 assert!(told.contains(&failed), "{failed} is missing in {told}");
             }
         }
+        fs::remove_dir_all(&state).unwrap();
+    }
+
+    #[test]
+    fn the_gate_names_the_first_subject_that_fails_and_passes_where_all_three_hold() {
+        if std::env::var_os("FACTORY_TEST_MACHINE").is_some() {
+            // nothing that this process found may count at its next question: it asks with the old bubblewrap, a newer
+            // one, one that starts nothing and the old one again
+            let old = fs::read_to_string("bwrap").unwrap();
+            let newer = old.replace("0.8.0", "0.9.0");
+            for bwrap in [old.as_str(), &newer, "#!/bin/sh\n", &old] {
+                fs::write("bwrap", bwrap).unwrap();
+                println!("{:?}", gate().map_err(|error| error.to_string()));
+            }
+            return;
+        }
+        if !sandbox::available() {
+            eprintln!("skipped: {BUBBLEWRAP} is missing");
+            return;
+        }
+        let state = crate::tests::options("gate").state;
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("osrelease"), "6.7.0").unwrap();
+        // an old bubblewrap that runs executions all the same, with the one of this machine
+        let own = state.join("own-bwrap");
+        let own = own.to_str().unwrap();
+        let bwrap = format!(
+            "#!/bin/sh\n[ \"$1\" = --version ] && echo bubblewrap 0.8.0 && exit\nexec {own} \"$@\"\n"
+        );
+        crate::tests::program(&state, "bwrap", &bwrap);
+        let old = [["--ro-bind", BUBBLEWRAP, own], BWRAP, NO_GIT].concat();
+        let test = "the_gate_names_the_first_subject_that_fails_and_passes_where_all_three_hold";
+        let no_user_namespaces = ["--unshare-user", "--disable-userns"];
+        let kernel = "user namespaces: kernel 6.7 is older than the minimum 6.8";
+        // the rest is told by bubblewrap, and each version has its own words
+        let execution = "user namespaces: an empty isolated execution failed: bubblewrap did not start the execution ";
+        let bubblewrap = "bubblewrap: 0.8.0 is older than the minimum 0.9.0";
+        let git = "git: no git at /usr/bin/git";
+        for (machine, faults) in [
+            ([&KERNEL[..], &old].concat(), [kernel; 4]),
+            ([&no_user_namespaces[..], &old].concat(), [execution; 4]),
+            (old, [bubblewrap, git, execution, bubblewrap]),
+        ] {
+            let told = on_a_machine(&state, &machine, test);
+            let mut answers = told.split("Err(\"").skip(1);
+            for fault in faults {
+                let answer = answers.next().unwrap_or_default();
+                assert!(
+                    answer.starts_with(fault) && answer.contains("; see factory check\")"),
+                    "{fault} is missing in {told}"
+                );
+            }
+        }
+        // the Git of this machine, whose owner left a fault in the global configuration
+        std::os::unix::fs::symlink(repositories::GIT, state.join("git")).unwrap();
+        fs::write(state.join("gitconfig"), "[alias\n").unwrap();
+        let owner = ["--setenv", "GIT_CONFIG_GLOBAL", "gitconfig"];
+        let told = on_a_machine(&state, &owner, test);
+        assert_eq!(told.matches("Ok(())").count(), 4, "{told}");
         fs::remove_dir_all(&state).unwrap();
     }
 

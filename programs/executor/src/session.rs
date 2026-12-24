@@ -22,7 +22,7 @@ use sessions::{
     Observation, REMINDER, SessionRepository, SkillDelivery, StandInHarness, StandInSession, Usage,
 };
 
-use crate::{Options, locks};
+use crate::{Options, locks, readiness};
 
 const SILENT: &str = "the session showed no sign of life for 30 minutes";
 const STEPS: &str = "steps";
@@ -434,6 +434,7 @@ fn run_session(
         return Err(format!("refused the branch {}", contracts::escaped(&order.branch)).into());
     }
     let harness = harness(options, &order.harness, order.configuration.as_deref())?;
+    readiness::gate().map_err(|error| failed(readiness::NO_EXECUTION, error))?;
     let identity = identity().ok_or("this machine has no commit identity")?;
     let toolchains = toolchains(&options.state, &order.toolchains)
         .map_err(|(toolchain, cause)| format!("the install of {toolchain} failed: {cause}"))?;
@@ -444,13 +445,6 @@ fn run_session(
         })?,
         _ => Vec::new(),
     };
-    if !sandbox::available() {
-        return Err(format!(
-            "sessions run only under isolation, and {} is missing",
-            sandbox::BUBBLEWRAP
-        )
-        .into());
-    }
     let root = options.state.join("works").join(name(&order.work)?);
     let layout = Layout {
         folder: root.join("folder"),
