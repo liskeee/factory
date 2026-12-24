@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::messages::{Asked, Failure, ProtocolRange, RepositoryCommit};
 
-pub const MACHINE_PROTOCOL_MIN: u32 = 16;
-pub const MACHINE_PROTOCOL_MAX: u32 = 16;
+pub const MACHINE_PROTOCOL_MIN: u32 = 17;
+pub const MACHINE_PROTOCOL_MAX: u32 = 17;
 pub const FILE_LIMIT: u64 = 20_000_000;
 pub const FOLDER_LIMIT: u64 = 200_000_000;
 
@@ -214,7 +214,9 @@ pub struct SessionOrder {
     pub harness: String,
     // the text of a configuration the owner added; none for a harness built into the factory
     pub configuration: Option<String>,
-    pub class: String,
+    // what the class of the step means on the harness, as the engine resolved it; none: the default of the harness
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub note: Option<String>,
     pub skill: Option<String>,
     pub skills: Vec<FolderFile>,
@@ -342,12 +344,29 @@ pub enum SessionReport {
 mod tests {
     use super::*;
 
+    const SESSION_ORDER: &str = r#"{"order":"run-session","work":"w1","step":"Build","visit":1,"harness":"codex","configuration":null,"model":"gpt-6-luna","effort":"low","note":null,"skill":null,"skills":[],"request":"","start":{"start":"first"},"branch":"factory/main/w1","toolchains":[],"reason":null,"answered":[],"repositories":[],"folder":[],"standing_answers":"","instructions":[],"earlier":[]}"#;
+
     #[test]
     fn an_order_with_an_unknown_field_is_rejected() {
-        let order = r#"{"order":"run-session","work":"w1","step":"Build","visit":1,"harness":"stand-in","configuration":null,"class":"fast","note":null,"skill":null,"skills":[],"request":"","start":{"start":"first"},"branch":"factory/main/w1","toolchains":[],"reason":null,"answered":[],"repositories":[],"folder":[],"standing_answers":"","instructions":[],"earlier":[]}"#;
-        assert!(serde_json::from_str::<Order>(order).is_ok());
-        let unknown = order.replace(r#""visit":1"#, r#""visit":1,"login":"any""#);
+        assert!(serde_json::from_str::<Order>(SESSION_ORDER).is_ok());
+        let unknown = SESSION_ORDER.replace(r#""visit":1"#, r#""visit":1,"login":"any""#);
         assert!(serde_json::from_str::<Order>(&unknown).is_err());
+    }
+
+    #[test]
+    fn the_order_of_a_session_carries_the_model_and_the_effort_where_it_has_them_and_no_class() {
+        let both = r#""model":"gpt-6-luna","effort":"low""#;
+        for fields in [
+            both,
+            r#""model":"gpt-6-luna","effort":null"#,
+            r#""model":null,"effort":null"#,
+        ] {
+            let order = SESSION_ORDER.replace(both, fields);
+            let read: Order = serde_json::from_str(&order).unwrap();
+            assert_eq!(serde_json::to_string(&read).unwrap(), order);
+        }
+        let class = SESSION_ORDER.replace(both, &format!(r#""class":"fast",{both}"#));
+        assert!(serde_json::from_str::<Order>(&class).is_err());
     }
 
     #[test]

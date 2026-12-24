@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::event::{
-    Asked, Conflict, Event, ProjectData, ProjectRepository, RecordedCommit, RecordedPullRequest,
-    Usage, Verdict, WorkRepository,
+    Asked, ClassEntry, Conflict, Event, ProjectData, ProjectRepository, RecordedCommit,
+    RecordedPullRequest, Usage, Verdict, WorkRepository,
 };
 use crate::flow::{Flow, LIBRARY, Operation, StepKind};
 
@@ -658,6 +658,8 @@ pub struct State {
     pub harnesses: BTreeMap<String, String>,
     // the session limits the owner set in place of those of the configurations, each by the name of its harness
     pub session_limits: BTreeMap<String, u32>,
+    // the entries of the class tables the owner set in place of those of the configurations, each by its harness and class
+    pub class_entries: BTreeMap<(String, String), ClassEntry>,
     // the last limit of each harness that cut a session, by its name; it may be over
     pub limits: BTreeMap<String, Limit>,
     // why each held harness is held, by its name
@@ -819,6 +821,16 @@ impl State {
                 match limit {
                     Some(limit) => self.session_limits.insert(harness, limit),
                     None => self.session_limits.remove(&harness),
+                };
+            }
+            Event::HarnessClassSet {
+                harness,
+                class,
+                entry,
+            } => {
+                match entry {
+                    Some(entry) => self.class_entries.insert((harness, class), entry),
+                    None => self.class_entries.remove(&(harness, class)),
                 };
             }
             Event::SkillAdded { project, skill } => {
@@ -2001,6 +2013,44 @@ mod tests {
         assert_eq!(limits(&events), BTreeMap::from([codex.clone(), kilo]));
         events.push(set("kilo", None));
         assert_eq!(limits(&events), BTreeMap::from([codex]));
+    }
+
+    #[test]
+    fn the_last_entry_the_owner_set_for_a_class_of_a_harness_holds_until_it_is_withdrawn() {
+        let entry = |model: &str, effort: Option<&str>| ClassEntry {
+            model: model.into(),
+            effort: effort.map(str::to_string),
+        };
+        let set = |harness: &str, class: &str, entry| Event::HarnessClassSet {
+            harness: harness.into(),
+            class: class.into(),
+            entry,
+        };
+        let entries = |events: &[Event]| {
+            let records = events.iter().enumerate();
+            State::fold(records.map(|(record, event)| (record as u64, 0, event))).class_entries
+        };
+        let of = |harness: &str, class: &str| (harness.to_string(), class.to_string());
+        let mut events = vec![
+            set("kilo", "fast", Some(entry("k/first", Some("high")))),
+            set("codex", "fast", Some(entry("c/fast", Some("low")))),
+            set("kilo", "strong", Some(entry("k/strong", None))),
+            set("kilo", "fast", Some(entry("k/second", None))),
+            Event::HarnessAdded {
+                harness: "kilo".into(),
+                text: "again".into(),
+            },
+        ];
+        let mut held = BTreeMap::from([
+            (of("codex", "fast"), entry("c/fast", Some("low"))),
+            (of("kilo", "strong"), entry("k/strong", None)),
+            // the effort of the entry before it goes with that entry
+            (of("kilo", "fast"), entry("k/second", None)),
+        ]);
+        assert_eq!(entries(&events), held);
+        events.push(set("kilo", "fast", None));
+        held.remove(&of("kilo", "fast"));
+        assert_eq!(entries(&events), held);
     }
 
     #[test]

@@ -11,9 +11,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sessions::AcpConfiguration;
 
 use domain::{
-    Cause, Command, Conflict, Entry, Event, FACTORY_PART, Flow, Operation, Project, ProjectData,
-    ProjectRepository, REQUEST_FILE, RecordedCommit, RecordedPullRequest, STEPS_PART, StartReason,
-    State, Status, Step, StepKind, StopReason, Usage, Verdict, Work, WorkRepository,
+    CLASSES, Cause, ClassEntry, Command, Conflict, Entry, Event, FACTORY_PART, Flow, Operation,
+    Project, ProjectData, ProjectRepository, REQUEST_FILE, RecordedCommit, RecordedPullRequest,
+    STEPS_PART, StartReason, State, Status, Step, StepKind, StopReason, Usage, Verdict, Work,
+    WorkRepository,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +66,9 @@ pub struct StepRequest {
     pub harness: String,
     // the text of the configuration of a harness the owner added
     pub configuration: Option<String>,
+    // what the class of a session step means on the harness; none: the default of the harness
+    pub model: Option<String>,
+    pub effort: Option<String>,
     pub step: String,
     pub kind: StepKind,
     pub visit: u32,
@@ -218,6 +222,12 @@ impl Refusal {
     }
 }
 
+impl From<Problem> for Refusal {
+    fn from(problem: Problem) -> Refusal {
+        Refusal::Problems(vec![problem])
+    }
+}
+
 impl From<String> for Refusal {
     fn from(error: String) -> Refusal {
         Refusal::Store(error)
@@ -344,12 +354,7 @@ impl<S: Store> Factory<S> {
                 let problems: Vec<Problem> = [("harness", &harness)]
                     .into_iter()
                     .chain(checked_on)
-                    .filter(|(_, name)| !known_harness(&state, name))
-                    .map(|(field, name)| Problem {
-                        code: "unknown-harness",
-                        field: Some(field),
-                        description: format!("no harness `{name}`"),
-                    })
+                    .filter_map(|(field, name)| known_harness(&state, field, name).err())
                     .collect();
                 if !problems.is_empty() {
                     return Err(Refusal::Problems(problems));
@@ -421,13 +426,7 @@ impl<S: Store> Factory<S> {
     // Ends the hold on the owner's word: a login that still does not work holds the harness again.
     pub fn resume_harness(&self, harness: &str) -> Result<(), Refusal> {
         let state = self.state()?;
-        if !known_harness(&state, harness) {
-            return Err(Refusal::one(
-                "unknown-harness",
-                "harness",
-                format!("no harness `{harness}`"),
-            ));
-        }
+        known_harness(&state, "harness", harness)?;
         if !state.held.contains_key(harness) {
             return Err(Refusal::one(
                 "not-held",
@@ -444,13 +443,7 @@ impl<S: Store> Factory<S> {
     // The session limit of a harness in place of that of its configuration; `None` returns it to that one.
     pub fn set_harness_limit(&self, harness: &str, limit: Option<u32>) -> Result<(), Refusal> {
         let state = self.state()?;
-        if !known_harness(&state, harness) {
-            return Err(Refusal::one(
-                "unknown-harness",
-                "harness",
-                format!("no harness `{harness}`"),
-            ));
-        }
+        known_harness(&state, "harness", harness)?;
         // what the owner set already is not recorded again
         if state.session_limits.get(harness) == limit.as_ref() {
             return Ok(());
@@ -462,6 +455,71 @@ impl<S: Store> Factory<S> {
         let event = Event::HarnessLimitSet {
             harness: harness.to_string(),
             limit,
+        };
+        self.record(&[], &[event], &message)
+    }
+
+    // What a class means on a harness in place of the entry of its configuration; `None` returns it to that one.
+    pub fn set_harness_class(
+        &self,
+        harness: &str,
+        class: &str,
+        entry: Option<ClassEntry>,
+    ) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let known = known_harness(&state, "harness", harness);
+        let mut problems = Vec::from_iter(known.as_ref().err().cloned());
+        let mut problem = |code, field, description| {
+            problems.push(Problem {
+                code,
+                field: Some(field),
+                description,
+            })
+        };
+        if !CLASSES.contains(&class) {
+            problem(
+                "unknown-class",
+                "class",
+                format!("no model class `{class}`"),
+            );
+        }
+        let effort = entry.as_ref().and_then(|entry| entry.effort.as_ref());
+        for (field, text) in [
+            ("model", entry.as_ref().map(|entry| &entry.model)),
+            ("effort", effort),
+        ] {
+            if text.is_some_and(|text| text.trim().is_empty()) {
+                problem(
+                    "empty-text",
+                    field,
+                    format!("the {field} of a class needs a text"),
+                );
+            }
+        }
+        // no effort is recorded that no session gets
+        if effort.is_some() && known.is_ok_and(|known| !known.sets_effort) {
+            problem(
+                "effort-unsupported",
+                "effort",
+                format!("the harness `{harness}` takes no effort"),
+            );
+        }
+        if !problems.is_empty() {
+            return Err(Refusal::Problems(problems));
+        }
+        let of = (harness.to_string(), class.to_string());
+        // what the owner set already is not recorded again
+        if state.class_entries.get(&of) == entry.as_ref() {
+            return Ok(());
+        }
+        let message = match entry {
+            Some(_) => format!("set class {class} of {harness}"),
+            None => format!("return class {class} of {harness} to its default"),
+        };
+        let event = Event::HarnessClassSet {
+            harness: of.0,
+            class: of.1,
+            entry,
         };
         self.record(&[], &[event], &message)
     }
@@ -651,10 +709,11 @@ impl<S: Store> Factory<S> {
             .or_else(|| project.and_then(|project| project.data.harness.clone()));
         match &harness {
             None => problem("no-harness", "harness", "a work needs a harness".into()),
-            Some(name) if !known_harness(&state, name) => {
-                problem("unknown-harness", "harness", format!("no harness `{name}`"))
+            Some(name) => {
+                if let Err(unknown) = known_harness(&state, "harness", name) {
+                    problem(unknown.code, "harness", unknown.description)
+                }
             }
-            Some(_) => {}
         }
         if filing.request.trim().is_empty() {
             problem("empty-request", "request", "a work needs a request".into());
@@ -1005,13 +1064,7 @@ impl<S: Store> Factory<S> {
                 format!("a session of work `{work_id}` runs"),
             ));
         }
-        if !known_harness(&state, harness) {
-            return Err(Refusal::one(
-                "unknown-harness",
-                "harness",
-                format!("no harness `{harness}`"),
-            ));
-        }
+        known_harness(&state, "harness", harness)?;
         let remaining = remaining_steps(&work.flow, stands);
         let problems = missing_capabilities(&state, remaining, harness, None);
         if !problems.is_empty() {
@@ -1220,11 +1273,19 @@ impl<S: Store> Factory<S> {
         };
         // an operation runs on no harness, and its request names that of the work
         let harness = work.harness_at(step).unwrap_or(&work.harness);
+        let entry = match &definition.kind {
+            StepKind::Session { class, .. } => known_harness(state, "harness", harness)
+                .ok()
+                .and_then(|known| known.models?.remove(class)),
+            _ => None,
+        };
         Ok(StepRequest {
             work: work.id.clone(),
             project: work.project.clone(),
             harness: harness.into(),
             configuration: state.harnesses.get(harness).cloned(),
+            model: entry.as_ref().map(|entry| entry.model.clone()),
+            effort: entry.and_then(|entry| entry.effort),
             step: definition.name.clone(),
             kind: definition.kind.clone(),
             visit: work.visit(step),
@@ -1905,9 +1966,20 @@ fn project_problems(data: &ProjectData) -> Vec<Problem> {
     problems
 }
 
-// a harness built into the factory or one the owner added
-pub fn known_harness(state: &State, harness: &str) -> bool {
-    sessions::BUILT_IN.contains(&harness) || state.harnesses.contains_key(harness)
+// The harness that `field` of a request names, with what is in force for it, or the problem of a name that is none.
+pub fn known_harness(
+    state: &State,
+    field: &'static str,
+    harness: &str,
+) -> Result<sessions::Description, Problem> {
+    harness_descriptions(state)
+        .into_iter()
+        .find(|known| known.name == harness)
+        .ok_or_else(|| Problem {
+            code: "unknown-harness",
+            field: Some(field),
+            description: format!("no harness `{harness}`"),
+        })
 }
 
 // Every harness with what is in force for it, built in first, then those the owner added, in the order of their names.
@@ -1923,6 +1995,16 @@ pub fn harness_descriptions(state: &State) -> Vec<sessions::Description> {
     for harness in &mut described {
         if let Some(limit) = state.session_limits.get(&harness.name) {
             harness.session_limit = *limit;
+        }
+        for ((of, class), entry) in &state.class_entries {
+            if *of == harness.name {
+                let entry = sessions::ClassEntry {
+                    model: entry.model.clone(),
+                    effort: entry.effort.clone(),
+                };
+                let models = harness.models.get_or_insert_default();
+                models.insert(class.clone(), entry);
+            }
         }
     }
     described
@@ -2163,6 +2245,11 @@ operation open-pull-request back=Publish
             ["Plan", "Draft", "Draft", "Draft", "Publish", "Publish"]
         );
         assert_eq!(remaining_steps(&flow, 5).len(), 2);
+    }
+
+    #[test]
+    fn a_step_names_the_classes_of_a_class_table() {
+        assert_eq!(CLASSES, sessions::CLASSES);
     }
 
     #[test]

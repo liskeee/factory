@@ -1678,7 +1678,7 @@ fn a_harness_that_ignores_its_closed_input_is_ended_by_force_after_10_seconds() 
     );
 }
 
-fn wait_for_file(factory: &Factory, name: &str) {
+pub fn wait_for_file(factory: &Factory, name: &str) {
     for _ in 0..500 {
         if factory.path(&format!("scenes/{name}")).exists() {
             return;

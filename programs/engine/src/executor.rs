@@ -395,10 +395,8 @@ impl Machine for LocalExecutor {
         request: StepRequest,
         started: &mut dyn FnMut(&[RecordedCommit]) -> Result<StepRequest, String>,
     ) -> Result<StepEnd, String> {
-        let (class, skill, note) = match &request.kind {
-            StepKind::Session {
-                class, skill, note, ..
-            } => (class, skill, note),
+        let (skill, note) = match &request.kind {
+            StepKind::Session { skill, note, .. } => (skill, note),
             StepKind::Operation(operation) => return self.operate(*operation, &request),
             StepKind::Consent => return Err("a consent step runs on no machine".into()),
         };
@@ -452,7 +450,8 @@ impl Machine for LocalExecutor {
                 visit: request.visit,
                 harness: request.harness.clone(),
                 configuration: request.configuration.clone(),
-                class: class.clone(),
+                model: request.model.clone(),
+                effort: request.effort.clone(),
                 note: note.clone(),
                 skill: skill.clone(),
                 skills: folder_files(&request.skills),
@@ -860,6 +859,8 @@ mod tests {
             project: "bookshop".into(),
             harness: "stand-in".into(),
             configuration: None,
+            model: None,
+            effort: None,
             step: "Build".into(),
             kind: StepKind::Session {
                 class: "standard".into(),

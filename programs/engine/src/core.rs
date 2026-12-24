@@ -7,7 +7,7 @@ use contracts::{
     ExportedFile, Failure, FieldProblem, Reply, Request, Response, SentFile, SkillView,
     StandingAnswerView, StatusView,
 };
-use domain::{ProjectData, ProjectRepository, State, Status, StepKind, Work};
+use domain::{ClassEntry, ProjectData, ProjectRepository, State, Status, StepKind, Work};
 use workflow::{
     Budget, ChosenRepository, Factory, FileEntry, Filing, Keep, Problem, ProjectChange, Refusal,
     RunningTotal, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper,
@@ -681,17 +681,10 @@ impl Core {
             }
             Request::ShowHarness { harness } => {
                 let state = factory.state()?;
-                let described = workflow::harness_descriptions(&state);
-                let Some(described) = described.iter().find(|known| known.name == harness) else {
-                    return Err(Refusal::Problems(vec![workflow::Problem {
-                        code: "unknown-harness",
-                        field: Some("harness"),
-                        description: format!("no harness `{harness}`"),
-                    }]));
-                };
+                let described = workflow::known_harness(&state, "harness", &harness)?;
                 Reply::Harness(Box::new(views::harness_view(
                     &state,
-                    described,
+                    &described,
                     &self.taken(),
                 )))
             }
@@ -701,6 +694,18 @@ impl Core {
             }
             Request::SetHarnessLimit { harness, limit } => {
                 factory.set_harness_limit(&harness, limit.map(NonZeroU32::get))?;
+                Reply::Done
+            }
+            Request::SetHarnessClass {
+                harness,
+                class,
+                entry,
+            } => {
+                let entry = entry.map(|entry| ClassEntry {
+                    model: entry.model,
+                    effort: entry.effort,
+                });
+                factory.set_harness_class(&harness, &class, entry)?;
                 Reply::Done
             }
             Request::NameHarnessProgram { .. }

@@ -195,10 +195,6 @@ impl AcpConfiguration {
         faults
     }
 
-    pub fn model(&self, class: &str) -> Option<&ClassEntry> {
-        self.models.as_ref()?.get(class)
-    }
-
     // The capabilities follow from the fields; a remark between turns comes from the generic adapter.
     pub fn capabilities(&self) -> Vec<Capability> {
         [
@@ -306,14 +302,14 @@ pub fn built_in() -> Vec<Description> {
         adapter(
             "claude-code",
             "Claude Code",
-            crate::class_model,
+            crate::claude_code::class_model,
             crate::CLAUDE_CODE_VERSIONS,
             crate::CLAUDE_CODE_CAPABILITIES,
         ),
         adapter(
             "codex",
             "Codex",
-            crate::codex_model,
+            crate::codex::codex_model,
             crate::CODEX_VERSIONS,
             crate::CODEX_CAPABILITIES,
         ),
@@ -541,7 +537,7 @@ mod tests {
             assert_eq!(read(field).describe(false).capabilities, capabilities);
         }
         assert_eq!(
-            read(models).model("standard").unwrap().effort.as_deref(),
+            read(models).models.unwrap()["standard"].effort.as_deref(),
             Some("low")
         );
     }

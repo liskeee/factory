@@ -8,8 +8,8 @@ use contracts::{
     WorkView,
 };
 use domain::{
-    Asked, Command, Cost, Entry, Origin, Project, Session, StartReason, State, Status, StepKind,
-    StopReason, Verdict, Work,
+    Asked, CLASSES, Command, Cost, Entry, Origin, Project, Session, StartReason, State, Status,
+    StepKind, StopReason, Verdict, Work,
 };
 use workflow::Wait;
 
@@ -257,15 +257,17 @@ pub fn harness_view(
         session_limit: harness.session_limit,
         session_limit_default: harness.session_limit_default,
         sessions_running: taken.iter().filter(|place| **place == harness.name).count() as u32,
-        classes: harness
-            .models
+        classes: CLASSES
             .iter()
-            .flatten()
-            .map(|(class, entry)| ClassView {
-                class: class.clone(),
-                model: entry.model.clone(),
-                effort: entry.effort.clone(),
-                overridden: false,
+            .filter_map(|class| {
+                let entry = harness.models.as_ref()?.get(*class)?;
+                let of = (harness.name.clone(), class.to_string());
+                Some(ClassView {
+                    class: class.to_string(),
+                    model: entry.model.clone(),
+                    effort: entry.effort.clone(),
+                    overridden: state.class_entries.contains_key(&of),
+                })
             })
             .collect(),
         versions_run_against: harness.versions.clone(),

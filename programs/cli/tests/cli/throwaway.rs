@@ -244,6 +244,33 @@ pub fn a_remark_of_the_owner_is_in_the_first_message(factory: &Factory, harness:
     );
 }
 
+pub fn a_session_hands_over_on_the_effort_the_owner_set(
+    factory: &Factory,
+    harness: &str,
+    model: &str,
+) {
+    factory.note("The owner sets the effort low for the class fast and files a one-step work.");
+    factory.ok(&[
+        "harness", "class", harness, "fast", model, "--effort", "low",
+    ]);
+    let run = file(
+        factory,
+        harness,
+        "once",
+        "Write the word hello to steps/hello.md. Change nothing in any repository.",
+    );
+    let (engine, executor) = logs(factory);
+    assert!(
+        run.stdout.contains("stopped at open-pull-request"),
+        "{}{}\n{engine}\n{executor}",
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(sessions_ended(&engine), 1, "{engine}");
+    let hello = factory.ok(&["work", "read", "w1", "steps/hello.md"]);
+    assert!(hello.contains("hello"), "{hello}");
+}
+
 // asks the program alone, with no session, no login and no network
 pub fn the_check_tells_the_version_of_the_installed_program(factory: &Factory, harness: &str) {
     let check = factory.ok(&["check"]);

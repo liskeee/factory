@@ -11,8 +11,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use contracts::{
-    Failure, Keep, Reply, RepositoryChoice, RepositorySetting, Request, Response, SentFile,
-    StatusView,
+    ClassEntry, Failure, Keep, Reply, RepositoryChoice, RepositorySetting, Request, Response,
+    SentFile, StatusView,
 };
 
 use arguments::Arguments;
@@ -30,6 +30,7 @@ Entry points:
   factory harness add <file>
   factory harness program <harness> <path>  the program of a harness on this machine
   factory harness list|show [<harness>]
+  factory harness class <harness> <class> <model> [--effort <effort>]|--default
   factory harness limit <harness> <number>|--default
   factory harness resume <harness>         end the hold of a harness after a login
   factory flow add <file> [--project <project>]
@@ -202,7 +203,7 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
             }
         }
         "harness" => {
-            let action = arguments.word("add, program, list, show, limit or resume")?;
+            let action = arguments.word("add, program, list, show, class, limit or resume")?;
             match action.as_str() {
                 "program" => {
                     let harness = arguments.word("a harness")?;
@@ -225,6 +226,29 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
                     },
                     String::new(),
                 ),
+                "class" => {
+                    let default = arguments.flag("--default");
+                    let effort = arguments.option("--effort");
+                    if default && effort.is_some() {
+                        return Err("--effort does not go with --default".into());
+                    }
+                    let harness = arguments.word("a harness")?;
+                    let class = arguments.word("a class")?;
+                    let (entry, done) = if default {
+                        let done = format!("returned class {class} of {harness} to its default");
+                        (None, done)
+                    } else {
+                        let model = arguments.word("a model or --default")?;
+                        let done = format!("set class {class} of {harness}");
+                        (Some(ClassEntry { model, effort }), done)
+                    };
+                    let request = Request::SetHarnessClass {
+                        harness,
+                        class,
+                        entry,
+                    };
+                    send(request, done)
+                }
                 "limit" => {
                     let default = arguments.flag("--default");
                     let harness = arguments.word("a harness")?;

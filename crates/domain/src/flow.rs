@@ -33,6 +33,9 @@ impl Operation {
     }
 }
 
+// The model classes a session step names one of, in the order in which the owner reads them.
+pub const CLASSES: [&str; 3] = ["strong", "standard", "fast"];
+
 // The words by which a step names the capabilities it requires of a harness.
 pub const CAPABILITIES: [&str; 7] = [
     "model-choice",
@@ -192,7 +195,12 @@ fn parse_step(keyword: &str, words: &[&str], earlier: &[Step]) -> Result<Step, S
             return Err(format!("expected key=value, found `{setting}`"));
         };
         match key {
-            "class" if keyword == "session" => class = Some(value.to_string()),
+            "class" if keyword == "session" => {
+                if !CLASSES.contains(&value) {
+                    return Err(format!("`{setting}` names no model class"));
+                }
+                class = Some(value.to_string());
+            }
             "skill" if keyword == "session" => skill = Some(value.to_string()),
             "skills" | "requires"
                 if keyword == "session" && value.split(',').any(str::is_empty) =>
@@ -286,6 +294,20 @@ mod tests {
     #[test]
     fn refuses_a_consent_step_with_nowhere_to_go_back_to() {
         assert!(Flow::parse("flow f\nrounds 1\nconsent Approve\n").is_err());
+    }
+
+    #[test]
+    fn the_class_of_a_session_step_is_strong_standard_or_fast() {
+        let parse = |class| Flow::parse(&format!("flow f\nrounds 1\nsession A class={class}\n"));
+        for class in ["strong", "standard", "fast"] {
+            assert!(parse(class).is_ok(), "{class}");
+        }
+        for word in ["foo", "Fast", "", "strong,fast"] {
+            assert_eq!(
+                parse(word).unwrap_err().to_string(),
+                format!("line 3: `class={word}` names no model class")
+            );
+        }
     }
 
     #[test]

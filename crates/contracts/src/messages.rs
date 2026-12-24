@@ -2,8 +2,8 @@ use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 21;
-pub const PROTOCOL_MAX: u32 = 21;
+pub const PROTOCOL_MIN: u32 = 22;
+pub const PROTOCOL_MAX: u32 = 22;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +60,14 @@ pub struct RepositorySetting {
     pub name: String,
     pub address: String,
     pub base: String,
+}
+
+// The model of a class exactly as the harness takes it; with no effort the harness runs it on its default.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassEntry {
+    pub model: String,
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +254,12 @@ pub enum Request {
     SetHarnessLimit {
         harness: String,
         limit: Option<NonZeroU32>,
+    },
+    // with no `entry` the owner withdraws the one set before
+    SetHarnessClass {
+        harness: String,
+        class: String,
+        entry: Option<ClassEntry>,
     },
     // the three requests of the executor's control channel, which the engine refuses
     NameHarnessProgram {
@@ -756,6 +770,27 @@ mod tests {
         assert_eq!(
             ["1", "null", "0", "1.5"].map(read),
             [true, true, false, false]
+        );
+    }
+
+    #[test]
+    fn an_entry_of_a_class_table_is_a_model_with_an_effort_or_with_none() {
+        let read = |entry: &str| {
+            let request = format!(
+                r#"{{"command":"set-harness-class","harness":"codex","class":"fast","entry":{entry}}}"#
+            );
+            serde_json::from_str::<Request>(&request).is_ok()
+        };
+        assert_eq!(
+            [
+                r#"{"model":"gpt-6-luna","effort":"high"}"#,
+                r#"{"model":"gpt-6-luna","effort":null}"#,
+                "null",
+                r#"{"effort":"high"}"#,
+                r#"{"model":"gpt-6-luna","overridden":true}"#,
+            ]
+            .map(read),
+            [true, true, true, false, false]
         );
     }
 

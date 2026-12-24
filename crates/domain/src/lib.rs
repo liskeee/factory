@@ -5,10 +5,10 @@ mod state;
 
 pub use cost::{COST_LEAST_WORKS, COST_WORKS, Cost, Outcome, Spread, WorkUsage};
 pub use event::{
-    Asked, Conflict, Event, LimitWindow, ProjectData, ProjectRepository, RecordedCommit,
-    RecordedPullRequest, Usage, Verdict, WorkRepository, numbered,
+    Asked, ClassEntry, Conflict, Event, LimitWindow, ProjectData, ProjectRepository,
+    RecordedCommit, RecordedPullRequest, Usage, Verdict, WorkRepository, numbered,
 };
-pub use flow::{CAPABILITIES, Flow, FlowError, LIBRARY, Operation, Step, StepKind};
+pub use flow::{CAPABILITIES, CLASSES, Flow, FlowError, LIBRARY, Operation, Step, StepKind};
 pub use state::{
     Cause, Command, DefinedFlow, Entry, FACTORY_PART, FRESH_STARTS, Limit, Origin, Project,
     REQUEST_FILE, Running, STEPS_PART, Session, StandingAnswer, StartReason, State, Status,

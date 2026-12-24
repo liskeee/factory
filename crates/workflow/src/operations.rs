@@ -1090,6 +1090,8 @@ mod tests {
             project: "shop".into(),
             harness: "harness".into(),
             configuration: None,
+            model: None,
+            effort: None,
             step: operation.id().into(),
             kind: StepKind::Operation(operation),
             visit: 2,

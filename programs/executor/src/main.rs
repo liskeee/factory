@@ -282,7 +282,7 @@ mod tests {
     pub fn session_order(repositories: serde_json::Value) -> SessionOrder {
         serde_json::from_value(serde_json::json!({
             "work": "w1", "step": "Build", "visit": 1, "harness": session::STAND_IN, "configuration": null,
-            "class": "fast", "skill": null, "skills": [], "request": "", "start": {"start": "first"},
+            "skill": null, "skills": [], "request": "", "start": {"start": "first"},
             "branch": "factory/main/w1", "toolchains": [], "reason": null, "answered": [],
             "repositories": repositories,
             "folder": [], "standing_answers": "", "instructions": [], "earlier": [],

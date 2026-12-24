@@ -31,6 +31,13 @@ pub struct ProjectData {
     pub default_flow: Option<String>,
 }
 
+// What the sessions of a model class run on: the model exactly as the harness takes it, and an effort where one is set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassEntry {
+    pub model: String,
+    pub effort: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordedCommit {
     pub repository: String,
@@ -130,6 +137,12 @@ pub enum Event {
     HarnessLimitSet {
         harness: String,
         limit: Option<u32>,
+    },
+    // the owner's entry of the class table of a harness in place of that of its configuration; `None` withdraws it
+    HarnessClassSet {
+        harness: String,
+        class: String,
+        entry: Option<ClassEntry>,
     },
     // the owner's default flow, which a work of a project with none runs
     DefaultFlowSet {

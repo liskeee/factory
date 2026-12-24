@@ -245,11 +245,10 @@ impl Harness<'_> {
 
 const NO_HOME: &str = "HOME names no home directory to find the login of a harness in";
 
-fn no_model(order: &SessionOrder) -> String {
-    format!(
-        "the harness {} has no model for the class {}",
-        order.harness, order.class
-    )
+// The model of an order for a harness whose adapter starts no session on a default one.
+fn model(order: &SessionOrder) -> Result<&str, String> {
+    let named = order.model.as_deref();
+    named.ok_or_else(|| format!("the order names no model for the harness {}", order.harness))
 }
 
 // Only the default place under HOME: a login kept elsewhere is a named limit of the first version (ticket 43).
@@ -628,10 +627,8 @@ fn run_session(
             added.extend([PathBuf::from(INPUTS), PathBuf::from(RESULT_DIRECTORY)]);
             let launch = ClaudeLaunch {
                 first_message: &message,
-                model: sessions::class_model(&order.class).ok_or_else(|| no_model(order))?,
-                // shortcut: Claude Code and Codex run on their default effort alone; take it from the order once the
-                // owner can set one
-                effort: None,
+                model: model(order)?,
+                effort: order.effort.as_deref(),
                 login: &login,
                 directory: Path::new(FOLDER),
                 added: &added,
@@ -651,8 +648,8 @@ fn run_session(
         Harness::Codex(release, login) => {
             let launch = CodexLaunch {
                 first_message: &message,
-                model: sessions::codex_model(&order.class).ok_or_else(|| no_model(order))?,
-                effort: None,
+                model: model(order)?,
+                effort: order.effort.as_deref(),
                 login: &login,
                 directory: Path::new(FOLDER),
                 home: &layout.home,
@@ -681,15 +678,10 @@ fn run_session(
                 handshake: sessions::HANDSHAKE,
                 silence: sessions::SILENCE,
             };
-            // with no table of classes the session runs on the default model of the harness
-            let entry = acp.configuration.model(&order.class);
-            if entry.is_none() && acp.configuration.models.is_some() {
-                return Err(no_model(order).into());
-            }
             let launch = AcpLaunch {
                 first_message: &message,
-                model: entry.map(|entry| entry.model.as_str()),
-                effort: entry.and_then(|entry| entry.effort.as_deref()),
+                model: order.model.as_deref(),
+                effort: order.effort.as_deref(),
                 owner_home: &home,
                 directory: Path::new(FOLDER),
                 home: &layout.home,

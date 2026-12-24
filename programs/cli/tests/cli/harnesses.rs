@@ -8,7 +8,9 @@ use domain::{LimitWindow, StopReason, Usage};
 use serde_json::Value;
 use workflow::{StepEnd, StepOutcome};
 
-use crate::executor::{hold_session, mediator_of, origin, program, show_until, show_work_until};
+use crate::executor::{
+    hold_session, mediator_of, origin, program, show_until, show_work_until, wait_for_file,
+};
 use crate::support::{Factory, file, passed, read};
 
 pub const KILO: &str = r#"{"name": "kilo", "title": "Kilo", "program": "kilo", "arguments": ["acp"],
@@ -101,9 +103,9 @@ fn the_owner_adds_a_harness_by_configuration_and_sees_every_harness() {
          sessions: 0 of 3\n\
          session limit: 3 (default 3)\n\
          classes:\n\
-         \x20 fast      gemini-4-hydrogen, effort medium\n\
-         \x20 standard  gemini-4-carbon, effort medium\n\
          \x20 strong    gemini-4-neon, effort high\n\
+         \x20 standard  gemini-4-carbon, effort medium\n\
+         \x20 fast      gemini-4-hydrogen, effort medium\n\
          versions: run against 1.5.23, installed unknown\n\
          limits: unknown\n"
     );
@@ -328,6 +330,282 @@ fn what_a_session_of_a_checking_step_tells_of_its_harness_stands_under_the_check
     }
 }
 
+// the harness, the model and the effort of the last session of the step, `-` for the default of the harness
+fn ran_on(factory: &Factory, step: &str) -> String {
+    let request = factory.stand_in.last_seen(step);
+    let or_default = |setting: Option<String>| setting.unwrap_or_else(|| "-".into());
+    let (model, effort) = (or_default(request.model), or_default(request.effort));
+    format!("{} {model} {effort}", request.harness)
+}
+
+// what a new work on the harness ran its step of the class fast on
+fn note_on(factory: &Factory, harness: &str) -> String {
+    factory.stand_in.then("Write", passed(Vec::new()));
+    file_on(factory, harness);
+    ran_on(factory, "Write")
+}
+
+#[test]
+fn a_class_the_owner_sets_holds_from_the_next_session_on_its_harness_in_a_work_that_runs_too() {
+    let factory = Factory::start("harness-class");
+    set_up(&factory);
+    factory.write(
+        "checked.flow",
+        "flow checked
+rounds 1
+session Write class=fast
+session Check class=fast back=Write
+session Judge class=strong back=Write
+",
+    );
+    factory.ok(&["flow", "add", "checked.flow"]);
+    let naming = ["project", "harness", "bookshop", "claude-code"];
+    factory.ok(&[&naming[..], &["--checking", "codex"]].concat());
+    let stand_in = &factory.stand_in;
+
+    factory.note("The first session of a work runs on claude-code while the owner sets the class fast of codex, its checking harness.");
+    for step in ["Write", "Check", "Judge"] {
+        stand_in.then(step, passed(Vec::new()));
+    }
+    stand_in.hold();
+    let filing = ["work", "file", "bookshop", "--flow", "checked", "--wait"];
+    let work = factory.begin(&[&filing[..], &["Write it down."]].concat());
+    stand_in.wait_running("Write");
+    let setting = ["harness", "class", "codex", "fast"];
+    assert_eq!(
+        factory.ok(&[&setting[..], &["gpt-6-luna", "--effort", "high"]].concat()),
+        "set class fast of codex\n"
+    );
+    let show = factory.ok(&["harness", "show", "codex"]);
+    assert!(
+        show.contains(
+            "
+classes:
+  strong    gpt-6.2-sol
+  standard  gpt-6.1-terra
+  fast      gpt-6-luna, effort high (overridden)
+versions: "
+        ),
+        "{show}"
+    );
+    let show = factory.ok(&["harness", "show", "codex", "--json"]);
+    let show: Value = serde_json::from_str(&show).unwrap();
+    assert_eq!(
+        show["ok"]["classes"],
+        serde_json::json!([
+            {"class": "strong", "model": "gpt-6.2-sol", "effort": null, "overridden": false},
+            {"class": "standard", "model": "gpt-6.1-terra", "effort": null, "overridden": false},
+            {"class": "fast", "model": "gpt-6-luna", "effort": "high", "overridden": true},
+        ])
+    );
+    stand_in.release();
+    let work = work.finish(&factory);
+    assert_eq!(work.status, 0, "{}{}", work.stdout, work.stderr);
+    assert_eq!(ran_on(&factory, "Write"), "claude-code claude-haiku-5-5 -");
+    assert_eq!(ran_on(&factory, "Check"), "codex gpt-6-luna high");
+    assert_eq!(ran_on(&factory, "Judge"), "codex gpt-6.2-sol -");
+
+    factory.note(
+        "A second setting replaces the first as a whole: with no effort named, none is left.",
+    );
+    factory.ok(&[&setting[..], &["gpt-6.1-terra"]].concat());
+    assert_eq!(note_on(&factory, "codex"), "codex gpt-6.1-terra -");
+    let on_another = note_on(&factory, "claude-code");
+    assert_eq!(on_another, "claude-code claude-haiku-5-5 -");
+}
+
+#[test]
+fn a_class_the_owner_set_stays_in_the_store_until_the_owner_withdraws_it() {
+    let factory = Factory::start("harness-class-store");
+    set_up(&factory);
+    let shows = |fast: &str| {
+        let show = factory.ok(&["harness", "show", "antigravity"]);
+        assert!(show.contains(&format!("\n  fast      {fast}\n")), "{show}");
+    };
+    // the records of the command, to which the same command adds none; the cleanup of a work may record meanwhile
+    let twice = |words: &[&str], said: &str| {
+        let command = [&["harness", "class", "antigravity", "fast"], words].concat();
+        let [first, second] = [(); 2].map(|()| {
+            assert_eq!(factory.ok(&command), said);
+            let log = read(&factory.path("data/factory/workspace/events.jsonl"));
+            let of_the_command = |line: &&str| line.contains("harness-class-set");
+            log.lines().filter(of_the_command).collect::<String>()
+        });
+        assert_eq!(first, second);
+        first
+    };
+    let set = "set class fast of antigravity\n";
+
+    factory.note("An entry equal to that of the configuration is one of the owner all the same.");
+    twice(&["gemini-4-hydrogen", "--effort", "medium"], set);
+    shows("gemini-4-hydrogen, effort medium (overridden)");
+
+    factory.note(
+        "The entry of the owner carries no effort, though that of the configuration has one.",
+    );
+    let recorded = twice(&["gemini-4-neon"], set);
+    assert!(
+        recorded.contains(
+            r#"{"event":"harness-class-set","harness":"antigravity","class":"fast","entry":{"model":"gemini-4-neon","effort":null}}"#
+        ),
+        "{recorded}"
+    );
+    shows("gemini-4-neon (overridden)");
+    let ran = note_on(&factory, "antigravity");
+    assert_eq!(ran, "antigravity gemini-4-neon -");
+
+    factory.note("--default withdraws it, and changes nothing where there is nothing to withdraw.");
+    let returned = "returned class fast of antigravity to its default\n";
+    let recorded = twice(&["--default"], returned);
+    assert!(
+        recorded.contains(
+            r#"{"event":"harness-class-set","harness":"antigravity","class":"fast","entry":null}"#
+        ),
+        "{recorded}"
+    );
+    shows("gemini-4-hydrogen, effort medium");
+    let ran = note_on(&factory, "antigravity");
+    assert_eq!(ran, "antigravity gemini-4-hydrogen medium");
+}
+
+#[test]
+fn a_class_set_on_a_harness_with_no_class_table_is_the_only_one_with_a_model() {
+    let factory = Factory::start("harness-class-alone");
+    set_up(&factory);
+    factory.write("kilo.json", KILO);
+    factory.ok(&["harness", "add", "kilo.json"]);
+    let both = NOTE_FLOW.replace("note", "both") + "session Judge class=strong\n";
+    factory.write("both.flow", &both);
+    let choosing =
+        NOTE_FLOW.replace("note", "choosing") + "session Judge class=fast requires=model-choice\n";
+    factory.write("choosing.flow", &choosing);
+    factory.ok(&["flow", "add", "both.flow"]);
+    factory.ok(&["flow", "add", "choosing.flow"]);
+    let filing = |flow| {
+        let filing = ["work", "file", "bookshop", "--harness", "kilo", "--wait"];
+        [&filing[..], &["--flow", flow, "Write it down."]].concat()
+    };
+
+    let set = [
+        "harness", "class", "kilo", "fast", "kilo-1", "--effort", "low",
+    ];
+    assert_eq!(factory.ok(&set), "set class fast of kilo\n");
+    let show = factory.ok(&["harness", "show", "kilo"]);
+    assert!(
+        show.contains("\nclasses:\n  fast  kilo-1, effort low (overridden)\nversions: "),
+        "{show}"
+    );
+    let stand_in = &factory.stand_in;
+    stand_in.then("Write", passed(Vec::new()));
+    stand_in.then("Judge", passed(Vec::new()));
+    factory.ok(&filing("both"));
+    assert_eq!(ran_on(&factory, "Write"), "kilo kilo-1 low");
+    assert_eq!(ran_on(&factory, "Judge"), "kilo - -");
+
+    factory.note("What the harness can do stays what its configuration declares, which names no class table.");
+    let lacks = refused(&factory, &filing("choosing"), "capability-missing");
+    assert!(
+        lacks.contains("step `Judge` requires `model-choice`, which the harness `kilo` lacks"),
+        "{lacks}"
+    );
+
+    factory.ok(&["harness", "class", "--default", "kilo", "fast"]);
+    let show = factory.ok(&["harness", "show", "kilo"]);
+    assert!(
+        show.contains("\nclasses: the default model of the harness\n"),
+        "{show}"
+    );
+}
+
+#[test]
+fn a_class_with_no_model_or_with_a_word_the_harness_cannot_take_is_refused() {
+    let factory = Factory::start("harness-class-refused");
+    set_up(&factory);
+    let recorded = || read(&factory.path("data/factory/workspace/events.jsonl"));
+    let before = recorded();
+    let wanted = "expected a model or --default";
+    for (words, usage) in [
+        (&["codex", "fast"][..], wanted),
+        (&["codex", "fast", "--effort", "high"], wanted),
+        (
+            &["codex", "fast", "gpt-6-luna", "--default"],
+            "unexpected `gpt-6-luna`",
+        ),
+        (
+            &["codex", "fast", "--default", "--effort", "high"],
+            "--effort does not go with --default",
+        ),
+        (
+            &["codex", "fast", "gpt-6-luna", "--effort"],
+            "unexpected `--effort`",
+        ),
+        (&["codex", "--default"], "expected a class"),
+    ] {
+        let run = factory.run(&[&["harness", "class"], words].concat());
+        assert_eq!(run.status, 2, "{words:?}: {}{}", run.stdout, run.stderr);
+        let usage = format!("factory: {usage}\n");
+        assert!(run.stderr.starts_with(&usage), "{words:?}: {}", run.stderr);
+    }
+    for (words, refusal, field) in [
+        (
+            &["kilo", "fast", "kilo-1"][..],
+            "(unknown-harness): no harness `kilo`",
+            "harness",
+        ),
+        (
+            &["kilo", "fast", "--default"],
+            "(unknown-harness): no harness `kilo`",
+            "harness",
+        ),
+        (
+            &["codex", "huge", "gpt-6-luna"],
+            "(unknown-class): no model class `huge`",
+            "class",
+        ),
+        (
+            &["codex", "Fast", "--default"],
+            "(unknown-class): no model class `Fast`",
+            "class",
+        ),
+        (
+            &["codex", "fast", " "],
+            "(empty-text): the model of a class needs a text",
+            "model",
+        ),
+        (
+            &["codex", "fast", "gpt-6-luna", "--effort", ""],
+            "(empty-text): the effort of a class needs a text",
+            "effort",
+        ),
+        (
+            &["stand-in", "fast", "any", "--effort", "low"],
+            "(effort-unsupported): the harness `stand-in` takes no effort",
+            "effort",
+        ),
+        // every problem of a command is told at once
+        (
+            &["kilo", "huge", " ", "--effort", ""],
+            "(refused): no harness `kilo`; no model class `huge`; the model of a class needs a text; the effort of a class needs a text",
+            "harness",
+        ),
+        (
+            &["stand-in", "huge", "any", "--effort", "low"],
+            "(refused): no model class `huge`; the harness `stand-in` takes no effort",
+            "class",
+        ),
+    ] {
+        let run = factory.run(&[&["harness", "class"], words].concat());
+        assert_eq!(run.status, 1, "{words:?}: {}{}", run.stdout, run.stderr);
+        let refusal = format!("factory: refused {refusal}\n  {field}: ");
+        assert!(
+            run.stderr.starts_with(&refusal),
+            "{words:?}: {}",
+            run.stderr
+        );
+    }
+    assert_eq!(recorded(), before);
+}
+
 #[test]
 fn a_question_the_adapter_cannot_read_stops_the_work_for_the_owner() {
     let factory = Factory::start("unreadable-question");
@@ -378,13 +656,17 @@ const FAKE: &str = r#"{"name": "fake", "title": "Fake", "program": "agent",
   "files": {"config/fake.json": "{}"}, "question_tool": "question", "versions": ["0.4.2"]}
 "#;
 const FAKE_AGENT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../executor/tests/fake-acp");
+const FAKE_CODEX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../executor/tests/fake-codex");
 
-// the executor of the scenario runs with its own home, which holds the login of the fake agent
+// the executor of the scenario runs with its own home, which holds the login of the fake agent, and takes a program of
+// `bin` before that of the machine
 fn start_with_fake_agent(name: &str) -> Option<Factory> {
     // in the root the factory makes for the scenario, so it goes with it
-    let home = std::env::temp_dir().join(format!("factory-{name}-{}/home", std::process::id()));
-    let factory =
-        Factory::start_processes_with(name, &[("HOME", home.display().to_string())], &[])?;
+    let root = std::env::temp_dir().join(format!("factory-{name}-{}", std::process::id()));
+    let home = root.join("home").display().to_string();
+    let machine = std::env::var("PATH").unwrap();
+    let path = format!("{}:{machine}", root.join("bin").display());
+    let factory = Factory::start_processes_with(name, &[("HOME", home), ("PATH", path)], &[])?;
     // the executor reads its home only when a session starts
     std::fs::create_dir_all(factory.path("home/login")).unwrap();
     std::fs::create_dir_all(factory.path("home/data")).unwrap();
@@ -627,12 +909,16 @@ fn start_with_script(name: &str, harness: &str, script: &str) -> Option<Factory>
     }
     factory.write("fake.json", FAKE);
     factory.ok(&["harness", "add", "fake.json"]);
-    // Codex takes its login through a link into a directory that holds nothing else
+    log_in_to_codex(&factory);
+    factory.ok(&["harness", "program", harness, "bin"]);
+    Some(factory)
+}
+
+// Codex takes its login through a link into a directory that holds nothing else
+fn log_in_to_codex(factory: &Factory) {
     std::fs::create_dir(factory.path("home/.codex")).unwrap();
     let link = factory.path("home/.codex/auth.json");
     std::os::unix::fs::symlink("../login/auth.json", link).unwrap();
-    factory.ok(&["harness", "program", harness, "bin"]);
-    Some(factory)
 }
 
 // a work whose session waits for the answer of its harness to the start; the harness refuses it once `go` is there
@@ -790,15 +1076,9 @@ fn a_model_the_harness_does_not_take_stops_the_work_after_two_fresh_starts() {
     let Some(factory) = start_with_fake_agent("harness-refused-model") else {
         return;
     };
-    // the harness runs a session of the class fast on the model
-    let add = |model: &str| {
-        let models = format!(
-            r#""models": {{"strong": {{"model": "x/sol"}}, "standard": {{"model": "x/terra"}}, "fast": {{"model": "{model}"}}}}, "login""#
-        );
-        factory.write("fake.json", &FAKE.replace("\"login\"", &models));
-        factory.ok(&["harness", "add", "fake.json"]);
-    };
-    add("x/refused");
+    let models = r#""models": {"strong": {"model": "x/sol"}, "standard": {"model": "x/terra"}, "fast": {"model": "x/refused"}}, "login""#;
+    factory.write("fake.json", &FAKE.replace("\"login\"", models));
+    factory.ok(&["harness", "add", "fake.json"]);
     factory.ok(&["harness", "program", "fake", FAKE_AGENT]);
 
     factory.note("The class of the step names a model that the fake agent does not take.");
@@ -832,12 +1112,99 @@ fn a_model_the_harness_does_not_take_stops_the_work_after_two_fresh_starts() {
         assert!(pending.contains(&command), "{command} in {pending}");
     }
 
-    factory.note("The owner puts another model in the configuration and answers `retry`.");
-    add("x/luna");
+    factory.note("The owner sets another model for the class and answers `retry`.");
+    factory.ok(&["harness", "class", "fake", "fast", "x/luna"]);
     let asked = factory.exits(10, &["work", "retry", "--wait", "w1"]);
     assert!(
         asked.contains("; session fast x/luna, owner command, "),
         "{asked}"
+    );
+}
+
+// what the fake harness was asked with the method in the sessions of the work, in order
+fn requests_of(factory: &Factory, work: &str, method: &str) -> Vec<Value> {
+    let requests = format!("state/factory/works/{work}/folder/requests.jsonl");
+    read(&factory.path(&requests))
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|request| request["method"] == method)
+        .map(|request| request["params"].clone())
+        .collect()
+}
+
+#[test]
+fn a_class_the_owner_sets_while_the_machine_prepares_a_session_holds_for_that_session() {
+    let Some(factory) = start_with_fake_agent("harness-class-preparing") else {
+        return;
+    };
+    factory.write("fake.json", FAKE);
+    factory.ok(&["harness", "add", "fake.json"]);
+    factory.ok(&["harness", "program", "fake", FAKE_AGENT]);
+    // the install of a toolchain holds the preparation until the test lets it go
+    program(
+        &factory,
+        "mise",
+        r#"touch scenes/installing
+for i in $(seq 600); do [ -e scenes/go ] && break; sleep 0.05; done
+mkdir -p "$MISE_DATA_DIR/installs/fake/1.0/bin""#,
+    );
+    factory.ok(&["project", "toolchains", "bookshop", "fake@1.0"]);
+
+    factory.note("The owner sets a model and an effort while the machine prepares the first session of a work.");
+    let work = factory.begin(&filing("fake"));
+    wait_for_file(&factory, "installing");
+    factory.ok(&[
+        "harness", "class", "fake", "fast", "x/luna", "--effort", "low",
+    ]);
+    factory.write("scenes/go", "");
+    let asked = work.finish(&factory).stdout;
+    assert!(
+        asked.contains("; session fast x/luna low, first, "),
+        "{asked}"
+    );
+    let set = requests_of(&factory, "w1", "session/set_config_option");
+    let set: Vec<&Value> = set.iter().map(|option| &option["value"]).collect();
+    assert_eq!(set, ["x/luna", "low"]);
+}
+
+#[test]
+fn claude_code_and_codex_start_on_the_model_and_the_effort_the_owner_set() {
+    let Some(factory) = start_with_fake_agent("harness-class-launch") else {
+        return;
+    };
+    let set = |harness: &str, model: &str, effort: &str| {
+        let entry = [harness, "fast", model, "--effort", effort];
+        factory.ok(&[&["harness", "class"], &entry[..]].concat());
+    };
+
+    // the script keeps its arguments in the file `ran`, and its end stops the work
+    program(&factory, "claude", "kill -KILL $$");
+    std::fs::create_dir(factory.path("home/.claude")).unwrap();
+    factory.write("home/.claude/.credentials.json", "{}");
+    factory.ok(&["harness", "program", "claude-code", "bin/claude"]);
+    set("claude-code", "claude-opus-5-5", "max");
+    factory.exits(11, &filing("claude-code"));
+    let ran = read(&factory.path("state/factory/works/w1/folder/ran"));
+    assert!(ran.contains(" --model claude-opus-5-5 "), "{ran}");
+    assert!(ran.contains(" --effort max -- "), "{ran}");
+
+    log_in_to_codex(&factory);
+    factory.write("home/login/auth.json", r#"{"tokens": {}}"#);
+    factory.ok(&["harness", "program", "codex", FAKE_CODEX]);
+    set("codex", "gpt-6.2-sol", "ultra");
+    factory.exits(10, &filing("codex"));
+    let started = requests_of(&factory, "w2", "thread/start");
+    assert_eq!(started[0]["model"], "gpt-6.2-sol");
+    let config = serde_json::json!({ "model_reasoning_effort": "ultra" });
+    assert_eq!(started[0]["config"], config);
+
+    factory.note("An effort that the model does not take stops the work, and the reason names those it takes.");
+    set("codex", "gpt-6-luna", "ultra");
+    let stopped = factory.exits(11, &filing("codex"));
+    let refused = "cannot start Codex: Codex did not take the effort ultra: gpt-6-luna takes low, medium, high";
+    assert!(
+        stopped.contains(&format!(" after 2 fresh starts: {refused}\ntakes: ")),
+        "{stopped}"
     );
 }
 

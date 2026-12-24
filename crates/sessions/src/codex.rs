@@ -168,14 +168,29 @@ impl CodexSession {
         )?;
         let thread = self.answer(thread, "the thread")?;
         let thread = &thread["result"];
-        // shortcut: Codex 0.170.0 reads back any word as given, so this finds only a Codex that drops the setting and
-        // never a wrong effort; check the effort against `model/list` once the owner can set one
-        if let Some(effort) = launch.effort
-            && thread["reasoningEffort"] != effort
-        {
-            return Err(io::Error::other(format!(
-                "Codex did not take the effort {effort}"
-            )));
+        if let Some(effort) = launch.effort {
+            let not_taken = format!("Codex did not take the effort {effort}");
+            if thread["reasoningEffort"] != effort {
+                return Err(io::Error::other(not_taken));
+            }
+            // Codex 0.170.0 reads back any word as given: one the model lacks runs as another or fails the turn unnamed
+            let models = json!({ "includeHidden": true, "limit": 100 });
+            let models = self.request("model/list", models)?;
+            let models = self.answer(models, "the list of its models")?;
+            // shortcut: an effort on a model that this one page of 100 does not name goes on unchecked, and a turn that
+            // fails for it ends the step with a reason that names no effort; read the error of the turn once one is met
+            if let Some(efforts) = efforts(&models, launch.model)
+                && !efforts.contains(&effort)
+            {
+                let takes = match efforts.is_empty() {
+                    true => "no effort".into(),
+                    false => efforts.join(", "),
+                };
+                let model = launch.model;
+                return Err(io::Error::other(format!(
+                    "{not_taken}: {model} takes {takes}"
+                )));
+            }
         }
         self.server.thread = Some(
             thread["thread"]["id"]
@@ -359,6 +374,15 @@ impl HarnessSession for CodexSession {
             limits: self.server.limits.clone(),
         }
     }
+}
+
+// The efforts the answer to `model/list` names for the model; `None` where it does not name the model.
+fn efforts<'a>(models: &'a Value, model: &str) -> Option<Vec<&'a str>> {
+    let mut listed = models["result"]["data"].as_array()?.iter();
+    let listed = listed.find(|listed| listed["model"] == model)?;
+    let efforts = listed["supportedReasoningEfforts"].as_array()?.iter();
+    let efforts = efforts.filter_map(|option| option["reasoningEffort"].as_str());
+    Some(efforts.filter(|effort| plain(effort)).collect())
 }
 
 // Codex names itself in `userAgent` as `<client>/<version> (<platform>)`.

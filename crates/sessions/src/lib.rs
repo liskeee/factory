@@ -16,10 +16,10 @@ pub use acp::{Acp, AcpLaunch, AcpSession};
 pub use antigravity::antigravity;
 pub use claude_code::{
     CLAUDE_CODE_CAPABILITIES, CLAUDE_CODE_LOGIN, CLAUDE_CODE_VERSIONS, ClaudeCode,
-    ClaudeCodeSession, ClaudeLaunch, class_model,
+    ClaudeCodeSession, ClaudeLaunch,
 };
 pub use codex::{
-    CODEX_CAPABILITIES, CODEX_LOGIN, CODEX_VERSIONS, Codex, CodexLaunch, CodexSession, codex_model,
+    CODEX_CAPABILITIES, CODEX_LOGIN, CODEX_VERSIONS, Codex, CodexLaunch, CodexSession,
 };
 pub use configuration::{
     AcpConfiguration, BUILT_IN, CLASSES, ClassEntry, Description, Fault, SESSION_LIMIT, built_in,

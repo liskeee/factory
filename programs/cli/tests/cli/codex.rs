@@ -201,6 +201,28 @@ fn a_remark_of_the_owner_is_in_the_first_message() {
 }
 
 #[test]
+fn a_session_hands_over_on_the_effort_the_owner_set() {
+    let Some(factory) = start("codex-effort") else {
+        return;
+    };
+    let model = "gpt-6-luna";
+    throwaway::a_session_hands_over_on_the_effort_the_owner_set(&factory, HARNESS, model);
+    let mut turns = Vec::new();
+    for rollout in rollouts(&factory) {
+        let log = fs::read_to_string(rollout).unwrap();
+        let of_a_turn = log
+            .lines()
+            .filter(|line| line.contains(r#""turn_context""#));
+        turns.extend(of_a_turn.map(str::to_string));
+    }
+    factory.attach("turns in the thread log", &turns.join("\n"));
+    assert!(!turns.is_empty(), "the thread log names no turn");
+    for turn in turns {
+        assert!(turn.contains(r#"effort":"low""#), "{turn}");
+    }
+}
+
+#[test]
 fn the_check_tells_the_version_of_the_installed_program() {
     let Some(factory) = start("codex-check") else {
         return;

@@ -208,6 +208,32 @@ fn an_effort_codex_does_not_take_ends_the_start_before_any_turn() {
     assert_eq!(requests.last().unwrap()["method"], "thread/start");
 }
 
+#[test]
+fn an_effort_the_model_does_not_take_ends_the_start_before_any_turn_and_names_those_it_takes() {
+    // for the second effort the fake Codex lists the model with none
+    for (effort, takes) in [("ultra", "low, medium, high"), ("unsupported", "no effort")] {
+        let Some(root) = root("wrong-effort", None) else {
+            return;
+        };
+        let refused = start(&root, Some(effort)).err().unwrap();
+        assert_eq!(
+            refused.to_string(),
+            format!("Codex did not take the effort {effort}: gpt-6-luna takes {takes}")
+        );
+        let requests = root.lines("requests.jsonl");
+        assert_eq!(requests.last().unwrap()["method"], "model/list");
+    }
+}
+
+#[test]
+fn a_session_on_a_model_codex_does_not_list_goes_on_with_its_effort() {
+    let Some(root) = root("unlisted-model", None) else {
+        return;
+    };
+    let mut session = start(&root, Some("unlisted")).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+}
+
 // gated: one short session of the installed harness on its own login
 #[test]
 fn a_session_with_an_effort_does_its_work_on_the_real_codex() {

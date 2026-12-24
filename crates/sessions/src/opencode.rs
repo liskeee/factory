@@ -55,15 +55,15 @@ mod tests {
 
     #[test]
     fn each_class_names_a_model() {
-        let opencode = opencode();
+        let models = opencode().models.unwrap();
         let model = |class| {
-            opencode
-                .model(class)
-                .map(|entry| (entry.model.as_str(), entry.effort.as_deref()))
+            (
+                models[class].model.as_str(),
+                models[class].effort.as_deref(),
+            )
         };
-        assert_eq!(model("strong"), Some(("openai/gpt-6.2-sol", None)));
-        assert_eq!(model("standard"), Some(("openai/gpt-6.1-terra", None)));
-        assert_eq!(model("fast"), Some(("openai/gpt-6-luna", None)));
-        assert_eq!(model("huge"), None);
+        assert_eq!(model("strong"), ("openai/gpt-6.2-sol", None));
+        assert_eq!(model("standard"), ("openai/gpt-6.1-terra", None));
+        assert_eq!(model("fast"), ("openai/gpt-6-luna", None));
     }
 }

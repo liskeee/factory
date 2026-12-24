@@ -52,15 +52,15 @@ mod tests {
 
     #[test]
     fn each_class_names_a_model_and_its_effort() {
-        let antigravity = antigravity();
+        let models = antigravity().models.unwrap();
         let model = |class| {
-            antigravity
-                .model(class)
-                .map(|entry| (entry.model.as_str(), entry.effort.as_deref()))
+            (
+                models[class].model.as_str(),
+                models[class].effort.as_deref(),
+            )
         };
-        assert_eq!(model("strong"), Some(("gemini-4-neon", Some("high"))));
-        assert_eq!(model("standard"), Some(("gemini-4-carbon", Some("medium"))));
-        assert_eq!(model("fast"), Some(("gemini-4-hydrogen", Some("medium"))));
-        assert_eq!(model("huge"), None);
+        assert_eq!(model("strong"), ("gemini-4-neon", Some("high")));
+        assert_eq!(model("standard"), ("gemini-4-carbon", Some("medium")));
+        assert_eq!(model("fast"), ("gemini-4-hydrogen", Some("medium")));
     }
 }
