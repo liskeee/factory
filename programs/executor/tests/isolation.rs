@@ -672,6 +672,25 @@ fn a_mirror_and_a_push_reach_the_hosting_through_the_mediator_alone_and_tell_a_r
     assert!(matches!(pushed, Pushed::Failed(_)), "{pushed:?}");
     assert_eq!(refused(), 3);
 
+    // a repository that a loss of power left with nothing in a file that Git does not sync holds the commit too
+    let emptied = root.path("emptied.git");
+    git(&["init", "--quiet", "--bare", "../emptied.git"]);
+    git(&[
+        "push",
+        "--quiet",
+        "../emptied.git",
+        &format!("{commit}:refs/heads/handed"),
+    ]);
+    fs::write(emptied.join("HEAD"), "").unwrap();
+    let from_emptied = Push {
+        verification: &emptied,
+        mediation: mediation(),
+        ..push
+    };
+    let pushed = from_emptied.run().unwrap();
+    assert!(matches!(pushed, Pushed::Failed(_)), "{pushed:?}");
+    assert_eq!(refused(), 4);
+
     // a refusal is no failure for a while: in this repository as the remote the branch holds a commit of somebody else,
     // and Git repeats the name of a remote that is not there, here what the hosting says of a repository that is gone
     let theirs = git(&["commit-tree", &tree, "-m", "theirs"]);

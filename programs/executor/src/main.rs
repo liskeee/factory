@@ -316,25 +316,31 @@ mod tests {
         let mirror = options.state.join("mirrors/github/owner/api.git");
         fs::create_dir_all(&mirror).unwrap();
         fs::write(mirror.join("notes.md"), "base\n").unwrap();
-        for arguments in [
-            &["init", "--quiet", "--initial-branch=main"][..],
-            &["add", "--all"],
-            &["commit", "--quiet", "--message", "base"],
+        for command in [
+            "git init --quiet --initial-branch=main",
+            "git add --all",
+            "git commit --quiet --message base",
         ] {
-            let mut git = Command::new("git");
-            git.args(arguments).current_dir(&mirror).envs([
-                ("GIT_CONFIG_NOSYSTEM", "1"),
-                ("GIT_CONFIG_GLOBAL", "/dev/null"),
-                ("GIT_AUTHOR_NAME", "test"),
-                ("GIT_AUTHOR_EMAIL", "test@localhost"),
-                ("GIT_COMMITTER_NAME", "test"),
-                ("GIT_COMMITTER_EMAIL", "test@localhost"),
-            ]);
-            let ran = sandbox::run_unisolated(&mut git).unwrap();
-            let told = String::from_utf8_lossy(&ran.stderr);
-            assert!(ran.status.success(), "{told}");
+            shell(&mirror, command);
         }
         mirror
+    }
+
+    // what a shell command of the test in the directory prints, with an identity for its Git
+    pub fn shell(directory: &Path, command: &str) -> String {
+        let mut shell = Command::new("sh");
+        shell.args(["-ec", command]).current_dir(directory).envs([
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_AUTHOR_NAME", "test"),
+            ("GIT_AUTHOR_EMAIL", "test@localhost"),
+            ("GIT_COMMITTER_NAME", "test"),
+            ("GIT_COMMITTER_EMAIL", "test@localhost"),
+        ]);
+        let ran = sandbox::run_unisolated(&mut shell).unwrap();
+        let told = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "{command}: {told}");
+        String::from_utf8(ran.stdout).unwrap()
     }
 
     // a program in the directory, with which the PATH of a child process of the test begins

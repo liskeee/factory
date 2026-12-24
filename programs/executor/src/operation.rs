@@ -109,10 +109,12 @@ fn heads(options: &Options, order: &PrepareOrder) -> Result<Heads, (&'static str
     let mut heads = Vec::new();
     for repository in &order.repositories {
         let (mirror, remote) = mirror_of(&options.state, &repository.address).map_err(other)?;
-        if !branch(&repository.base) {
+        if let Some(base) = &repository.base
+            && !branch(base)
+        {
             return Err(other(format!(
                 "refused the base {}",
-                contracts::escaped(&repository.base)
+                contracts::escaped(base)
             )));
         }
         // no other order is in the mirror until its head is read, and this one is in one mirror at a time
@@ -155,15 +157,18 @@ fn heads(options: &Options, order: &PrepareOrder) -> Result<Heads, (&'static str
                 }));
             }
         }
-        match repositories::base_head(&mirror, &repository.base, options.git_limit) {
+        let Some(base) = &repository.base else {
+            continue;
+        };
+        match repositories::base_head(&mirror, base, options.git_limit) {
             Ok(Some(commit)) => heads.push(RepositoryCommit {
                 repository: repository.name.clone(),
                 commit,
             }),
             Ok(None) => {
                 return Ok(Err(stop(format!(
-                    "the repository {} has no branch {}",
-                    repository.name, repository.base
+                    "the repository {} has no branch {base}",
+                    repository.name
                 ))));
             }
             Err(error) => {
@@ -198,7 +203,7 @@ fn pushed(options: &Options, order: &PushOrder) -> Result<Pushed, (&'static str,
         .join(single(&order.work).map_err(other)?);
     let verification =
         repositories::verification(&work, component(&order.repository).map_err(other)?);
-    if !verification.join("HEAD").exists() {
+    if !verification.exists() {
         return Ok(Pushed::Rejected(format!(
             "no commit of {} was handed over on this machine",
             order.repository
@@ -441,7 +446,7 @@ mod tests {
         let repository = |name: &str| RepositoryToPrepare {
             name: name.into(),
             address: format!("github:owner/{name}"),
-            base: "main".into(),
+            base: Some("main".into()),
         };
         let order = PrepareOrder {
             work: "w1".into(),
@@ -463,6 +468,37 @@ mod tests {
             assert!(!beside_git, "another order entered a mirror beside its Git");
             assert!(left, "a work that waits for a mirror held another");
         });
+        fs::remove_dir_all(&options.state).unwrap();
+    }
+
+    #[test]
+    fn a_branch_that_is_gone_refuses_a_preparation_only_where_the_order_names_it_as_a_base() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let options = crate::tests::options("base-gone");
+        crate::tests::mirror(&options);
+        let heads = |base: Option<&str>| {
+            let order = PrepareOrder {
+                work: "w1".into(),
+                harness: session::STAND_IN.into(),
+                configuration: None,
+                repositories: vec![RepositoryToPrepare {
+                    name: "api".into(),
+                    address: "github:owner/api".into(),
+                    base: base.map(String::from),
+                }],
+                toolchains: Vec::new(),
+                host_tools: Vec::new(),
+            };
+            heads(&options, &order).unwrap()
+        };
+        assert_eq!(heads(None), Ok(Vec::new()));
+        let stop = MachineStop::HostingRefused {
+            cause: "the repository api has no branch gone".into(),
+        };
+        assert_eq!(heads(Some("gone")), Err(PrepareReport::Stopped { stop }));
         fs::remove_dir_all(&options.state).unwrap();
     }
 
@@ -621,7 +657,7 @@ mod tests {
             repositories: vec![RepositoryToPrepare {
                 name: "web".into(),
                 address: "github:owner/web".into(),
-                base: "main".into(),
+                base: Some("main".into()),
             }],
             toolchains: Vec::new(),
             host_tools: Vec::new(),

@@ -689,10 +689,13 @@ fn a_directory_a_session_left_with_no_write_permission_holds_no_later_session_an
     printf 'kept\n' > "$place/locked/file"
     chmod 555 "$place/locked"
 done
+cd "$(repository api)"
+echo ignored > .git/info/exclude
+touch ignored
 printf '{"verdict":"passed"}' > "$result"
 "#,
     );
-    scene(&factory, 2, PASSED);
+    scene(&factory, 2, LISTED);
     scene(&factory, 3, PASSED);
 
     factory.note("A session leaves such a directory in its home, among the files of steps, in a clone and in the cache.");
@@ -704,11 +707,18 @@ printf '{"verdict":"passed"}' > "$result"
         run.stdout
     );
 
+    assert_eq!(scene_file(&factory, "2.api-files"), "alert.rs\nignored\n");
+
     factory.note("The owner ends the work, and the cleanup removes its files on the executor.");
     let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
     assert!(!ended.contains("stayed on the executor"), "{ended}");
     assert!(!factory.path("state/factory/works/w1").exists());
 }
+
+// what is in the clone of api as the session starts
+const LISTED: &str = r#"ls "$(repository api)" > "$scenes/$session.api-files"
+printf '{"verdict":"passed"}' > "$result"
+"#;
 
 #[test]
 fn the_locks_that_a_killed_git_left_do_not_hold_the_next_first_start() {
@@ -717,9 +727,11 @@ fn the_locks_that_a_killed_git_left_do_not_hold_the_next_first_start() {
     };
     set_up(&factory);
     // as a Git that held them when the end of the session killed it: a commit, first in its editor and then at its end
-    let locks = "for lock in index HEAD refs/heads/factory/main/w1; do : > \"$(repository api)/.git/$lock.lock\"; done";
-    scene(&factory, 1, &format!("{locks}\n{PASSED}\n"));
-    scene(&factory, 2, PASSED);
+    let locks = "cd \"$(repository api)\"; for lock in index HEAD refs/heads/factory/main/w1; do : > \".git/$lock.lock\"; done";
+    // Git runs again in this clone, whose ignored files stay
+    let ignored = "echo ignored > .git/info/exclude; touch ignored";
+    scene(&factory, 1, &format!("{locks}\n{ignored}\n{PASSED}\n"));
+    scene(&factory, 2, LISTED);
     scene(&factory, 3, PASSED);
 
     factory.note(
@@ -732,6 +744,50 @@ fn the_locks_that_a_killed_git_left_do_not_hold_the_next_first_start() {
         "{}",
         run.stdout
     );
+    assert_eq!(scene_file(&factory, "2.api-files"), "alert.rs\nignored\n");
+}
+
+#[test]
+fn a_work_goes_on_from_its_recorded_commit_where_its_clone_is_broken_and_its_base_branch_is_gone() {
+    let Some(factory) = Factory::start_processes("executor-broken-clone") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    let looks = r#"cd "$(repository api)"
+{ git status --short --branch; git log --format=%s; } > "$scenes/$session.api"
+"#;
+    scene(&factory, 1, "rm -rf \"$(repository api)/.git\"\nexit 4\n");
+    scene(
+        &factory,
+        2,
+        &format!("{looks}{COMMITTED}git config core.bare true\n"),
+    );
+    scene(&factory, 3, &format!("{looks}{PASSED}\n"));
+
+    factory.note("The first session removes the repository of its clone and ends with no result. The fresh one commits, leaves its clone as a bare repository and passes.");
+    let run = file_asking_work(&factory);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    assert_eq!(scene_file(&factory, "2.api"), "## factory/main/w1\nbase\n");
+
+    factory.note("The base branch of the work has another name on the hosting since, and the owner sends the work back. The commit, which no push took anywhere, is in the clone of the next session.");
+    factory.git(&mirror("api"), &["branch", "--move", "main", "trunk"]);
+    let show = factory.exits(
+        10,
+        &["consent", "--remark", "Once more.", "--wait", "w1", "fail"],
+    );
+    assert!(
+        history_line(&show, "Note visit 2: passed").contains("session fast, round, "),
+        "{show}"
+    );
+    assert_eq!(
+        scene_file(&factory, "3.api"),
+        "## factory/main/w1\nfix the alert\nbase\n"
+    );
+    let log = read(&factory.path("factory-executor.log"));
+    let told = "w1 Note visit 2: the clone of api is made anew: git checkout ";
+    assert!(log.contains(told), "{log}");
 }
 
 #[test]
@@ -1961,11 +2017,14 @@ printf '{"verdict":"passed"}' > "$result"
     ]);
     assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
 
-    factory.note("The executor refuses the first order of Ship before it prepares anything, and the fresh start fails while the executor puts the clone back. The clone is whole again for the second fresh start, which runs from the recorded commit.");
+    factory.note("The executor refuses the first order of Ship before it prepares anything, and the fresh start fails while the executor puts the clone back, since the mirror is away. It is there again for the second fresh start, which runs from the recorded commit.");
     factory.write("scenes/order-3.sh", REFUSED);
-    let head = "state/factory/works/w1/repositories/api/.git/HEAD";
-    factory.write("scenes/order-4.sh", &format!("mv {head} {head}.away\n"));
-    factory.write("scenes/prepare-5.sh", &format!("mv {head}.away {head}\n"));
+    let mirror = mirror("api");
+    factory.write("scenes/order-4.sh", &format!("mv {mirror} {mirror}.away\n"));
+    factory.write(
+        "scenes/prepare-5.sh",
+        &format!("mv {mirror}.away {mirror}\n"),
+    );
     let show = factory.exits(0, &["consent", "--wait", "w1", "pass"]);
     for part in [
         &format!("  Ship visit 1: {REFUSAL}standard, first, "),

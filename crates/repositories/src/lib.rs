@@ -49,6 +49,7 @@ const HOSTING_SETTINGS: [&str; 10] = [
     "http.lowSpeedTime=60",
 ];
 
+#[derive(Clone)]
 pub struct WorkClone {
     origin: PathBuf,
     path: PathBuf,
@@ -69,13 +70,15 @@ enum Access {
     Read,
     Write,
     WriteFromOrigin,
+    WriteFromVerification,
     Origin,
     Bundle,
     Verify,
 }
 
 impl WorkClone {
-    pub fn ensure(origin: &Path, path: &Path, limit: Duration) -> io::Result<WorkClone> {
+    // The clone at its place, where there may be none yet: `draft` makes one.
+    pub fn at(origin: &Path, path: &Path, limit: Duration) -> io::Result<WorkClone> {
         let name = path
             .file_name()
             .ok_or_else(|| io::Error::other("a clone needs a name"))?
@@ -85,26 +88,53 @@ impl WorkClone {
             .parent()
             .and_then(Path::parent)
             .ok_or_else(|| io::Error::other("a clone needs a work directory"))?;
-        let mut clone = WorkClone {
+        Ok(WorkClone {
             origin: origin.to_path_buf(),
-            // made beside its place and moved there, since what a Git ended by force leaves would pass for a clone
-            path: work.join("verification").join(format!("{name}.clone")),
+            path: path.to_path_buf(),
             verification: verification(work, &name),
             bundle: work.join("verification").join(format!("{name}.bundle")),
             limit,
+        })
+    }
+
+    // A clone made anew beside the place of this one, for the caller to move there once it is put back, since what a
+    // Git ended by force leaves would pass for a clone. It holds the commit, which only the verification repository
+    // has where it was not pushed.
+    pub fn draft(&self, commit: &str) -> io::Result<WorkClone> {
+        let commit = object_id(commit)?;
+        let draft = WorkClone {
+            path: self.verification.with_extension("clone"),
+            ..self.clone()
         };
-        if !path.join(".git").exists() {
-            fresh_directory(&clone.path)?;
-            clone.git(
-                Access::WriteFromOrigin,
-                &["clone", "--quiet", "--no-hardlinks", ORIGIN, CLONE],
-            )?;
-            fs::create_dir_all(path)?;
-            fs::rename(&clone.path, path)
-                .map_err(|error| io::Error::other(format!("{}: {error}", path.display())))?;
+        fresh_directory(&draft.path)?;
+        draft.git(
+            Access::WriteFromOrigin,
+            &["clone", "--quiet", "--no-hardlinks", ORIGIN, CLONE],
+        )?;
+        let object = format!("{commit}^{{commit}}");
+        let known = draft.git_output(Access::Read, &["cat-file", "-e", &object])?;
+        if known.ended.exit != Exit::Code(0) {
+            let fetched = in_verification(&self.verification, self.limit, || {
+                draft.git_output(
+                    Access::WriteFromVerification,
+                    &[
+                        "fetch",
+                        "--quiet",
+                        "--no-tags",
+                        "--no-write-fetch-head",
+                        VERIFICATION,
+                        &commit,
+                    ],
+                )
+            })?;
+            if fetched.ended.exit != Exit::Code(0) {
+                return Err(io::Error::other(format!(
+                    "neither the mirror nor the verification repository gave the recorded commit {commit}: {}",
+                    String::from_utf8_lossy(&fetched.stderr).trim()
+                )));
+            }
         }
-        clone.path = path.to_path_buf();
-        Ok(clone)
+        Ok(draft)
     }
 
     pub fn path(&self) -> &Path {
@@ -133,10 +163,6 @@ impl WorkClone {
         let start = object_id(start)?;
         fresh_directory(&self.bundle)?;
         remove_locks(&self.verification);
-        if !self.verification.join("HEAD").exists() {
-            fs::create_dir_all(&self.verification)?;
-            self.git(Access::Verify, &["init", "--quiet", "--bare", VERIFICATION])?;
-        }
         let branch_reference = format!("refs/heads/{branch}");
         let bundled = self.git_output(
             Access::Bundle,
@@ -146,17 +172,19 @@ impl WorkClone {
             return Ok(Handed::Refused(refusal("cannot bundle", branch, &bundled)));
         }
         let handed_reference = format!("refs/handed/{branch}");
-        let fetched = self.git_output(
-            Access::Verify,
-            &[
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--no-write-fetch-head",
-                BUNDLE,
-                &format!("+{branch_reference}:{handed_reference}"),
-            ],
-        )?;
+        let fetched = in_verification(&self.verification, self.limit, || {
+            self.git_output(
+                Access::Verify,
+                &[
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    BUNDLE,
+                    &format!("+{branch_reference}:{handed_reference}"),
+                ],
+            )
+        })?;
         if fetched.ended.exit != Exit::Code(0) {
             return Ok(Handed::Refused(refusal("cannot take", branch, &fetched)));
         }
@@ -237,7 +265,8 @@ impl WorkClone {
     // Before every session, so that the clone has the branches of the origin as they are today, `origin/<base>` among
     // them. One that is gone goes here too, since Git makes no `release/1.0` beside a `release`.
     // shortcut: a tag stays, since a session may have made it, so one that the hosting replaced by a tag below its name
-    // still refuses the fetch; take away the tags that the hosting no longer has once that is met
+    // refuses the fetch, for which the clone is made anew; take away the tags that the hosting no longer has once a
+    // clone made for that is missed
     pub fn fetch(&self) -> io::Result<()> {
         self.git(
             Access::WriteFromOrigin,
@@ -255,8 +284,12 @@ impl WorkClone {
     }
 
     fn remove_untracked(&self) -> io::Result<()> {
-        self.git(Access::Write, &["clean", "--quiet", "-d", "--force"])
-            .map(|_| ())
+        // forced twice, since once leaves a directory that is a repository of its own
+        self.git(
+            Access::Write,
+            &["clean", "--quiet", "-d", "--force", "--force"],
+        )
+        .map(|_| ())
     }
 
     fn git(&self, access: Access, arguments: &[&str]) -> io::Result<String> {
@@ -283,6 +316,13 @@ impl WorkClone {
                     Grant::read_only(&self.origin, ORIGIN),
                 ],
                 "/factory",
+            ),
+            Access::WriteFromVerification => (
+                vec![
+                    Grant::writable(&self.path, CLONE),
+                    Grant::read_only(&self.verification, VERIFICATION),
+                ],
+                CLONE,
             ),
             Access::Origin => (
                 vec![
@@ -349,7 +389,9 @@ impl Push<'_> {
             verification.clone(),
             None,
         );
-        let known = sandbox::run(&git, self.limit)?;
+        let known = in_verification(self.verification, self.limit, || {
+            sandbox::run(&git, self.limit)
+        })?;
         if known.ended.exit != Exit::Code(0) {
             return Ok(Pushed::Rejected(format!(
                 "the verified commit {commit} is not on this machine"
@@ -493,6 +535,38 @@ pub fn verification(work: &Path, name: &str) -> PathBuf {
     work.join("verification").join(format!("{name}.git"))
 }
 
+// Runs a Git in the verification repository, which is made first where there is none and made anew where the Git fails:
+// a loss of power empties what Git did not sync, which is all but the objects. Those stay, since they may be the only
+// ones of a commit that was not pushed. The references may go: a handover writes its own, and nothing else reads one.
+fn in_verification(
+    verification: &Path,
+    limit: Duration,
+    git: impl Fn() -> io::Result<sandbox::Ran>,
+) -> io::Result<sandbox::Ran> {
+    if verification.join("HEAD").exists() {
+        let ran = git()?;
+        if ran.ended.exit == Exit::Code(0) {
+            return Ok(ran);
+        }
+    }
+    fs::create_dir_all(verification)?;
+    for entry in fs::read_dir(verification)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            fs::remove_file(entry.path())?;
+        } else if entry.file_name() != "objects" {
+            fs::remove_dir_all(entry.path())?;
+        }
+    }
+    let arguments = ["init", "--quiet", "--bare", VERIFICATION];
+    let grants = vec![Grant::writable(verification, VERIFICATION)];
+    let made = sandbox::run(&isolated_git(VERIFICATION, &arguments, grants, None), limit)?;
+    if made.ended.exit != Exit::Code(0) {
+        return Err(failure(&arguments, &made.stderr));
+    }
+    git()
+}
+
 fn fresh_directory(directory: &Path) -> io::Result<()> {
     match fs::remove_dir_all(directory) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
@@ -613,6 +687,16 @@ mod tests {
         fs::write(origin.join("readme.md"), "base\n").unwrap();
         commit_all(&origin, "base");
         origin
+    }
+
+    // the clone of api in a work, at the head of `main`
+    fn clone_of(origin: &Path, root: &Path) -> WorkClone {
+        let place = root.join("work/repositories/api");
+        let clone = WorkClone::at(origin, &place, LIMIT).unwrap();
+        let base = base_head(origin, "main", LIMIT).unwrap().unwrap();
+        fs::create_dir_all(place.parent().unwrap()).unwrap();
+        fs::rename(clone.draft(&base).unwrap().path(), place).unwrap();
+        clone
     }
 
     fn root(name: &str) -> Option<PathBuf> {
@@ -774,8 +858,7 @@ mod tests {
             return;
         };
         let origin = origin(&root);
-        let clone =
-            WorkClone::ensure(&origin, &root.join("work/repositories/clone"), LIMIT).unwrap();
+        let clone = clone_of(&origin, &root);
         let base = base_head(&origin, "main", LIMIT).unwrap().unwrap();
         clone.put_back("factory/w1", &base).unwrap();
         fs::write(clone.path().join("readme.md"), "built\n").unwrap();
@@ -787,6 +870,10 @@ mod tests {
         fs::write(clone.path().join("untracked.md"), "new\n").unwrap();
         fs::create_dir_all(clone.path().join("cache")).unwrap();
         fs::write(clone.path().join("cache/kept"), "ignored\n").unwrap();
+        // as a library that a session cloned into its clone
+        for library in ["vendor/tool", "cache/tool"] {
+            host_git(clone.path(), &["init", "--quiet", library]).unwrap();
+        }
 
         let reviewed = clone.branch_commit("factory/w1").unwrap();
         clone.put_back("factory/w1", &built).unwrap();
@@ -837,7 +924,9 @@ mod tests {
             "built\n"
         );
         assert!(!clone.path().join("untracked.md").exists());
+        assert!(!clone.path().join("vendor").exists());
         assert!(clone.path().join("cache/kept").exists());
+        assert!(clone.path().join("cache/tool/.git").exists());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -854,7 +943,7 @@ mod tests {
             host_git(directory, &commit).unwrap();
         };
         commit_as(&origin, "colleague");
-        let clone = WorkClone::ensure(&origin, &root.join("work/repositories/api"), LIMIT).unwrap();
+        let clone = clone_of(&origin, &root);
         clone.put_back("factory/w1", &start).unwrap();
         commit_as(clone.path(), "test");
         let merge = ["merge", "--quiet", "--no-edit", "origin/main"];
@@ -888,7 +977,7 @@ mod tests {
             return;
         };
         let origin = origin(&root);
-        let clone = WorkClone::ensure(&origin, &root.join("work/repositories/api"), LIMIT).unwrap();
+        let clone = clone_of(&origin, &root);
         // each fetch leaves a pack, and the second one makes the clone due for a maintenance, which packs all into one
         for limit in ["fetch.unpackLimit", "gc.autoPackLimit"] {
             host_git(clone.path(), &["config", limit, "1"]).unwrap();
@@ -909,8 +998,7 @@ mod tests {
             return;
         };
         let origin = origin(&root);
-        let clone =
-            WorkClone::ensure(&origin, &root.join("work/repositories/clone"), LIMIT).unwrap();
+        let clone = clone_of(&origin, &root);
         let base = base_head(&origin, "main", LIMIT).unwrap().unwrap();
         clone.put_back("factory/w1", &base).unwrap();
         let marker = root.join("written-by-a-filter");
@@ -981,7 +1069,7 @@ mod tests {
             return;
         };
         let origin = origin(&root);
-        let clone = WorkClone::ensure(&origin, &root.join("work/repositories/api"), LIMIT).unwrap();
+        let clone = clone_of(&origin, &root);
         let base = base_head(&origin, "main", LIMIT).unwrap().unwrap();
         clone.put_back("factory/w1", &base).unwrap();
         let handed_back = || clone.handed_back("factory/w1", &base).unwrap();
@@ -999,10 +1087,43 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn a_commit_is_handed_back_also_where_a_loss_of_power_emptied_files_of_the_verification_repository()
+     {
+        let Some(root) = root("verification-emptied") else {
+            return;
+        };
+        let origin = origin(&root);
+        let clone = clone_of(&origin, &root);
+        let base = base_head(&origin, "main", LIMIT).unwrap().unwrap();
+        clone.put_back("factory/w1", &base).unwrap();
+        let verification = verification(&root.join("work"), "api");
+        let handed_back = || clone.handed_back("factory/w1", &base).unwrap();
+        assert_eq!(handed_back(), Handed::Descends(base.clone()));
+        // Git syncs the objects that a handover brings and nothing else
+        let reference = "refs/handed/factory/w1";
+        for emptied in [&["HEAD"][..], &[reference], &["HEAD", "config", reference]] {
+            fs::write(clone.path().join("readme.md"), emptied.concat()).unwrap();
+            commit_all(clone.path(), "build");
+            for file in emptied {
+                fs::write(verification.join(file), "").unwrap();
+            }
+            let built = clone.branch_commit("factory/w1").unwrap();
+            assert_eq!(handed_back(), Handed::Descends(built), "{emptied:?}");
+        }
+        // the objects of a commit that no clone may hold any more are not taken away for it
+        let built = clone.branch_commit("factory/w1").unwrap();
+        clone.put_back("factory/w1", &base).unwrap();
+        fs::write(verification.join("HEAD"), "").unwrap();
+        assert_eq!(handed_back(), Handed::Descends(base.clone()));
+        host_git(&verification, &["cat-file", "-e", &built]).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
     fn rewritten_history(name: &str) -> Option<(PathBuf, WorkClone, String, String)> {
         let root = root(name)?;
         let origin = origin(&root);
-        let clone = WorkClone::ensure(&origin, &root.join("work/repositories/api"), LIMIT).unwrap();
+        let clone = clone_of(&origin, &root);
         let base = base_head(&origin, "main", LIMIT).unwrap().unwrap();
         clone.put_back("factory/w1", &base).unwrap();
         fs::write(clone.path().join("readme.md"), "built\n").unwrap();

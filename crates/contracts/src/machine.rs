@@ -2,8 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::messages::{Asked, Failure, ProtocolRange, RepositoryCommit};
 
-pub const MACHINE_PROTOCOL_MIN: u32 = 18;
-pub const MACHINE_PROTOCOL_MAX: u32 = 18;
+pub const MACHINE_PROTOCOL_MIN: u32 = 19;
+pub const MACHINE_PROTOCOL_MAX: u32 = 19;
 pub const FILE_LIMIT: u64 = 20_000_000;
 pub const FOLDER_LIMIT: u64 = 200_000_000;
 
@@ -159,13 +159,14 @@ pub struct PrepareOrder {
 pub struct RepositoryToPrepare {
     pub name: String,
     pub address: String,
-    pub base: String,
+    // the base branch whose head is asked for; none once the work has its start commit
+    pub base: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "prepare", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum PrepareReport {
-    // the head of the base branch of each repository in its refreshed mirror
+    // the head of each base branch that the order names, in its refreshed mirror
     Prepared { heads: Vec<RepositoryCommit> },
     Stopped { stop: MachineStop },
     // a refresh that failed for a transient cause, ordered again after an interval

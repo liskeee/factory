@@ -145,7 +145,7 @@ impl LocalExecutor {
                 .map(|repository| RepositoryToPrepare {
                     name: repository.name.clone(),
                     address: repository.address.clone(),
-                    base: repository.base.clone(),
+                    base: repository.start.is_none().then(|| repository.base.clone()),
                 })
                 .collect(),
             toolchains: request.toolchains.clone(),
@@ -970,6 +970,37 @@ mod tests {
                 cause: Some(Cause::Login),
             })
         );
+    }
+
+    #[test]
+    fn a_preparation_asks_for_the_head_of_a_base_only_where_no_start_commit_is_recorded() {
+        let (root, listener, executor) = played("bases");
+        let repository = |name: &str, start: Option<&str>| StepRepository {
+            name: name.into(),
+            writable: true,
+            address: format!("github:owner/{name}"),
+            base: "main".into(),
+            start: start.map(String::from),
+            commit: None,
+            pull_request: None,
+            reopen: false,
+        };
+        let mut request = request("w1");
+        request.repositories = vec![repository("api", Some("1111")), repository("web", None)];
+        let bases: Vec<_> = std::thread::scope(|scope| {
+            let step = scope.spawn(|| executor.run_step(request, &mut |_| panic!("started")));
+            let mut stream = welcomed(&listener);
+            let order = read_message::<Order>(&mut BufReader::new(&stream)).unwrap();
+            let reason = "Fake has no login".into();
+            write_message(&mut stream, &PrepareReport::Held { reason }).unwrap();
+            step.join().unwrap().unwrap();
+            let Order::PrepareWork(order) = order else {
+                panic!("{order:?}");
+            };
+            order.repositories.into_iter().map(|of| of.base).collect()
+        });
+        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(bases, [None, Some("main".to_string())]);
     }
 
     #[test]
