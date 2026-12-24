@@ -151,8 +151,8 @@ pub trait Machine: Send + Sync {
         Vec::new()
     }
 
-    // stops the running session of a work from another thread; that step then returns once the session has ended, and
-    // its end is dropped
+    // stops the running session of a work the owner ended, from another thread; that step then returns once the session
+    // has ended, and only what the session used is taken of its end
     fn stopper(&self) -> Stopper {
         Arc::new(|_| {})
     }
@@ -325,6 +325,20 @@ impl<S: Store> Factory<S> {
                 "project",
                 format!("project `{}` exists", data.project),
             ));
+        }
+        // The name is a directory of the store, which keeps nothing under a `.git`, in any case of its letters. It is
+        // checked here alone, so that a project which has such a name already still takes every change.
+        if !component(&data.project) || data.project.eq_ignore_ascii_case(".git") {
+            let mut problems = vec![Problem {
+                code: "project-invalid",
+                field: Some("project"),
+                description: format!(
+                    "the project name `{}` is not one plain path component",
+                    data.project.escape_debug()
+                ),
+            }];
+            problems.extend(project_problems(&data));
+            return Err(Refusal::Problems(problems));
         }
         let message = format!("add project {}", data.project);
         self.set_project(data, &message)
@@ -1528,7 +1542,39 @@ impl<S: Store> Factory<S> {
         self.record(&[], &events, &message)
     }
 
-    // At its start the engine ends each session whose start has no end: the engine stopped during it.
+    // Records the session that was stopped as the owner ended its work, with what it used. Nothing else comes of its
+    // end, neither for the work nor for the harness. A step that ran no session has nothing to record.
+    pub fn record_stopped_session(
+        &self,
+        request: &StepRequest,
+        usage: Option<Usage>,
+    ) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let work = known_work(&state, &request.work)?;
+        let mut steps = work.flow.steps.iter();
+        let ran = steps.position(|step| step.name == request.step);
+        let Some(step) = ran.filter(|_| work.session.is_some()) else {
+            return Ok(());
+        };
+        let event = Event::StepUnfinished {
+            work: request.work.clone(),
+            step,
+            reason: "the owner ended the work".into(),
+            known: true,
+            usage,
+            stop: None,
+            cause: None,
+            lost: false,
+        };
+        let message = format!(
+            "{} {} visit {} did not finish",
+            request.work, request.step, request.visit
+        );
+        self.record(&[], &[event], &message)
+    }
+
+    // At its start the engine ends each session whose start has no end: the engine stopped during it. That of a work
+    // the owner ended stays without one.
     pub fn close_lost_sessions(&self) -> Result<(), Refusal> {
         let state = self.state()?;
         let lost: Vec<Event> = state

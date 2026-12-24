@@ -211,8 +211,23 @@ impl Core {
             self.waiting.remove(&request.work);
             return;
         }
-        // the session of a work the owner ended was stopped, and its end is dropped
+        // the session of a work the owner ended was stopped: what it used is recorded, and the rest of its end dropped
         if self.work_is(&request.work, |work| work.status.is_ended()) {
+            let usage = match end {
+                Ok(
+                    StepEnd::Handed(StepOutcome { usage, .. }) | StepEnd::Unfinished { usage, .. },
+                ) => usage,
+                _ => None,
+            };
+            let record = || self.factory.record_stopped_session(request, usage.clone());
+            // once more, as every end of a session
+            if let Err(refusal) = record().or_else(|_| record()) {
+                eprintln!(
+                    "factory-engine: cannot record the end of the session of {}: {}",
+                    request.work,
+                    failure(refusal).description
+                );
+            }
             return;
         }
         let open = |core: &Core| core.work_is(&request.work, |work| work.session.is_some());
@@ -656,6 +671,9 @@ impl Core {
                 if let Some(project) = &project {
                     workflow::known_project(&state, project)?;
                 }
+                if let Some(harness) = &harness {
+                    workflow::known_harness(&state, "harness", harness)?;
+                }
                 // the cost is counted for the harness named, or else the active harness of the project
                 let harness = harness.or_else(|| {
                     project
@@ -806,8 +824,8 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
 
-    use contracts::WorkView;
-    use domain::{Cause, RecordedPullRequest, StopReason, Verdict};
+    use contracts::{EntryView, WorkView};
+    use domain::{Cause, RecordedPullRequest, StopReason, Usage, Verdict};
     use workflow::Start;
 
     use super::*;
@@ -1731,6 +1749,90 @@ exit 1";
             "{next:?}"
         );
         assert_eq!(after("killed", Ok(killed(None)), 2).1, None);
+    }
+
+    #[test]
+    fn a_session_the_owner_ended_with_its_work_is_recorded_with_its_usage_and_nothing_comes_of_it()
+    {
+        let used = || {
+            Some(Usage {
+                tokens: Some(66_946),
+                ..Usage::default()
+            })
+        };
+        let mut handed = passed();
+        if let StepEnd::Handed(outcome) = &mut handed {
+            outcome.usage = used();
+        }
+        let killed = StepEnd::Unfinished {
+            reason: "SIGKILL".into(),
+            known: false,
+            usage: used(),
+            stop: None,
+            cause: None,
+        };
+        // the end the machine gives, and how many records the store refuses then
+        for (name, end, refusals, tokens) in [
+            ("handed", Ok(handed), 0, Some(66_946)),
+            ("killed", Ok(killed), 1, Some(66_946)),
+            ("cut", Ok(cut(Some(now() + 3600))), 0, None),
+            ("login", Ok(caused("log in", Cause::Login)), 0, None),
+            ("lost", Err("the session was lost".into()), 0, None),
+        ] {
+            let (root, mut core) = core_with_w1(&format!("ended-{name}"));
+            let request = step(&mut core).unwrap();
+            core.record_start(&request, &[]).unwrap();
+            core.handle(Request::End { work: "w1".into() });
+            refuse_records(&root, refusals);
+            core.finish(&request, end);
+            let shown = w1(&mut core);
+            let [_, EntryView::Unfinished { session, .. }] = &shown.history[..] else {
+                panic!("{name}: {:?}", shown.history);
+            };
+            assert_eq!(session.as_ref().unwrap().tokens, tokens, "{name}");
+            assert!(
+                matches!(shown.status, StatusView::Ended { .. }),
+                "{name}: {:?}",
+                shown.status
+            );
+
+            // the harness is neither held nor limited, and no other step of w1 runs
+            assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
+            core.handle(filing());
+            let next = step(&mut core).expect("the Build of w2 is due");
+            assert_eq!(next.work, "w2", "{name}");
+            drop(core);
+            assert_eq!(w1(&mut started(&root).unwrap()), shown, "{name}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_work_the_owner_ends_gets_no_record_of_a_session_that_did_not_run_or_has_not_ended() {
+        let (root, mut core) = core_with_w1("ended-no-session");
+        core.handle(filing());
+        core.handle(filing());
+        let [prepared, second, running] = [(); 3].map(|()| step(&mut core).unwrap());
+        core.record_start(&second, &[]).unwrap();
+        core.finish(&second, Ok(passed()));
+        let poll = step(&mut core).expect("wait-for-checks of w2 is due");
+        core.record_start(&running, &[]).unwrap();
+        for work in ["w1", "w2", "w3"] {
+            core.handle(Request::End { work: work.into() });
+        }
+        let shown = ["w1", "w2", "w3"].map(|work| view(&mut core, work));
+
+        // the start of w1 is refused, the operation of w2 had no session, and the engine goes before that of w3 ends
+        let refused = core.record_start(&prepared, &[]).unwrap_err();
+        core.finish(&prepared, Err(refused));
+        core.finish(&poll, Ok(passed()));
+        drop(core);
+        let mut core = started(&root).unwrap();
+        for before in shown {
+            assert_eq!(view(&mut core, &before.work), before);
+            assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

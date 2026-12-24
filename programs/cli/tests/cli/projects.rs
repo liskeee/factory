@@ -256,3 +256,44 @@ fn a_project_takes_a_repository_named_by_one_plain_path_component_alone() {
         "{shown}"
     );
 }
+
+#[test]
+fn a_project_is_named_by_one_plain_path_component_alone() {
+    let factory = Factory::start("project-names");
+    let add = |name: &str, repository: &str| {
+        let words = ["project", "add", name, "--repository", repository];
+        factory.run(&[&words[..], &["--base", "main"]].concat())
+    };
+    for (name, shown) in [
+        ("", ""),
+        (".", "."),
+        ("..", ".."),
+        ("book/shop", "book/shop"),
+        ("book\nshop", "book\\nshop"),
+        // the store keeps nothing under a `.git`, in any case of its letters
+        (".Git", ".Git"),
+    ] {
+        let run = add(name, "api=github:owner/api");
+        let problem = format!("the project name `{shown}` is not one plain path component");
+        assert_eq!(
+            (run.status, run.stderr),
+            (
+                1,
+                format!(
+                    "factory: refused (project-invalid): {problem}\n  project: {problem} (project-invalid)\n"
+                )
+            )
+        );
+        refused(&factory, &["project", "show", name], "unknown-project");
+    }
+    // it is told beside the other problems of the command
+    let run = add("..", "api=gitlab:owner/api");
+    assert_eq!(
+        run.stderr.split_once('\n').unwrap().1,
+        "  project: the project name `..` is not one plain path component (project-invalid)
+  repositories: `gitlab:owner/api` is no address of the form github:<owner>/<repository> (address-invalid)
+"
+    );
+    let run = add("book shop++", "api=github:owner/api");
+    assert_eq!((run.status, run.stderr.as_str()), (0, ""));
+}

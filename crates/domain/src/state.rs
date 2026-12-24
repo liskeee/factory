@@ -994,6 +994,10 @@ impl State {
                         cause,
                         session,
                     });
+                    // the owner ended the work before its session ended: that is recorded, and nothing comes of it
+                    if work.status.is_ended() {
+                        return;
+                    }
                     // with a known reason and a fresh start left the work stays ready at the step; a session its
                     // harness cut needs none
                     if let Some(stop) = stop {
@@ -1092,7 +1096,7 @@ impl State {
                     && let Some(step) = work.status.step()
                 {
                     work.command(Command::End, step, String::new());
-                    work.session = None;
+                    // a session that runs stays open for the record of its end
                     work.status = Status::Ended { by_owner: true };
                 }
             }
@@ -2386,6 +2390,62 @@ mod tests {
             assert_eq!(state.work("w2").unwrap().sessions().count(), 1);
             assert!(state.limit("harness", 5000).is_some());
             assert!(state.held.contains_key("harness"));
+        }
+    }
+
+    #[test]
+    fn a_session_that_ends_after_the_owner_ended_its_work_is_recorded_and_moves_nothing() {
+        let fold = |events: &[Event]| {
+            let records = events.iter().enumerate();
+            State::fold(records.map(|(record, event)| (record as u64, 10 * record as u64, event)))
+        };
+        // the visit has no fresh start left, so the end of its session would stop a work that goes on
+        let mut events = filed();
+        events.push(started(0, StartReason::FirstRun));
+        for _ in 0..FRESH_STARTS {
+            events.extend([unfinished(0, true), started(0, StartReason::FreshStart)]);
+        }
+        events.push(Event::WorkEnded { work: "w1".into() });
+        let before = fold(&events);
+        let used = Usage {
+            tokens: Some(900),
+            limits: vec![LimitWindow {
+                window: "five_hour".into(),
+                used_percent: 100,
+                resets_at: 5000,
+            }],
+            ..Usage::default()
+        };
+        let mut unreadable = unfinished(0, false);
+        if let Event::StepUnfinished { stop, .. } = &mut unreadable {
+            *stop = Some(StopReason::UnreadableQuestion);
+        }
+        for mut end in [
+            unfinished(0, true),
+            unfinished(0, false),
+            unreadable,
+            limited(Some(5000)),
+            caused(Cause::Login),
+        ] {
+            if let Event::StepUnfinished { usage, .. } = &mut end {
+                *usage = Some(used.clone());
+            }
+            let after = fold(&[events.clone(), vec![end]].concat());
+            let work = after.work("w1").unwrap();
+            let session = Session {
+                harness: "harness".into(),
+                class: "standard".into(),
+                reason: StartReason::FreshStart,
+                seconds: 20,
+                ended: 70,
+                usage: used.clone(),
+            };
+            assert_eq!(work.sessions().last(), Some(&session));
+            let mut expected = before.work("w1").unwrap().clone();
+            expected.history.extend(work.history.last().cloned());
+            expected.session = None;
+            assert_eq!(*work, expected);
+            assert_eq!(after.limits, before.limits);
         }
     }
 

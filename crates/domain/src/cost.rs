@@ -649,6 +649,23 @@ mod tests {
     }
 
     #[test]
+    fn a_session_the_owner_ended_with_its_work_counts_for_the_work_and_in_no_usual_cost() {
+        let mut records = three(0, FLOW, None, [Some(10); 3]);
+        let usual = |records: &[_]| fold(records).usual_cost("shop", "claude-code", "build");
+        let walked = usual(&records);
+        assert_eq!(walked.0, 3);
+        // the owner ends w3 at its first session, which takes 3 s more to end
+        let mut stopped = work("w3", 300, [Some(900); 3]);
+        stopped.truncate(3);
+        stopped.insert(2, (312, Event::WorkEnded { work: "w3".into() }));
+        records.extend(stopped);
+        let usage = fold(&records).works[3].usage(10_000);
+        assert_eq!((usage.tokens, usage.repeated_tokens), (900, 0));
+        assert_eq!((usage.session_seconds, usage.work_seconds), (10, 12));
+        assert_eq!(usual(&records), walked);
+    }
+
+    #[test]
     fn a_median_of_an_even_count_is_the_mean_of_the_middle_two() {
         assert_eq!(spread(vec![4, 1, 3, 2]).unwrap().median, 2);
         assert_eq!(spread(vec![u64::MAX, u64::MAX]).unwrap().median, u64::MAX);

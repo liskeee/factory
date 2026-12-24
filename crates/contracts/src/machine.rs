@@ -54,7 +54,10 @@ fn one_or_more<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Vec<Asked>
 
 impl StepResult {
     pub fn read(result: &[u8]) -> Result<StepResult, String> {
-        serde_json::from_slice(result).map_err(|error| escaped(&error.to_string()))
+        // the file holds one object, and serde reads the form out of a list of its fields too
+        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(result)
+            .and_then(|_| serde_json::from_slice(result))
+            .map_err(|error| escaped(&error.to_string()))
     }
 
     pub fn report(&self) -> Option<&str> {
@@ -470,6 +473,25 @@ mod tests {
             fault(r#"{"verdict":"question","question":"a?","recommendation":"a"}"#)
                 .unwrap()
                 .starts_with("the result file is not valid: missing field `questions`")
+        );
+        for list in [
+            r#"["not-passed","steps/review.md"]"#,
+            r#"["passed",null]"#,
+            r#"["passed"]"#,
+        ] {
+            assert_eq!(
+                fault(list).as_deref(),
+                Some(
+                    "the result file is not valid: invalid type: sequence, expected a map at line 1 column 0"
+                ),
+                "{list}"
+            );
+        }
+        // the place of a fault in an object is told
+        assert!(
+            fault("{\"verdict\":\n\"maybe\"}")
+                .unwrap()
+                .ends_with(" at line 2 column 7")
         );
     }
 

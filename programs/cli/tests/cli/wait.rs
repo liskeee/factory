@@ -278,10 +278,14 @@ fn ending_a_running_work_stops_its_session_and_end_wait_returns_after_the_cleanu
         ),
         "{shown}"
     );
+    // the session ended without a report of its usage
+    let shown = factory.ok(&["work", "show", "w1"]);
     assert!(
-        !factory
-            .ok(&["work", "show", "w1"])
-            .contains("did not finish"),
-        "the end of the stopped session is dropped"
+        shown.contains("tokens: at least 0 (1 session unknown), repeated sessions 0\n")
+            && shown.contains(
+                "\nhistory:\n  owner: end at Build\n  Build visit 1: a session did not finish: the owner ended the work; session standard, first, "
+            )
+            && shown.ends_with(" s, tokens unknown\n"),
+        "{shown}"
     );
 }

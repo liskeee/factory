@@ -2969,7 +2969,8 @@ fn ending_a_work_stops_its_running_session_and_removes_its_files_on_the_executor
     scene(
         &factory,
         1,
-        r#"printf 'ready\n' > "$scenes/1.ready"
+        r#"echo tokens 1500 >&3
+printf 'ready\n' > "$scenes/1.ready"
 for i in $(seq 300); do [ -e "$scenes/1.go" ] && break; sleep 0.1; done
 printf 'after\n' > "$scenes/1.after"
 printf '{"verdict":"passed"}' > "$result"
@@ -3002,6 +3003,17 @@ printf '{"verdict":"passed"}' > "$result"
     );
     assert!(ended.contains("status: ended by the owner\n"), "{ended}");
     assert!(!ended.contains("cleanup left"), "{ended}");
+    let session = trimmed(history_line(&ended, "Plan visit 1"));
+    assert!(
+        session.starts_with(
+            "Plan visit 1: a session did not finish: the owner ended the work; session strong, first, "
+        ) && session.ends_with(" s, 1500 tokens"),
+        "{ended}"
+    );
+    assert!(
+        ended.contains("tokens: 1500, repeated sessions 0\n"),
+        "{ended}"
+    );
     assert!(
         !factory.path("state/factory/works/w1").exists(),
         "the cleanup left the files of the work on the executor"

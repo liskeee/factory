@@ -206,7 +206,7 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         starts: Vec<RecordedCommit>,
     },
-    // a session ended with no valid result; `known` reasons start the step fresh
+    // a session ended with no valid result; `known` reasons start the step fresh, unless the owner ended the work first
     StepUnfinished {
         work: String,
         step: usize,

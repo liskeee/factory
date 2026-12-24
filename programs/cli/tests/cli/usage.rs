@@ -378,4 +378,17 @@ fn the_list_of_flows_shows_the_usual_cost_of_three_walked_works_on_one_harness()
         "{}",
         refused.stderr
     );
+    for listing in [
+        &["flow", "list", "--harness", "codx"][..],
+        &["flow", "list", "--project", "bookshop", "--harness", "codx"],
+    ] {
+        let refused = factory.run(listing);
+        assert_eq!(
+            (refused.status, refused.stderr.as_str()),
+            (
+                1,
+                "factory: refused (unknown-harness): no harness `codx`\n  harness: no harness `codx` (unknown-harness)\n"
+            )
+        );
+    }
 }
