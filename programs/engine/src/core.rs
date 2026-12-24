@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Write};
+use std::io;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -168,10 +168,10 @@ impl Core {
         let state = match state {
             Ok(state) => state,
             Err(refusal) => {
-                eprintln!(
+                contracts::log(&format!(
                     "factory-engine: cannot prepare a step: {}",
                     failure(refusal).description
-                );
+                ));
                 self.look_again = Some(now + LOOK_AGAIN);
                 return None;
             }
@@ -232,11 +232,11 @@ impl Core {
             let record = || self.factory.record_stopped_session(request, usage.clone());
             // once more, as every end of a session
             if let Err(refusal) = record().or_else(|_| record()) {
-                eprintln!(
+                contracts::log(&format!(
                     "factory-engine: cannot record the end of the session of {}: {}",
                     request.work,
                     failure(refusal).description
-                );
+                ));
             }
             return;
         }
@@ -343,11 +343,9 @@ impl Core {
             }
             Err(refusal) => {
                 let reason = failure(refusal).description;
-                // `eprintln` would panic on a full log, and a full disk refuses the record and the line alike
-                let _ = writeln!(
-                    io::stderr(),
+                contracts::log(&format!(
                     "factory-engine: cannot record the cleanup of {work}: {reason}"
-                );
+                ));
                 self.unrecorded.insert(work.to_string(), left);
                 self.try_later(work, reason);
             }
@@ -848,9 +846,10 @@ fn change(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::fs::{self, File};
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
+    use std::process::Command;
 
     use contracts::{EntryView, WorkView};
     use domain::{Cause, RecordedPullRequest, StopReason, Usage, Verdict};
@@ -1610,6 +1609,19 @@ exit 1";
         fs::rename(&kept, &log).unwrap();
         assert!(step(&mut core).is_some());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_engine_looks_again_by_itself_also_when_the_log_is_full() {
+        // the test above once more, in a process that cannot write its standard error
+        let name = "core::tests::the_engine_looks_again_by_itself_after_a_state_it_cannot_read";
+        let ran = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", name])
+            .stderr(File::options().write(true).open("/dev/full").unwrap())
+            .output()
+            .unwrap();
+        let told = String::from_utf8_lossy(&ran.stdout);
+        assert!(told.contains("test result: ok. 1 passed"), "{told}");
     }
 
     #[test]

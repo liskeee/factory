@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader};
 use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -99,11 +99,9 @@ pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<En
 }
 
 fn failed_connection(error: &io::Error) {
-    // `eprintln` would panic on a full log, and end the thread that takes every client
-    let _ = writeln!(
-        io::stderr(),
+    contracts::log(&format!(
         "factory-engine: a client connection failed: {error}"
-    );
+    ));
 }
 
 // Starts every task that can start now on a thread of its own. It looks again at each request of a client but the
@@ -123,7 +121,9 @@ fn dispatch(shared: &Arc<Shared>, machine: &Arc<impl Machine + 'static>) {
                 thread::Builder::new().spawn(move || carry_out(&shared, machine.as_ref(), task));
             // `thread::spawn` panics where the system refuses a thread, and would end this one for every work
             if let Err(error) = started {
-                eprintln!("factory-engine: no thread for a task of {work}: {error}");
+                contracts::log(&format!(
+                    "factory-engine: no thread for a task of {work}: {error}"
+                ));
                 core.hand_back(&work);
                 break;
             }

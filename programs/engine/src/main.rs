@@ -15,7 +15,7 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
         Err(error) => {
-            eprintln!("factory-engine: {error}");
+            contracts::log(&format!("factory-engine: {error}"));
             ExitCode::FAILURE
         }
     }

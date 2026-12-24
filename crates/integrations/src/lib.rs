@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::io::Write;
+use std::io::{self, Write};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -614,8 +614,10 @@ fn judged(method: &str, path: &str, answer: Answer, now: u64) -> Result<Answer, 
         (403 | 429, spent)
             if spent.is_some() || message(&answer).to_lowercase().contains("rate limit") =>
         {
-            // the turns that wait say only that the budget is spent, so this names the request and the limit it met
-            eprintln!(
+            // the turns that wait say only that the budget is spent, so this names the request and the limit it met;
+            // `eprintln` would panic where the line cannot be written, and end the turn
+            let _ = writeln!(
+                io::stderr(),
                 "factory-engine: {method} {path} answered {}: {}",
                 answer.status,
                 message(&answer).escape_debug()

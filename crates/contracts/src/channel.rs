@@ -123,6 +123,13 @@ fn refuse_another_user(peer: u32, own: u32) -> io::Result<()> {
     }
 }
 
+// Writes a line of the log of a program, which is its standard error. A line that cannot be written, as on a full disk
+// or a closed terminal, is dropped: `eprintln` would panic there and end the thread, and with it the step, the order or
+// the client it serves.
+pub fn log(line: &str) {
+    let _ = writeln!(io::stderr(), "{line}");
+}
+
 pub fn write_message(writer: &mut impl Write, message: &impl Serialize) -> io::Result<()> {
     let mut line = serde_json::to_vec(message)?;
     line.push(b'\n');

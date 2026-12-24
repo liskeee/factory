@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -657,6 +658,18 @@ fn an_execution_that_writes_past_the_cap_of_an_output_is_ended_by_force() {
 }
 
 #[test]
+fn a_session_whose_program_is_missing_ends_with_127_also_where_nobody_reads_why() {
+    let Some(root) = root("missing-program") else {
+        return;
+    };
+    let mut execution = session(&root, "");
+    execution.program = "/nowhere".into();
+    let mut isolated = sandbox::start_piped(&execution).unwrap();
+    drop(isolated.take_stderr());
+    assert_eq!(isolated.wait().unwrap().exit, Exit::Code(127));
+}
+
+#[test]
 fn a_host_the_session_refuses_is_refused_by_the_mediator_before_any_lookup() {
     let Some(root) = root("refused-host") else {
         return;
@@ -678,6 +691,22 @@ fn a_host_the_session_refuses_is_refused_by_the_mediator_before_any_lookup() {
         ),
         "{log}"
     );
+}
+
+#[test]
+fn a_mediator_that_cannot_write_its_log_answers_the_session() {
+    let Some(root) = root("mediator-full-log") else {
+        return;
+    };
+    fs::create_dir(root.path("run")).unwrap();
+    symlink("/dev/full", root.path("run").join(MEDIATOR_LOG)).unwrap();
+    let ask = "curl -sS https://refresh.invalid/; curl -sS http://refresh.invalid/";
+    let mut execution = session(&root, ask);
+    execution.mediation.as_mut().unwrap().refused = vec!["refresh.invalid".into()];
+    let ran = sandbox::run(&execution, SILENCE).unwrap();
+    let output = String::from_utf8_lossy(&[ran.stdout, ran.stderr].concat()).into_owned();
+    assert!(output.contains("403"), "{output}");
+    assert!(output.contains("speaks HTTP CONNECT only"), "{output}");
 }
 
 #[test]

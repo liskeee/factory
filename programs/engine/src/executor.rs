@@ -115,13 +115,13 @@ impl LocalExecutor {
                 )
             },
         );
-        eprintln!(
+        contracts::log(&format!(
             "factory-engine: {} {} visit {}: {} hosting requests in its last turn, rate limit {rate}",
             request.work,
             request.step,
             request.visit,
             github.requests()
-        );
+        ));
         end
     }
 
@@ -458,10 +458,10 @@ impl Machine for LocalExecutor {
             Ok(report) => report,
             // the executor ends a session it cannot report, so the step starts fresh
             Err(error) => {
-                eprintln!(
+                contracts::log(&format!(
                     "factory-engine: {} {} visit {}: the executor was lost: {error}",
                     request.work, request.step, request.visit
-                );
+                ));
                 return Ok(unfinished("the executor stopped during the session".into()));
             }
         };
@@ -558,14 +558,14 @@ fn with_usage(end: StepEnd, usage: SessionUsage) -> StepEnd {
 
 // A step that is tried again shows no more than `running`, so the log says why.
 fn log_failure(request: &StepRequest, problem: &str, after: Duration) {
-    eprintln!(
+    contracts::log(&format!(
         "factory-engine: {} {} visit {}: retrying in {} s: {}",
         request.work,
         request.step,
         request.visit,
         after.as_secs(),
         contracts::escaped(problem)
-    );
+    ));
 }
 
 fn log_usage(request: &StepRequest, usage: &SessionUsage) {
@@ -587,7 +587,7 @@ fn log_usage(request: &StepRequest, usage: &SessionUsage) {
             )
         })
         .collect();
-    eprintln!(
+    contracts::log(&format!(
         "factory-engine: {} {} visit {} on {}: session of {} s, {tokens}, model {}, limits [{}], context at start {context}",
         request.work,
         request.step,
@@ -596,7 +596,7 @@ fn log_usage(request: &StepRequest, usage: &SessionUsage) {
         usage.seconds,
         usage.model.as_deref().unwrap_or("unknown"),
         limits.join(", ")
-    );
+    ));
 }
 
 fn folder_files(files: &[FileEntry]) -> Vec<FolderFile> {

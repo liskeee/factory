@@ -655,6 +655,15 @@ impl Factory {
         self.process(name).child = child;
     }
 
+    // the program starts again with a log that takes no line, as on a full disk
+    pub fn start_again_with_full_log(&mut self, name: &str) {
+        self.kill(name);
+        let log = self.path(&format!("{name}.log"));
+        fs::remove_file(&log).unwrap();
+        std::os::unix::fs::symlink("/dev/full", &log).unwrap();
+        self.start_again(name);
+    }
+
     // The program gets one more thread or process only while its user has fewer than this many; gives the limit it had.
     pub fn limit_threads(&mut self, name: &str, most: u64) -> u64 {
         let pid = self.process(name).child.id() as libc::pid_t;

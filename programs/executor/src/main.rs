@@ -5,7 +5,7 @@ mod readiness;
 mod session;
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -76,7 +76,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("factory-executor: {error}");
+            contracts::log(&format!("factory-executor: {error}"));
             ExitCode::FAILURE
         }
     }
@@ -129,11 +129,9 @@ fn listen(
 }
 
 fn failed_connection(peer: &str, error: &io::Error) {
-    // `eprintln` would panic on a full log, here before the executor ends after an end it could not confirm
-    let _ = writeln!(
-        io::stderr(),
+    contracts::log(&format!(
         "factory-executor: a connection of the {peer} failed: {error}"
-    );
+    ));
 }
 
 // The connection of an order, closed as the thread of the order ends, also by a panic. The watch of a session holds the
@@ -248,17 +246,16 @@ fn status_after(written: io::Result<()>, refused: Option<Failure>) -> Option<i32
         failed_connection("engine", &error);
     }
     let failure = refused.filter(|failure| failure.code == UNRESOLVED_EXECUTION)?;
-    let _ = writeln!(
-        io::stderr(),
+    contracts::log(&format!(
         "factory-executor: an execution could not be confirmed as ended; the executor takes no more work: {}",
         failure.description
-    );
+    ));
     Some(UNCONFIRMED)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::BufRead;
+    use std::io::{BufRead, Read, Write};
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::Path;
     use std::process::Command;
@@ -463,6 +460,47 @@ mod tests {
         });
         assert!(!options.state.join("works/w1").exists());
         assert!(carried_out.is_err());
+    }
+
+    #[test]
+    fn the_connection_of_an_order_ends_with_it_although_the_watch_of_its_session_holds_it_too() {
+        let (mut engine, connection) = UnixStream::pair().unwrap();
+        let hello = Hello {
+            component: "factory-engine".into(),
+            version: VERSION.into(),
+            protocol: contracts::machine_protocol(),
+        };
+        write_message(&mut engine, &hello).unwrap();
+        // with no program of its harness on this machine the session is refused once its watch has begun
+        let mut order = session_order(serde_json::json!([]));
+        order.harness = session::CLAUDE_CODE.into();
+        write_message(&mut engine, &Order::RunSession(Box::new(order))).unwrap();
+        serve(&options("order-over"), connection).unwrap();
+        let limit = Some(Duration::from_secs(10));
+        engine.set_read_timeout(limit).unwrap();
+        let mut told = String::new();
+        engine.read_to_string(&mut told).unwrap();
+        let refused = "no location of the program of claude-code is named on this machine";
+        assert!(told.contains(refused), "{told}");
+    }
+
+    #[test]
+    fn an_order_whose_thread_dies_closes_its_connection_and_frees_its_work() {
+        let work = options("order-dead").state.join("works/w1");
+        let (mut engine, connection) = UnixStream::pair().unwrap();
+        let place = work.clone();
+        // it dies with what the thread of a session holds
+        let order = thread::spawn(move || {
+            let _closing = Closing(connection.try_clone().unwrap());
+            let _work = locks::lock(&place);
+            let _watch = session::EngineWatch::start(&connection).unwrap();
+            panic!("the thread of this order dies");
+        });
+        assert!(order.join().is_err());
+        let limit = Some(Duration::from_secs(10));
+        engine.set_read_timeout(limit).unwrap();
+        assert_eq!(engine.read(&mut [0]).unwrap(), 0);
+        drop(locks::lock(&work));
     }
 
     #[test]

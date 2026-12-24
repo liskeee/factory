@@ -3520,25 +3520,31 @@ for i in $(seq 100); do [ -e "$STAND_IN_SCENES/{other}/2.ready" ] && break; slee
 }
 
 #[test]
-fn a_session_whose_order_dies_on_the_executor_starts_fresh() {
-    let Some(mut factory) = Factory::start_processes("executor-dead-order") else {
+fn a_work_loses_no_step_where_neither_program_can_write_its_log() {
+    let Some(mut factory) = Factory::start_processes("executor-full-logs") else {
         return;
     };
     set_up(&factory);
-    // the executor cannot write its log, so the thread of an order that has something to say dies
-    factory.kill("factory-executor");
-    let log = factory.path("factory-executor.log");
-    fs::remove_file(&log).unwrap();
-    std::os::unix::fs::symlink("/dev/full", &log).unwrap();
-    factory.start_again("factory-executor");
-    for work in WORKS {
-        scene_of(&factory, work, 1, "echo tokens 5 >&3\n");
-        scene_of(&factory, work, 2, PASSED);
+    factory.add_skills(&["fix"]);
+    for program in ["factory-engine", "factory-executor"] {
+        factory.start_again_with_full_log(program);
     }
+    scene(&factory, 1, &format!("echo tokens 5 >&3\n{COMMITTED}"));
 
-    factory.note("The thread of each first session dies on the executor, which goes on.");
-    file_two_works(&factory);
-    started_fresh_once(&factory, "the executor stopped during the session");
+    factory.note("Neither program can write its log. One session takes the work to the hosting, where no scenario has a login.");
+    let run = file_fix_work(&factory, "Fix the alert.");
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    assert!(
+        run.stdout
+            .contains("stopped at open-pull-request: the hosting refused"),
+        "{}",
+        run.stdout
+    );
+    assert_eq!(scene_file(&factory, "sessions").trim(), "1");
+
+    factory.note("The owner ends the work, and the executor removes its files.");
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    assert!(!ended.contains("stayed on the executor"), "{ended}");
 }
 
 #[test]
@@ -3547,11 +3553,7 @@ fn an_engine_that_cannot_write_its_log_outlives_a_refused_thread_and_refused_rec
         return;
     };
     set_up(&factory);
-    factory.kill("factory-engine");
-    let log = factory.path("factory-engine.log");
-    fs::remove_file(&log).unwrap();
-    std::os::unix::fs::symlink("/dev/full", &log).unwrap();
-    factory.start_again("factory-engine");
+    factory.start_again_with_full_log("factory-engine");
     // once it answers, its own threads run
     factory.ok(&["work", "list"]);
 

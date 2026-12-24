@@ -166,10 +166,10 @@ pub fn run(options: &Options, order: &SessionOrder, engine: &EngineWatch) -> Ses
         Ok(report) => report,
         // a known reason, as when the role is lost during a session, so the step starts fresh
         Err(Failed::NotReady(role, said)) => {
-            eprintln!(
+            contracts::log(&format!(
                 "factory-executor: {} {} visit {}: no session started: {said}",
                 order.work, order.step, order.visit
-            );
+            ));
             SessionReport::Unfinished {
                 reason: format!(
                     "the {role} of the session was not ready, so the session did not start"
@@ -960,10 +960,10 @@ impl Supervised<'_> {
     }
 
     fn log(&self, event: &str) {
-        eprintln!(
+        contracts::log(&format!(
             "factory-executor: {} {} visit {}: {event}",
             self.order.work, self.order.step, self.order.visit
-        );
+        ));
     }
 
     fn lost(&mut self, role: Role) -> SessionReport {
@@ -1218,14 +1218,14 @@ fn prepare_clones(
                 .map_err(|error| io::Error::other(format!("{}: {error}", clone.path().display())))
         };
         let log = |said: &str, error: &io::Error| {
-            eprintln!(
+            contracts::log(&format!(
                 "factory-executor: {} {} visit {}: the clone of {} {said}: {}",
                 order.work,
                 order.step,
                 order.visit,
                 repository.name,
                 contracts::escaped(&error.to_string())
-            );
+            ));
         };
         // a clone with no repository in it is gone, whatever else a session left there
         let gone = clone

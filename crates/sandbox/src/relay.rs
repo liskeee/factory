@@ -54,7 +54,9 @@ pub fn session_entry(program: &str, arguments: &[String]) -> ExitCode {
     let listener = match TcpListener::bind(RELAY_ADDRESS) {
         Ok(listener) => listener,
         Err(error) => {
-            eprintln!("factory-executor session-entry: cannot listen on {RELAY_ADDRESS}: {error}");
+            crate::log(&format!(
+                "factory-executor session-entry: cannot listen on {RELAY_ADDRESS}: {error}"
+            ));
             return ExitCode::from(125);
         }
     };
@@ -92,7 +94,9 @@ pub fn session_entry(program: &str, arguments: &[String]) -> ExitCode {
             ExitCode::from(u8::try_from(code & 0xff).unwrap_or(u8::MAX))
         }
         Err(error) => {
-            eprintln!("factory-executor session-entry: cannot start {program}: {error}");
+            crate::log(&format!(
+                "factory-executor session-entry: cannot start {program}: {error}"
+            ));
             ExitCode::from(127)
         }
     }

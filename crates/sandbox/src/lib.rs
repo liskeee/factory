@@ -6,7 +6,7 @@ mod relay;
 mod tree;
 
 use std::fmt;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Output, Stdio};
 use std::sync::mpsc;
@@ -174,10 +174,16 @@ pub fn run_role(arguments: &[String]) -> Option<ExitCode> {
     Some(match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("factory-executor {role}: {error}");
+            log(&format!("factory-executor {role}: {error}"));
             ExitCode::FAILURE
         }
     })
+}
+
+// As `contracts::log`, on which this library does not depend: a line that cannot be written is dropped. `eprintln`
+// would panic there, and the mediator would answer no request and a role end with another status.
+fn log(line: &str) {
+    let _ = writeln!(io::stderr(), "{line}");
 }
 
 // Runs a program of the machine to its end, outside the isolation. It starts under the launch guard, so it inherits

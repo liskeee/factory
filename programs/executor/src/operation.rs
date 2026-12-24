@@ -243,10 +243,10 @@ fn pushed(options: &Options, order: &PushOrder) -> Result<Pushed, (&'static str,
             Err(failed(&order.work, context, &error))
         }
     })?;
-    eprintln!(
+    contracts::log(&format!(
         "factory-executor: {} pushed {} to {} on {}: {:?}",
         order.work, order.commit, order.branch, order.slug, outcome
-    );
+    ));
     Ok(outcome)
 }
 
@@ -261,10 +261,10 @@ pub fn end(options: &Options, order: &EndOrder) -> EndReport {
     });
     match removed {
         Ok(()) => {
-            eprintln!(
+            contracts::log(&format!(
                 "factory-executor: {} ended, its clones and session files are removed",
                 order.work
-            );
+            ));
             EndReport::Removed
         }
         Err(description) => EndReport::Refused {
