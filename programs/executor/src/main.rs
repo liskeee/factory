@@ -454,7 +454,8 @@ mod tests {
             let session = scope.spawn(|| carry_out(&options, order, connection));
             // the session comes to the lock meanwhile, and waits there for its turn
             thread::sleep(Duration::from_millis(200));
-            drop(engine);
+            // closed at once, also where a child of another test holds this end for a moment between its fork and its exec
+            engine.shutdown(std::net::Shutdown::Both).unwrap();
             drop(cleanup);
             session.join().unwrap()
         });
