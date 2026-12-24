@@ -296,8 +296,10 @@ pub(crate) fn drain(mut screen: impl Read, mut log: File, limit: u64, over: Arc<
         written += count as u64;
         if written > limit {
             over.store(true, Ordering::SeqCst);
-        } else if log.write_all(&chunk[..count]).is_err() {
-            break;
+        } else {
+            // what the log does not take, as on a full disk, is dropped: a harness whose output nobody reads any more
+            // blocks or ends
+            let _ = log.write_all(&chunk[..count]);
         }
     }
 }
@@ -778,6 +780,14 @@ mod tests {
         assert!(over.load(Ordering::SeqCst));
         assert!(fs::metadata(root.join("terminal.log")).unwrap().len() <= SMALL.terminal);
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn terminal_output_is_drained_also_where_its_log_takes_none_of_it() {
+        let mut screen = &[b'x'; 100_000][..];
+        let full = File::options().write(true).open("/dev/full").unwrap();
+        drain(&mut screen, full, CAPS.terminal, Arc::default());
+        assert_eq!(screen.len(), 0, "bytes that nobody reads any more");
     }
 
     #[test]

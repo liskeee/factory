@@ -690,6 +690,8 @@ fn tail(log: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+
     use super::*;
 
     #[test]
@@ -745,6 +747,19 @@ mod tests {
             judged("GET", "/repos/o/r", secondary, 1_000).err(),
             Some(HostingError::Spent { resets_at: 1090 })
         );
+    }
+
+    #[test]
+    fn a_spent_budget_waits_until_its_reset_also_when_the_log_is_full() {
+        // the test above once more, in a process that cannot write its standard error
+        let name = "tests::a_spent_budget_waits_until_the_reset_the_hosting_names";
+        let ran = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", name])
+            .stderr(File::options().write(true).open("/dev/full").unwrap())
+            .output()
+            .unwrap();
+        let told = String::from_utf8_lossy(&ran.stdout);
+        assert!(told.contains("test result: ok. 1 passed"), "{told}");
     }
 
     #[test]

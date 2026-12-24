@@ -62,7 +62,8 @@ pub fn session_entry(program: &str, arguments: &[String]) -> ExitCode {
     };
     thread::spawn(move || {
         for client in listener.incoming().flatten() {
-            thread::spawn(move || {
+            // `thread::spawn` would panic where the system refuses a thread, and end the only way out of the session
+            let _ = thread::Builder::new().spawn(move || {
                 if let Ok(mediator) = UnixStream::connect(MEDIATOR_SOCKET) {
                     bridge(client, mediator);
                 }

@@ -216,7 +216,11 @@ pub fn serve(socket: &Path, parent: &str, refused: Vec<String>) -> io::Result<()
     for client in listener.incoming() {
         let client = client?;
         let refused = Arc::clone(&refused);
-        thread::spawn(move || handle(client, &refused));
+        // `thread::spawn` would panic where the system refuses a thread, and end the mediator and the session with it
+        let served = thread::Builder::new().spawn(move || handle(client, &refused));
+        if let Err(error) = served {
+            crate::log(&format!("refused a connection: {error}"));
+        }
     }
     Ok(())
 }

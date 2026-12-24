@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use repositories::{Fetched, Push, Pushed};
+use rustix::process::{Pid, Resource, Rlimit, getrlimit, prlimit};
 use sandbox::{Ended, Execution, Exit, Grant, MEDIATOR_LOG, Mediation, Role, SESSION_HOME};
 use sessions::SILENCE;
 
@@ -707,6 +708,47 @@ fn a_mediator_that_cannot_write_its_log_answers_the_session() {
     let output = String::from_utf8_lossy(&[ran.stdout, ran.stderr].concat()).into_owned();
     assert!(output.contains("403"), "{output}");
     assert!(output.contains("speaks HTTP CONNECT only"), "{output}");
+}
+
+#[test]
+fn a_connection_that_gets_no_thread_is_lost_alone_in_the_mediator_and_in_the_relay() {
+    let Some(root) = root("no-thread") else {
+        return;
+    };
+    // it runs each line of its input and then asks for an address that the mediator refuses with 405; of a connection
+    // that is closed with no answer `curl` says 000
+    let script = r#"while read -r line; do
+    eval "$line"
+    curl -s -o /dev/null -w '%{http_code}\n' http://refresh.invalid/
+done"#;
+    let mut isolated = sandbox::start(&session(&root, script)).unwrap();
+    let mut input = isolated.take_stdin().unwrap();
+    let mut output = BufReader::new(isolated.take_stdout().unwrap());
+    let mut answer_after = |line: &str| {
+        let _ = writeln!(input, "{line}");
+        let mut answer = String::new();
+        output.read_line(&mut answer).unwrap();
+        answer
+    };
+    let mediator = Pid::from_raw(isolated.mediator_id().unwrap() as i32);
+    let own = getrlimit(Resource::Nproc);
+    // the system gives the mediator one more thread only while its user has fewer than `current`
+    let mut answer_within = |current| {
+        prlimit(mediator, Resource::Nproc, Rlimit { current, ..own }).unwrap();
+        answer_after(":")
+    };
+    assert_eq!(answer_within(own.current), "405\n");
+    assert_eq!(answer_within(Some(1)), "000\n");
+    assert_eq!(answer_within(own.current), "405\n");
+    // the relay is the parent of the program of the session
+    let limit = "prlimit --pid $PPID --nproc=1:";
+    assert_eq!(answer_after(limit), "000\n");
+    let lift = "prlimit --pid $PPID --nproc=$(ulimit -Su):";
+    assert_eq!(answer_after(lift), "405\n");
+
+    drop(input);
+    let ended = isolated.wait().unwrap();
+    assert_eq!((ended.exit, ended.lost), (Exit::Code(0), None));
 }
 
 #[test]

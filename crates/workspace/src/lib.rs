@@ -378,6 +378,7 @@ fn git(root: &Path, arguments: &[&str]) -> io::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     use super::*;
@@ -877,6 +878,33 @@ mod tests {
             "{synced} syncs for {objects} objects and the two moves of the reference"
         );
         fs::remove_file(trace).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // what the store itself synced on this thread: the path, and what the file, or `main` in a directory, held then
+    thread_local!(static SYNCED: RefCell<Vec<(PathBuf, String)>> = const { RefCell::new(Vec::new()) });
+
+    // takes the place of the `fsync` of the C library in this program; Git is another program and keeps the real one
+    #[unsafe(no_mangle)]
+    extern "C" fn fsync(descriptor: i32) -> i32 {
+        let path = fs::read_link(format!("/proc/self/fd/{descriptor}")).unwrap();
+        let held = fs::read_to_string(&path).or_else(|_| fs::read_to_string(path.join("main")));
+        SYNCED.with_borrow_mut(|synced| synced.push((path, held.unwrap_or_default())));
+        0
+    }
+
+    #[test]
+    fn the_store_syncs_what_git_does_not_once_its_branch_names_the_record() {
+        let root = temporary("answered");
+        let store = Store::open(&root).unwrap();
+        let place = |path| fs::canonicalize(root.join(".git").join(path)).unwrap();
+        let head = (place("HEAD"), "ref: refs/heads/main\n".to_string());
+        let opened = git(&root, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(SYNCED.take(), [head, (place("refs/heads/main"), opened)]);
+        let revision = store.record(&[], &[], &[removed(1)], "first").unwrap();
+        let recorded = revision.unwrap() + "\n";
+        assert_eq!(SYNCED.take(), [(place("refs/heads"), recorded)]);
+        drop(store);
         fs::remove_dir_all(root).unwrap();
     }
 
