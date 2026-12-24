@@ -45,7 +45,8 @@ fn starts(stand_in: &StandIn) -> Vec<(String, StartReason, Start)> {
         .collect()
 }
 
-// the time this many seconds from now, in seconds since the Unix epoch
+// the time this many seconds from now, in seconds since the Unix epoch; a reset that a scenario waits out takes 5, as
+// it must still be ahead when the engine records the end, also on a machine under load
 pub fn seconds_ahead(seconds: u64) -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     now.as_secs() + seconds
@@ -126,8 +127,8 @@ fn once_a_limit_passes_the_works_that_wait_for_it_start_by_themselves_in_their_o
     limited.wait_running("Build");
     factory.ok(&filing("quick", "solo", false));
 
-    factory.note("The limit of solo cuts the session of w1 and passes 2 seconds later. The owner sends no command.");
-    let resets_at = seconds_ahead(2);
+    factory.note("The limit of solo cuts the session of w1 and passes 5 seconds later. The owner sends no command.");
+    let resets_at = seconds_ahead(5);
     limited
         .then_end("Build", cut(Some(resets_at)))
         .then("Build", passed(Vec::new()));

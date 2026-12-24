@@ -354,14 +354,17 @@ fn a_work_whose_order_is_refused_is_ordered_again_by_itself_after_waits_that_dou
     set_up(&factory);
     let stand_in = &factory.stand_in;
     let (first, second) = (stand_in.of("w1"), stand_in.of("w2"));
+    // the refusals leave waits of 1, 2 and 4 seconds: time for the command to find the reason of the first two, and for
+    // the session of w2 to start within the last, also on a machine under load
     first
+        .then_refusal("Build", "no executor at executor.sock")
         .then_refusal("Build", "no executor at executor.sock")
         .then_refusal("Build", "the disk of the machine is full")
         .then("Build", passed(Vec::new()));
     second.then("Build", passed(Vec::new()));
     first.hold();
 
-    factory.note("No executor takes the order of w1, and the waiting command says so. No session is recorded.");
+    factory.note("No executor takes the order of w1, and the waiting command says so.");
     let filed_at = Instant::now();
     let filed = factory.exits(12, &filing("quick", "Add price alerts.", true));
     assert!(
@@ -370,30 +373,28 @@ fn a_work_whose_order_is_refused_is_ordered_again_by_itself_after_waits_that_dou
         ),
         "{filed}"
     );
-    let harness = factory.ok(&["harness", "show", "stand-in"]);
-    assert!(harness.contains("sessions: 0 of 3\n"), "{harness}");
     assert_eq!(factory.ok(&["pending"]), "nothing waits for the owner\n");
 
-    factory.note("The second order of w1 is refused too, and its status gives the last reason.");
+    factory.note("The third order of w1 is refused too, and its status gives the last reason. No session is recorded.");
     show_until(
         &factory,
         "status: waiting for an executor at Build: the disk of the machine is full\nrounds used: ",
     );
+    let harness = factory.ok(&["harness", "show", "stand-in"]);
+    assert!(harness.contains("sessions: 0 of 3\n"), "{harness}");
 
     factory.note("w2 is filed and walks meanwhile.");
     factory.exits(10, &filing("quick", "Add stock alerts.", true));
-    assert!(first.seen().is_empty(), "w2 walked only once w1 ran");
+    assert_eq!(stand_in.seen()[0].work, "w2", "w2 walked only once w1 ran");
 
-    factory.note("The third order is taken: the session of w1 runs with no command of the owner.");
-    first.wait_running("Build");
-    assert!(
-        filed_at.elapsed() >= Duration::from_secs(3),
-        "the waits of 1 and 2 seconds were not held"
+    factory.note("The fourth order is taken: the session of w1 runs with no command of the owner.");
+    show_until(
+        &factory,
+        "status: running Build\nsession: Build visit 1, standard, first, ",
     );
-    let show = factory.ok(&["work", "show", "w1"]);
     assert!(
-        show.contains("status: running Build\nsession: Build visit 1, standard, first, "),
-        "{show}"
+        filed_at.elapsed() >= Duration::from_secs(7),
+        "the waits of 1, 2 and 4 seconds were not held"
     );
     first.release();
     show_until(

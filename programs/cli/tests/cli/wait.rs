@@ -179,9 +179,9 @@ fn a_waiting_command_waits_on_in_silence_until_the_limit_of_its_harness_passes()
     assert_eq!(waiting.accepted(), "filed w1\n");
     stand_in.wait_running("Build");
 
-    factory.note("The limit of the harness cuts the session of w1 and passes 2 seconds later. The command returns once the session after it has ended.");
+    factory.note("The limit of the harness cuts the session of w1 and passes 5 seconds later. The command returns once the session after it has ended.");
     stand_in
-        .then_end("Build", cut(Some(seconds_ahead(2))))
+        .then_end("Build", cut(Some(seconds_ahead(5))))
         .then("Build", passed(Vec::new()));
     stand_in.release();
     show_until(

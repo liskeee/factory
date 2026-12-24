@@ -980,7 +980,8 @@ mod tests {
         }
     }
 
-    // that of one the limit of its harness cut
+    // that of one the limit of its harness cut; a reset that a test waits out takes 5 seconds, as it must still be
+    // ahead when the end is recorded, also on a machine under load
     fn cut(resets_at: Option<u64>) -> StepEnd {
         caused("the usage limit is reached", Cause::Limit { resets_at })
     }
@@ -1276,7 +1277,7 @@ exit 1";
         core.record_start(&second, &[]).unwrap();
         let late = now() + 18_000;
         core.finish(&first, Ok(cut(Some(late))));
-        let soon = now() + 3;
+        let soon = now() + 5;
         core.finish(&second, Ok(cut(Some(soon))));
         assert!(step(&mut core).is_none(), "a step starts within its limit");
         for (work, harness, resets_at) in [("w1", "stand-in", late), ("w2", "codex", soon)] {
@@ -1355,7 +1356,7 @@ exit 1";
         core.later.clear();
         let second = step(&mut core).unwrap();
         core.record_start(&first, &[]).unwrap();
-        let resets_at = now() + 3;
+        let resets_at = now() + 5;
         core.finish(&first, Ok(cut(Some(resets_at))));
         let refused = core.record_start(&second, &[]).unwrap_err();
         while now() <= resets_at {
@@ -1887,6 +1888,10 @@ exit 1";
         for work in ["w1", "w2", "w3"] {
             core.handle(Request::End { work: work.into() });
         }
+        assert!(
+            core.next_task().is_none(),
+            "a cleanup starts beside a step of its work"
+        );
         let shown = ["w1", "w2", "w3"].map(|work| view(&mut core, work));
 
         // the start of w1 is refused, the operation of w2 had no session, and the engine goes before that of w3 ends
