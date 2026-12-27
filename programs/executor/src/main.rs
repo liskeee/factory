@@ -535,7 +535,8 @@ mod tests {
         assert!(heard.recv_timeout(Duration::from_millis(200)).is_err());
         drop(first);
         assert_eq!([next(), next(), next()], [Ok("w1"); 3]);
-        fs::remove_dir_all(&options.state).unwrap();
+        // no directory was made on a machine that has no commit identity
+        let _ = fs::remove_dir_all(&options.state);
     }
 
     #[test]
