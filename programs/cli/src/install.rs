@@ -1,11 +1,11 @@
 // The programs of a local build on this machine, and their two user services.
 
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, Permissions};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 
-use contracts::{Failure, FieldProblem, Instance};
+use contracts::{Failure, Instance};
 
 use crate::client::local;
 
@@ -49,7 +49,7 @@ pub fn install(instance: &Instance, build: &str) -> Result<(), Failure> {
     if links {
         directories.push(&commands);
     }
-    let idle = idle(instance, &["engine", "executor"])?;
+    let idle = contracts::idle(instance, &["engine", "executor"])?;
 
     for directory in directories {
         // no other user of the machine reads what the factory keeps; a directory that is there keeps its mode
@@ -88,7 +88,7 @@ pub fn update(instance: &Instance, named: &[&str], build: &str) -> Result<(), Fa
     if let Some((component, _)) = missing {
         return Err(not_installed(component));
     }
-    let _idle = idle(instance, named)?;
+    let _idle = contracts::idle(instance, named)?;
     put(files, || Ok(()))
 }
 
@@ -108,11 +108,11 @@ fn refused(code: &str, description: String) -> Failure {
     }
 }
 
-fn failed(path: &Path, error: &io::Error) -> Failure {
+pub fn failed(path: &Path, error: &io::Error) -> Failure {
     local(format!("{}: {error}", path.display()))
 }
 
-fn not_installed(component: &str) -> Failure {
+pub fn not_installed(component: &str) -> Failure {
     refused(
         "not-installed",
         format!(
@@ -192,55 +192,12 @@ fn linked(link: &Path, program: &Path) -> Result<bool, Failure> {
 // that run. So each waits here before it tries a lock. None while there is no directory of the programs yet.
 // shortcut: the second of two first installations at once tries the locks before it waits here, and may be told that a
 // program runs which only ran before, take the turn in a directory that is always there once anybody meets that.
-fn take_turn(components: &Path) -> Result<Option<File>, Failure> {
+pub fn take_turn(components: &Path) -> Result<Option<File>, Failure> {
     let turn = match File::open(components) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         opened => opened.and_then(|turn| turn.lock().map(|()| turn)),
     };
     turn.map(Some).map_err(|error| failed(components, &error))
-}
-
-// The locks that the engine and the executor hold for as long as they run, of the named ones. While they are held here
-// neither runs, and one that starts meanwhile ends once its file was replaced.
-// shortcut: a program that never ran here has no lock file, so its very first start is not kept out, make the file once
-// a start and an installation come by themselves.
-fn idle(instance: &Instance, named: &[&str]) -> Result<Vec<File>, Failure> {
-    let mut held = Vec::new();
-    let mut running = Vec::new();
-    for component in named {
-        let path = match *component {
-            "engine" => instance.store_lock(),
-            "executor" => instance.executor_lock(),
-            _ => continue,
-        };
-        let path = path.map_err(local)?;
-        let lock = match OpenOptions::new().append(true).open(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            opened => opened.map_err(|error| failed(&path, &error))?,
-        };
-        match contracts::take_lock(&lock).map_err(|error| failed(&path, &error))? {
-            true => held.push(lock),
-            false => running.push(FieldProblem {
-                code: format!("{component}-running"),
-                field: None,
-                description: format!(
-                    "the {component} runs: stop it with `factory {component} stop --wait`"
-                ),
-            }),
-        }
-    }
-    let code = match running.as_slice() {
-        [] => return Ok(held),
-        [one] => one.code.clone(),
-        _ => "refused".into(),
-    };
-    let told: Vec<_> = running
-        .iter()
-        .map(|problem| problem.description.as_str())
-        .collect();
-    let mut failure = refused(&code, told.join("; "));
-    failure.problems = running;
-    Err(failure)
 }
 
 // Each file is whole beside its place, and on the disk, before the first one takes it: a disk that is full leaves every

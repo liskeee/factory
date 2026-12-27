@@ -1,9 +1,10 @@
 // The backup file: one archive in the ustar form of POSIX with `manifest.json`, its checksum, the store as a bundle of Git
 // and the files of the configuration, in this order.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
@@ -11,9 +12,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::{Sha256, git};
+use crate::{Sha256, Store, git, seen};
 
 // the version of the form of the backup file
 const FORMAT: u32 = 1;
@@ -21,6 +22,7 @@ const FORMAT: u32 = 1;
 const STORE_FORMAT: u32 = 1;
 const BLOCK: usize = 512;
 const END: [u8; 2 * BLOCK] = [0; 2 * BLOCK];
+const BUNDLE: &str = "workspace.bundle";
 
 // A backup to be made.
 pub struct Backup<'a> {
@@ -49,19 +51,49 @@ impl From<io::Error> for Fault {
     }
 }
 
-#[derive(Serialize)]
+// Why a backup is not restored.
+#[derive(Debug)]
+pub enum Unfit {
+    Invalid(String),
+    TooNew(String),
+    // that of this instance
+    OfInstance(String),
+    // this machine did not do its part
+    Failed(String),
+}
+
+impl From<io::Error> for Unfit {
+    fn from(error: io::Error) -> Unfit {
+        match error.kind() {
+            // what this file and Git tell of the content of a backup, and serde of a manifest
+            ErrorKind::Other | ErrorKind::UnexpectedEof | ErrorKind::InvalidData => {
+                Unfit::Invalid(error.to_string())
+            }
+            _ => Unfit::Failed(error.to_string()),
+        }
+    }
+}
+
+// what the manifest of any version tells
+#[derive(Deserialize)]
+struct Versions {
+    format: u32,
+    store_format: u32,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Manifest<'a> {
     format: u32,
-    made: &'a str,
-    instance: &'a str,
+    made: Cow<'a, str>,
+    instance: Cow<'a, str>,
     store_format: u32,
     record: u64,
     files: Vec<Member<'a>>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Member<'a> {
-    path: &'a str,
+    path: Cow<'a, str>,
     bytes: u64,
     sha256: String,
 }
@@ -152,8 +184,7 @@ impl Backup<'_> {
                 "`{path}` lies in the configuration of the factory, behind a link of it"
             )));
         }
-        let bundle = "workspace.bundle";
-        let mut members = vec![(bundle.to_string(), partial.join(bundle))];
+        let mut members = vec![(BUNDLE.to_string(), partial.join(BUNDLE))];
         for (at, (name, path)) in settings.into_iter().enumerate() {
             // a copy, since the owner may write a file between its checksum and its way into the archive
             let copy = partial.join(at.to_string());
@@ -180,31 +211,27 @@ impl Backup<'_> {
         let commit = commit
             .ok_or_else(|| io::Error::other(format!("the store has no record {}", self.record)))?;
         git(partial, &[clone, "update-ref", "refs/heads/main", commit])?;
-        git(partial, &[clone, "bundle", "create", bundle, "main"])?;
+        git(partial, &[clone, "bundle", "create", BUNDLE, "main"])?;
 
         let mut files = Vec::new();
         for (path, content) in &members {
-            let mut sum = Sha256::default();
-            let bytes = io::copy(&mut File::open(content)?, &mut sum)?;
-            let sha256 = sum.hex();
+            let (bytes, sha256) = summed(&mut File::open(content)?)?;
             files.push(Member {
-                path,
+                path: path.into(),
                 bytes,
                 sha256,
             });
         }
         let manifest = Manifest {
             format: FORMAT,
-            made: self.made,
-            instance: self.instance,
+            made: self.made.into(),
+            instance: self.instance.into(),
             store_format: STORE_FORMAT,
             record: self.record,
             files,
         };
         let told = serde_json::to_vec_pretty(&manifest).map_err(io::Error::from)?;
-        let mut sum = Sha256::default();
-        sum.write_all(&told)?;
-        let sum = format!("{}\n", sum.hex());
+        let sum = checksum(&told)?;
         append(
             &mut file,
             "manifest.json",
@@ -219,7 +246,7 @@ impl Backup<'_> {
         )?;
         for (member, (_, content)) in manifest.files.iter().zip(&members) {
             let mut content = File::open(content)?;
-            append(&mut file, member.path, member.bytes, &mut content)?;
+            append(&mut file, &member.path, member.bytes, &mut content)?;
         }
         file.write_all(&END)?;
         file.sync_all()?;
@@ -248,6 +275,152 @@ impl Backup<'_> {
         });
         named.collect()
     }
+}
+
+// Checks the whole backup and builds the store and the configuration it holds in the two directories, where nothing may
+// stand. The store stays locked until the caller lets it go. Where the backup is refused, what was built is the caller's
+// to remove.
+pub fn unpack(
+    file: &Path,
+    instance: &str,
+    store: &Path,
+    configuration: &Path,
+) -> Result<Store, Unfit> {
+    let mut archive = BufReader::new(File::open(file)?);
+    // no other user of the machine reads what the owner filed
+    let mut private = DirBuilder::new();
+    private.recursive(true).mode(0o700);
+    for directory in [store, configuration] {
+        let made = private.create(directory);
+        made.map_err(|error| Unfit::Failed(format!("{}: {error}", directory.display())))?;
+    }
+    let mut manifest = Vec::new();
+    // the members that are still to come, once the manifest is read
+    let mut listed: Option<BTreeMap<String, Member>> = None;
+    let mut unfit = None;
+    let whole = read(&mut archive, |name, bytes, content| {
+        let refused = |told: String| Err(io::Error::other(told));
+        let Some(listed) = &mut listed else {
+            match name {
+                "manifest.json" => {
+                    content.read_to_end(&mut manifest)?;
+                }
+                "manifest.sha256" => {
+                    let mut told = Vec::new();
+                    content.read_to_end(&mut told)?;
+                    if told != checksum(&manifest)?.as_bytes() {
+                        return refused("the checksum of `manifest.json` does not hold".into());
+                    }
+                    match listing(&manifest, instance) {
+                        Ok(members) => listed = Some(members),
+                        Err(told) => {
+                            unfit = Some(told);
+                            // ends the reading, and `unfit` is what counts
+                            return refused(String::new());
+                        }
+                    }
+                }
+                _ => return refused(format!("`{name}` stands before the manifest")),
+            }
+            return Ok(());
+        };
+        let Some(member) = listed.remove(name) else {
+            return refused(format!("the manifest lists no member `{name}`"));
+        };
+        let place = match name.strip_prefix("configuration/") {
+            Some(below) => configuration.join(below),
+            None if name == BUNDLE => store.join(BUNDLE),
+            None => return refused(format!("`{name}` is no member of a backup")),
+        };
+        private.create(place.parent().unwrap_or(store))?;
+        let mut new = OpenOptions::new();
+        let mut new = new.write(true).create_new(true).mode(0o600).open(&place)?;
+        // `read` tells of one that is cut short
+        if io::copy(content, &mut new)? == bytes
+            && summed(&mut File::open(&place)?)? != (member.bytes, member.sha256)
+        {
+            return refused(format!(
+                "the length or the checksum of `{name}` does not hold"
+            ));
+        }
+        Ok(())
+    });
+    if let Some(unfit) = unfit {
+        return Err(unfit);
+    }
+    whole?;
+    let missing = match listed {
+        None => Some("manifest.sha256".into()),
+        Some(listed) => listed.into_keys().next(),
+    };
+    let missing = missing.or_else(|| (!store.join(BUNDLE).exists()).then(|| BUNDLE.into()));
+    if let Some(missing) = missing {
+        return Err(Unfit::Invalid(format!("the member `{missing}` is missing")));
+    }
+
+    // the checksum of the bundle holds, so what fails but for the reading of it is not the fault of the backup
+    let failed = |error: io::Error| Unfit::Failed(error.to_string());
+    git(store, &["init", "--quiet", "--initial-branch=main"]).map_err(failed)?;
+    // within the repository, as Git 2.46.0 crashes outside of one
+    git(store, &["bundle", "list-heads", BUNDLE])?;
+    let fetch = ["fetch", "--quiet", "--update-head-ok", BUNDLE, "main:main"];
+    git(store, &fetch).map_err(failed)?;
+    fs::remove_file(store.join(BUNDLE))?;
+    // but for a log that this engine cannot read, on which it would not start
+    seen(store).map_err(|error| match error.into() {
+        Unfit::Invalid(told) => Unfit::Invalid(format!("its store cannot be read: {told}")),
+        unfit => unfit,
+    })?;
+    let opened = Store::open(store).map_err(failed)?;
+    // Git syncs no HEAD, and the working tree is made anew from the commits
+    sync(&store.join(".git"))?;
+    sync(configuration)?;
+    Ok(opened)
+}
+
+// The members that the manifest lists behind its checksum, where the backup is one for this instance and in a form that
+// this engine reads.
+fn listing(manifest: &[u8], instance: &str) -> Result<BTreeMap<String, Member<'static>>, Unfit> {
+    let unread = |error| Unfit::Invalid(format!("its manifest cannot be read: {error}"));
+    let versions: Versions = serde_json::from_slice(manifest).map_err(unread)?;
+    if versions.format > FORMAT || versions.store_format > STORE_FORMAT {
+        return Err(Unfit::TooNew(format!(
+            "its format is {} and that of its store {}, and this one reads {FORMAT} and {STORE_FORMAT}: update the engine first",
+            versions.format, versions.store_format
+        )));
+    }
+    let manifest: Manifest = serde_json::from_slice(manifest).map_err(unread)?;
+    if manifest.instance != instance {
+        return Err(Unfit::OfInstance(manifest.instance.into_owned()));
+    }
+    let files = manifest.files.into_iter();
+    Ok(files
+        .map(|member| (member.path.to_string(), member))
+        .collect())
+}
+
+// the length of the content and its checksum
+fn summed(content: &mut impl Read) -> io::Result<(u64, String)> {
+    let mut sum = Sha256::default();
+    let bytes = io::copy(content, &mut sum)?;
+    Ok((bytes, sum.hex()))
+}
+
+// what `manifest.sha256` holds for the manifest
+fn checksum(mut manifest: &[u8]) -> io::Result<String> {
+    Ok(format!("{}\n", summed(&mut manifest)?.1))
+}
+
+// brings the directory with all that is below it to the disk
+fn sync(directory: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        match entry.file_type()?.is_dir() {
+            true => sync(&entry.path())?,
+            false => File::open(entry.path())?.sync_all()?,
+        }
+    }
+    File::open(directory)?.sync_all()
 }
 
 fn claimed<T>(path: &Path, made: io::Result<T>) -> Result<T, Fault> {
@@ -556,6 +729,102 @@ mod tests {
         let mut half_end = whole.clone();
         *half_end.last_mut().unwrap() = 1;
         assert!(members(&half_end).is_err(), "one empty block ends it");
+    }
+
+    // the members of a backup with this manifest
+    fn behind(manifest: Vec<u8>, files: &[(&str, &[u8])]) -> Vec<(String, Vec<u8>)> {
+        let sum = checksum(&manifest).unwrap().into_bytes();
+        let head = [("manifest.json", manifest), ("manifest.sha256", sum)];
+        let head = head.map(|(name, content)| (name.to_string(), content));
+        let files = files.iter();
+        let files = files.map(|(name, content)| (name.to_string(), content.to_vec()));
+        head.into_iter().chain(files).collect()
+    }
+
+    // the same with the manifest that lists these files truly
+    fn listed(files: &[(&str, &[u8])]) -> Vec<(String, Vec<u8>)> {
+        let members = files.iter().map(|(path, content)| {
+            let (bytes, sha256) = summed(&mut &content[..]).unwrap();
+            let path = (*path).into();
+            Member {
+                path,
+                bytes,
+                sha256,
+            }
+        });
+        let manifest = Manifest {
+            format: FORMAT,
+            made: "2026-12-01T10:15:00Z".into(),
+            instance: "main".into(),
+            store_format: STORE_FORMAT,
+            record: 1,
+            files: members.collect(),
+        };
+        behind(serde_json::to_vec(&manifest).unwrap(), files)
+    }
+
+    #[test]
+    fn a_backup_is_refused_for_what_it_holds_although_every_checksum_holds() {
+        let root = std::env::temp_dir().join(format!("factory-unpack-{}", std::process::id()));
+        let unfit = |members: &[(String, Vec<u8>)]| {
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            let file = root.join("copy.tar");
+            fs::write(&file, archive(members)).unwrap();
+            let (store, settings) = (root.join("store"), root.join("settings"));
+            unpack(&file, "main", &store, &settings).err().unwrap()
+        };
+        let refused = |members: &[(String, Vec<u8>)]| match unfit(members) {
+            Unfit::Invalid(told) => told,
+            unfit => panic!("{unfit:?}"),
+        };
+        let bundle: (&str, &[u8]) = (BUNDLE, b"# v2 git bundle\n");
+        let credential: (&str, &[u8]) = ("credentials/github", b"");
+        let early = "`workspace.bundle` stands before the manifest";
+        let unread = "its manifest cannot be read: missing field `format` at line 1 column 2";
+        for (members, told) in [
+            (listed(&[]), "the member `workspace.bundle` is missing"),
+            (
+                listed(&[bundle])[..1].to_vec(),
+                "the member `manifest.sha256` is missing",
+            ),
+            (listed(&[bundle])[2..].to_vec(), early),
+            (
+                listed(&[bundle, credential]),
+                "`credentials/github` is no member of a backup",
+            ),
+            (behind(b"{}".to_vec(), &[bundle]), unread),
+        ] {
+            assert_eq!(refused(&members), told);
+        }
+
+        // a newer manifest may hold anything but the two versions, and is told by them all the same
+        for (format, store) in [(2, 1), (1, 2)] {
+            let newer = format!("{{\"format\":{format},\"store_format\":{store}}}");
+            let Unfit::TooNew(told) = unfit(&behind(newer.into_bytes(), &[bundle])) else {
+                panic!("format {format} and {store}");
+            };
+            let start = format!("its format is {format} and that of its store {store}, ");
+            assert!(told.starts_with(&start), "{told}");
+        }
+
+        // a bundle of a store on whose log no engine starts
+        let store = root.join("old");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("events.jsonl"), "{\"event\":\"old\"}\n").unwrap();
+        for arguments in [
+            &["init", "--quiet", "--initial-branch=main"][..],
+            &["add", "."],
+            &["commit", "--quiet", "--message", "record 1: old"],
+            &["bundle", "create", "--quiet", BUNDLE, "main"],
+        ] {
+            git(&store, arguments).unwrap();
+        }
+        let bundle = fs::read(store.join(BUNDLE)).unwrap();
+        let told = refused(&listed(&[(BUNDLE, &bundle)]));
+        let start = "its store cannot be read: record 1: ";
+        assert!(told.starts_with(start), "{told}");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

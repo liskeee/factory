@@ -38,7 +38,7 @@ Entry points:
   factory engine stop|interrupt|status|autostart
   factory executor stop|status|resume|autostart
   factory suspend | factory resume
-  factory backup <path>
+  factory backup <path> | factory restore <file>
   factory update <component>... --from <directory>
   factory receipt show|list                 commands sent and their outcome
 

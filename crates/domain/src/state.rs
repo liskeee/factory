@@ -729,7 +729,7 @@ pub struct State {
     pub suspended: bool,
     pub works: Vec<Work>,
     // the highest number that a work has or had, also in a store that a restore replaced
-    last_work: u64,
+    pub last_work: u64,
     // the time and the file of the last restore, and the number of its record
     pub restored: Option<(u64, String)>,
     restore_record: u64,

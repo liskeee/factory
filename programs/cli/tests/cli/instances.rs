@@ -245,19 +245,38 @@ fn the_directories_the_programs_make_are_private_and_one_that_was_there_keeps_it
 }
 
 #[test]
-fn the_engine_and_the_executor_take_no_argument() {
+fn the_executor_takes_no_argument_and_the_engine_takes_a_restore_with_one_file_alone() {
     let factory = Factory::without_programs("instance-arguments");
-    for (program, arguments, named) in [
-        ("factory-engine", &[&b"--version"[..]][..], "--version"),
-        ("factory-engine", &[b"a\xff\n"], "a\u{fffd}\\u{a}"),
-        ("factory-executor", &[b"x"], "x"),
-        ("factory-executor", &[b"x\xff"], "x\u{fffd}"),
+    let engine = "the program takes no argument but `restore <file>`";
+    let executor = "the program takes no argument";
+    for (program, arguments, named, takes) in [
+        (
+            "factory-engine",
+            &[&b"--version"[..]][..],
+            "--version",
+            engine,
+        ),
+        ("factory-engine", &[b"a\xff\n"], "a\u{fffd}\\u{a}", engine),
+        ("factory-engine", &[b"restore"], "restore", engine),
+        (
+            "factory-engine",
+            &[b"restore", b"1.tar", b"2.tar"],
+            "2.tar",
+            engine,
+        ),
+        ("factory-executor", &[b"x"], "x", executor),
+        ("factory-executor", &[b"x\xff"], "x\u{fffd}", executor),
         // no role that the executor starts from its own file
-        ("factory-executor", &[b"--role", b"cook", b"rice"], "--role"),
+        (
+            "factory-executor",
+            &[b"--role", b"cook", b"rice"],
+            "--role",
+            executor,
+        ),
     ] {
         let mut started = factory.program(program);
         started.args(arguments.iter().map(|argument| OsStr::from_bytes(argument)));
-        let told = format!("{program}: unexpected `{named}`: the program takes no argument\n");
+        let told = format!("{program}: unexpected `{named}`: {takes}\n");
         assert_eq!(ended(&factory, &mut started), (Some(2), told, Vec::new()));
     }
 }

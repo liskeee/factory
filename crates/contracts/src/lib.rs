@@ -16,7 +16,7 @@ pub use channel::{
 pub use instance::Instance;
 pub use machine::*;
 pub use messages::*;
-pub use program::{end_asked, end_signal, refuse_replaced, serve_each, take_lock};
+pub use program::{end_asked, end_signal, idle, refuse_replaced, serve_each, take_lock};
 pub use schema::{CLIENT, Contract, MACHINE, Message};
 pub use services::systemctl;
 pub use state::{

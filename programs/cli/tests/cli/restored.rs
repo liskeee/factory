@@ -48,7 +48,7 @@ fn restore(factory: &Factory, marker: &str) -> String {
 }
 
 // a session is known by the second of its start: no owner is as fast as a scenario, which could start two in one
-fn next_second() {
+pub fn next_second() {
     thread::sleep(Duration::from_secs(1));
 }
 
@@ -319,6 +319,11 @@ fn an_engine_that_waited_for_the_store_while_it_was_replaced_finds_the_marker_to
     let lock = File::open(factory.path(&format!("{STORE}/.git/factory.lock"))).unwrap();
     lock.lock().unwrap();
     let mut started = waiting_engine(&factory);
+    let data = File::open(factory.path("data/factory")).unwrap();
+    assert!(
+        data.try_lock().is_err(),
+        "a restore could begin before the engine has the store"
+    );
     restore(&factory, r#"{"at":1798365300,"file":"/backups/1.tar"}"#);
     lock.unlock().unwrap();
     for _ in 0..500 {

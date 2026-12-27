@@ -4,6 +4,7 @@ mod install;
 mod interrupt;
 mod output;
 mod receipts;
+mod restore;
 
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
@@ -48,7 +49,7 @@ Entry points:
   factory engine stop|interrupt|status|autostart
   factory executor stop|status|resume|autostart
   factory suspend | factory resume
-  factory backup <path>
+  factory backup <path> | factory restore <file>
   factory update <component>... --from <directory>
   factory receipt show|list                 commands sent and their outcome
 
@@ -83,6 +84,9 @@ enum Plan {
     Update {
         components: Vec<&'static str>,
         build: String,
+    },
+    Restore {
+        file: String,
     },
     // of the `engine` or the `executor` at login
     Autostart {
@@ -444,6 +448,9 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
             let path = path.map_err(|error| client::local(format!("`{word}`: {error}")))?;
             send(Request::Backup { path }, String::new())
         }
+        "restore" => Plan::Restore {
+            file: arguments.word("a backup file")?,
+        },
         "receipt" => {
             let action = arguments.word("show or list")?;
             match action.as_str() {
@@ -968,6 +975,14 @@ fn run(
                 .map(|component| format!("updated {component} from {build}"))
                 .collect();
             output::reply(Reply::Done, &done.join("\n"), json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Plan::Restore { file } => {
+            let mut done = format!("restored {file}");
+            for replaced in restore::restore(instance, &file)? {
+                done.push_str(&format!("\nthe replaced data is at {replaced}"));
+            }
+            output::reply(Reply::Done, &done, json)?;
             Ok(ExitCode::SUCCESS)
         }
         Plan::Autostart { program, on } => {

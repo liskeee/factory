@@ -1,5 +1,5 @@
-use std::fs::{File, TryLockError};
-use std::io::{self, Read};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{self, ErrorKind, Read};
 use std::mem::MaybeUninit;
 use std::os::fd::IntoRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -7,6 +7,8 @@ use std::ptr;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use crate::{Failure, FieldProblem, Instance};
 
 // the pipe through which the handler of the end signal tells the program, and `ASKED` once it has told it
 static TELLS: AtomicI32 = AtomicI32::new(-1);
@@ -67,6 +69,56 @@ pub fn take_lock(lock: &File) -> io::Result<bool> {
             Err(TryLockError::Error(error)) => return Err(error),
         }
     }
+}
+
+// The locks that the engine and the executor hold for as long as they run, of the named ones. While they are held here
+// neither runs, and one that starts meanwhile ends once its file was replaced. That of the engine lies in the store and
+// leaves with it, so a restore keeps the engine out by the directory around it.
+// shortcut: a program that never ran here has no lock file, so its very first start is not kept out, make the file once
+// a start and an installation come by themselves.
+pub fn idle(instance: &Instance, named: &[&str]) -> Result<Vec<File>, Failure> {
+    let failed = |code: &str, description: String, problems| Failure {
+        code: code.into(),
+        description,
+        retry_safe: false,
+        problems,
+    };
+    let mut held = Vec::new();
+    let mut running = Vec::new();
+    for component in named {
+        let path = match *component {
+            "engine" => instance.store_lock(),
+            "executor" => instance.executor_lock(),
+            _ => continue,
+        };
+        let local = |told| failed("client-failed", told, Vec::new());
+        let path = path.map_err(local)?;
+        let unlocked = |error| local(format!("{}: {error}", path.display()));
+        let lock = match OpenOptions::new().append(true).open(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            opened => opened.map_err(unlocked)?,
+        };
+        match take_lock(&lock).map_err(unlocked)? {
+            true => held.push(lock),
+            false => running.push(FieldProblem {
+                code: format!("{component}-running"),
+                field: None,
+                description: format!(
+                    "the {component} runs: stop it with `factory {component} stop --wait`"
+                ),
+            }),
+        }
+    }
+    let code = match running.as_slice() {
+        [] => return Ok(held),
+        [one] => one.code.clone(),
+        _ => "refused".into(),
+    };
+    let told: Vec<_> = running
+        .iter()
+        .map(|problem| problem.description.as_str())
+        .collect();
+    Err(failed(&code, told.join("; "), running))
 }
 
 // Refuses the start of a program whose file an installation replaced meanwhile. It is asked behind the lock of the

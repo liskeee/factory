@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use domain::{Event, State};
 use serde::{Deserialize, Serialize};
 
-pub use backup::{Backup, Fault, read as read_backup};
+pub use backup::{Backup, Fault, Unfit, read as read_backup, unpack};
 pub use sha256::Sha256;
 
 const EVENTS_FILE: &str = "events.jsonl";
@@ -55,7 +55,7 @@ impl Store {
 
     // Whether a store stands at the place, where `open` would make none. One that `open` refuses is there too.
     pub fn stands(root: &Path) -> bool {
-        root.exists() && !matches!(look(root), Ok(false))
+        root.exists() && !matches!(look(root), Ok(None))
     }
 
     // The store is locked, read, and then refused or mended: one that is refused keeps every byte.
@@ -89,7 +89,7 @@ impl Store {
             lock,
             torn: Cell::new(false),
         };
-        let recorded = look(root)?;
+        let recorded = look(root)?.is_some();
         if !recorded {
             // also over what a first start left that was killed; a HEAD that a power cut left empty would stay so
             remove_locks(&repository)?;
@@ -316,8 +316,9 @@ fn take(lock: &File) -> io::Result<()> {
     }
 }
 
-// Whether the directory holds a store with a commit, where this engine may take it. Nothing here changes a byte.
-fn look(root: &Path) -> io::Result<bool> {
+// What the store in the directory tells, where one with a commit stands there and this engine may take it. Nothing here
+// changes a byte.
+pub fn look(root: &Path) -> io::Result<Option<State>> {
     seen(root).map_err(|error| match error.kind() {
         // of a fault of the store alone: a system or a Git that did not do its part has another kind
         io::ErrorKind::Other => io::Error::other(format!(
@@ -327,7 +328,7 @@ fn look(root: &Path) -> io::Result<bool> {
     })
 }
 
-fn seen(root: &Path) -> io::Result<bool> {
+fn seen(root: &Path) -> io::Result<Option<State>> {
     // Read before Git looks for the commit: another first start may make the store meanwhile, and its commit comes
     // before its files. A reference of any name leads to a history, whatever HEAD names.
     let references = root.join(".git/refs");
@@ -340,25 +341,26 @@ fn seen(root: &Path) -> io::Result<bool> {
     }
     let message = match git(root, &["log", "-1", "--format=%s"]) {
         // at most what a first start left that was killed before its record 0
-        Err(error) if empty && error.kind() == io::ErrorKind::Other => return Ok(false),
+        Err(error) if empty && error.kind() == io::ErrorKind::Other => return Ok(None),
         told => told?,
     };
     // the log of the last commit, since the file beside it may hold the line of a cut record; record 0 has none
-    if message.trim_end() != OPENING {
-        let log = format!("HEAD:{EVENTS_FILE}");
-        let events = parsed(&git_output(
-            root,
-            Stdio::null(),
-            &["cat-file", "blob", &log],
-        )?)?;
-        let events = events
-            .iter()
-            .map(|(record, at, event)| (*record, *at, event));
-        if let Some((record, fault)) = State::fold(events).fault {
-            return Err(io::Error::other(format!("record {record}: {fault}")));
+    let events = match message.trim_end() {
+        OPENING => Vec::new(),
+        _ => {
+            let log = format!("HEAD:{EVENTS_FILE}");
+            let log = git_output(root, Stdio::null(), &["cat-file", "blob", &log])?;
+            parsed(&log)?
         }
+    };
+    let events = events
+        .iter()
+        .map(|(record, at, event)| (*record, *at, event));
+    let state = State::fold(events);
+    match state.fault {
+        Some((record, fault)) => Err(io::Error::other(format!("record {record}: {fault}"))),
+        None => Ok(Some(state)),
     }
-    Ok(true)
 }
 
 // The events of a log, each with the number and the time of its record.
@@ -472,6 +474,8 @@ fn git_command(root: &Path, arguments: &[&str]) -> Command {
         .env("GIT_COMMITTER_EMAIL", "factory@localhost")
         // the store syncs the files of its references, which the other format does not have
         .env("GIT_DEFAULT_REF_FORMAT", "files")
+        // a backup is read only into a repository with the hash of its store, which Git 3.0 would choose otherwise
+        .env("GIT_DEFAULT_HASH", "sha1")
         .args(["-c", "commit.gpgsign=false"])
         // By itself Git syncs neither a loose object nor a reference, and a power cut left HEAD at an empty object. The
         // index stays out: `restore` makes it anew.

@@ -18,12 +18,12 @@ use crate::session_limit::{filing, set_up};
 use crate::support::{Factory, identified, read};
 
 pub const ENGINE: &str = "factory-engine";
-const EXECUTOR: &str = "factory-executor";
+pub const EXECUTOR: &str = "factory-executor";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const PASSED: &str = r#"printf '{"verdict":"passed"}' > "$result""#;
+pub const PASSED: &str = r#"printf '{"verdict":"passed"}' > "$result""#;
 pub const STOPS: &str = "the engine stops when 1 session has ended\n";
 const ABSENT: &str = "the engine is not running\n";
-const AT_APPROVE: &str = "status: waiting for the owner's consent at Approve\n";
+pub const AT_APPROVE: &str = "status: waiting for the owner's consent at Approve\n";
 const INTERRUPT: [&str; 2] = ["engine", "interrupt"];
 const NO_SESSION: &str = "no session runs\n";
 const W1_ENDED: &str = "ended the session of w1 at Build\n";
@@ -31,7 +31,7 @@ const INTERRUPTED: &str = "  Build visit 1: a session did not finish: the owner 
 const DRAINS: &str = "the executor drains: 1 session runs\n";
 const NO_EXECUTOR: &str = "the executor is not running\n";
 const RESUMED: &str = "resumed the executor\n";
-const OWNER_STOPPED: &str = "status: waiting for an executor at Build: the owner stopped the executor of this machine: let it take work again with `factory executor resume`\n";
+pub const OWNER_STOPPED: &str = "status: waiting for an executor at Build: the owner stopped the executor of this machine: let it take work again with `factory executor resume`\n";
 
 // a factory with the project and the flows of `set_up` and a repository that a session can work in
 pub fn started(name: &str) -> Option<Factory> {

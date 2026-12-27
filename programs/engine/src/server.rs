@@ -88,13 +88,16 @@ impl Engine {
 }
 
 pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<Engine> {
+    let no_restore = restore::keep_out(&options.workspace)?;
     // before the store is opened, since that would make an empty one beside the marker of a restore that was cut short
     restore::marker(&options.workspace)?;
     let store = workspace::Store::open(&options.workspace)?;
+    // a restore looks for the lock of the store, which is held from here on
+    drop(no_restore);
     let head = store.head()?;
     let factory = Factory::new(GitStore(store));
     contracts::refuse_replaced()?;
-    // once more behind the lock of the store, as a restore may have put this one here meanwhile
+    // once more behind the lock of the store, as another engine may have taken the restore over meanwhile
     if let Some(marker) = restore::marker(&options.workspace)? {
         restore::take_over(marker, &head, &options, &factory)?;
     }

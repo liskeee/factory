@@ -14,14 +14,14 @@ use serde_json::{Value, json};
 use crate::support::{Factory, program, read};
 
 const PROGRAMS: [&str; 3] = ["factory", "factory-engine", "factory-executor"];
-const COMPONENTS: &str = "data/factory/components";
+pub const COMPONENTS: &str = "data/factory/components";
 const LINK: &str = "home/.local/bin/factory";
 const UNITS: &str = "home/.config/systemd/user";
 
 const RELOAD: &str = "--user daemon-reload\n";
 
-const ENGINE_RUNS: &str = "the engine runs: stop it with `factory engine stop --wait`";
-const EXECUTOR_RUNS: &str = "the executor runs: stop it with `factory executor stop --wait`";
+pub const ENGINE_RUNS: &str = "the engine runs: stop it with `factory engine stop --wait`";
+pub const EXECUTOR_RUNS: &str = "the executor runs: stop it with `factory executor stop --wait`";
 
 // a directory of a build, whose programs hold their name and the word, and which nobody may run yet
 fn build(factory: &Factory, directory: &str, word: &str) {
@@ -48,8 +48,8 @@ fn at(path: &Path) -> String {
     }
 }
 
-// everything in the root that an installation could change, by its path
-fn tree(factory: &Factory) -> BTreeMap<String, String> {
+// everything in the root that an installation or a restore could change, by its path
+pub fn tree(factory: &Factory) -> BTreeMap<String, String> {
     let mut found = BTreeMap::new();
     let mut open: Vec<String> = ["config", "data", "home", "run", "state"]
         .map(String::from)
@@ -87,7 +87,7 @@ fn ran(command: &mut Command) -> (Option<i32>, String, String) {
 }
 
 // Asserts that the command is refused with these words, changes nothing and calls nobody.
-fn assert_refused(factory: &Factory, command: &mut Command, code: &str, told: &str) {
+pub fn assert_refused(factory: &Factory, command: &mut Command, code: &str, told: &str) {
     let before = tree(factory);
     let refused = format!("factory: refused ({code}): {told}\n");
     assert_eq!(ran(command), (Some(1), String::new(), refused));

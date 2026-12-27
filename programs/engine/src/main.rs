@@ -1,13 +1,41 @@
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::Path;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    if let Some(argument) = std::env::args_os().nth(1) {
-        let argument = contracts::escaped(&argument.to_string_lossy());
-        contracts::log(&format!(
-            "factory-engine: unexpected `{argument}`: the program takes no argument"
-        ));
-        return ExitCode::from(2);
+    let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match &arguments[..] {
+        [] => run(),
+        [mode, file] if mode == "restore" => restore(Path::new(file)),
+        [unexpected, rest @ ..] => {
+            // a restore takes the first file
+            let unexpected = match rest.get(1) {
+                Some(surplus) if unexpected == "restore" => surplus,
+                _ => unexpected,
+            };
+            let argument = contracts::escaped(&unexpected.to_string_lossy());
+            contracts::log(&format!(
+                "factory-engine: unexpected `{argument}`: the program takes no argument but `restore <file>`"
+            ));
+            ExitCode::from(2)
+        }
     }
+}
+
+// What `factory restore` starts. The one line on standard output is its answer: where the replaced data is, or the
+// failure.
+fn restore(file: &Path) -> ExitCode {
+    let restored = factory_engine::restore(file);
+    let told = serde_json::to_string(&restored).map_err(std::io::Error::from);
+    let told = told.and_then(|told| writeln!(std::io::stdout(), "{told}"));
+    match restored.is_ok() && told.is_ok() {
+        true => ExitCode::SUCCESS,
+        false => ExitCode::FAILURE,
+    }
+}
+
+fn run() -> ExitCode {
     let ended = contracts::Instance::from_env().and_then(|instance| {
         // before a client can reach the engine, so that the signal never ends one that serves
         let stop_asked = contracts::end_signal().map_err(|error| error.to_string())?;
