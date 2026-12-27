@@ -6,7 +6,6 @@ use crate::messages::{Asked, Failure, RepositoryCommit};
 typify::import_types!(
     schema = "schemas/machine/20.0.json",
     derives = [PartialEq, Eq],
-    patch = { ProtocolRange = { derives = [Copy] } },
     replace = { FieldProblem = crate::FieldProblem },
 );
 

@@ -80,7 +80,7 @@ impl Contract {
             component: component.into(),
             version: version.into(),
             requires: REQUIRES.into(),
-            protocol: self.protocol,
+            protocol: self.protocol.clone(),
             // the first version has none
             capabilities: Vec::new(),
         }
@@ -500,39 +500,56 @@ mod tests {
 
     // What a schema has that part 12 does not allow or that the generator or `faults` reads otherwise than the validator.
     fn walk(document: &Value, schema: &Value, at: &str, whole: bool, wrong: &mut Vec<String>) {
-        // shortcut: no `pattern`, whose generated type needs one more crate, until a field has a form that no rule of
-        // the engine checks
-        const ALLOWED: &str = "type properties required additionalProperties items minItems maxItems $ref enum const \
-            minLength maxLength minimum maximum format oneOf description";
         let mut fault = |told: &str| wrong.push(format!("{at}: {told}"));
         let Some(fields) = schema.as_object() else {
             return fault("no schema");
         };
+        let kind = match &schema["type"] {
+            Value::Array(kinds) if kinds.len() == 2 && kinds[1] == "null" && !whole => &kinds[0],
+            kind => kind,
+        };
+        let kind = kind.as_str();
+        // shortcut: no `pattern`, whose generated type needs one more crate, until a field has a form that no rule of
+        // the engine checks
+        let allowed = match kind {
+            // the validator does not read what stands beside a reference, nor `faults` what stands beside the kinds
+            _ if fields.contains_key("$ref") => "$ref",
+            _ if fields.contains_key("oneOf") => "oneOf",
+            Some("boolean") => "type",
+            Some("string") => "type enum const minLength maxLength",
+            Some("integer") => "type minimum maximum format",
+            Some("array") => "type items minItems maxItems",
+            Some("object") => "type properties required additionalProperties",
+            _ => return fault("no type of the list"),
+        };
+        let allowed: Vec<_> = allowed.split(' ').chain(["description"]).collect();
         for name in fields
             .keys()
-            .filter(|name| !ALLOWED.split(' ').any(|allowed| allowed == *name))
+            .filter(|name| !allowed.contains(&name.as_str()))
         {
             fault(&format!("the keyword {name}"));
         }
         if fields.contains_key("$ref") {
-            let known = definition(schema).is_some_and(|name| {
-                let definitions = document["definitions"].as_object();
-                definitions.unwrap().contains_key(name)
-            });
-            if !known {
-                fault("a reference to no definition of this document");
-            }
-            // the validator passes over what stands there, and the generator does not
-            if fields
-                .keys()
-                .any(|name| name != "$ref" && name != "description")
-            {
-                fault("a keyword beside a reference");
+            let inner = definition(schema).and_then(|name| document["definitions"].get(name));
+            match inner {
+                None => fault("a reference to no definition of this document"),
+                // shortcut: `faults` chooses no kind there, until a message has one inside another
+                Some(inner) if inner.get("oneOf").is_some() => {
+                    fault("a message of several kinds inside another");
+                }
+                Some(_) => {}
             }
             return;
         }
         // The generator gives two unnamed types of one name the type of the first, and says nothing.
-        let named = ["properties", "enum", "oneOf", "minLength", "maxLength"];
+        let named = [
+            "properties",
+            "enum",
+            "const",
+            "oneOf",
+            "minLength",
+            "maxLength",
+        ];
         if !whole && named.iter().any(|name| fields.contains_key(*name)) {
             fault("no definition of its own");
         }
@@ -556,12 +573,16 @@ mod tests {
             }
             return;
         }
-        let kind = match &schema["type"] {
-            Value::Array(kinds) if kinds.len() == 2 && kinds[1] == "null" && !whole => &kinds[0],
-            kind => kind,
-        };
-        match kind.as_str() {
-            Some("string" | "boolean") => {}
+        match kind {
+            Some("string") => {
+                let words = schema["enum"].as_array().into_iter().flatten();
+                if words
+                    .chain(fields.get("const"))
+                    .any(|word| !word.is_string())
+                {
+                    fault("a word that is no string");
+                }
+            }
             Some("integer") => {
                 let limits = schema["minimum"].is_u64() && schema["maximum"].is_u64();
                 if !limits
@@ -573,6 +594,9 @@ mod tests {
                 }
             }
             Some("array") => {
+                if schema["items"]["type"].is_array() {
+                    fault("a list whose values may be null");
+                }
                 walk(
                     document,
                     &schema["items"],
@@ -603,7 +627,7 @@ mod tests {
                     walk(document, inner, &place, false, wrong);
                 }
             }
-            _ => fault("no type of the list"),
+            _ => {}
         }
     }
 
@@ -646,7 +670,7 @@ mod tests {
     fn both_documents_keep_to_the_list_of_constructs_and_carry_the_version_of_their_contract() {
         for contract in [&*CLIENT, &*MACHINE] {
             assert_eq!(wrong(&contract.document), [""; 0]);
-            let ProtocolRange { major, min, max } = contract.protocol;
+            let ProtocolRange { major, min, max } = &contract.protocol;
             assert_eq!(min, max);
             let title = format!("{} {major}.{max}", contract.name);
             assert_eq!(contract.document["title"], title);
@@ -716,7 +740,7 @@ mod tests {
             (
                 "Hello/properties/protocol",
                 json!({"$ref": "#/definitions/ProtocolRange", "maxLength": 3}),
-                "Hello/protocol: a keyword beside a reference",
+                "Hello/protocol: the keyword maxLength",
             ),
             (
                 "Hello/properties/capabilities/items",
@@ -744,6 +768,46 @@ mod tests {
                 "Greeting: a kind that is no closed object with one property, a reference",
             ),
             ("Spare", json!({"type": "string"}), "Spare: in no message"),
+            (
+                "Welcome/properties/version",
+                json!({"type": "string", "const": "a"}),
+                "Welcome/version: no definition of its own",
+            ),
+            (
+                "Welcome/properties/version",
+                json!({"type": "string", "format": "date-time"}),
+                "Welcome/version: the keyword format",
+            ),
+            (
+                "Spare",
+                json!({"type": "string", "enum": ["a", 1]}),
+                "Spare: a word that is no string",
+            ),
+            (
+                "Spare",
+                json!({"type": "string", "const": 1}),
+                "Spare: a word that is no string",
+            ),
+            (
+                "Welcome/properties/capabilities/items",
+                json!({"type": ["string", "null"]}),
+                "Welcome/capabilities: a list whose values may be null",
+            ),
+            (
+                "Welcome/properties/capabilities/maximum",
+                json!(1),
+                "Welcome/capabilities: the keyword maximum",
+            ),
+            (
+                "Greeting/required",
+                json!(["identity"]),
+                "Greeting: the keyword required",
+            ),
+            (
+                "Welcome/properties/version",
+                json!({"$ref": "#/definitions/Greeting"}),
+                "Welcome/version: a message of several kinds inside another",
+            ),
         ] {
             let mut document = CLIENT.document.clone();
             let (parent, name) = place.rsplit_once('/').unwrap_or(("", place));
@@ -760,36 +824,103 @@ mod tests {
 
     // --- the examples
 
-    // An example without what its type does not keep: a field its definition does not name, and one that is null.
-    fn kept(document: &Value, schema: &Value, value: &Value) -> Value {
-        let schema = match definition(schema) {
-            Some(name) => &document["definitions"][name],
-            None => schema,
-        };
+    fn resolved<'a>(document: &'a Value, schema: &'a Value) -> &'a Value {
+        definition(schema).map_or(schema, |name| &document["definitions"][name])
+    }
+
+    // the schema of a field, in a message of several kinds that of the kind which has it
+    fn property<'a>(schema: &'a Value, name: &str) -> Option<&'a Value> {
+        let kinds = schema["oneOf"].as_array();
+        let kinds = kinds.map_or(std::slice::from_ref(schema), Vec::as_slice);
+        kinds.iter().find_map(|kind| kind["properties"].get(name))
+    }
+
+    // A message without its nulls and, where it is not what a type wrote, without what the type drops: the fields that
+    // its definition does not name.
+    fn kept(document: &Value, schema: &Value, value: &Value, written: bool) -> Value {
+        let schema = resolved(document, schema);
         match value {
             Value::Object(fields) => {
-                let kinds = schema["oneOf"].as_array();
-                let kinds = kinds.map_or(std::slice::from_ref(schema), Vec::as_slice);
-                let property =
-                    |name: &str| kinds.iter().find_map(|kind| kind["properties"].get(name));
                 let fields = fields.iter().filter(|(_, value)| !value.is_null());
                 let fields = fields.filter_map(|(name, value)| {
-                    Some((name.clone(), kept(document, property(name)?, value)))
+                    let value = match property(schema, name) {
+                        Some(schema) => kept(document, schema, value, written),
+                        None => written.then(|| value.clone())?,
+                    };
+                    Some((name.clone(), value))
                 });
                 Value::Object(fields.collect())
             }
             Value::Array(values) => {
                 let values = values.iter();
                 values
-                    .map(|value| kept(document, &schema["items"], value))
+                    .map(|value| kept(document, &schema["items"], value, written))
                     .collect()
             }
             value => value.clone(),
         }
     }
 
-    // Every example is a file `<definition>.<name>.json`. A valid one is read and written back, and a wrong one has one
-    // fault, with whose code its name begins.
+    // The forms of a message that differ from it in one place: a property left out, one null and one too many, a number
+    // at and past each of its limits, and another word.
+    // shortcut: a property that no valid example holds is not tried, until a message has one that its examples leave out
+    fn derived(document: &Value, schema: &Value, value: &Value) -> Vec<Value> {
+        let schema = resolved(document, schema);
+        let mut forms = Vec::new();
+        match value {
+            Value::Object(fields) => {
+                let mut more = fields.clone();
+                more.insert("one too many".into(), 1.into());
+                forms.push(more.into());
+                for (name, inner) in fields {
+                    let mut less = fields.clone();
+                    less.remove(name);
+                    forms.push(less.into());
+                    let inner = property(schema, name).map(|of| derived(document, of, inner));
+                    for inner in inner.into_iter().flatten().chain([Value::Null]) {
+                        let mut other = fields.clone();
+                        other[name] = inner;
+                        forms.push(other.into());
+                    }
+                }
+            }
+            Value::Array(values) => {
+                for (place, inner) in values.iter().enumerate() {
+                    for inner in derived(document, &schema["items"], inner) {
+                        let mut other = values.clone();
+                        other[place] = inner;
+                        forms.push(other.into());
+                    }
+                }
+            }
+            Value::Number(_) => {
+                let (min, max) = (&schema["minimum"], &schema["maximum"]);
+                let below = json!(min.as_i64().unwrap() - 1);
+                // 2^64 is a float to serde_json, as it is in a line that holds it
+                let above = max.as_u64().unwrap().checked_add(1);
+                let above = above.map_or(json!(u64::MAX as f64), Value::from);
+                forms.extend([min.clone(), max.clone(), below, above]);
+            }
+            Value::String(_) => forms.push("another word".into()),
+            _ => {}
+        }
+        forms
+    }
+
+    // no message has a number with the full width of 64 bits yet
+    #[test]
+    fn a_number_is_tried_past_the_greatest_limit_too() {
+        let schema =
+            json!({"type": "integer", "format": "uint64", "minimum": 0, "maximum": u64::MAX});
+        let validator = jsonschema::draft7::new(&schema).unwrap();
+        let forms = derived(&Value::Null, &schema, &json!(1));
+        let taken: Vec<_> = forms.iter().map(|form| validator.is_valid(form)).collect();
+        assert_eq!(taken, [true, true, false, false], "{forms:?}");
+    }
+
+    // Every example is a file `<definition>.<name>.json`. A valid one is read and written back, and so is each form of it
+    // that the validator of the whole definition takes; the others are refused. A wrong example has one fault, with whose
+    // code its name begins.
     #[test]
     fn every_kind_of_a_message_has_a_right_and_a_wrong_example_and_each_is_read_or_refused() {
         for contract in [&*CLIENT, &*MACHINE] {
@@ -826,14 +957,24 @@ mod tests {
                             kind.is_none_or(|kind| example.get(kind).is_some())
                         }),
                     );
-                    let read = back(contract, message, &line);
                     if valid {
-                        let schema = &definitions[message];
-                        let kept = |value| kept(&contract.document, schema, value);
-                        let read = read.unwrap_or_else(|faults| panic!("{file:?}: {faults:?}"));
-                        assert_eq!(kept(&read), kept(&example), "{file:?}");
+                        let (document, schema) = (&contract.document, &definitions[message]);
+                        let validator = contract.validator(message);
+                        assert!(validator.is_valid(&example), "{file:?}");
+                        let forms = derived(document, schema, &example);
+                        for form in forms.iter().chain([&example]) {
+                            let read = back(contract, message, form.to_string().as_bytes());
+                            let read = read.map(|read| kept(document, schema, &read, true));
+                            let right = validator.is_valid(form);
+                            let right = right.then(|| kept(document, schema, form, false));
+                            assert_eq!(
+                                read.as_ref().ok(),
+                                right.as_ref(),
+                                "{file:?}: {form}: {read:?}"
+                            );
+                        }
                     } else {
-                        let faults = read.unwrap_err();
+                        let faults = back(contract, message, &line).unwrap_err();
                         assert!(
                             faults.len() == 1 && name.starts_with(&faults[0].code),
                             "{file:?}: {faults:?}"
