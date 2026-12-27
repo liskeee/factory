@@ -67,14 +67,15 @@ pub struct Core {
     // when to look for a task again after a look that failed, or whether the limit of a harness has passed
     look_again: Option<Instant>,
     unrecorded: BTreeMap<String, Unrecorded>,
-    // works whose step or cleanup a thread carries out: a work has one task at a time. A session step has a place on
-    // the harness kept with it until its thread returns, also where the owner ended the work meanwhile
-    // shortcut: an engine that starts again counts the places from zero, while the executor may still be ending the
-    // sessions of the engine before it; count those the executor says it runs once a harness is seen past its limit
+    // Works whose step or cleanup a thread carries out: a work has one task at a time. A session step has a place on
+    // the harness kept with it until its thread returns, also where the owner ended the work meanwhile. An engine that
+    // starts again counts the places from zero: the executor begins none of its sessions on a harness on which one of
+    // the engine before it still ends.
     // shortcut: a step that is being prepared when the owner lowers the session limit keeps its place and starts its
     // session over the new limit; refuse that start, as on a harness in its limit, once an owner meets it
     in_flight: BTreeMap<String, Option<String>>,
-    // those of them whose start was refused, as their harness was held or in its limit or the engine stops
+    // those of them whose start was refused, as their harness was held, in its limit or configured anew, or the engine
+    // stops
     limited: BTreeSet<String>,
     // whether the engine was asked to stop: it hands out no task and records no start any more
     pub stopping: bool,
@@ -132,7 +133,7 @@ impl Core {
             .record_start(request, starts, now())
             .map_err(|refusal| {
                 let failure = failure(refusal);
-                if failure.code == "harness-limited" {
+                if ["harness-limited", "harness-replaced"].contains(&failure.code.as_str()) {
                     self.limited.insert(request.work.clone());
                 }
                 failure.description
@@ -278,8 +279,8 @@ impl Core {
 
     pub fn finish(&mut self, request: &StepRequest, end: Result<StepEnd, String>) {
         self.in_flight.remove(&request.work);
-        // a start refused for the hold, the limit or a stop is no order that failed, also where that is over since: the
-        // executor took the order, so the wait for it starts over
+        // a start refused for the hold, the limit, a new configuration or a stop is no order that failed, also where
+        // that is over since: the executor took the order, so the wait for it starts over
         if self.limited.remove(&request.work) {
             self.waiting.remove(&request.work);
             return;
@@ -1463,6 +1464,36 @@ exit 1";
             core.next_wake().is_some(),
             "w1 waits for a command of the owner"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_step_prepared_for_another_configuration_of_its_harness_is_prepared_again_before_its_start()
+    {
+        let (root, mut core) = core_with_w1("configured-anew");
+        let first = step(&mut core).unwrap();
+        core.record_start(&first, &[]).unwrap();
+        let add = |core: &mut Core, tool: &str| {
+            let text = format!(
+                r#"{{"name": "kilo", "title": "Kilo", "program": "kilo", "login": [".local/share/kilo"],
+                "versions": ["1.0.0"], "tools": ["{tool}"]}}"#
+            );
+            let added = core.handle(Request::AddHarness { text });
+            assert!(matches!(added, Response::Ok(_)), "{added:?}");
+        };
+        add(&mut core, "lens@1.0");
+        core.handle(filing_on("kilo"));
+        let prepared = step(&mut core).unwrap();
+        assert_eq!(prepared.work, "w2");
+
+        // the tool of the new configuration was not there when the step was prepared
+        add(&mut core, "lens@9.9");
+        let refused = core.record_start(&prepared, &[]).unwrap_err();
+        core.finish(&prepared, Err(refused));
+        let again = step(&mut core).expect("w2 waits, as after an order that failed");
+        assert_eq!(again.work, "w2");
+        assert!(again.configuration.as_ref().unwrap().contains("lens@9.9"));
+        core.record_start(&again, &[]).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

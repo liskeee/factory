@@ -2334,7 +2334,7 @@ fn the_machine_stops_a_work_for_its_identity_a_host_tool_and_a_toolchain_until_t
     let run = factory.run(&["work", "retry", "w1", "--wait"]);
     stopped(
         run,
-        "the install of fake@1.0 failed: cannot run mise: No such file or directory (os error 2)",
+        "the install of fake@1.0 failed: bwrap: execvp mise: No such file or directory",
     );
 
     factory.note("mise is on the machine now, and the version cannot be downloaded.");
@@ -3463,6 +3463,80 @@ touch scenes/installed"#,
     assert_eq!(ran.matches("mise install --yes fake@1.0\n").count(), 1);
 }
 
+#[test]
+fn an_install_ends_with_its_engine_or_executor_and_the_half_version_it_leaves_is_never_taken_for_a_whole_one()
+ {
+    let root = std::env::temp_dir().join(format!(
+        "factory-executor-lost-install-{}",
+        std::process::id()
+    ));
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let Some(mut factory) =
+        Factory::start_processes_with("executor-lost-install", &[("PATH", path)], &[])
+    else {
+        return;
+    };
+    set_up(&factory);
+    // The first two installs make the directory of the version and then wait for a child, which has a process group of
+    // its own and tells nothing, as what the real mise starts. Both processes name this program in their arguments.
+    program(
+        &factory,
+        "mise",
+        r#"mkdir -p "$MISE_DATA_DIR/installs/fake/1.0/bin"
+if mkdir scenes/first 2> /dev/null || mkdir scenes/second 2> /dev/null; then
+    touch "$MISE_DATA_DIR/installs/fake/1.0/half"
+    setsid sh -c 'touch scenes/installing; sleep 60; :' "$0" > /dev/null 2>&1 &
+    wait
+fi
+touch "$MISE_DATA_DIR/installs/fake/1.0/whole""#,
+    );
+    let mise = factory.path("bin/mise").display().to_string();
+    let install_is_gone = || {
+        (0..500).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            !fs::read_dir("/proc").unwrap().flatten().any(|process| {
+                let command = fs::read(process.path().join("cmdline")).unwrap_or_default();
+                String::from_utf8_lossy(&command).contains(&mise)
+            })
+        })
+    };
+    factory.ok(&["project", "toolchains", "bookshop", "fake@1.0"]);
+    scene(
+        &factory,
+        1,
+        &format!("ls /factory/toolchains/fake > \"$scenes/version\"\n{PASSED}\n"),
+    );
+
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    factory.note("The executor is killed while it installs a toolchain for a work.");
+    begin_asking_work(&factory);
+    wait_for_file(&factory, "installing");
+    factory.kill("factory-executor");
+    assert!(install_is_gone(), "the install outlives its executor");
+
+    factory.note(
+        "The next executor has the version installed again, and the engine is killed meanwhile.",
+    );
+    fs::remove_file(factory.path("scenes/installing")).unwrap();
+    factory.start_again("factory-executor");
+    wait_for_file(&factory, "installing");
+    factory.kill("factory-engine");
+    assert!(install_is_gone(), "the install outlives its engine");
+    let over = (0..500).any(|_| {
+        thread::sleep(Duration::from_millis(20));
+        read(&factory.path("factory-executor.log")).contains("a connection of the engine failed")
+    });
+    assert!(over, "the preparation goes on");
+
+    factory.note("The next engine has the version installed once more, and the work walks on.");
+    factory.start_again("factory-engine");
+    show_until(&factory, AT_CONSENT);
+    assert_eq!(scene_file(&factory, "version"), "bin\nwhole\n");
+    let ran = read(&factory.path("ran"));
+    assert_eq!(ran.matches("mise install --yes fake@1.0\n").count(), 3);
+}
+
 // Each work started its step fresh once, for the reason, and passed; the session before the fresh start is gone.
 fn started_fresh_once(factory: &Factory, reason: &str) {
     for work in WORKS {
@@ -3614,14 +3688,13 @@ end"#;
 }
 
 pub fn hold_session(factory: &Factory, work: &str) -> bool {
-    hold_execution(factory, &format!("state/factory/works/{work}/folder"))
+    hold_execution(&factory.path(&format!("state/factory/works/{work}/folder")))
 }
 
 // Keeps the end of the execution that is granted the path from being confirmed: it traces the first process of its
 // namespace, as bubblewrap started it, and a traced process stays there after its end until the thread that traces it
 // ends too.
-pub fn hold_execution(factory: &Factory, granted: &str) -> bool {
-    let granted = factory.path(granted);
+pub fn hold_execution(granted: &Path) -> bool {
     let own = fs::read_link("/proc/self/ns/pid").unwrap();
     let init = (0..500).find_map(|_| {
         thread::sleep(Duration::from_millis(10));

@@ -61,6 +61,21 @@ fn assert_built_at_once(factory: &Factory, work: &str) {
     assert_eq!(sessions(factory, work), 1, "{show}");
 }
 
+// However often the owner stops the program, it keeps no connection of a command that has ended.
+fn assert_holds_no_file_for_a_stop(factory: &mut Factory, name: &str, stop: &[&str], answer: &str) {
+    let before = factory.open_files(name);
+    for _ in 0..10 {
+        assert_eq!(factory.ok(stop), answer);
+    }
+    // it learns of the end of a command a moment after it
+    let closed = (0..500).any(|_| {
+        thread::sleep(Duration::from_millis(20));
+        factory.open_files(name) <= before
+    });
+    let after = factory.open_files(name);
+    assert!(closed, "{before} files, then {after}");
+}
+
 // A hook of the Git of the store. A shell writes it: had this process written it, a program that another scenario starts
 // meanwhile would hold it open, and Git could not run it.
 fn hook_of_the_store(factory: &Factory, name: &str, script: &str) {
@@ -143,20 +158,7 @@ fn an_engine_that_stops_waits_for_its_session_starts_no_step_and_takes_every_com
     assert!(show.contains("status: running Build\n"), "{show}");
 
     factory.note("However often he asks, the engine holds no file open for it.");
-    let before = factory.open_files(ENGINE);
-    for _ in 0..10 {
-        assert_eq!(factory.ok(&["engine", "stop"]), STOPS);
-    }
-    // the engine learns of the end of a command a moment after it
-    let closed = (0..500).any(|_| {
-        thread::sleep(Duration::from_millis(20));
-        factory.open_files(ENGINE) <= before
-    });
-    assert!(
-        closed,
-        "{before} files, then {}",
-        factory.open_files(ENGINE)
-    );
+    assert_holds_no_file_for_a_stop(&mut factory, ENGINE, &["engine", "stop"], STOPS);
 
     factory.note("The session ends, and the engine with it.");
     let_go(&factory, "w2");
@@ -370,7 +372,7 @@ fn an_executor_that_the_owner_stops_ends_its_session_and_takes_no_new_work_until
     factory.note("The owner stops the executor, which ends the session it runs and starts none.");
     let mut waits = factory.begin(&["executor", "stop", "--wait"]);
     assert_eq!(waits.accepted(), DRAINS);
-    assert_eq!(factory.ok(&["executor", "stop"]), DRAINS);
+    assert_holds_no_file_for_a_stop(&mut factory, EXECUTOR, &["executor", "stop"], DRAINS);
     let show = factory.exits(12, &filing("quick", "stand-in", true));
     assert!(show.contains(OWNER_STOPPED), "{show}");
     let show = factory.ok(&["work", "show", "w2"]);

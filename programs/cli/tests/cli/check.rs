@@ -300,7 +300,7 @@ fn the_check_tells_that_the_end_of_a_harness_could_not_be_confirmed_and_goes_on(
 
     factory.note("The program of Codex does not end, and a process of it cannot go away.");
     let check = factory.begin(&["check"]);
-    if !hold_execution(&factory, "bin") {
+    if !hold_execution(&factory.path("bin")) {
         return;
     }
     let check = check.finish(&factory).stdout;

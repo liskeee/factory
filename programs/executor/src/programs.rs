@@ -9,6 +9,7 @@ use std::net::Shutdown;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -283,12 +284,14 @@ fn version(harness: &str, names: &Names, location: PathBuf) -> io::Result<Option
 pub fn serve(options: &Options, drain: &Drain, stream: UnixStream) -> io::Result<()> {
     let own = CLIENT.hello(crate::COMPONENT, crate::VERSION);
     let opened = contracts::greet(stream, "factory", &CLIENT, &own)?;
-    let Some((mut reader, mut writer)) = opened else {
+    let Some((mut reader, writer)) = opened else {
         return Ok(());
     };
     let request = receive_request(&mut reader);
     // the end of the executor waits for the answer
-    let _in_hand = drain.take();
+    let in_hand = drain.take();
+    let stop = matches!(request, Ok(Request::StopExecutor));
+    let connection = Arc::new(writer);
     let done = |done: Result<(), Failure>| match done {
         Ok(()) => Response::Ok(Reply::Done),
         Err(failure) => Response::Refused(failure),
@@ -296,7 +299,7 @@ pub fn serve(options: &Options, drain: &Drain, stream: UnixStream) -> io::Result
     let response = match request {
         Ok(Request::NameHarnessProgram { harness, path }) => done(name(options, &harness, &path)),
         Ok(Request::CheckReadiness) => Response::Ok(readiness::check(options, readiness::ANSWER)),
-        Ok(Request::StopExecutor) => match drain.stop(writer.try_clone()?) {
+        Ok(Request::StopExecutor) => match drain.stop(&connection) {
             Ok(sessions) => Response::Ok(Reply::Stopping { sessions }),
             Err(failure) => Response::Refused(failure),
         },
@@ -304,7 +307,7 @@ pub fn serve(options: &Options, drain: &Drain, stream: UnixStream) -> io::Result
         Ok(Request::ResumeExecutor) => done(drain.resume()),
         Err(failure) => {
             // the sender may still write, and would then not read a refusal that the socket cannot hold
-            let _ = writer.shutdown(Shutdown::Read);
+            let _ = connection.shutdown(Shutdown::Read);
             Response::Refused(failure)
         }
         Ok(_) => Response::Refused(refused(
@@ -313,7 +316,14 @@ pub fn serve(options: &Options, drain: &Drain, stream: UnixStream) -> io::Result
             "the control channel of the executor takes only the location of a harness program, the readiness check, and the stop, the state and the resume of the executor",
         )),
     };
-    write_message(&mut writer, &response)
+    let written = write_message(&mut &*connection, &response);
+    drop(in_hand);
+    if stop {
+        // the connection of a stop tells its client of the end of this program, so it stays until one of the two goes
+        let _ = io::copy(&mut reader, &mut io::sink());
+        drain.forget(&connection);
+    }
+    written
 }
 
 #[cfg(test)]

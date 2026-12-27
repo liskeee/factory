@@ -14,6 +14,8 @@ use contracts::{
     SessionCause, SessionOrder, SessionReport, SessionStart, SessionUsage, write_message,
 };
 use repositories::{Handed, WorkClone};
+use rustix::io::Errno;
+use rustix::net::RecvFlags;
 use sandbox::{
     Execution, Exit, Grant, Killer, Mediation, Role, SESSION_HOME, entries, mend_tree, remove_tree,
 };
@@ -84,8 +86,9 @@ struct HeldClone {
     clone: WorkClone,
 }
 
-// The engine closes its writing half of the connection of a session to stop it, as when the owner ends the work, and
-// waits for the report; a gone engine closes both. The connection also carries the running total of the session.
+// The watch of a session and of a preparation. The engine closes its writing half of the connection of a session to stop
+// it, as when the owner ends the work, and waits for the report; a gone engine closes both. The connection also carries
+// the running total of the session.
 #[derive(Clone, Default)]
 pub struct EngineWatch {
     held: Arc<Mutex<(bool, Option<Killer>)>>,
@@ -97,24 +100,26 @@ pub struct EngineWatch {
 type Sent = (u64, Instant);
 type ToEngine = (UnixStream, Option<Sent>);
 
+// Whether the engine closed its half of the connection of an order, on which it sends nothing after the order.
+pub fn given_up(connection: &UnixStream) -> bool {
+    let read = rustix::net::recv(connection, &mut [0; 1][..], RecvFlags::DONTWAIT);
+    !matches!(read, Err(Errno::AGAIN))
+}
+
 impl EngineWatch {
-    // Started with the lock of the work held. A session given up before that is not begun: the cleanup of its work may
-    // be done already, and what the session makes would stay for good.
+    // Started with the lock of the work held. An order given up before that is not begun: the cleanup of its work may be
+    // done already, and what a session makes would stay for good.
     pub fn start(connection: &UnixStream) -> io::Result<EngineWatch> {
         let watch = EngineWatch {
             held: Arc::default(),
             progress: Some(Arc::new(Mutex::new((connection.try_clone()?, None)))),
         };
-        let mut connection = connection.try_clone()?;
-        // the engine sends nothing after the order, so a read returns only when it closes
-        connection.set_nonblocking(true)?;
-        let read = connection.read(&mut [0]);
-        connection.set_nonblocking(false)?;
-        if !read.is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock) {
+        if given_up(connection) {
             return Err(io::Error::other(
-                "the engine gave up a session before it began",
+                "the engine gave up an order before it began",
             ));
         }
+        let mut connection = connection.try_clone()?;
         let gone = watch.clone();
         thread::spawn(move || {
             let _ = connection.read(&mut [0]);
@@ -128,6 +133,12 @@ impl EngineWatch {
             }
         });
         Ok(watch)
+    }
+
+    // whether nobody waits any more for what the order still does
+    pub fn gave_up(&self) -> bool {
+        let held = self.held.lock();
+        held.unwrap_or_else(|poisoned| poisoned.into_inner()).0
     }
 
     // a lost engine reads nothing, and the watch ends the session
@@ -266,6 +277,13 @@ impl Harness<'_> {
             Harness::ClaudeCode(..) => sessions::CLAUDE_CODE_CAPABILITIES.to_vec(),
             Harness::Codex(..) => sessions::CODEX_CAPABILITIES.to_vec(),
             Harness::Acp(configuration, ..) => configuration.capabilities(),
+        }
+    }
+
+    pub fn tools(&self) -> &[String] {
+        match self {
+            Harness::Acp(configuration, ..) => &configuration.tools,
+            _ => &[],
         }
     }
 }
@@ -429,10 +447,12 @@ pub fn identity(limit: Duration) -> Result<Option<(String, String)>, String> {
 }
 
 // Installs with mise, on the host and into a directory of the factory's own, what is not there
-// yet, one install at a time; a failure names the toolchain and its cause.
+// yet, one install at a time; a failure names the toolchain and its cause. An install ends with the engine that waits
+// for it.
 pub fn toolchains(
     state: &Path,
     list: &[String],
+    engine: &EngineWatch,
 ) -> Result<Vec<(String, PathBuf)>, (String, String)> {
     let data = state.join("toolchains");
     let mut installed = Vec::new();
@@ -450,19 +470,34 @@ pub fn toolchains(
             _ => return Err(failed("it is no name@version")),
         };
         let place = data.join("installs").join(name).join(version);
-        // mise makes `bin` before it is done, so a version that another work installs now is waited for
+        // mise makes `bin` before it is done, so a version that another work installs now is waited for, and one whose
+        // install did not end well has this file beside it
         let _version = locks::lock(&place);
-        if !place.join("bin").is_dir() {
+        let unfinished = state.join("installing").join(toolchain);
+        let unwritable = |error: io::Error| failed(&format!("{}: {error}", unfinished.display()));
+        if unfinished.exists() || !place.join("bin").is_dir() {
             // shortcut: an install has no time limit, and one that stalls holds every work that misses a version for
             // good; give it a time limit once an install is seen to stall
             let _installs = locks::lock(&data);
+            if engine.gave_up() {
+                return Err(failed("the engine gave up its order"));
+            }
+            fs::create_dir_all(state.join("installing"))
+                .and_then(|()| File::create(&unfinished))
+                .map_err(unwritable)?;
+            match remove_tree(&place) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(failed(&format!("{}: {error}", place.display())));
+                }
+                _ => {}
+            }
             let mut mise = Command::new("mise");
             mise.args(["install", "--yes", toolchain])
                 .env("MISE_DATA_DIR", &data)
                 .env("MISE_CACHE_DIR", data.join("cache"))
                 // without its Corepack shims a session has no pnpm and no yarn on a read-only Node
                 .env("MISE_NODE_COREPACK", "1");
-            let output = sandbox::run_unisolated(&mut mise)
+            let output = sandbox::run_unisolated_until(&mise, || engine.gave_up())
                 .map_err(|error| failed(&format!("cannot run mise: {error}")))?;
             if output.status.success() && !place.join("bin").is_dir() {
                 return Err(failed("mise installed it with no bin directory"));
@@ -472,6 +507,11 @@ pub fn toolchains(
                 let end: String = told.trim().chars().rev().take(500).collect();
                 return Err(failed(&end.chars().rev().collect::<String>()));
             }
+            // on the disk first, or a loss of power leaves a version with empty files that counts as whole
+            File::open(&place)
+                .and_then(|version| Ok(rustix::fs::syncfs(version)?))
+                .and_then(|()| fs::remove_file(&unfinished))
+                .map_err(unwritable)?;
         }
         installed.push((name.to_string(), place));
     }
@@ -501,15 +541,13 @@ fn run_session(
     let identity = identity(readiness::ANSWER)
         .map_err(|fault| format!("the commit identity {fault}"))?
         .ok_or("this machine has no commit identity")?;
-    let toolchains = toolchains(&options.state, &order.toolchains)
+    // the preparation installed both, so only what went missing since is installed here
+    let toolchains = toolchains(&options.state, &order.toolchains, engine)
         .map_err(|(toolchain, cause)| format!("the install of {toolchain} failed: {cause}"))?;
-    let harness_tools = match &harness {
-        Harness::Acp(configuration, ..) => self::toolchains(&options.state, &configuration.tools)
-            .map_err(|(tool, cause)| {
+    let harness_tools =
+        self::toolchains(&options.state, harness.tools(), engine).map_err(|(tool, cause)| {
             format!("the install of the harness tool {tool} failed: {cause}")
-        })?,
-        _ => Vec::new(),
-    };
+        })?;
     let root = options.state.join("works").join(name(&order.work)?);
     let layout = Layout {
         folder: root.join("folder"),
@@ -1583,38 +1621,51 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn an_install_holds_its_version_and_every_other_install_and_no_installed_version() {
-        let Some(state) = std::env::var_os("FACTORY_TEST_INSTALLS").map(PathBuf::from) else {
-            // this test once more, in a process whose `mise` is a script: it makes `bin` first, as mise does, and ends
-            // once it is let go
-            let state = crate::tests::options("installs").state;
-            fs::create_dir_all(state.join("toolchains/installs/node/1.0/bin")).unwrap();
-            let script = r#"#!/bin/sh
+    // The state of a test in a process whose `mise` is a script: it makes `bin` first, as mise does, and ends once it
+    // is let go. None where the test ran in such a process just now, or cannot run.
+    fn with_mise(test: &str) -> Option<PathBuf> {
+        if std::env::var_os("FACTORY_TEST_ONCE_MORE").is_some() {
+            return Some(std::env::current_dir().unwrap());
+        }
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return None;
+        }
+        let state = crate::tests::options(test).state;
+        fs::create_dir_all(&state).unwrap();
+        let script = r#"#!/bin/sh
 mkdir -p "$MISE_DATA_DIR/installs/${3%@*}/${3#*@}/bin"
 echo "$3" >> ran
 for i in $(seq 500); do [ -e go ] && exit; sleep 0.02; done
 exit 1
 "#;
-            crate::tests::program(&state, "mise", script);
-            let name = "session::tests::an_install_holds_its_version_and_every_other_install_and_no_installed_version";
-            let child = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", name])
-                .current_dir(&state)
-                .env("FACTORY_TEST_INSTALLS", &state)
-                .env("PATH", format!("{}:/usr/bin:/bin", state.display()))
-                .output()
-                .unwrap();
-            let told = String::from_utf8_lossy(&child.stdout);
-            assert!(told.contains("test result: ok. 1 passed"), "{told}");
-            fs::remove_dir_all(&state).unwrap();
+        crate::tests::program(&state, "mise", script);
+        crate::tests::once_more(&state, &format!("session::tests::{test}"));
+        fs::remove_dir_all(&state).unwrap();
+        None
+    }
+
+    // waits until the `mise` of the state was asked for the first version
+    fn wait_for_mise(state: &Path) {
+        let installs = (0..500).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            state.join("ran").exists()
+        });
+        assert!(installs, "mise was not asked");
+    }
+
+    #[test]
+    fn an_install_holds_its_version_and_every_other_install_and_no_installed_version() {
+        let test = "an_install_holds_its_version_and_every_other_install_and_no_installed_version";
+        let Some(state) = with_mise(test) else {
             return;
         };
+        fs::create_dir_all(state.join("toolchains/installs/node/1.0/bin")).unwrap();
         let (says, heard) = mpsc::channel();
         let ask = |list: &[&str]| {
             let list: Vec<_> = list.iter().map(|toolchain| toolchain.to_string()).collect();
             let (state, says) = (state.clone(), says.clone());
-            thread::spawn(move || says.send(toolchains(&state, &list)));
+            thread::spawn(move || says.send(toolchains(&state, &list, &EngineWatch::default())));
         };
         let installed = |name: &str| {
             let place = state.join("toolchains/installs").join(name).join("1.0");
@@ -1624,11 +1675,7 @@ exit 1
         let ran = || fs::read_to_string(state.join("ran")).unwrap_or_default();
 
         ask(&["rust@1.0"]);
-        let installs = (0..500).any(|_| {
-            thread::sleep(Duration::from_millis(20));
-            !ran().is_empty()
-        });
-        assert!(installs, "mise was not asked");
+        wait_for_mise(&state);
         ask(&["node@1.0"]);
         assert_eq!(soon(), Ok(vec![installed("node")]));
         // the version whose `bin` is there already, and another one behind an installed one
@@ -1646,6 +1693,50 @@ exit 1
             ["node", "ripgrep", "rust", "rust"].map(installed)
         );
         assert_eq!(ran(), "rust@1.0\nripgrep@1.0\n");
+    }
+
+    #[test]
+    fn a_session_that_is_given_up_ends_its_install_and_begins_none_behind_another() {
+        let test = "a_session_that_is_given_up_ends_its_install_and_begins_none_behind_another";
+        let Some(state) = with_mise(test) else {
+            return;
+        };
+        let options = Options {
+            state: state.clone(),
+            ..crate::tests::options(test)
+        };
+        let (engine, connection) = UnixStream::pair().unwrap();
+        let watch = EngineWatch::start(&connection).unwrap();
+        let (says, heard) = mpsc::channel();
+        // the versions went missing after the preparation of the session
+        let session = |toolchain: &str| {
+            let mut order = crate::tests::session_order(serde_json::json!([]));
+            order.toolchains = vec![toolchain.into()];
+            says.send(match run_session(&options, &order, &watch) {
+                Err(Failed::Other(told)) => told,
+                _ => "it went past its installs".into(),
+            })
+        };
+        let ends = thread::scope(|scope| {
+            scope.spawn(|| session("node@1.0"));
+            wait_for_mise(&state);
+            scope.spawn(|| session("rust@1.0"));
+            // long enough for it to come to the installs
+            thread::sleep(Duration::from_millis(500));
+            engine.shutdown(std::net::Shutdown::Both).unwrap();
+            // mise ends by itself only later
+            [(); 2].map(|()| heard.recv_timeout(Duration::from_secs(5)))
+        });
+        let mut told = ends.map(|end| end.expect("an install goes on"));
+        told.sort();
+        assert_eq!(
+            told,
+            [
+                "the install of node@1.0 failed: ",
+                "the install of rust@1.0 failed: the engine gave up its order"
+            ]
+        );
+        assert_eq!(fs::read_to_string(state.join("ran")).unwrap(), "node@1.0\n");
     }
 
     #[test]

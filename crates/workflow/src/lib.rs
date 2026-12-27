@@ -1470,6 +1470,7 @@ impl<S: Store> Factory<S> {
         let state = self.state()?;
         let work = known_work(&state, &request.work)?;
         let step = running_step(work, request)?;
+        let prepared = &request.configuration;
         let request = self.request(&state, work, step)?;
         // another session met the dead login or the limit while this one was prepared
         if state.held.contains_key(&request.harness) || state.limit(&request.harness, now).is_some()
@@ -1478,6 +1479,14 @@ impl<S: Store> Factory<S> {
                 "harness-limited",
                 "harness",
                 format!("the harness `{}` is held or in its limit", request.harness),
+            ));
+        }
+        // the owner replaced the configuration meanwhile, and the tools that the new one names may be missing
+        if request.configuration != *prepared {
+            return Err(Refusal::one(
+                "harness-replaced",
+                "harness",
+                format!("the harness `{}` was configured anew", request.harness),
             ));
         }
         let event = Event::SessionStarted {

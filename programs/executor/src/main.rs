@@ -221,7 +221,9 @@ fn serve(options: &Options, drain: &Drain, stream: UnixStream) -> io::Result<()>
         )),
         Ok(order) => {
             if let (Order::RunSession(order), Some(in_hand)) = (&order, &in_hand) {
-                in_hand.runs(&order.work, &order.step);
+                let engine = rustix::net::sockopt::socket_peercred(&writer)?.pid;
+                in_hand.runs(&order.work, &order.step, &order.harness, engine);
+                in_hand.wait_for_place(|| session::given_up(&writer));
             }
             carry_out(options, order, writer)
         }
@@ -256,7 +258,8 @@ fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Res
         }
         Order::PrepareWork(order) => {
             _work = hold(&order.work);
-            let report = operation::prepare(options, &order);
+            let report =
+                operation::prepare(options, &order, &session::EngineWatch::start(&writer)?);
             let written = write_message(&mut writer, &report);
             match report {
                 PrepareReport::Refused { failure } => (written, Some(failure)),
@@ -399,6 +402,23 @@ mod tests {
         assert!(install.current_dir(directory).status().unwrap().success());
     }
 
+    // Runs a test of this program once more, in a process that has the directory as its own, the programs in it first
+    // on the PATH and an identity for its Git.
+    pub fn once_more(directory: &Path, test: &str) {
+        let identity = "[user]\nname = test\nemail = test@localhost\n";
+        fs::write(directory.join("gitconfig"), identity).unwrap();
+        let ran = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .current_dir(directory)
+            .env("FACTORY_TEST_ONCE_MORE", "")
+            .env("GIT_CONFIG_GLOBAL", directory.join("gitconfig"))
+            .env("PATH", format!("{}:/usr/bin:/bin", directory.display()))
+            .output()
+            .unwrap();
+        let told = String::from_utf8_lossy(&ran.stdout);
+        assert!(told.contains("test result: ok. 1 passed"), "{told}");
+    }
+
     // Makes every Git in the repository stand at the configuration it reads, which is a pipe from now on. The call this
     // gives waits for the first of them, puts the file back for those after it, and gives the end of the pipe at which
     // that Git waits, with the content it waits for.
@@ -523,6 +543,40 @@ mod tests {
         });
         assert!(!options.state.join("works/w1").exists());
         assert!(carried_out.is_err());
+    }
+
+    #[test]
+    fn a_session_whose_engine_goes_while_another_one_has_its_place_is_not_begun() {
+        let options = options("no-place");
+        let drain = Drain::new(&options.state);
+        // what an engine that is gone ordered still ends, and the engine of the socket is this process
+        let left = drain.take();
+        left.runs("w9", "Build", session::STAND_IN, rustix::process::Pid::INIT);
+        let (mut engine, connection) = UnixStream::pair().unwrap();
+        let hello = MACHINE.hello("factory-engine", VERSION);
+        write_message(&mut engine, &hello).unwrap();
+        let order = Order::RunSession(Box::new(session_order(serde_json::json!([]))));
+        write_message(&mut engine, &order).unwrap();
+        let served = thread::scope(|scope| {
+            let session = scope.spawn(|| serve(&options, &drain, connection));
+            thread::sleep(Duration::from_millis(500));
+            let held = !session.is_finished() && drain.view().sessions.len() == 2;
+            engine.shutdown(Shutdown::Both).unwrap();
+            let over = (0..500).any(|_| {
+                thread::sleep(Duration::from_millis(20));
+                session.is_finished()
+            });
+            let sessions = drain.view().sessions.len();
+            // the thread ends also where the session still waits for the place
+            drop(left);
+            assert!(held, "the session is not held back");
+            assert!(over, "the session waits on with no engine");
+            assert_eq!(sessions, 1);
+            session.join().unwrap()
+        });
+        let told = served.unwrap_err().to_string();
+        assert_eq!(told, "the engine gave up an order before it began");
+        assert!(!options.state.join("works/w1").exists());
     }
 
     #[test]

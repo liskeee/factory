@@ -661,7 +661,12 @@ const FAKE_CODEX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../executor/tests
 
 // the home of the scenario holds the login of the fake agent
 fn start_with_fake_agent(name: &str) -> Option<Factory> {
-    let factory = Factory::start_processes(name)?;
+    start_with_fake_agent_on(name, &[])
+}
+
+// the same with settings of the executor
+fn start_with_fake_agent_on(name: &str, executor: &[(&str, String)]) -> Option<Factory> {
+    let factory = Factory::start_processes_with(name, executor, &[])?;
     // the executor reads its home only when a session starts
     std::fs::create_dir_all(factory.path("home/login")).unwrap();
     std::fs::create_dir_all(factory.path("home/data")).unwrap();
@@ -1747,6 +1752,45 @@ fn an_added_harness_gets_its_tools_installed_and_on_path() {
             .path("state/factory/toolchains/installs/node/22.23.5/bin/node")
             .exists()
     );
+}
+
+#[test]
+fn a_tool_of_a_harness_that_cannot_be_installed_stops_the_work_before_its_session() {
+    let root = std::env::temp_dir().join(format!(
+        "factory-harness-tool-missing-{}",
+        std::process::id()
+    ));
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let Some(factory) = start_with_fake_agent_on("harness-tool-missing", &[("PATH", path)]) else {
+        return;
+    };
+    // an install that fails may leave the directory of the version behind
+    program(
+        &factory,
+        "mise",
+        r#"mkdir -p "$MISE_DATA_DIR/installs/lens/9.9/bin"
+[ -e scenes/mended ] || { echo 'mise ERROR no lens 9.9' >&2; exit 1; }"#,
+    );
+    let tools = FAKE.replace("\"login\"", "\"tools\": [\"lens@9.9\"], \"login\"");
+    factory.write("fake.json", &tools);
+    factory.ok(&["harness", "add", "fake.json"]);
+    factory.ok(&["harness", "program", "fake", FAKE_AGENT]);
+
+    factory.note("mise cannot install the tool that the harness needs, so no session starts.");
+    let refused = "status: stopped at Write: the install of lens@9.9 failed: mise ERROR no lens 9.9\ntakes: retry, end\n";
+    let stopped = factory.exits(11, &filing("fake"));
+    assert!(stopped.contains(refused), "{stopped}");
+    let stopped = factory.exits(11, &["work", "retry", "w1", "--wait"]);
+    assert!(stopped.contains(refused), "{stopped}");
+    assert!(!stopped.contains("did not finish"), "{stopped}");
+    assert!(!factory.path("state/factory/works/w1/session").exists());
+
+    factory.note("The tool can be installed now, and the work walks on in its first session.");
+    factory.write("scenes/mended", "");
+    let asked = factory.exits(10, &["work", "retry", "w1", "--wait"]);
+    assert!(asked.contains("hello.txt or hi.txt?"), "{asked}");
+    let ran = read(&factory.path("ran"));
+    assert_eq!(ran.matches("mise install --yes lens@9.9\n").count(), 3);
 }
 
 #[test]

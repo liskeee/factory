@@ -11,7 +11,7 @@ use contracts::{
 use repositories::{Fetched, Push, Pushed};
 use sandbox::Mediation;
 
-use crate::session::{self, Failed};
+use crate::session::{self, EngineWatch, Failed};
 use crate::{Options, locks, readiness};
 
 pub const HOST: &str = "github.com";
@@ -48,10 +48,11 @@ pub fn gh_auth_token(limit: Duration) -> io::Result<Output> {
     sandbox::run_unisolated_within(Command::new("gh").args(arguments), limit)
 }
 
-// The checks of the harness and of the machine before a session of the work, then the refresh of its mirrors.
-pub fn prepare(options: &Options, order: &PrepareOrder) -> PrepareReport {
-    match session::harness(options, &order.harness, order.configuration.as_deref()) {
-        Ok(_) => {}
+// The checks of the harness and of the machine before a session of the work, with the installs it needs, then the
+// refresh of its mirrors. Once the engine is gone no install goes on and no further mirror is refreshed.
+pub fn prepare(options: &Options, order: &PrepareOrder, engine: &EngineWatch) -> PrepareReport {
+    let harness = match session::harness(options, &order.harness, order.configuration.as_deref()) {
+        Ok(harness) => harness,
         Err(Failed::Cut(reason, _)) => return PrepareReport::Held { reason },
         Err(
             Failed::Other(missing) | Failed::NotReady(_, missing) | Failed::Unresolved(missing),
@@ -60,7 +61,7 @@ pub fn prepare(options: &Options, order: &PrepareOrder) -> PrepareReport {
                 failure: refusal(missing),
             };
         }
-    }
+    };
     if let Err(error) = readiness::gate() {
         let error = failed(&order.work, readiness::NO_EXECUTION.into(), &error);
         return PrepareReport::Refused {
@@ -87,10 +88,11 @@ pub fn prepare(options: &Options, order: &PrepareOrder) -> PrepareReport {
             tool: contracts::escaped(tool),
         });
     }
-    if let Err((toolchain, cause)) = crate::session::toolchains(&options.state, &order.toolchains) {
+    let toolchains = [&order.toolchains, harness.tools()].concat();
+    if let Err((toolchain, cause)) = session::toolchains(&options.state, &toolchains, engine) {
         return stopped(MachineStop::ToolchainInstallFailed { toolchain, cause });
     }
-    match heads(options, order) {
+    match heads(options, order, engine) {
         Ok(Ok(heads)) => PrepareReport::Prepared { heads },
         Ok(Err(report)) => report,
         Err(error) => PrepareReport::Refused {
@@ -101,7 +103,11 @@ pub fn prepare(options: &Options, order: &PrepareOrder) -> PrepareReport {
 
 type Heads = Result<Vec<RepositoryCommit>, PrepareReport>;
 
-fn heads(options: &Options, order: &PrepareOrder) -> Result<Heads, (&'static str, String)> {
+fn heads(
+    options: &Options,
+    order: &PrepareOrder,
+    engine: &EngineWatch,
+) -> Result<Heads, (&'static str, String)> {
     let other = |description: String| ("executor-failed", description);
     let work = options
         .state
@@ -120,6 +126,9 @@ fn heads(options: &Options, order: &PrepareOrder) -> Result<Heads, (&'static str
         }
         // no other order is in the mirror until its head is read, and this one is in one mirror at a time
         let _mirror = locks::lock(&mirror);
+        if engine.gave_up() {
+            return Err(other("the engine gave up the preparation".into()));
+        }
         let fetched = repositories::mirror(
             &mirror,
             &remote,
@@ -403,11 +412,23 @@ pub fn branch(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::Write;
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
     use std::thread;
 
     use contracts::RepositoryToPrepare;
 
     use super::*;
+
+    // the two for an engine that waits for them
+    fn prepare(options: &Options, order: &PrepareOrder) -> PrepareReport {
+        super::prepare(options, order, &EngineWatch::default())
+    }
+
+    fn heads(options: &Options, order: &PrepareOrder) -> Result<Heads, (&'static str, String)> {
+        super::heads(options, order, &EngineWatch::default())
+    }
 
     #[test]
     fn the_files_of_an_unfinished_step_are_those_of_a_session_that_the_store_knows() {
@@ -472,6 +493,58 @@ mod tests {
             assert!(!beside_git, "another order entered a mirror beside its Git");
             assert!(left, "a work that waits for a mirror held another");
         });
+        fs::remove_dir_all(&options.state).unwrap();
+    }
+
+    #[test]
+    fn a_preparation_whose_engine_goes_ends_the_refresh_it_is_in_and_begins_no_other() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let options = crate::tests::options("engine-gone");
+        if std::env::var_os("FACTORY_TEST_ONCE_MORE").is_none() {
+            fs::create_dir_all(&options.state).unwrap();
+            let name = "operation::tests::a_preparation_whose_engine_goes_ends_the_refresh_it_is_in_and_begins_no_other";
+            crate::tests::once_more(&options.state, name);
+            return fs::remove_dir_all(&options.state).unwrap();
+        }
+        let api = crate::tests::mirror(&options);
+        std::os::unix::fs::symlink(&api, api.with_file_name("web.git")).unwrap();
+        let repositories = ["api", "web"].map(|name| RepositoryToPrepare {
+            name: name.into(),
+            address: format!("github:owner/{name}"),
+            base: Some("main".into()),
+        });
+        let order = PrepareOrder {
+            work: "w1".into(),
+            harness: session::STAND_IN.into(),
+            configuration: None,
+            repositories: repositories.into(),
+            toolchains: Vec::new(),
+            host_tools: Vec::new(),
+        };
+        let (engine, connection) = UnixStream::pair().unwrap();
+        let watch = EngineWatch::start(&connection).unwrap();
+        let in_git = crate::tests::hold_git(&api);
+        let report = thread::scope(|scope| {
+            let report = scope.spawn(|| super::prepare(&options, &order, &watch));
+            let (mut pipe, content) = in_git();
+            engine.shutdown(Shutdown::Both).unwrap();
+            let told = (0..500).any(|_| {
+                thread::sleep(Duration::from_millis(20));
+                watch.gave_up()
+            });
+            pipe.write_all(&content).unwrap();
+            drop(pipe);
+            assert!(told, "the watch does not see that the engine is gone");
+            report.join().unwrap()
+        });
+        let given_up = "the engine gave up the preparation";
+        assert!(
+            matches!(&report, PrepareReport::Refused { failure } if failure.description == given_up),
+            "{report:?}"
+        );
         fs::remove_dir_all(&options.state).unwrap();
     }
 
