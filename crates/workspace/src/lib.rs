@@ -1657,20 +1657,20 @@ mod tests {
     fn the_maintenance_that_a_record_starts_has_ended_once_the_record_is_made() {
         let root = temporary("maintained");
         let store = Store::open(&root).unwrap();
-        // Two packs of nearly one size make it due: a Git before 2.54 goes by their number, a later one by their sizes.
-        // How many loose objects do depends on the version and on the hash.
-        git(&root, &["config", "gc.autoPackLimit", "1"]).unwrap();
-        for id in [1, 2] {
+        // Two packs of one size make it due: a Git before 2.54 goes by their number, a later one by their sizes. How many
+        // loose objects do depends on the version and on the hash. The first pack holds the format too, and is larger.
+        for id in [1, 2, 3] {
             store.record(&[], &[], &[removed(id)], "packed").unwrap();
             git(&root, &["repack", "--quiet", "-d"]).unwrap();
         }
+        git(&root, &["config", "gc.autoPackLimit", "1"]).unwrap();
         hook(&root, "pre-auto-gc", "sleep 0.5; touch .git/slept");
-        store.record(&[], &[], &[removed(3)], "third").unwrap();
+        store.record(&[], &[], &[removed(4)], "fourth").unwrap();
         assert!(root.join(".git/slept").exists(), "the maintenance runs on");
         let counted = git(&root, &["count-objects"]).unwrap();
         assert!(counted.starts_with("0 objects"), "{counted}");
-        store.record(&[], &[], &[removed(4)], "fourth").unwrap();
-        assert_eq!(numbers(&store), [1, 2, 3, 4]);
+        store.record(&[], &[], &[removed(5)], "fifth").unwrap();
+        assert_eq!(numbers(&store), [1, 2, 3, 4, 5]);
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }
