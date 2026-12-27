@@ -27,6 +27,7 @@ fn fake_agent() -> AcpConfiguration {
             "refused": ["refresh.invalid"],
             "question_tool": "question",
             "limit_errors": ["provider.quota"],
+            "subagents": {"capability": "opencode/child-session-updates", "notification": "opencode/session/child_update"},
             "token_usage": true,
             "versions": ["0.4.2"]}"#,
     )
@@ -58,6 +59,14 @@ impl Root {
         self.lines("requests.jsonl")
             .iter()
             .filter_map(|request| request["method"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    fn prompts(&self) -> Vec<String> {
+        self.lines("requests.jsonl")
+            .iter()
+            .filter_map(|request| request["params"]["prompt"][0]["text"].as_str())
+            .map(str::to_string)
             .collect()
     }
 }
@@ -124,6 +133,7 @@ fn start_within(
             release: root.path("release"),
             handshake,
             silence,
+            rest: Duration::from_secs(2),
         },
         &launch,
         execution,
@@ -193,6 +203,10 @@ fn a_session_on_an_acp_agent_takes_its_model_ends_turns_asks_and_stops() {
     assert_eq!(
         requests[0]["params"]["clientCapabilities"]["terminal"],
         false
+    );
+    assert_eq!(
+        requests[0]["params"]["clientCapabilities"]["_meta"],
+        json!({ "opencode/child-session-updates": true })
     );
     assert_eq!(requests[1]["params"]["cwd"], FOLDER);
     assert_eq!(requests[2]["params"]["value"], "x/luna");
@@ -417,5 +431,112 @@ fn an_acp_agent_that_sends_nothing_for_the_silence_limit_is_silent() {
     assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
     // the fake waits for the next prompt and sends nothing meanwhile
     assert_eq!(session.observe().unwrap(), Observation::Silent);
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
+}
+
+#[test]
+fn a_turn_that_ends_while_a_subagent_runs_counts_once_all_have_ended_and_the_session_went_on() {
+    let Some(root) = root("subagents") else {
+        return;
+    };
+    let mut session = start(&root, None, None).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    session.remark("Start a subagent.").unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    assert_eq!(
+        session.usage().tokens,
+        Some(130),
+        "a turn that does not count still spent its tokens"
+    );
+    let ended = "No subagent you started is at work now. If one still waits for something it runs in the background, wait for its report in this turn. Otherwise go on with your task, or end your turn if it is done.";
+    assert_eq!(
+        root.prompts(),
+        ["Write the result file.", "Start a subagent.", ended, ended]
+    );
+    assert!(
+        root.lines("early").is_empty(),
+        "the harness was prompted while it worked"
+    );
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
+}
+
+#[test]
+fn a_session_whose_subagent_stays_open_is_silent_after_the_silence_limit() {
+    let Some(root) = root("open-subagent") else {
+        return;
+    };
+    let silence = Duration::from_secs(1);
+    let mut session = start_within(&root, None, None, sessions::HANDSHAKE, silence).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    session.remark("Start a subagent that never ends.").unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::Silent);
+    assert_eq!(
+        session.usage().tokens,
+        None,
+        "the subagent still spends, so the sum of the turns is no total of the session"
+    );
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
+    assert_eq!(root.prompts().len(), 2);
+    assert_eq!(
+        root.methods().last().map(String::as_str),
+        Some("session/cancel")
+    );
+}
+
+#[test]
+fn a_session_that_waits_for_its_subagents_tells_a_question_its_end_and_a_spent_limit_at_once() {
+    let question = Observation::Question(vec![LiveQuestion {
+        question: "hello.txt or hi.txt?".into(),
+        recommendation: Some("hello.txt".into()),
+    }]);
+    for (scene, told) in [
+        ("that never ends and ask", Some(question.clone())),
+        (
+            "that never ends and exit",
+            Some(Observation::Exited(Exit::Code(0))),
+        ),
+        ("that never ends and spend the limit", None),
+        // in the turn the harness starts by itself, before the adapter prompts it
+        ("and ask about its report", Some(question.clone())),
+        ("and ask once prompted", Some(question)),
+    ] {
+        let Some(root) = root("told-at-once") else {
+            return;
+        };
+        let silence = Duration::from_secs(10);
+        let mut session = start_within(&root, None, None, sessions::HANDSHAKE, silence).unwrap();
+        assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+        session
+            .remark(&format!("Start a subagent {scene}."))
+            .unwrap();
+        match (session.observe(), told) {
+            (Ok(observed), Some(told)) => assert_eq!(observed, told, "{scene}"),
+            (Err(cut), None) => {
+                let sign = sessions::cut(&cut).map(|sign| sign.cause);
+                assert_eq!(sign, Some(Cause::Limit { resets_at: None }), "{cut}");
+            }
+            (observed, _) => panic!("{scene}: {observed:?}"),
+        }
+        assert!(root.lines("early").is_empty(), "{scene}");
+        session.stop().unwrap();
+    }
+}
+
+#[test]
+fn a_subagent_past_a_cap_ends_the_session() {
+    let Some(root) = root("subagent-cap") else {
+        return;
+    };
+    let silence = Duration::from_secs(10);
+    let mut session = start_within(&root, None, None, sessions::HANDSHAKE, silence).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    session
+        .remark("Start a subagent with an id over the limit.")
+        .unwrap();
+    let over = session.observe().unwrap_err();
+    assert_eq!(
+        sessions::over_limit(&over).map(|over| over.limit),
+        Some(128)
+    );
     assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
 }

@@ -748,6 +748,7 @@ fn run_session(
                 release,
                 handshake: sessions::HANDSHAKE,
                 silence: sessions::SILENCE,
+                rest: sessions::REST,
             };
             let launch = AcpLaunch {
                 first_message: &message,

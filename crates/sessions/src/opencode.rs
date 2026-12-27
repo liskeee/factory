@@ -34,6 +34,10 @@ pub fn opencode() -> AcpConfiguration {
             "hosts": ["chatgpt.com"],
             "question_tool": "question",
             "limit_errors": ["provider.quota", "provider.chatgpt-limit"],
+            "subagents": {
+                "capability": "opencode/child-session-updates",
+                "notification": "opencode/session/child_update"
+            },
             "versions": ["2.4.1"]
         })
         .to_string(),

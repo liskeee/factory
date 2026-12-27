@@ -2,6 +2,7 @@
 import glob
 import json
 import os
+import select
 import signal
 import sys
 import time
@@ -25,6 +26,22 @@ def record(name, value):
 
 def update(session, body):
     send({"method": "session/update", "params": {"sessionId": session, "update": body}})
+
+
+def ask():
+    """The main thread calls the question tool."""
+    update("ses_1", {"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "question", "kind": "other", "status": "pending", "rawInput": {}})
+    update("ses_1", {"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "in_progress", "title": "Asked 1 question", "rawInput": {"questions": [{"question": "hello.txt or hi.txt?", "header": "Name", "options": [{"label": "hi.txt", "description": ""}, {"label": "hello.txt (Recommended)", "description": ""}]}]}})
+
+
+def fail(ident, name):
+    """A prompt ends in the error of that name, in the form of OpenCode 2.4.1; `auth_required` is the name that ACP gives
+    to its own error for a login."""
+    if name == "auth_required":
+        error = {"code": -32000, "message": "Authentication required", "data": {}}
+    else:
+        error = {"code": -32603, "message": "Internal error: The usage limit has been reached\x1b", "data": {"service": "session", "errorName": name}}
+    send({"id": ident, "error": error})
 
 
 login = os.path.join(HOME, "login/auth.json")
@@ -52,6 +69,80 @@ def options():
     ]
 
 
+def status(child, parent, state):
+    if tells_children:
+        send({"method": "opencode/session/child_update", "params": {"rootSessionId": "ses_1", "childSessionId": child, "parentSessionId": parent, "depth": 1 if parent == "ses_1" else 2, "type": "status", "status": state}})
+
+
+def goes_on():
+    """The time a subagent or the main thread works on, in which no prompt may come."""
+    early = bool(select.select([sys.stdin], [], [], 0.3)[0])
+    if early:
+        record("early", "a prompt came while the harness worked")
+    return early
+
+
+def subagents(text):
+    """The turns of a session with subagents that run in the background, in the form of OpenCode 2.4.1: the request of a
+    prompt goes in, and the subagents work on after its answer."""
+    def end():
+        send({"id": ident, "result": {"stopReason": "end_turn", "usage": {"totalTokens": 10}}})
+
+    ident = yield
+    if "id over the limit" in text:
+        status("c" * 129, "ses_1", "running")
+        yield
+    status("a", "ses_1", "created")
+    status("a", "ses_1", "running")
+    if "never ends" in text:
+        if "spend the limit" in text:
+            fail(ident, "provider.quota")
+        else:
+            end()
+        if "never ends and ask" in text:
+            ask()
+        if "never ends and exit" in text:
+            sys.exit()
+        yield
+    if "ask about its report" in text or "ask once prompted" in text:
+        end()
+        status("a", "ses_1", "completed")
+        # the turn that OpenCode starts by itself: a prompt that comes within a step hides what the step does
+        if not goes_on() and "about its report" in text:
+            ask()
+        ident = yield
+        if "once prompted" in text:
+            ask()
+        else:
+            end()
+        yield
+    status("b", "a", "created")
+    status("b", "a", "running")
+    end()
+    goes_on()
+    status("a", "ses_1", "completed")
+    goes_on()
+    send({"method": "opencode/session/child_update", "params": {"rootSessionId": "ses_1", "childSessionId": "b", "parentSessionId": "a", "depth": 2, "type": "update", "update": {"sessionUpdate": "tool_call", "toolCallId": "c8", "title": "question", "rawInput": {"questions": [{"question": "Not this?", "options": []}]}}}})
+    status("b", "a", "failed")
+    ident = yield
+    # a subagent that gets a follow-up runs again
+    status("a", "ses_1", "running")
+    end()
+    goes_on()
+    status("a", "ses_1", "interrupted")
+    ident = yield
+    if "forget the result file" in text:
+        end()
+        ident = yield
+    if os.path.isdir("/factory/result"):
+        with open("/factory/result/result.json", "w") as file:
+            file.write('{"verdict": "passed"}')
+    end()
+    yield
+
+
+tells_children = False
+scene = None
 prompts = 0
 held = None
 failing = None
@@ -64,6 +155,7 @@ for line in sys.stdin:
     record("requests.jsonl", {"method": method, "params": message.get("params")})
     ident = message.get("id")
     if method == "initialize":
+        tells_children = message["params"]["clientCapabilities"].get("_meta", {}).get("opencode/child-session-updates") is True
         send({"id": ident, "result": {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": [], "agentInfo": {"name": "Fake", "version": "0.4.2"}}})
     elif method == "session/new" and os.path.exists(SCENE):
         send({"id": ident, "error": json.load(open(SCENE))})
@@ -74,16 +166,16 @@ for line in sys.stdin:
             chosen[message["params"]["configId"]] = message["params"]["value"]
         update("ses_1", {"sessionUpdate": "config_option_update", "configOptions": options()})
         send({"id": ident, "result": {"configOptions": options()}})
+    elif method == "session/prompt" and (scene or "Start a subagent" in message["params"]["prompt"][0]["text"]):
+        if scene is None:
+            scene = subagents(message["params"]["prompt"][0]["text"])
+            next(scene)
+        scene.send(ident)
     elif method == "session/prompt" and (failing or "Fail with " in message["params"]["prompt"][0]["text"]):
-        # this prompt and every later one end in the error of that name, in the form of OpenCode 2.4.1; `auth_required`
-        # is the name that ACP gives to its own error for a login
+        # this prompt and every later one fail
         text = message["params"]["prompt"][0]["text"]
         failing = failing or text.split("Fail with ")[1].split()[0]
-        if failing == "auth_required":
-            error = {"code": -32000, "message": "Authentication required", "data": {}}
-        else:
-            error = {"code": -32603, "message": "Internal error: The usage limit has been reached\x1b", "data": {"service": "session", "errorName": failing}}
-        send({"id": ident, "error": error})
+        fail(ident, failing)
         if "and exit" in text:
             break
     elif method == "session/prompt" and "Be killed." in message["params"]["prompt"][0]["text"]:
@@ -112,8 +204,7 @@ for line in sys.stdin:
             sys.stdout.flush()
             time.sleep(1)
         else:
-            update("ses_1", {"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "question", "kind": "other", "status": "pending", "rawInput": {}})
-            update("ses_1", {"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "in_progress", "title": "Asked 1 question", "rawInput": {"questions": [{"question": "hello.txt or hi.txt?", "header": "Name", "options": [{"label": "hi.txt", "description": ""}, {"label": "hello.txt (Recommended)", "description": ""}]}]}})
+            ask()
             held = ident
     elif method == "session/cancel" and held is not None:
         send({"id": held, "result": {"stopReason": "cancelled", "usage": {"inputTokens": 20, "outputTokens": 0, "totalTokens": 20}}})

@@ -1406,6 +1406,8 @@ fn a_harness_that_refuses_its_login_on_a_prompt_is_held_and_its_session_gets_no_
     }
     assert_eq!(waiting.matches("did not finish").count(), 1, "{waiting}");
     assert_eq!(requests_of(&factory, "w1", "session/prompt").len(), 1);
+    let start = &requests_of(&factory, "w1", "initialize")[0];
+    assert_eq!(start["clientCapabilities"]["_meta"], Value::Null);
     let harness = factory.ok(&["harness", "show", "fake"]);
     assert!(
         harness.contains("versions: run against 0.4.2, installed 0.4.2\n"),
@@ -1413,6 +1415,51 @@ fn a_harness_that_refuses_its_login_on_a_prompt_is_held_and_its_session_gets_no_
     );
     let held = format!("harness fake: held: {reason}\n    factory harness resume fake\n");
     assert_eq!(factory.ok(&["pending"]), held);
+}
+
+#[test]
+fn a_session_that_waits_for_its_subagents_is_reminded_only_once_they_have_ended() {
+    let Some(factory) = start_with_fake_agent("harness-subagents") else {
+        return;
+    };
+    let news = r#""subagents": {"capability": "opencode/child-session-updates", "notification": "opencode/session/child_update"}, "versions""#;
+    factory.write("fake.json", &FAKE.replace("\"versions\"", news));
+    factory.ok(&["harness", "add", "fake.json"]);
+    factory.ok(&["harness", "program", "fake", FAKE_AGENT]);
+    let reminded = |work: &str| {
+        let reminder = format!("{work} Write visit 1: reminded of the result file");
+        read(&factory.path("factory-executor.log"))
+            .matches(&reminder)
+            .count()
+    };
+    // the work folder, which holds what the agent was asked, goes with the end of a work, so the consent keeps it
+    factory.write(
+        "approved.flow",
+        "flow approved\nrounds 1\nsession Write class=fast\nconsent Approve back=Write\n",
+    );
+    factory.ok(&["flow", "add", "approved.flow"]);
+    let mut request = filing("fake");
+    request[4] = "approved";
+
+    factory.note("The session ends two turns while a subagent runs and writes its result after the last one: nobody reminds it.");
+    request[10] = "Start a subagent and wait for it.";
+    let show = factory.exits(10, &request);
+    assert!(show.contains("Write visit 1: passed"), "{show}");
+    assert_eq!(reminded("w1"), 0);
+    assert_eq!(requests_of(&factory, "w1", "session/prompt").len(), 3);
+
+    factory.note("The session ends its turn with every subagent ended and no result file: it is reminded as before.");
+    request[10] = "Start a subagent and forget the result file.";
+    let show = factory.exits(10, &request);
+    assert!(show.contains("Write visit 1: passed"), "{show}");
+    assert_eq!(reminded("w2"), 1);
+    let prompts = requests_of(&factory, "w2", "session/prompt");
+    assert_eq!(prompts.len(), 4);
+    let last = prompts[3]["prompt"][0]["text"].as_str().unwrap();
+    assert!(
+        last.starts_with("Your turn ended and the result file is missing."),
+        "{last}"
+    );
 }
 
 #[test]
