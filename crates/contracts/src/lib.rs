@@ -9,7 +9,7 @@ mod state;
 
 pub use channel::{
     ChannelError, bind_private, connect, connect_for_work, greet, greet_for_work, hosting_token,
-    log, login_token, read_message, unserved, write_message,
+    log, login_token, read_message, receive_request, send_request, unserved, write_message,
 };
 pub use instance::Instance;
 pub use machine::*;

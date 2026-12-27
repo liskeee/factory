@@ -5,6 +5,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read};
+use std::net::Shutdown;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use crate::session::{CLAUDE_CODE, CODEX, STAND_IN};
 use crate::{Options, locks, readiness};
 use contracts::{
     CLIENT, Failure, FieldProblem, Reply, Request, Response, harness_program, harness_program_file,
-    read_message, write_message,
+    receive_request, write_message,
 };
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
@@ -285,8 +286,7 @@ pub fn serve(options: &Options, drain: &Drain, stream: UnixStream) -> io::Result
     let Some((mut reader, mut writer)) = opened else {
         return Ok(());
     };
-    let invalid = |error: contracts::ChannelError| io::Error::other(error.to_string());
-    let request = read_message::<Request>(&mut reader).map_err(invalid)?;
+    let request = receive_request(&mut reader);
     // the end of the executor waits for the answer
     let _in_hand = drain.take();
     let done = |done: Result<(), Failure>| match done {
@@ -294,15 +294,20 @@ pub fn serve(options: &Options, drain: &Drain, stream: UnixStream) -> io::Result
         Err(failure) => Response::Refused(failure),
     };
     let response = match request {
-        Request::NameHarnessProgram { harness, path } => done(name(options, &harness, &path)),
-        Request::CheckReadiness => Response::Ok(readiness::check(options, readiness::ANSWER)),
-        Request::StopExecutor => match drain.stop(writer.try_clone()?) {
+        Ok(Request::NameHarnessProgram { harness, path }) => done(name(options, &harness, &path)),
+        Ok(Request::CheckReadiness) => Response::Ok(readiness::check(options, readiness::ANSWER)),
+        Ok(Request::StopExecutor) => match drain.stop(writer.try_clone()?) {
             Ok(sessions) => Response::Ok(Reply::Stopping { sessions }),
             Err(failure) => Response::Refused(failure),
         },
-        Request::ShowExecutor => Response::Ok(Reply::Executor(drain.view())),
-        Request::ResumeExecutor => done(drain.resume()),
-        _ => Response::Refused(refused(
+        Ok(Request::ShowExecutor) => Response::Ok(Reply::Executor(drain.view())),
+        Ok(Request::ResumeExecutor) => done(drain.resume()),
+        Err(failure) => {
+            // the sender may still write, and would then not read a refusal that the socket cannot hold
+            let _ = writer.shutdown(Shutdown::Read);
+            Response::Refused(failure)
+        }
+        Ok(_) => Response::Refused(refused(
             "wrong-channel",
             None,
             "the control channel of the executor takes only the location of a harness program, the readiness check, and the stop, the state and the resume of the executor",
@@ -313,9 +318,9 @@ pub fn serve(options: &Options, drain: &Drain, stream: UnixStream) -> io::Result
 
 #[cfg(test)]
 mod tests {
-    use std::io::BufReader;
+    use std::io::{BufReader, Write};
 
-    use contracts::Greeting;
+    use contracts::{Greeting, read_message};
 
     use super::*;
 
@@ -518,6 +523,35 @@ mod tests {
         };
         assert_eq!(refusal.code, "protocol-incompatible");
         assert!(refusal.retry_safe && refusal.problems.is_empty());
+    }
+
+    #[test]
+    fn a_client_whose_request_cannot_be_read_gets_all_its_faults() {
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        write_message(&mut client, &CLIENT.hello("factory", crate::VERSION)).unwrap();
+        let request = r#"{"command":"name-harness-program","path":"/opt/codex","force":true}"#;
+        writeln!(client, "{request}").unwrap();
+        let options = crate::tests::options("control-request");
+        serve(&options, &Drain::new(&options.state), stream).unwrap();
+        let mut reader = BufReader::new(client);
+        let _: Greeting = read_message(&mut reader).unwrap();
+        let answer = read_message(&mut reader).unwrap();
+        let Response::Refused(failure) = answer else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(failure.code, "invalid-request");
+        let problems = failure.problems.iter();
+        let mut places: Vec<_> = problems
+            .map(|problem| (problem.code.as_str(), problem.field.as_deref()))
+            .collect();
+        places.sort();
+        assert_eq!(
+            places,
+            [
+                ("missing-field", Some("harness")),
+                ("unknown-field", Some("force"))
+            ]
+        );
     }
 
     #[test]

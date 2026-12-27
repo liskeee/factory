@@ -1,5 +1,5 @@
-use std::fs;
-use std::os::unix::fs::symlink;
+use std::fs::{self, Permissions};
+use std::os::unix::fs::{PermissionsExt, symlink};
 
 use crate::support::{Factory, passed};
 
@@ -75,6 +75,26 @@ fn a_work_gets_the_skills_its_step_names_from_the_store_and_the_library_starts_w
     factory.note("The owner adds the skills: the owner's grilling and specification, and a specification of the project.");
     skill(&factory, "loose", &[("README.md", "no skill here\n")]);
     refused(&factory, &["skill", "add", "loose"], "skill-invalid");
+    skill(
+        &factory,
+        "loose",
+        &[("SKILL.md", "# loose\n"), ("notes/secret.md", "")],
+    );
+    let secret = factory.path("loose/notes/secret.md");
+    fs::set_permissions(&secret, Permissions::from_mode(0o000)).unwrap();
+    let unread = refused(&factory, &["skill", "add", "loose"], "client-failed");
+    assert!(
+        unread.ends_with("loose/notes/secret.md: Permission denied (os error 13)\n"),
+        "{unread}"
+    );
+    skill(&factory, "loose", &[("SKILL.md", "# loose\n")]);
+    let large = fs::File::create(factory.path("loose/film.bin")).unwrap();
+    large.set_len(20_000_001).unwrap();
+    let large = refused(&factory, &["skill", "add", "loose"], "client-failed");
+    assert!(
+        large.ends_with("loose/film.bin holds more than the limit of 20000000 bytes\n"),
+        "{large}"
+    );
     skill(
         &factory,
         "owner/grilling",

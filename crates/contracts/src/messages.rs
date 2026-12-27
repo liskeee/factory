@@ -1,238 +1,40 @@
-use std::num::NonZeroU32;
-
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RepositoryChoice {
-    pub name: String,
-    pub writable: bool,
-    // the base branch for this work in place of the project's default
-    #[serde(default)]
-    pub base: Option<String>,
+pub use client::{ClassEntry, Keep, RepositoryChoice, RepositorySetting, Request};
+
+// The types of the opening serve both contracts and come from the document of the other one.
+mod client {
+    typify::import_types!(
+        schema = "schemas/client/23.0.json",
+        derives = [PartialEq, Eq],
+        replace = {
+            ConnectionRefusal = crate::ConnectionRefusal,
+            FieldProblem = crate::FieldProblem,
+            Greeting = crate::Greeting,
+            Hello = crate::Hello,
+            ProtocolRange = crate::ProtocolRange,
+            SelectedVersion = crate::SelectedVersion,
+            SentContent = crate::messages::SentContent,
+            SentFile = crate::SentFile,
+            SpokenRange = crate::SpokenRange,
+            Welcome = crate::Welcome,
+        },
+    );
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RepositorySetting {
-    pub name: String,
-    pub address: String,
-    pub base: String,
-}
-
-// The model of a class exactly as the harness takes it; with no effort the harness runs it on its default.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClassEntry {
-    pub model: String,
-    pub effort: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Keep {
-    Project,
-    All,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "kebab-case", deny_unknown_fields)]
-pub enum Request {
-    AddProject {
-        project: String,
-        repositories: Vec<RepositorySetting>,
-        #[serde(default)]
-        forbidden: Vec<String>,
-    },
-    SetRepository {
-        project: String,
-        repository: RepositorySetting,
-    },
-    SetForbidden {
-        project: String,
-        forbidden: Vec<String>,
-    },
-    SetToolchains {
-        project: String,
-        toolchains: Vec<String>,
-    },
-    SetHostTools {
-        project: String,
-        host_tools: Vec<String>,
-    },
-    SetHarness {
-        project: String,
-        harness: String,
-        checking_harness: Option<String>,
-    },
-    SetDefaultFlow {
-        project: String,
-        flow: Option<String>,
-    },
-    ShowProject {
-        project: String,
-    },
-    AddFlow {
-        project: Option<String>,
-        text: String,
-    },
-    ShowFlow {
-        flow: String,
-        project: Option<String>,
-    },
-    // the owner's default flow
-    SetOwnerDefaultFlow {
-        flow: String,
-    },
-    AddSkill {
-        project: Option<String>,
-        skill: String,
-        files: Vec<SentFile>,
-    },
-    ListSkills {
-        project: Option<String>,
-    },
-    SetInstructions {
-        project: String,
-        repository: String,
-        text: String,
-    },
-    AddStandingAnswer {
-        project: Option<String>,
-        text: String,
-    },
-    ListStandingAnswers {
-        project: Option<String>,
-    },
-    RemoveStandingAnswer {
-        id: u32,
-    },
-    FileWork {
-        project: String,
-        flow: Option<String>,
-        harness: Option<String>,
-        earlier: Option<String>,
-        repositories: Vec<RepositoryChoice>,
-        request: String,
-        #[serde(default)]
-        attachments: Vec<SentFile>,
-    },
-    ShowWork {
-        work: String,
-    },
-    // the works that have not ended, and with `all` the ended ones as well
-    ListWorks {
-        project: Option<String>,
-        all: bool,
-    },
-    ListFiles {
-        work: String,
-    },
-    ReadFile {
-        work: String,
-        path: String,
-        step: Option<String>,
-        visit: Option<u32>,
-    },
-    // the files an unfinished step left on the executor, or the one at `path`
-    UnfinishedFiles {
-        work: String,
-        path: Option<String>,
-    },
-    ExportWork {
-        work: String,
-    },
-    Answer {
-        work: String,
-        text: String,
-        keep: Option<Keep>,
-        #[serde(default)]
-        attachments: Vec<SentFile>,
-    },
-    Consent {
-        work: String,
-        passed: bool,
-        remark: Option<String>,
-        // they go with the remark
-        #[serde(default)]
-        attachments: Vec<SentFile>,
-    },
-    // a remark for the next session, which moves nothing
-    Remark {
-        work: String,
-        text: String,
-        #[serde(default)]
-        attachments: Vec<SentFile>,
-    },
-    Retry {
-        work: String,
-        rounds: Option<u32>,
-    },
-    Back {
-        work: String,
-        to: String,
-        remark: String,
-        #[serde(default)]
-        attachments: Vec<SentFile>,
-    },
-    Pass {
-        work: String,
-    },
-    End {
-        work: String,
-    },
-    ChangeFlow {
-        work: String,
-        flow: String,
-        at: Option<String>,
-    },
-    ChangeHarness {
-        work: String,
-        harness: String,
-    },
-    Pending {
-        project: Option<String>,
-    },
-    ListFlows {
-        project: Option<String>,
-        harness: Option<String>,
-    },
-    AddHarness {
-        text: String,
-    },
-    ListHarnesses,
-    ShowHarness {
-        harness: String,
-    },
-    // ends the hold of the harness, whose login the owner made work again
-    ResumeHarness {
-        harness: String,
-    },
-    // with no `limit` the owner withdraws the one set before
-    SetHarnessLimit {
-        harness: String,
-        limit: Option<NonZeroU32>,
-    },
-    // with no `entry` the owner withdraws the one set before
-    SetHarnessClass {
-        harness: String,
-        class: String,
-        entry: Option<ClassEntry>,
-    },
-    // Asks the engine to stop in its ordinary way. The connection stays open after the reply `stopping` until the program
-    // has exited, so a client that reads on learns of the end.
-    StopEngine,
-    // the requests of the executor's control channel, which the engine refuses
-    NameHarnessProgram {
-        harness: String,
-        path: String,
-    },
-    CheckReadiness,
-    // Asks the executor to drain and to keep the stop intent of the owner. Its connection stays open as that of
-    // `StopEngine`, and an executor that is resumed before its end refuses the stop on it after all.
-    StopExecutor,
-    ShowExecutor,
-    ResumeExecutor,
+impl Request {
+    // the list of files that a request of this kind has, with its name
+    pub(crate) fn files(&mut self) -> Option<(&'static str, &mut Vec<SentFile>)> {
+        match self {
+            Request::AddSkill { files, .. } => Some(("files", files)),
+            Request::FileWork { attachments, .. }
+            | Request::Answer { attachments, .. }
+            | Request::Consent { attachments, .. }
+            | Request::Remark { attachments, .. }
+            | Request::Back { attachments, .. } => Some(("attachments", attachments)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,10 +52,29 @@ pub struct Failure {
     pub problems: Vec<FieldProblem>,
 }
 
-// A file a request carries: one of a skill by its path inside it, or an attachment by its name.
+// A file that a request carries. The message holds its path and its length, and the content crosses after it on a line
+// of its own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SentFile {
     pub path: String,
+    pub(crate) bytes: u64,
+    #[serde(skip)]
+    pub content: Vec<u8>,
+}
+
+impl SentFile {
+    pub fn new(path: String, content: Vec<u8>) -> SentFile {
+        SentFile {
+            path,
+            bytes: content.len() as u64,
+            content,
+        }
+    }
+}
+
+// the line that carries the content of one file
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SentContent {
     #[serde(with = "crate::base64_text")]
     pub content: Vec<u8>,
 }
@@ -487,13 +308,20 @@ pub struct WorkLine {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkRepositoryView {
+    pub name: String,
+    pub writable: bool,
+    pub base: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkView {
     pub work: String,
     pub project: String,
     pub flow: String,
     pub harness: String,
     pub earlier: Option<String>,
-    pub repositories: Vec<RepositoryChoice>,
+    pub repositories: Vec<WorkRepositoryView>,
     pub status: StatusView,
     pub rounds_used: u32,
     pub round_limit: u32,
@@ -728,52 +556,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_an_unknown_command_and_an_unknown_field() {
-        let unknown_command = r#"{"command":"delete-work","work":"w1"}"#;
-        assert!(serde_json::from_str::<Request>(unknown_command).is_err());
-        let unknown_field = r#"{"command":"show-work","work":"w1","force":true}"#;
-        assert!(serde_json::from_str::<Request>(unknown_field).is_err());
-    }
-
-    #[test]
-    fn a_session_limit_is_a_whole_number_from_1() {
-        let read = |limit: &str| {
-            let request =
-                format!(r#"{{"command":"set-harness-limit","harness":"codex","limit":{limit}}}"#);
-            serde_json::from_str::<Request>(&request).is_ok()
-        };
-        assert_eq!(
-            ["1", "null", "0", "1.5"].map(read),
-            [true, true, false, false]
-        );
-    }
-
-    #[test]
-    fn an_entry_of_a_class_table_is_a_model_with_an_effort_or_with_none() {
-        let read = |entry: &str| {
-            let request = format!(
-                r#"{{"command":"set-harness-class","harness":"codex","class":"fast","entry":{entry}}}"#
-            );
-            serde_json::from_str::<Request>(&request).is_ok()
-        };
-        assert_eq!(
-            [
-                r#"{"model":"gpt-6-luna","effort":"high"}"#,
-                r#"{"model":"gpt-6-luna","effort":null}"#,
-                "null",
-                r#"{"effort":"high"}"#,
-                r#"{"model":"gpt-6-luna","overridden":true}"#,
-            ]
-            .map(read),
-            [true, true, true, false, false]
-        );
-    }
-
-    #[test]
     fn the_readiness_check_has_the_form_of_part_10() {
-        let request = r#"{"command":"check-readiness"}"#;
-        let request: Request = serde_json::from_str(request).unwrap();
-        assert_eq!(request, Request::CheckReadiness);
         let reply = Response::Ok(Reply::Readiness {
             ready: false,
             checks: vec![ReadinessCheck {

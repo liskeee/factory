@@ -3,9 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use contracts::{
     ClassView, ConsentView, ContextSpread, CostView, EntryView, FileView, FlowView, HarnessView,
     HeldHarness, LimitWindow, LimitsView, OutcomeView, PendingDecision, ProjectRepositoryView,
-    ProjectView, PullRequestView, ReportView, RepositoryChoice, RepositoryCommit,
-    RunningSessionView, SessionView, Spread, StatusView, TokensSpread, UsageView, WorkLine,
-    WorkView,
+    ProjectView, PullRequestView, ReportView, RepositoryCommit, RunningSessionView, SessionView,
+    Spread, StatusView, TokensSpread, UsageView, WorkLine, WorkRepositoryView, WorkView,
 };
 use domain::{
     Asked, CLASSES, Command, Cost, Entry, Origin, Project, Session, StartReason, State, Status,
@@ -137,7 +136,7 @@ pub fn work_view(
         repositories: work
             .repositories
             .iter()
-            .map(|repository| RepositoryChoice {
+            .map(|repository| WorkRepositoryView {
                 name: repository.name.clone(),
                 writable: repository.writable,
                 base: Some(repository.base.clone()),

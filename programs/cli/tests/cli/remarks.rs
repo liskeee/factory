@@ -356,10 +356,7 @@ fn a_command_with_an_attachment_that_cannot_enter_is_refused_as_a_whole() {
             Response::Ok(reply) => panic!("{reply:?}"),
         }
     };
-    let named = |path: &str, bytes| SentFile {
-        path: path.into(),
-        content: vec![0; bytes],
-    };
+    let named = |path: &str, bytes| SentFile::new(path.into(), vec![0; bytes]);
     let problems = sent(vec![
         named("a.bin", 20_000_001),
         named("../b", 1),

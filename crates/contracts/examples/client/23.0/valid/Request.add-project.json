@@ -1,0 +1,1 @@
+{"command": "add-project", "project": "bookshop", "repositories": [{"name": "api", "address": "github:example/api", "base": "main"}], "forbidden": ["merge"]}

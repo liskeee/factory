@@ -1,5 +1,6 @@
 use std::any::Any;
 use std::io;
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -8,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use contracts::{
-    CLIENT, Failure, FileView, Instance, Reply, Request, Response, read_message, write_message,
+    CLIENT, Failure, FileView, Instance, Reply, Request, Response, receive_request, write_message,
 };
 use workflow::{Factory, Machine, Problem, Refusal, UnfinishedFiles};
 
@@ -219,7 +220,7 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
     let Some((mut reader, mut writer)) = opened else {
         return Ok(());
     };
-    let request = read_message::<Request>(&mut reader);
+    let request = receive_request(&mut reader);
     lock(&shared.core).answering += 1;
     let stop = matches!(request, Ok(Request::StopEngine));
     let response = match request {
@@ -238,12 +239,11 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
             }
             response
         }
-        Err(error) => Response::Refused(Failure {
-            code: "invalid-request".into(),
-            description: error.to_string(),
-            retry_safe: true,
-            problems: Vec::new(),
-        }),
+        Err(failure) => {
+            // the sender may still write, and would then not read a refusal that the socket cannot hold
+            let _ = writer.shutdown(Shutdown::Read);
+            Response::Refused(failure)
+        }
     };
     let written = write_message(&mut writer, &response);
     lock(&shared.core).answering -= 1;

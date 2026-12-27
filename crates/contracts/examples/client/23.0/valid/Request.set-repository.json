@@ -1,0 +1,1 @@
+{"command": "set-repository", "project": "bookshop", "repository": {"name": "api", "address": "github:example/api", "base": "main"}}

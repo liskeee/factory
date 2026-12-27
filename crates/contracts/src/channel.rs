@@ -1,6 +1,7 @@
 use std::fmt;
 use std::fs::{self, DirBuilder, File, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::mem;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -14,10 +15,11 @@ use rustix::process::{Pid, PidfdFlags, Signal};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::schema::{Contract, Message, fits};
+use crate::messages::SentContent;
+use crate::schema::{Contract, LISTED, Message, fits, problem, shown};
 use crate::{
-    ConnectionRefusal, Failure, FieldProblem, Greeting, Hello, SelectedVersion, SpokenRange,
-    Welcome, escaped, no_new_work,
+    CLIENT, ConnectionRefusal, Failure, FieldProblem, Greeting, Hello, Request, SelectedVersion,
+    SpokenRange, Welcome, escaped, no_new_work,
 };
 
 pub const MESSAGE_LIMIT: u64 = 1 << 30;
@@ -527,14 +529,100 @@ pub fn log(line: &str) {
 }
 
 pub fn write_message(writer: &mut impl Write, message: &impl Serialize) -> io::Result<()> {
+    write_up_to(MESSAGE_LIMIT, writer, message)
+}
+
+// A line past the limit is `FileTooLarge`, and no byte of it is written.
+fn write_up_to(limit: u64, writer: &mut impl Write, message: &impl Serialize) -> io::Result<()> {
     let mut line = serde_json::to_vec(message)?;
     line.push(b'\n');
+    if line.len() as u64 > limit {
+        let told = ChannelError::TooLarge.to_string();
+        return Err(io::Error::new(io::ErrorKind::FileTooLarge, told));
+    }
     writer.write_all(&line)?;
     writer.flush()
 }
 
 pub fn read_message<T: DeserializeOwned>(reader: &mut impl BufRead) -> Result<T, ChannelError> {
     serde_json::from_slice(&read_line(MESSAGE_LIMIT, reader)?).map_err(ChannelError::Invalid)
+}
+
+// Sends a request, and after it the content of each of its files on a line of its own, in the order of its list.
+pub fn send_request(writer: &mut impl Write, request: Request) -> io::Result<()> {
+    send_up_to(MESSAGE_LIMIT, writer, request)
+}
+
+fn send_up_to(limit: u64, writer: &mut impl Write, mut request: Request) -> io::Result<()> {
+    write_up_to(limit, writer, &request)?;
+    let files = request.files().into_iter().flat_map(|(_, files)| files);
+    for file in files {
+        let content = mem::take(&mut file.content);
+        write_up_to(limit, writer, &SentContent { content })
+            .map_err(|error| io::Error::new(error.kind(), of_content(&file.path, &error)))?;
+    }
+    Ok(())
+}
+
+fn of_content(path: &str, told: &dyn fmt::Display) -> String {
+    format!("the content of `{}`: {told}", shown(path))
+}
+
+// Receives a request with the contents of its files, or tells why it cannot be read, in the refusal for its sender.
+pub fn receive_request(reader: &mut impl BufRead) -> Result<Request, Failure> {
+    receive_up_to(MESSAGE_LIMIT, reader).map_err(|error| {
+        let told = error.to_string();
+        Failure {
+            problems: faults(error),
+            ..failed("invalid-request", true, told)
+        }
+    })
+}
+
+fn receive_up_to(limit: u64, reader: &mut impl BufRead) -> Result<Request, ChannelError> {
+    let line = read_line(limit, reader)?;
+    // The request and what is told of its contents: once they are longer than the limit, no further wrong content is
+    // told. A line of a content can hold thousands of faults, and a request can announce thousands of lines.
+    let mut length = line.len();
+    let mut request: Request = CLIENT.read(&line).map_err(ChannelError::Faults)?;
+    drop(line);
+    let Some((list, files)) = request.files() else {
+        return Ok(request);
+    };
+    let mut wrong = Vec::new();
+    for (at, file) in files.iter_mut().enumerate() {
+        // behind a line that was read whole stands the one of the next file
+        let mut whole = true;
+        let told = match receive(limit, &CLIENT, reader) {
+            Ok(SentContent { content }) if content.len() as u64 == file.bytes => {
+                file.content = content;
+                continue;
+            }
+            Ok(SentContent { content }) => {
+                format!(
+                    "its length in bytes is {} and not {}",
+                    content.len(),
+                    file.bytes
+                )
+            }
+            Err(ChannelError::Io(error)) => return Err(error.into()),
+            Err(error) => {
+                whole = matches!(error, ChannelError::Faults(_));
+                error.to_string()
+            }
+        };
+        let told = of_content(&file.path, &told);
+        length += told.len();
+        wrong.push(problem("invalid-value", Some(format!("{list}/{at}")), told));
+        if !whole || length > LISTED {
+            break;
+        }
+    }
+    if wrong.is_empty() {
+        Ok(request)
+    } else {
+        Err(ChannelError::Faults(wrong))
+    }
 }
 
 // Receives a message as the document of its contract has it, or tells every fault of it.
@@ -557,6 +645,10 @@ fn read_line(limit: u64, reader: &mut impl BufRead) -> Result<Vec<u8>, ChannelEr
     if read as u64 > limit {
         return Err(ChannelError::TooLarge);
     }
+    // the peer went in the middle of the line, which may be whole JSON by chance
+    if !line.ends_with(b"\n") {
+        return Err(ChannelError::Closed);
+    }
     Ok(line)
 }
 
@@ -567,7 +659,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::{CLIENT, MACHINE};
+    use crate::{MACHINE, SentFile};
 
     // One test at a time starts a program or takes a socket for unserved: a program that starts holds every open file
     // of this process for a moment, and so also a listener that a test has just closed.
@@ -901,6 +993,153 @@ mod tests {
             let told = "cannot read the hello of its peer: a message is larger than ";
             assert!(refusal.description.contains(told), "{answer}");
         }
+    }
+
+    // a request with the files of these names and contents
+    fn remark(files: &[(&str, &[u8])]) -> Request {
+        let files = files.iter();
+        Request::Remark {
+            work: "w1".into(),
+            text: "See these.".into(),
+            attachments: files
+                .map(|(path, content)| SentFile::new((*path).into(), content.to_vec()))
+                .collect(),
+        }
+    }
+
+    // what is sent of a request, and how that ends
+    fn sent(limit: usize, request: Request) -> (String, io::Result<()>) {
+        let mut lines = Vec::new();
+        let ended = send_up_to(limit as u64, &mut lines, request);
+        (String::from_utf8(lines).unwrap(), ended)
+    }
+
+    fn received(limit: usize, lines: &str) -> Result<Request, ChannelError> {
+        receive_up_to(limit as u64, &mut lines.as_bytes())
+    }
+
+    #[test]
+    fn the_contents_of_the_files_of_a_request_cross_after_it_on_lines_of_their_own() {
+        let request = remark(&[("a", b"one"), ("b", b""), ("a", b"\n\xff\0"), ("c", b"two")]);
+        let (lines, ended) = sent(1000, request.clone());
+        ended.unwrap();
+        assert_eq!(
+            lines,
+            [
+                r#"{"command":"remark","attachments":[{"path":"a","bytes":3},{"path":"b","bytes":0},{"path":"a","bytes":3},{"path":"c","bytes":3}],"text":"See these.","work":"w1"}"#,
+                r#"{"content":"b25l"}"#,
+                r#"{"content":""}"#,
+                r#"{"content":"Cv8A"}"#,
+                r#"{"content":"dHdv"}"#,
+                "",
+            ]
+            .join("\n")
+        );
+        let mut reader = lines.as_bytes();
+        assert_eq!(receive_request(&mut reader), Ok(request));
+        assert!(reader.is_empty());
+    }
+
+    #[test]
+    fn a_content_that_is_not_the_one_announced_is_refused_with_the_name_of_its_file() {
+        let long = "x".repeat(120);
+        // a name is told escaped and cut
+        let names = ["a".to_string(), format!("b\\u{{a}}{}", &long[..98])];
+        let request = format!(
+            r#"{{"command":"remark","work":"w1","text":"","attachments":[{{"path":"a","bytes":3}},{{"path":"b\n{long}","bytes":18446744073709551615}}]}}"#
+        );
+        let first = r#"{"content":"b25l"}"#;
+        let closed = "the peer closed the channel";
+        let no_text = r#"invalid message: `content`: the value is not of type "string"; `path`: there is no such field"#;
+        // the length that it announces is reserved nowhere
+        let short = "its length in bytes is 3 and not 18446744073709551615";
+        for (lines, told) in [
+            (format!("{first}\n{first}\n"), vec![(1, short)]),
+            (
+                format!("{{\"content\":\"b25lIQ==\"}}\n{first}\n"),
+                vec![(0, "its length in bytes is 4 and not 3"), (1, short)],
+            ),
+            (
+                format!("{{\"content\":5,\"path\":\"a\"}}\n{first}\n"),
+                vec![(0, no_text), (1, short)],
+            ),
+            (String::new(), vec![(0, closed)]),
+            (format!("{first}\n"), vec![(1, closed)]),
+            // the end of the line is part of it
+            (first.into(), vec![(0, closed)]),
+            // nothing is read behind a line past the limit
+            (
+                format!("{{\"content\":\"{}\"}}\n{first}\n", "A".repeat(500)),
+                vec![(0, "a message is larger than 1073741824 bytes")],
+            ),
+        ] {
+            let error = received(400, &format!("{request}\n{lines}")).unwrap_err();
+            let problems = told.into_iter().map(|(at, told)| {
+                let name = &names[at];
+                FieldProblem {
+                    code: "invalid-value".into(),
+                    field: Some(format!("attachments/{at}")),
+                    description: format!("the content of `{name}`: {told}"),
+                }
+            });
+            assert_eq!(faults(error), problems.collect::<Vec<_>>(), "{lines}");
+        }
+        // of a long request the first fault alone, as where its own line is wrong
+        let (lines, _) = sent(
+            LISTED * 2,
+            remark(&[(&"x".repeat(LISTED), b"1"), ("b", b"1")]),
+        );
+        let lines = lines.replace("MQ==", "");
+        assert_eq!(faults(received(LISTED * 2, &lines).unwrap_err()).len(), 1);
+        // and of a short one none behind a content whose faults are longer than that together
+        let fields: String = (0..5000).map(|name| format!(",\"{name}\":1")).collect();
+        let content = format!("{{\"content\":\"\"{fields}}}\n");
+        assert!(content.len() < LISTED);
+        let lines = format!("{request}\n{content}{content}");
+        assert_eq!(faults(received(LISTED, &lines).unwrap_err()).len(), 1);
+    }
+
+    #[test]
+    fn a_line_past_the_limit_is_told_before_a_byte_of_it_is_sent() {
+        let request = || remark(&[("a", b"one"), ("b\n", &[0; 300])]);
+        let (lines, _) = sent(1000, request());
+        let ends: Vec<_> = lines.match_indices('\n').map(|(end, _)| end + 1).collect();
+        let longest = ends[2] - ends[1];
+        assert_eq!(sent(longest, request()).0, lines);
+        for (limit, whole, told) in [
+            (longest - 1, ends[1], "the content of `b\\u{a}`: "),
+            (ends[0] - 1, 0, ""),
+        ] {
+            let (sent, ended) = sent(limit, request());
+            assert_eq!(sent, lines[..whole]);
+            let error = ended.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+            let told = format!("{told}a message is larger than 1073741824 bytes");
+            assert_eq!(error.to_string(), told);
+        }
+    }
+
+    #[test]
+    fn a_request_that_cannot_be_read_is_refused_with_all_its_faults_and_may_be_sent_again() {
+        let mut line = &b"{\"command\":\"retry\",\"rounds\":0,\"force\":1}\n"[..];
+        let failure = receive_request(&mut line).unwrap_err();
+        assert_eq!(
+            (failure.code.as_str(), failure.retry_safe),
+            ("invalid-request", true)
+        );
+        let faults = failure.problems.iter().map(|fault| fault.code.as_str());
+        let mut faults: Vec<_> = faults.collect();
+        faults.sort();
+        assert_eq!(faults, ["invalid-value", "missing-field", "unknown-field"]);
+        for fault in &failure.problems {
+            assert!(failure.description.contains(&fault.description));
+        }
+        // the end of the connection in the middle of a line
+        let line = r#"{"command":"end","work":"w1"}"#;
+        let error = received(1000, line).unwrap_err();
+        assert!(matches!(error, ChannelError::Closed), "{error}");
+        let error = received(line.len(), &format!("{line}\n")).unwrap_err();
+        assert!(matches!(error, ChannelError::TooLarge), "{error}");
     }
 
     #[test]

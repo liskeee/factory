@@ -644,10 +644,10 @@ fn work_plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
         "retry" => {
             let wait = arguments.flag("--wait");
             let rounds = match arguments.option("--rounds") {
-                Some(rounds) => match rounds.parse() {
-                    Ok(rounds) if rounds >= 1 => Some(rounds),
-                    _ => return Err("--rounds takes a whole number, 1 or more".into()),
-                },
+                Some(rounds) => {
+                    let rounds = rounds.parse::<NonZeroU32>();
+                    Some(rounds.map_err(|_| "--rounds takes a whole number, 1 or more")?)
+                }
                 None => None,
             };
             let work = arguments.word("a work")?;
@@ -746,11 +746,23 @@ fn skill_files(directory: &Path, prefix: &str, files: &mut Vec<SentFile>) -> Res
         if kind.is_dir() {
             skill_files(&entry.path(), &path, files)?;
         } else if kind.is_file() {
-            let content = fs::read(entry.path()).map_err(failed)?;
-            files.push(SentFile { path, content });
+            files.push(SentFile::new(path, read_file(&entry.path())?));
         }
     }
     Ok(())
+}
+
+// The content of a file that goes to the engine. One over the limit is not read.
+fn read_file(file: &Path) -> Result<Vec<u8>, Failure> {
+    let shown = file.display().to_string();
+    let failed = |error| unreadable(&shown, error);
+    if fs::metadata(file).map_err(failed)?.len() > contracts::FILE_LIMIT {
+        return Err(client::local(format!(
+            "{shown} holds more than the limit of {} bytes",
+            contracts::FILE_LIMIT
+        )));
+    }
+    fs::read(file).map_err(failed)
 }
 
 fn read_text(file: &str) -> Result<String, Failure> {
@@ -772,19 +784,7 @@ fn attachments(arguments: &mut Arguments) -> Result<Vec<SentFile>, Fault> {
         if files.iter().any(|file| file.path == name) {
             return Err(format!("two attachments are named `{name}`").into());
         }
-        let failed = |error| unreadable(&path, error);
-        // a file over the limit is not read
-        if fs::metadata(&path).map_err(failed)?.len() > contracts::FILE_LIMIT {
-            return Err(client::local(format!(
-                "{path} holds more than the limit of {} bytes",
-                contracts::FILE_LIMIT
-            ))
-            .into());
-        }
-        files.push(SentFile {
-            path: name.into(),
-            content: fs::read(&path).map_err(failed)?,
-        });
+        files.push(SentFile::new(name.into(), read_file(Path::new(&path))?));
     }
     Ok(files)
 }

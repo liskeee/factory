@@ -11,7 +11,8 @@ use serde::Deserializer;
 use serde::de::{DeserializeOwned, DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
-use crate::{FieldProblem, Greeting, Hello, ProtocolRange, SelectedVersion};
+use crate::messages::SentContent;
+use crate::{FieldProblem, Greeting, Hello, ProtocolRange, Request, SelectedVersion};
 
 // The package versions that each program works with in its peers. The lowest one rises by hand, where an older peer no
 // longer fits.
@@ -19,7 +20,7 @@ const REQUIRES: &str = ">=0.3.0 <1.0.0";
 
 // The length up to which every fault of a line is told, and of a longer one the first alone: the validator gathers all
 // of them before it gives one, and a line of 3 MB with a million faults took 1 GB.
-const LISTED: usize = 100_000;
+pub(crate) const LISTED: usize = 100_000;
 
 // how much of a name that a peer made up is told
 const NAME: usize = 100;
@@ -47,7 +48,8 @@ pub struct Contract {
     // the code of the refusal of a line past the limit
     pub(crate) too_large: &'static str,
     document: Value,
-    // one for each definition that this program received, made at its first use: all of them take 40 ms in a debug build
+    // one for each definition and each kind of a request that this program received, made at its first use: all of them
+    // take 260 ms in a debug build
     validators: Mutex<BTreeMap<String, Arc<Validator>>>,
 }
 
@@ -62,6 +64,14 @@ impl Message for Hello {
 
 impl Message for Greeting {
     const DEFINITION: &'static str = "Greeting";
+}
+
+impl Message for Request {
+    const DEFINITION: &'static str = "Request";
+}
+
+impl Message for SentContent {
+    const DEFINITION: &'static str = "SentContent";
 }
 
 fn only(major: u32) -> ProtocolRange {
@@ -95,97 +105,141 @@ impl Contract {
         }
         // what serde says is not told, since it quotes the value
         T::deserialize(value).map_err(|_| {
-            whole("a value has not the form of its type, such as 1.0 for a whole number".into())
+            let told = "a value has not the form of its type, such as 1.0 for a whole number or no base64 text";
+            whole(told.into())
         })
     }
 
-    // The faults of a value against a definition. In a message of several kinds the kind is chosen first, by the one
-    // property it has, and only the validator of that kind runs. The one of the whole message tries every kind, copies
-    // the value for each and tells one fault for all of them.
-    // shortcut: a kind that a shared tag names, or one further inside, is not chosen so, until a message has one
+    // The faults of a value against a definition. In a message of several kinds the kind is chosen first, by the shared
+    // tag or by the one property it has, and only the validator of that kind runs. The one of the whole message tries
+    // every kind, copies the value for each and tells one fault for all of them.
+    // shortcut: a message of several kinds inside another is not chosen so, until a message has one
     fn faults(&self, definition: &str, value: &Value, all: bool) -> Vec<FieldProblem> {
         let Some(kinds) = self.document["definitions"][definition]["oneOf"].as_array() else {
             return self.validated(definition, value, all);
         };
+        let nameless = |field| {
+            let told = "it names no kind of this message";
+            vec![problem("invalid-value", field, told.into())]
+        };
+        if let (Some((tag, _)), Some(fields)) = (tag(&kinds[0]), value.as_object()) {
+            let Some(word) = fields.get(tag) else {
+                return vec![missing(None, tag)];
+            };
+            let named = |kind: &Value| kind["properties"][tag]["const"] == *word;
+            return match kinds.iter().position(named) {
+                Some(at) => self.validated(&format!("{definition}/oneOf/{at}"), value, all),
+                None => nameless(Some(tag.clone())),
+            };
+        }
         let meant = kinds.iter().find_map(|kind| {
             let (name, inner) = kind["properties"].as_object()?.iter().next()?;
-            let definition = inner["$ref"].as_str()?.strip_prefix("#/definitions/")?;
-            Some((name, definition, value.get(name)?))
+            Some((name, self::definition(inner)?, value.get(name)?))
         });
         let Some((kind, definition, inner)) = meant else {
-            let told = "it names no kind of this message";
-            return vec![problem("invalid-value", None, told.into())];
+            return nameless(None);
         };
-        let inner = self.faults(definition, inner, all).into_iter();
-        let inner = inner.map(|fault| FieldProblem {
-            field: Some(match fault.field {
-                Some(field) => format!("{kind}/{field}"),
-                None => kind.clone(),
-            }),
-            ..fault
-        });
+        let inner = within(Some(kind), self.faults(definition, inner, all));
         let fields = value.as_object().into_iter().flat_map(Map::keys);
         let others = fields.filter(|name| *name != kind);
         let told = if all { usize::MAX } else { 1 };
         inner
+            .into_iter()
             .chain(others.map(|name| unknown(None, name)))
             .take(told)
             .collect()
     }
 
-    fn validated(&self, definition: &str, value: &Value, all: bool) -> Vec<FieldProblem> {
-        let validator = self.validator(definition);
+    // the same against one schema, by its place below the definitions
+    fn validated(&self, schema: &str, value: &Value, all: bool) -> Vec<FieldProblem> {
+        let validator = self.validator(schema);
         if all {
-            return validator.iter_errors(value).flat_map(told).collect();
+            let errors = validator.iter_errors(value);
+            return errors.flat_map(|error| self.told(error, all)).collect();
         }
-        let first = validator.validate(value).err().map(told);
-        first.unwrap_or_default()
+        let first = validator.validate(value).err();
+        first.map_or_else(Vec::new, |error| self.told(error, all))
     }
 
-    fn validator(&self, definition: &str) -> Arc<Validator> {
+    // the faults that one error of the validator holds, in words that quote no value
+    fn told(&self, error: ValidationError, all: bool) -> Vec<FieldProblem> {
+        let place = error.instance_path().as_str().strip_prefix('/');
+        match error.kind() {
+            ValidationErrorKind::Required { property } => {
+                vec![missing(place, property.as_str().unwrap_or_default())]
+            }
+            ValidationErrorKind::AdditionalProperties { unexpected } => {
+                unexpected.iter().map(|name| unknown(place, name)).collect()
+            }
+            // Where a value may be absent, the validator tells that it is neither null nor right. What is wrong with it
+            // is told by the definition of its reference.
+            ValidationErrorKind::OneOfNotValid { .. } => {
+                let reference = format!("{}/0", error.schema_path());
+                let inner = self.document.pointer(&reference).and_then(definition);
+                let inner = inner.expect("a choice inside a message is a reference or null");
+                within(place, self.faults(inner, error.instance(), all))
+            }
+            _ => {
+                let description = error.masked_with("the value").to_string();
+                vec![problem(
+                    "invalid-value",
+                    place.map(str::to_string),
+                    description,
+                )]
+            }
+        }
+    }
+
+    fn validator(&self, schema: &str) -> Arc<Validator> {
         let mut validators = self
             .validators
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let made = validators.entry(definition.into()).or_insert_with(|| {
-            let mut schema = self.document.clone();
-            schema["$ref"] = format!("#/definitions/{definition}").into();
+        let made = validators.entry(schema.into()).or_insert_with(|| {
+            let mut document = self.document.clone();
+            document["$ref"] = format!("#/definitions/{schema}").into();
             let validator = jsonschema::options()
                 .with_draft(Draft::Draft7)
                 .offline()
-                .build(&schema);
+                .build(&document);
             Arc::new(validator.expect("a document of this crate is a draft-07 schema"))
         });
         Arc::clone(made)
     }
 }
 
-// the faults that one error of the validator holds, in words that quote no value
-fn told(error: ValidationError) -> Vec<FieldProblem> {
-    let place = error.instance_path().as_str().strip_prefix('/');
-    match error.kind() {
-        ValidationErrorKind::Required { property } => {
-            let name = property.as_str().unwrap_or_default();
-            let description = "the field is required".into();
-            vec![problem("missing-field", below(place, name), description)]
-        }
-        ValidationErrorKind::AdditionalProperties { unexpected } => {
-            unexpected.iter().map(|name| unknown(place, name)).collect()
-        }
-        _ => {
-            let description = error.masked_with("the value").to_string();
-            vec![problem(
-                "invalid-value",
-                place.map(str::to_string),
-                description,
-            )]
-        }
-    }
+fn definition(reference: &Value) -> Option<&str> {
+    reference["$ref"].as_str()?.strip_prefix("#/definitions/")
+}
+
+// the faults of a value that stands at a place of its message
+fn within(place: Option<&str>, faults: Vec<FieldProblem>) -> Vec<FieldProblem> {
+    let faults = faults.into_iter().map(|fault| FieldProblem {
+        field: match &fault.field {
+            Some(field) => below(place, field),
+            None => place.map(str::to_string),
+        },
+        ..fault
+    });
+    faults.collect()
+}
+
+fn missing(place: Option<&str>, name: &str) -> FieldProblem {
+    problem(
+        "missing-field",
+        below(place, name),
+        "the field is required".into(),
+    )
+}
+
+// a name that a peer made up, for a sentence
+pub(crate) fn shown(name: &str) -> String {
+    let name: String = name.chars().take(NAME).collect();
+    crate::escaped(&name)
 }
 
 fn unknown(place: Option<&str>, name: &str) -> FieldProblem {
-    let name: String = name.chars().take(NAME).collect();
-    let name = crate::escaped(&name.replace('~', "~0").replace('/', "~1"));
+    let name = shown(name).replace('~', "~0").replace('/', "~1");
     let description = "there is no such field".into();
     problem("unknown-field", below(place, &name), description)
 }
@@ -197,7 +251,7 @@ fn below(place: Option<&str>, name: &str) -> Option<String> {
     })
 }
 
-fn problem(code: &str, field: Option<String>, description: String) -> FieldProblem {
+pub(crate) fn problem(code: &str, field: Option<String>, description: String) -> FieldProblem {
     FieldProblem {
         code: code.into(),
         field,
@@ -274,6 +328,12 @@ impl<'de> Visitor<'de> for Once {
     }
 }
 
+// the shared property that names a kind, with its word
+fn tag(kind: &Value) -> Option<(&String, &Value)> {
+    let mut properties = kind["properties"].as_object()?.iter();
+    properties.find_map(|(name, schema)| Some((name, schema.get("const")?)))
+}
+
 impl ProtocolRange {
     // the highest version that both ranges hold
     pub fn select(&self, other: &ProtocolRange) -> Option<SelectedVersion> {
@@ -315,7 +375,18 @@ mod tests {
     use super::*;
 
     // the definitions that are messages, and whether one is sent to ask or to answer
-    const MESSAGES: [(&str, bool); 2] = [("Hello", true), ("Greeting", false)];
+    const MESSAGES: [(&str, bool); 4] = [
+        ("Hello", true),
+        ("Greeting", false),
+        ("Request", true),
+        ("SentContent", true),
+    ];
+
+    // those of a document
+    fn messages(document: &Value) -> impl Iterator<Item = (&'static str, bool)> {
+        let has = |(message, _): &(&str, bool)| document["definitions"].get(message).is_some();
+        MESSAGES.into_iter().filter(has)
+    }
 
     // a message of a definition as its type writes it back
     fn back(
@@ -333,6 +404,8 @@ mod tests {
         match definition {
             "Hello" => written::<Hello>(contract, line),
             "Greeting" => written::<Greeting>(contract, line),
+            "Request" => written::<Request>(contract, line),
+            "SentContent" => written::<SentContent>(contract, line),
             _ => panic!("no message is read as {definition}"),
         }
     }
@@ -402,6 +475,77 @@ mod tests {
     }
 
     #[test]
+    fn a_request_is_held_to_the_kind_that_its_command_names_and_a_value_to_its_own_definition() {
+        let faults = |request: Value| {
+            let faults = CLIENT.read::<Request>(request.to_string().as_bytes());
+            faults.unwrap_err()
+        };
+        // every fault of its kind, and none that only another kind would have
+        let wrong = faults(
+            json!({"command": "file-work", "project": 5, "harness": null,
+            "repositories": [{"name": "api", "writable": true}, {"name": "web", "base": 1}],
+            "attachments": [{"path": "a", "bytes": -1, "content": "hunter2"}], "work": "hunter2"}),
+        );
+        assert_eq!(
+            places(&wrong),
+            [
+                ("invalid-value", Some("attachments/0/bytes")),
+                ("invalid-value", Some("project")),
+                ("invalid-value", Some("repositories/1/base")),
+                ("missing-field", Some("repositories/1/writable")),
+                ("missing-field", Some("request")),
+                ("unknown-field", Some("attachments/0/content")),
+                ("unknown-field", Some("work")),
+            ]
+        );
+        assert!(!format!("{wrong:?}").contains("hunter2"), "{wrong:?}");
+
+        // a value that may be absent, and is there, is told as its definition has it
+        let entry = json!({"effort": 1, "new": 1});
+        let wrong = faults(
+            json!({"command": "set-harness-class", "harness": "codex", "class": 1, "entry": entry}),
+        );
+        assert_eq!(
+            places(&wrong),
+            [
+                ("invalid-value", Some("class")),
+                ("invalid-value", Some("entry/effort")),
+                ("missing-field", Some("entry/model")),
+                ("unknown-field", Some("entry/new")),
+            ]
+        );
+        let word = faults(
+            json!({"command": "answer", "work": "w1", "text": "", "keep": "hunter2",
+            "attachments": []}),
+        );
+        let told = r#"the value is not one of "project" or "all""#;
+        let word_of = |told: &str| problem("invalid-value", Some("keep".into()), told.into());
+        assert_eq!(word, [word_of(told)]);
+
+        let kind = "it names no kind of this message";
+        let whole = |code, field: Option<&str>, told: &str| {
+            vec![problem(code, field.map(str::to_string), told.into())]
+        };
+        for (request, fault) in [
+            (
+                json!({"command": "hunter2", "work": "w1"}),
+                whole("invalid-value", Some("command"), kind),
+            ),
+            (
+                json!({"command": 5}),
+                whole("invalid-value", Some("command"), kind),
+            ),
+            (
+                json!({"work": "w1"}),
+                whole("missing-field", Some("command"), "the field is required"),
+            ),
+            (json!(["pending"]), whole("invalid-value", None, kind)),
+        ] {
+            assert_eq!(faults(request), fault);
+        }
+    }
+
+    #[test]
     fn a_long_line_gets_its_first_fault_alone_and_a_long_name_is_cut() {
         let mut long = hello();
         for name in 0..20 {
@@ -414,6 +558,11 @@ mod tests {
 
         let long = json!({"refused": {"code": 1}, "other": "x".repeat(LISTED)});
         let faults = CLIENT.read::<Greeting>(long.to_string().as_bytes());
+        assert_eq!(faults.unwrap_err().len(), 1);
+
+        let entry = json!({"effort": 1, "new": "x".repeat(LISTED)});
+        let long = json!({"command": "set-harness-class", "harness": "codex", "class": "fast", "entry": entry});
+        let faults = CLIENT.read::<Request>(long.to_string().as_bytes());
         assert_eq!(faults.unwrap_err().len(), 1);
     }
 
@@ -433,7 +582,7 @@ mod tests {
             (&twice, &again),
             (
                 &fraction,
-                "a value has not the form of its type, such as 1.0 for a whole number",
+                "a value has not the form of its type, such as 1.0 for a whole number or no base64 text",
             ),
         ] {
             let fault = problem("invalid-value", None, told.into());
@@ -475,10 +624,6 @@ mod tests {
     }
 
     // --- the documents
-
-    fn definition(reference: &Value) -> Option<&str> {
-        reference["$ref"].as_str()?.strip_prefix("#/definitions/")
-    }
 
     // the definitions that one is built of, itself among them
     fn reached<'a>(document: &'a Value, name: &'a str, found: &mut BTreeSet<&'a str>) {
@@ -541,6 +686,15 @@ mod tests {
             }
             return;
         }
+        let kinds = fields.get("oneOf").and_then(Value::as_array);
+        // a reference that may be absent
+        if let Some([inner, null]) = kinds.map(Vec::as_slice)
+            && !whole
+            && definition(inner).is_some()
+            && *null == json!({"type": "null"})
+        {
+            return walk(document, inner, at, false, wrong);
+        }
         // The generator gives two unnamed types of one name the type of the first, and says nothing.
         let named = [
             "properties",
@@ -553,10 +707,32 @@ mod tests {
         if !whole && named.iter().any(|name| fields.contains_key(*name)) {
             fault("no definition of its own");
         }
-        if let Some(kinds) = fields.get("oneOf") {
-            // shortcut: only the shape that `faults` reads, until a message has a shared tag or a reference that may be
-            // absent
-            for kind in kinds.as_array().unwrap() {
+        if let Some(kinds) = kinds {
+            if let Some((name, _)) = tag(&kinds[0]) {
+                let mut words = BTreeSet::new();
+                for kind in kinds {
+                    // what is left of a kind without the shared tag is an object like any other
+                    let mut rest = kind.clone();
+                    let word = rest["properties"].as_object_mut().unwrap().remove(name);
+                    let word = word.unwrap_or_default();
+                    let word = word["const"].as_str().unwrap_or_default();
+                    let named = json!({"type": "string", "const": word});
+                    let required = rest["required"].as_array_mut().unwrap();
+                    let before = required.len();
+                    required.retain(|required| required != name);
+                    if kind["properties"][name] != named
+                        || required.len() == before
+                        || !words.insert(word.to_string())
+                    {
+                        wrong.push(format!(
+                            "{at}/{word}: no word of its own at the shared tag {name}"
+                        ));
+                    }
+                    walk(document, &rest, &format!("{at}/{word}"), true, wrong);
+                }
+                return;
+            }
+            for kind in kinds {
                 let properties = kind["properties"].as_object();
                 let one = properties.filter(|properties| properties.len() == 1);
                 let one = one.and_then(|properties| properties.iter().next());
@@ -594,7 +770,7 @@ mod tests {
                 }
             }
             Some("array") => {
-                if schema["items"]["type"].is_array() {
+                if schema["items"]["type"].is_array() || schema["items"].get("oneOf").is_some() {
                     fault("a list whose values may be null");
                 }
                 walk(
@@ -621,7 +797,8 @@ mod tests {
                 }
                 for (name, inner) in properties {
                     let place = format!("{at}/{name}");
-                    if inner["type"].is_array() == required.contains(&json!(name)) {
+                    let null = inner["type"].is_array() || inner.get("oneOf").is_some();
+                    if null == required.contains(&json!(name)) {
                         wrong.push(format!("{place}: required and null, or neither"));
                     }
                     walk(document, inner, &place, false, wrong);
@@ -646,15 +823,21 @@ mod tests {
             walk(document, schema, name, true, &mut wrong);
         }
         let mut used = BTreeSet::new();
-        for (message, asks) in MESSAGES {
+        for (message, asks) in messages(document) {
             let mut found = BTreeSet::new();
             reached(document, message, &mut found);
             for name in &found {
-                let schema = &definitions.get(*name).unwrap_or(&Value::Null);
-                let closed = schema["additionalProperties"] == false;
-                if schema["type"] == "object" && closed != asks {
-                    let form = if asks { "closed" } else { "open" };
-                    wrong.push(format!("{name}: not {form} in {message}"));
+                let schema = definitions.get(*name).unwrap_or(&Value::Null);
+                let kinds = schema["oneOf"].as_array();
+                let kinds = kinds.into_iter().flatten();
+                // the object whose one property names its kind is closed in both
+                let kinds = kinds.filter(|kind| tag(kind).is_some());
+                for object in kinds.chain([schema]) {
+                    let closed = object["additionalProperties"] == false;
+                    if object["type"] == "object" && closed != asks {
+                        let form = if asks { "closed" } else { "open" };
+                        wrong.push(format!("{name}: not {form} in {message}"));
+                    }
                 }
             }
             used.append(&mut found);
@@ -680,7 +863,7 @@ mod tests {
         let mut opening = MACHINE.document.clone();
         let welcome = opening["definitions"]["Welcome"]["properties"].as_object_mut();
         welcome.unwrap().remove("refuses_work").unwrap();
-        for (message, _) in MESSAGES {
+        for message in ["Hello", "Greeting"] {
             let [client, machine] = [&CLIENT.document, &opening].map(|document| {
                 let mut found = BTreeSet::new();
                 reached(document, message, &mut found);
@@ -812,6 +995,56 @@ mod tests {
                 json!({"$ref": "#/definitions/Greeting"}),
                 "Welcome/version: a message of several kinds inside another",
             ),
+            (
+                "Request/oneOf/1/properties/command/const",
+                json!("add-project"),
+                "Request/add-project: no word of its own at the shared tag command",
+            ),
+            (
+                "Request/oneOf/1/properties/command",
+                json!({"type": "string"}),
+                "Request/: no word of its own at the shared tag command",
+            ),
+            (
+                "Request/oneOf/1/required",
+                json!(["project", "repository"]),
+                "Request/set-repository: no word of its own at the shared tag command",
+            ),
+            (
+                "Request/oneOf/1/properties/a",
+                json!({"type": "string", "const": "a"}),
+                "Request/set-repository/a: no definition of its own",
+            ),
+            (
+                "Request/oneOf/1/properties/project",
+                json!({"type": "string", "maxLength": 9}),
+                "Request/set-repository/project: no definition of its own",
+            ),
+            (
+                "Request/oneOf/1/additionalProperties",
+                json!(true),
+                "Request: not closed in Request",
+            ),
+            (
+                "ClassEntry/properties/effort",
+                json!({"oneOf": [{"type": "null"}, {"$ref": "#/definitions/Keep"}]}),
+                "ClassEntry/effort: no definition of its own",
+            ),
+            (
+                "ClassEntry/properties/effort",
+                json!({"oneOf": [{"$ref": "#/definitions/Greeting"}, {"type": "null"}]}),
+                "ClassEntry/effort: a message of several kinds inside another",
+            ),
+            (
+                "ClassEntry/properties/model",
+                json!({"oneOf": [{"$ref": "#/definitions/Keep"}, {"type": "null"}]}),
+                "ClassEntry/model: required and null, or neither",
+            ),
+            (
+                "Hello/properties/capabilities/items",
+                json!({"oneOf": [{"$ref": "#/definitions/Keep"}, {"type": "null"}]}),
+                "Hello/capabilities: a list whose values may be null",
+            ),
         ] {
             let mut document = CLIENT.document.clone();
             let (parent, name) = place.rsplit_once('/').unwrap_or(("", place));
@@ -828,11 +1061,25 @@ mod tests {
 
     // --- the examples
 
-    fn resolved<'a>(document: &'a Value, schema: &'a Value) -> &'a Value {
-        definition(schema).map_or(schema, |name| &document["definitions"][name])
+    // The schema that a value is held to: the one a reference names, also a reference that may be absent, and in a
+    // message with a shared tag that of its kind.
+    fn resolved<'a>(document: &'a Value, schema: &'a Value, value: &Value) -> &'a Value {
+        if let Some(name) = definition(schema) {
+            return resolved(document, &document["definitions"][name], value);
+        }
+        let kinds = schema["oneOf"].as_array().map_or(&[][..], Vec::as_slice);
+        match kinds {
+            [inner, _] if definition(inner).is_some() => resolved(document, inner, value),
+            kinds => {
+                let meant = |kind: &&Value| {
+                    tag(kind).is_some_and(|(name, word)| value.get(name) == Some(word))
+                };
+                kinds.iter().find(meant).unwrap_or(schema)
+            }
+        }
     }
 
-    // the schema of a field, in a message of several kinds that of the kind which has it
+    // the schema of a field, in a message whose one property names its kind that of the kind which has it
     fn property<'a>(schema: &'a Value, name: &str) -> Option<&'a Value> {
         let kinds = schema["oneOf"].as_array();
         let kinds = kinds.map_or(std::slice::from_ref(schema), Vec::as_slice);
@@ -842,7 +1089,7 @@ mod tests {
     // A message without its nulls and, where it is not what a type wrote, without what the type drops: the fields that
     // its definition does not name.
     fn kept(document: &Value, schema: &Value, value: &Value, written: bool) -> Value {
-        let schema = resolved(document, schema);
+        let schema = resolved(document, schema, value);
         match value {
             Value::Object(fields) => {
                 let fields = fields.iter().filter(|(_, value)| !value.is_null());
@@ -865,11 +1112,30 @@ mod tests {
         }
     }
 
+    // whether a message holds every property that it may have, and a whole value in each of its lists
+    fn is_whole(document: &Value, schema: &Value, value: &Value) -> bool {
+        let schema = resolved(document, schema, value);
+        match (value, schema["properties"].as_object()) {
+            (Value::Object(fields), Some(properties)) => properties.iter().all(|(name, schema)| {
+                let value = fields.get(name);
+                value.is_some_and(|value| is_whole(document, schema, value))
+            }),
+            (Value::Object(fields), None) => fields.iter().all(|(name, value)| {
+                let schema = property(schema, name);
+                schema.is_some_and(|schema| is_whole(document, schema, value))
+            }),
+            (Value::Array(values), _) => {
+                let mut values = values.iter();
+                values.any(|value| is_whole(document, &schema["items"], value))
+            }
+            (value, _) => !value.is_null(),
+        }
+    }
+
     // The forms of a message that differ from it in one place: a property left out, one null and one too many, a number
-    // at and past each of its limits, and another word.
-    // shortcut: a property that no valid example holds is not tried, until a message has one that its examples leave out
+    // at and past each of its limits, and another word, which is base64 text too.
     fn derived(document: &Value, schema: &Value, value: &Value) -> Vec<Value> {
-        let schema = resolved(document, schema);
+        let schema = resolved(document, schema, value);
         let mut forms = Vec::new();
         match value {
             Value::Object(fields) => {
@@ -905,13 +1171,12 @@ mod tests {
                 let above = above.map_or(json!(u64::MAX as f64), Value::from);
                 forms.extend([min.clone(), max.clone(), below, above]);
             }
-            Value::String(_) => forms.push("another word".into()),
+            Value::String(_) => forms.push("another+word".into()),
             _ => {}
         }
         forms
     }
 
-    // no message has a number with the full width of 64 bits yet
     #[test]
     fn a_number_is_tried_past_the_greatest_limit_too() {
         let schema =
@@ -922,9 +1187,17 @@ mod tests {
         assert_eq!(taken, [true, true, false, false], "{forms:?}");
     }
 
+    // the word or the name of a kind, or none where its message has one form
+    fn kind_of(kind: &Value) -> Option<&str> {
+        match tag(kind) {
+            Some((_, word)) => word.as_str(),
+            None => kind["required"][0].as_str(),
+        }
+    }
+
     // Every example is a file `<definition>.<name>.json`. A valid one is read and written back, and so is each form of it
-    // that the validator of the whole definition takes; the others are refused. A wrong example has one fault, with whose
-    // code its name begins.
+    // that the validator of the whole definition takes; the others are refused. One of each kind is whole, so that each
+    // property has such forms. A wrong example has one fault, with whose code its name begins.
     #[test]
     fn every_kind_of_a_message_has_a_right_and_a_wrong_example_and_each_is_read_or_refused() {
         for contract in [&*CLIENT, &*MACHINE] {
@@ -937,10 +1210,10 @@ mod tests {
             );
             // the definitions of messages, each with the kinds it has
             let definitions = &contract.document["definitions"];
-            let kinds = MESSAGES.iter().flat_map(|(message, _)| {
+            let kinds = messages(&contract.document).flat_map(|(message, _)| {
                 let kinds = definitions[message]["oneOf"].as_array();
                 let kinds = kinds.map_or(&[][..], Vec::as_slice).iter();
-                let mut kinds: Vec<_> = kinds.map(|kind| kind["required"][0].as_str()).collect();
+                let mut kinds: Vec<_> = kinds.map(kind_of).collect();
                 if kinds.is_empty() {
                     kinds.push(None);
                 }
@@ -955,14 +1228,19 @@ mod tests {
                     let example: Value = serde_json::from_slice(&line).unwrap();
                     let name = file.file_name().unwrap().to_str().unwrap();
                     let (message, name) = name.split_once('.').unwrap();
-                    let kind = kinds.iter().filter(|(of, _)| of == message);
-                    met.extend(
-                        kind.filter(|(_, kind)| {
-                            kind.is_none_or(|kind| example.get(kind).is_some())
-                        }),
-                    );
+                    let (document, schema) = (&contract.document, &definitions[message]);
+                    if !valid || is_whole(document, schema, &example) {
+                        let kind = kinds.iter().filter(|(of, _)| of == message);
+                        let named = resolved(document, schema, &example);
+                        met.extend(kind.filter(|(_, kind)| {
+                            // a kind of a shared tag may have the name of a field of another kind
+                            kind.is_none_or(|kind| match tag(named) {
+                                Some((_, word)) => word == kind,
+                                None => example.get(kind).is_some(),
+                            })
+                        }));
+                    }
                     if valid {
-                        let (document, schema) = (&contract.document, &definitions[message]);
                         let validator = contract.validator(message);
                         assert!(validator.is_valid(&example), "{file:?}");
                         let forms = derived(document, schema, &example);
@@ -988,6 +1266,26 @@ mod tests {
                 let met: Vec<_> = met.into_iter().collect();
                 assert_eq!(met, kinds.iter().collect::<Vec<_>>(), "{directory}/{part}");
             }
+        }
+    }
+
+    // The list of files of a request is found by hand in `Request::files`, and one that it misses would cross without its
+    // contents.
+    #[test]
+    fn a_request_gives_the_list_of_files_that_its_document_has() {
+        let kinds = CLIENT.document["definitions"]["Request"]["oneOf"].as_array();
+        for kind in kinds.unwrap() {
+            let properties = kind["properties"].as_object().unwrap().iter();
+            let lists = properties.filter(|(_, of)| definition(&of["items"]) == Some("SentFile"));
+            let lists: Vec<_> = lists.map(|(name, _)| name.as_str()).collect();
+            let example = format!(
+                "{}/examples/client/23.0/valid/Request.{}.json",
+                env!("CARGO_MANIFEST_DIR"),
+                kind_of(kind).unwrap()
+            );
+            let mut request: Request = CLIENT.read(&fs::read(example).unwrap()).unwrap();
+            let given: Vec<_> = request.files().map(|(name, _)| name).into_iter().collect();
+            assert_eq!(given, lists, "{request:?}");
         }
     }
 }

@@ -1,5 +1,6 @@
 use std::fs::{self, File, Permissions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -7,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use contracts::CLIENT;
+use contracts::{CLIENT, Failure, Response};
 use serde_json::{Value, json};
 
 use crate::executor::{origin, show_until};
@@ -229,12 +230,26 @@ fn a_program_that_cannot_use_its_directory_publishes_no_socket() {
 
 // what a program answers to the first line of a connection to one of its sockets
 fn answer(factory: &Factory, socket: &str, line: &str) -> Value {
+    answers(factory, socket, &format!("{line}\n")).remove(0)
+}
+
+// all that a program answers on a connection to one of its sockets, on which nothing comes after this text
+fn answers(factory: &Factory, socket: &str, text: &str) -> Vec<Value> {
     let channel = factory.path(&format!("run/factory/{socket}.sock"));
     let mut stream = UnixStream::connect(channel).unwrap();
-    writeln!(stream, "{line}").unwrap();
-    let mut answer = String::new();
-    BufReader::new(stream).read_line(&mut answer).unwrap();
-    serde_json::from_str(&answer).unwrap_or_else(|_| panic!("{socket} answered {answer:?}"))
+    let limit = Some(Duration::from_secs(10));
+    stream.set_write_timeout(limit).unwrap();
+    // a program that refuses a text takes no more of it, and one that neither takes it nor says so runs into the limit
+    if let Err(error) = stream.write_all(text.as_bytes()) {
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe, "{socket}: {error}");
+    }
+    stream.shutdown(Shutdown::Write).unwrap();
+    // where a part of the text was not taken, the connection ends with an error behind the answers
+    let lines = BufReader::new(stream).lines().map_while(Result::ok);
+    let answers = lines.map(|line| {
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("{socket} answered {line:?}"))
+    });
+    answers.collect()
 }
 
 #[test]
@@ -338,4 +353,156 @@ fn each_socket_greets_the_component_it_expects_and_refuses_any_other_first_line_
             )
         );
     }
+}
+
+#[test]
+fn a_request_that_cannot_be_read_is_refused_with_all_its_faults_at_both_sockets_that_take_one() {
+    let Some(factory) = Factory::start_processes("peers-requests") else {
+        return;
+    };
+    set_up(&factory);
+    let hello = CLIENT.hello("factory", env!("CARGO_PKG_VERSION"));
+    let hello = serde_json::to_string(&hello).unwrap();
+    // the refusal of the lines of a request, with its faults in the order of the alphabet
+    let refused = |socket: &str, lines: &str| {
+        let mut answers = answers(&factory, socket, &format!("{hello}\n{lines}"));
+        assert_eq!(answers.len(), 2, "{answers:?}");
+        let mut failure = answers[1]["refused"].take();
+        assert_eq!(failure["code"], "invalid-request", "{failure}");
+        assert_eq!(failure["retry_safe"], true);
+        let problems = failure["problems"].as_array_mut().unwrap();
+        problems.sort_by_key(|problem| problem["code"].to_string());
+        failure
+    };
+    let problem = |code: &str, field: Option<&str>, told: &str| json!({"code": code, "field": field, "description": told});
+    for socket in ["engine", "executor-control"] {
+        factory.note(&format!(
+            "The socket {socket}: a request with three faults, one of no kind and lines that are none."
+        ));
+        let three = r#"{"command":"name-harness-program","harness":5,"force":true}"#;
+        assert_eq!(
+            refused(socket, &format!("{three}\n"))["problems"],
+            json!([
+                problem(
+                    "invalid-value",
+                    Some("harness"),
+                    r#"the value is not of type "string""#
+                ),
+                problem("missing-field", Some("path"), "the field is required"),
+                problem("unknown-field", Some("force"), "there is no such field"),
+            ])
+        );
+        let kind = "it names no kind of this message";
+        for (lines, fault) in [
+            (
+                "{\"command\":\"delete-work\"}\n",
+                problem("invalid-value", Some("command"), kind),
+            ),
+            (
+                "no request\n",
+                problem("invalid-value", None, "expected ident at line 1 column 2"),
+            ),
+        ] {
+            let failure = refused(socket, lines);
+            assert_eq!(failure["problems"], json!([fault]));
+        }
+        let failure = refused(socket, "{\"command\":\"check-readiness\"}");
+        assert_eq!(failure["description"], "the peer closed the channel");
+        assert_eq!(failure["problems"], json!([]));
+
+        factory.note("A refusal and a content that are both larger than what the socket holds.");
+        let files = vec![json!({}); 1000];
+        let request = json!({"command": "add-skill", "skill": "review", "files": files});
+        let content = json!({"content": "A".repeat(4_000_000)});
+        let failure = refused(socket, &format!("{request}\n{content}\n"));
+        assert_eq!(failure["problems"].as_array().unwrap().len(), 2000);
+    }
+
+    factory.note("A filing whose files do not come as it says is refused as a whole.");
+    let filing = |first: usize| {
+        let files = json!([{"path": "a.txt", "bytes": first}, {"path": "b.txt", "bytes": 2}]);
+        let request = json!({"command": "file-work", "project": "bookshop", "flow": "quick",
+            "harness": "stand-in", "repositories": [], "request": "Draw it.", "attachments": files});
+        format!("{request}\n{{\"content\":\"YQ==\"}}\n")
+    };
+    let second = "{\"content\":\"YmI=\"}\n";
+    for (lines, at, told) in [
+        (
+            filing(2) + second,
+            0,
+            "the content of `a.txt`: its length in bytes is 1 and not 2",
+        ),
+        (
+            filing(1),
+            1,
+            "the content of `b.txt`: the peer closed the channel",
+        ),
+    ] {
+        let place = format!("attachments/{at}");
+        assert_eq!(
+            refused("engine", &lines)["problems"],
+            json!([problem("invalid-value", Some(&place), told)])
+        );
+    }
+    assert_eq!(factory.ok(&["work", "list", "--all"]), "");
+    let filed = answers(
+        &factory,
+        "engine",
+        &format!("{hello}\n{}{second}", filing(1)),
+    );
+    assert_eq!(filed[1]["ok"]["reply"], "work-filed", "{filed:?}");
+    let read = |name: &str| {
+        let path = format!("factory/attachments/request/{name}");
+        factory.ok(&["work", "read", "w1", &path])
+    };
+    assert_eq!([read("a.txt"), read("b.txt")], ["a", "bb"]);
+}
+
+#[test]
+fn a_command_tells_why_it_was_refused_also_where_its_files_were_still_on_their_way() {
+    let factory = Factory::without_programs("peers-early-refusal");
+    let large = File::create(factory.path("large.bin")).unwrap();
+    large.set_len(contracts::FILE_LIMIT).unwrap();
+    let channel = factory.path("run/factory/engine.sock");
+    let listener = contracts::bind_private(&channel).unwrap();
+    let own = CLIENT.hello("factory-engine", env!("CARGO_PKG_VERSION"));
+    // an engine that reads the first line of a request, and then closes the connection with an answer or with none
+    let told = |answer: Option<Response>| {
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                loop {
+                    let (stream, _) = listener.accept().unwrap();
+                    let opened = contracts::greet(stream, "factory", &CLIENT, &own);
+                    let Ok(Some((mut reader, mut writer))) = opened else {
+                        return;
+                    };
+                    reader.read_line(&mut String::new()).unwrap();
+                    if let Some(answer) = &answer {
+                        contracts::write_message(&mut writer, answer).unwrap();
+                    }
+                }
+            });
+            let remark = ["work", "remark", "w1", "See it.", "--attach", "large.bin"];
+            let run = factory.run(&remark);
+            // a connection with no hello ends the engine, also where the command never came to it
+            let _ = UnixStream::connect(&channel);
+            assert_eq!(run.status, 1);
+            run.stderr
+        })
+    };
+    factory.note("The engine refuses the first line while 27 MB are on their way.");
+    let refusal = told(Some(Response::Refused(Failure {
+        code: "invalid-request".into(),
+        description: "one fault".into(),
+        retry_safe: true,
+        problems: Vec::new(),
+    })));
+    assert_eq!(refusal, "factory: refused (invalid-request): one fault\n");
+    factory.note("It goes with no word.");
+    let lost = told(None);
+    assert!(
+        lost.starts_with("factory: refused (connection-lost): the content of `large.bin`: ")
+            && lost.ends_with("; the command may or may not have been applied\n"),
+        "{lost}"
+    );
 }

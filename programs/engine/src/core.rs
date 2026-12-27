@@ -723,7 +723,7 @@ impl Core {
                 Reply::Done
             }
             Request::Retry { work, rounds } => {
-                factory.retry(&work, rounds)?;
+                factory.retry(&work, rounds.map(NonZeroU32::get))?;
                 Reply::Done
             }
             Request::Back {
@@ -1054,6 +1054,32 @@ mod tests {
         match core.handle(Request::ShowHarness { harness }) {
             Response::Ok(Reply::Harness(view)) => view.sessions_running,
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_request_takes_the_numbers_that_a_flow_and_a_harness_take_themselves() {
+        let request = |fields: &str| {
+            let line = format!("{{\"command\":{fields}}}\n");
+            contracts::receive_request(&mut line.as_bytes()).is_ok()
+        };
+        for (number, right) in [
+            ("-1", false),
+            ("0", false),
+            ("1", true),
+            ("4294967295", true),
+            ("4294967296", false),
+        ] {
+            let flow = format!("flow quick\nrounds {number}\nsession Build class=standard\n");
+            let harness = format!(
+                r#"{{"name": "kilo", "title": "Kilo", "program": "kilo", "login": [], "session_limit": {number}, "versions": ["1.0.0"]}}"#
+            );
+            assert_eq!(domain::Flow::parse(&flow).is_ok(), right, "{number}");
+            let harness = sessions::AcpConfiguration::read(&harness);
+            assert_eq!(harness.is_ok(), right, "{number}");
+            let rounds = format!(r#""retry","work":"w1","rounds":{number}"#);
+            let limit = format!(r#""set-harness-limit","harness":"kilo","limit":{number}"#);
+            assert_eq!([rounds, limit].map(|fields| request(&fields)), [right; 2]);
         }
     }
 

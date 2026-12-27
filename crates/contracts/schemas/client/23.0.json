@@ -108,6 +108,559 @@
           "additionalProperties": false
         }
       ]
+    },
+    "RepositoryChoice": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "writable": { "type": "boolean" },
+        "base": {
+          "description": "the base branch for this work in place of the project's default",
+          "type": ["string", "null"]
+        }
+      },
+      "required": ["name", "writable"],
+      "additionalProperties": false
+    },
+    "RepositorySetting": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "address": { "type": "string" },
+        "base": { "type": "string" }
+      },
+      "required": ["name", "address", "base"],
+      "additionalProperties": false
+    },
+    "ClassEntry": {
+      "description": "the model of a class exactly as the harness takes it; with no effort the harness runs it on its default",
+      "type": "object",
+      "properties": {
+        "model": { "type": "string" },
+        "effort": { "type": ["string", "null"] }
+      },
+      "required": ["model"],
+      "additionalProperties": false
+    },
+    "Keep": { "type": "string", "enum": ["project", "all"] },
+    "SentFile": {
+      "description": "a file that a request carries: one of a skill by its path inside it, or an attachment by its name",
+      "type": "object",
+      "properties": {
+        "path": { "type": "string" },
+        "bytes": {
+          "description": "the length of the content, which follows the request on a line of its own",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": ["path", "bytes"],
+      "additionalProperties": false
+    },
+    "SentContent": {
+      "description": "The line after a request that carries the content of one file. There is one for each, in the order of the files in the text of the request.",
+      "type": "object",
+      "properties": {
+        "content": {
+          "description": "base64 text in the standard alphabet with padding",
+          "type": "string"
+        }
+      },
+      "required": ["content"],
+      "additionalProperties": false
+    },
+    "Request": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "add-project" },
+            "project": { "type": "string" },
+            "repositories": {
+              "type": "array",
+              "items": { "$ref": "#/definitions/RepositorySetting" }
+            },
+            "forbidden": { "type": "array", "items": { "type": "string" } }
+          },
+          "required": ["command", "project", "repositories", "forbidden"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "set-repository" },
+            "project": { "type": "string" },
+            "repository": { "$ref": "#/definitions/RepositorySetting" }
+          },
+          "required": ["command", "project", "repository"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "set-forbidden" },
+            "project": { "type": "string" },
+            "forbidden": { "type": "array", "items": { "type": "string" } }
+          },
+          "required": ["command", "project", "forbidden"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "set-toolchains" },
+            "project": { "type": "string" },
+            "toolchains": { "type": "array", "items": { "type": "string" } }
+          },
+          "required": ["command", "project", "toolchains"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "set-host-tools" },
+            "project": { "type": "string" },
+            "host_tools": { "type": "array", "items": { "type": "string" } }
+          },
+          "required": ["command", "project", "host_tools"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "set-harness" },
+            "project": { "type": "string" },
+            "harness": { "type": "string" },
+            "checking_harness": { "type": ["string", "null"] }
+          },
+          "required": ["command", "project", "harness"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "set-default-flow" },
+            "project": { "type": "string" },
+            "flow": { "type": ["string", "null"] }
+          },
+          "required": ["command", "project"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "show-project" },
+            "project": { "type": "string" }
+          },
+          "required": ["command", "project"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "add-flow" },
+            "project": { "type": ["string", "null"] },
+            "text": { "type": "string" }
+          },
+          "required": ["command", "text"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "show-flow" },
+            "flow": { "type": "string" },
+            "project": { "type": ["string", "null"] }
+          },
+          "required": ["command", "flow"],
+          "additionalProperties": false
+        },
+        {
+          "description": "the owner's default flow",
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "set-owner-default-flow" },
+            "flow": { "type": "string" }
+          },
+          "required": ["command", "flow"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "add-skill" },
+            "project": { "type": ["string", "null"] },
+            "skill": { "type": "string" },
+            "files": { "type": "array", "items": { "$ref": "#/definitions/SentFile" } }
+          },
+          "required": ["command", "skill", "files"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "list-skills" },
+            "project": { "type": ["string", "null"] }
+          },
+          "required": ["command"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "set-instructions" },
+            "project": { "type": "string" },
+            "repository": { "type": "string" },
+            "text": { "type": "string" }
+          },
+          "required": ["command", "project", "repository", "text"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "add-standing-answer" },
+            "project": { "type": ["string", "null"] },
+            "text": { "type": "string" }
+          },
+          "required": ["command", "text"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "list-standing-answers" },
+            "project": { "type": ["string", "null"] }
+          },
+          "required": ["command"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "remove-standing-answer" },
+            "id": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 }
+          },
+          "required": ["command", "id"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "file-work" },
+            "project": { "type": "string" },
+            "flow": { "type": ["string", "null"] },
+            "harness": { "type": ["string", "null"] },
+            "earlier": { "type": ["string", "null"] },
+            "repositories": {
+              "type": "array",
+              "items": { "$ref": "#/definitions/RepositoryChoice" }
+            },
+            "request": { "type": "string" },
+            "attachments": { "type": "array", "items": { "$ref": "#/definitions/SentFile" } }
+          },
+          "required": ["command", "project", "repositories", "request", "attachments"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "show-work" },
+            "work": { "type": "string" }
+          },
+          "required": ["command", "work"],
+          "additionalProperties": false
+        },
+        {
+          "description": "the works that have not ended, and with `all` the ended ones as well",
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "list-works" },
+            "project": { "type": ["string", "null"] },
+            "all": { "type": "boolean" }
+          },
+          "required": ["command", "all"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "list-files" },
+            "work": { "type": "string" }
+          },
+          "required": ["command", "work"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "read-file" },
+            "work": { "type": "string" },
+            "path": { "type": "string" },
+            "step": { "type": ["string", "null"] },
+            "visit": {
+              "type": ["integer", "null"],
+              "format": "uint32",
+              "minimum": 0,
+              "maximum": 4294967295
+            }
+          },
+          "required": ["command", "work", "path"],
+          "additionalProperties": false
+        },
+        {
+          "description": "the files an unfinished step left on the executor, or the one at `path`",
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "unfinished-files" },
+            "work": { "type": "string" },
+            "path": { "type": ["string", "null"] }
+          },
+          "required": ["command", "work"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "export-work" },
+            "work": { "type": "string" }
+          },
+          "required": ["command", "work"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "answer" },
+            "work": { "type": "string" },
+            "text": { "type": "string" },
+            "keep": { "oneOf": [{ "$ref": "#/definitions/Keep" }, { "type": "null" }] },
+            "attachments": { "type": "array", "items": { "$ref": "#/definitions/SentFile" } }
+          },
+          "required": ["command", "work", "text", "attachments"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "consent" },
+            "work": { "type": "string" },
+            "passed": { "type": "boolean" },
+            "remark": { "type": ["string", "null"] },
+            "attachments": {
+              "description": "they go with the remark",
+              "type": "array",
+              "items": { "$ref": "#/definitions/SentFile" }
+            }
+          },
+          "required": ["command", "work", "passed", "attachments"],
+          "additionalProperties": false
+        },
+        {
+          "description": "a remark for the next session, which moves nothing",
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "remark" },
+            "work": { "type": "string" },
+            "text": { "type": "string" },
+            "attachments": { "type": "array", "items": { "$ref": "#/definitions/SentFile" } }
+          },
+          "required": ["command", "work", "text", "attachments"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "retry" },
+            "work": { "type": "string" },
+            "rounds": {
+              "type": ["integer", "null"],
+              "format": "uint32",
+              "minimum": 1,
+              "maximum": 4294967295
+            }
+          },
+          "required": ["command", "work"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "back" },
+            "work": { "type": "string" },
+            "to": { "type": "string" },
+            "remark": { "type": "string" },
+            "attachments": { "type": "array", "items": { "$ref": "#/definitions/SentFile" } }
+          },
+          "required": ["command", "work", "to", "remark", "attachments"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "pass" },
+            "work": { "type": "string" }
+          },
+          "required": ["command", "work"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "end" },
+            "work": { "type": "string" }
+          },
+          "required": ["command", "work"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "change-flow" },
+            "work": { "type": "string" },
+            "flow": { "type": "string" },
+            "at": { "type": ["string", "null"] }
+          },
+          "required": ["command", "work", "flow"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "change-harness" },
+            "work": { "type": "string" },
+            "harness": { "type": "string" }
+          },
+          "required": ["command", "work", "harness"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "pending" },
+            "project": { "type": ["string", "null"] }
+          },
+          "required": ["command"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "list-flows" },
+            "project": { "type": ["string", "null"] },
+            "harness": { "type": ["string", "null"] }
+          },
+          "required": ["command"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "add-harness" },
+            "text": { "type": "string" }
+          },
+          "required": ["command", "text"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": { "command": { "type": "string", "const": "list-harnesses" } },
+          "required": ["command"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "show-harness" },
+            "harness": { "type": "string" }
+          },
+          "required": ["command", "harness"],
+          "additionalProperties": false
+        },
+        {
+          "description": "ends the hold of the harness, whose login the owner made work again",
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "resume-harness" },
+            "harness": { "type": "string" }
+          },
+          "required": ["command", "harness"],
+          "additionalProperties": false
+        },
+        {
+          "description": "with no `limit` the owner withdraws the one set before",
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "set-harness-limit" },
+            "harness": { "type": "string" },
+            "limit": {
+              "type": ["integer", "null"],
+              "format": "uint32",
+              "minimum": 1,
+              "maximum": 4294967295
+            }
+          },
+          "required": ["command", "harness"],
+          "additionalProperties": false
+        },
+        {
+          "description": "with no `entry` the owner withdraws the one set before",
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "set-harness-class" },
+            "harness": { "type": "string" },
+            "class": { "type": "string" },
+            "entry": { "oneOf": [{ "$ref": "#/definitions/ClassEntry" }, { "type": "null" }] }
+          },
+          "required": ["command", "harness", "class"],
+          "additionalProperties": false
+        },
+        {
+          "description": "Asks the engine to stop in its ordinary way. The connection stays open after the reply `stopping` until the program has exited, so a client that reads on learns of the end.",
+          "type": "object",
+          "properties": { "command": { "type": "string", "const": "stop-engine" } },
+          "required": ["command"],
+          "additionalProperties": false
+        },
+        {
+          "description": "for the control channel of the executor, as every one after it; the engine refuses them",
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "name-harness-program" },
+            "harness": { "type": "string" },
+            "path": { "type": "string" }
+          },
+          "required": ["command", "harness", "path"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": { "command": { "type": "string", "const": "check-readiness" } },
+          "required": ["command"],
+          "additionalProperties": false
+        },
+        {
+          "description": "Asks the executor to drain and to keep the stop intent of the owner. Its connection stays open as that of `stop-engine`, and an executor that is resumed before its end refuses the stop on it after all.",
+          "type": "object",
+          "properties": { "command": { "type": "string", "const": "stop-executor" } },
+          "required": ["command"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": { "command": { "type": "string", "const": "show-executor" } },
+          "required": ["command"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": { "command": { "type": "string", "const": "resume-executor" } },
+          "required": ["command"],
+          "additionalProperties": false
+        }
+      ]
     }
   }
 }

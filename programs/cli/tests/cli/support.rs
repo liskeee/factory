@@ -955,7 +955,7 @@ impl Factory {
         let channel = self.path("run/factory/engine.sock");
         let opened = contracts::connect(&channel, "engine", &CLIENT, &own);
         let (mut reader, mut writer) = opened.unwrap();
-        contracts::write_message(&mut writer, &request).unwrap();
+        contracts::send_request(&mut writer, request).unwrap();
         contracts::read_message(&mut reader).unwrap()
     }
 
