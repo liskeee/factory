@@ -14,12 +14,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Sha256, Store, git, seen};
+use crate::{STORE_FORMAT, Sha256, Store, format_at, git, seen};
 
 // the version of the form of the backup file
 const FORMAT: u32 = 1;
-// shortcut: the store holds no format of its own yet; read it from the backed-up commit once it does
-const STORE_FORMAT: u32 = 1;
 const BLOCK: usize = 512;
 const END: [u8; 2 * BLOCK] = [0; 2 * BLOCK];
 const BUNDLE: &str = "workspace.bundle";
@@ -226,7 +224,8 @@ impl Backup<'_> {
             format: FORMAT,
             made: self.made.into(),
             instance: self.instance.into(),
-            store_format: STORE_FORMAT,
+            // record 0 holds none, and every format begins with it
+            store_format: format_at(self.store, commit)?.unwrap_or(STORE_FORMAT),
             record: self.record,
             files,
         };
@@ -811,6 +810,7 @@ mod tests {
         // a bundle of a store on whose log no engine starts
         let store = root.join("old");
         fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("format"), "1\n").unwrap();
         fs::write(store.join("events.jsonl"), "{\"event\":\"old\"}\n").unwrap();
         for arguments in [
             &["init", "--quiet", "--initial-branch=main"][..],
@@ -824,6 +824,54 @@ mod tests {
         let told = refused(&listed(&[(BUNDLE, &bundle)]));
         let start = "its store cannot be read: record 1: ";
         assert!(told.starts_with(start), "{told}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_manifest_tells_the_format_that_the_store_had_at_the_record_of_the_backup() {
+        let root = std::env::temp_dir().join(format!("factory-formats-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let workspace = root.join("workspace");
+        let store = Store::open(&workspace).unwrap();
+        let event = domain::Event::FactorySuspended;
+        store.record(&[], &[], &[event], "suspend").unwrap();
+        // the record of a later engine
+        fs::write(workspace.join("format"), "2\n").unwrap();
+        git(
+            &workspace,
+            &["commit", "--quiet", "--all", "--message", "2"],
+        )
+        .unwrap();
+        // the empty record 0 holds none, and is the same in every format
+        for (record, format) in [(0, 1), (1, 1), (2, 2)] {
+            let file = root.join(format!("{record}.tar"));
+            let backup = Backup {
+                path: &file,
+                store: &workspace,
+                record,
+                made: "2026-12-01T10:15:00Z",
+                instance: "main",
+                configuration: &root.join("config"),
+            };
+            backup.make().unwrap();
+            let mut told = Vec::new();
+            let read = read(&mut File::open(&file).unwrap(), |name, _, content| {
+                if name == "manifest.json" {
+                    content.read_to_end(&mut told)?;
+                }
+                Ok(())
+            });
+            read.unwrap();
+            let manifest: Manifest = serde_json::from_slice(&told).unwrap();
+            assert_eq!(manifest.store_format, format, "record {record}");
+            let drafts = ["store", "settings"].map(|name| root.join(format!("{record}-{name}")));
+            match unpack(&file, "main", &drafts[0], &drafts[1]) {
+                Ok(_) => assert_eq!(format, 1),
+                Err(Unfit::TooNew(_)) => assert_eq!(format, 2),
+                Err(unfit) => panic!("{unfit:?}"),
+            }
+        }
+        drop(store);
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -217,7 +217,6 @@ pub enum Event {
         earlier: Option<String>,
         repositories: Vec<WorkRepository>,
         // the toolchains of the project when the work was filed
-        #[serde(default)]
         toolchains: Vec<String>,
     },
     StepEnded {
@@ -281,7 +280,7 @@ pub enum Event {
     WorkRetried {
         work: String,
         rounds: Option<u32>,
-        // the round limit from then on; the builds of stages 1 and 2 wrote none
+        // the round limit from then on, at that stop alone
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },

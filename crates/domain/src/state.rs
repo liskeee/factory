@@ -1174,12 +1174,10 @@ impl State {
                         let more = rounds.unwrap_or(1);
                         let rounds = if more == 1 { "round" } else { "rounds" };
                         work.command(Command::Retry, step, format!("{more} more {rounds}"));
-                        // the builds that wrote no limit raised that of the flow by the rounds
-                        // shortcut: the last ones of stage 2 counted from the rounds used, so a work that came to a
-                        // flow with fewer rounds gets a lower limit here than there; drop this reading once a store
-                        // with no format number is refused
-                        let raised = work.flow.rounds.saturating_add(more);
-                        work.flow.rounds = limit.unwrap_or(raised);
+                        work.flow.rounds = limit.ok_or_else(|| {
+                            let work = &work.id;
+                            format!("the retry of work `{work}` at its round limit names no limit")
+                        })?;
                         // the way back the limit held is taken now and uses one of the new rounds
                         work.rounds_used += 1;
                         work.enter(back);
@@ -1346,12 +1344,20 @@ mod tests {
         events
     }
 
-    // as a build of stage 2 recorded it, with no limit
-    fn retried(rounds: Option<u32>) -> Event {
+    // at any stop but the round limit
+    fn retried() -> Event {
+        Event::WorkRetried {
+            work: "w1".into(),
+            rounds: None,
+            limit: None,
+        }
+    }
+
+    fn retried_to(limit: u32, rounds: Option<u32>) -> Event {
         Event::WorkRetried {
             work: "w1".into(),
             rounds,
-            limit: None,
+            limit: Some(limit),
         }
     }
 
@@ -1444,7 +1450,7 @@ mod tests {
     #[test]
     fn a_retry_at_the_round_limit_gives_rounds_and_takes_the_way_back() {
         let mut events = reviews_not_passed(3);
-        events.push(retried(None));
+        events.push(retried_to(3, None));
         let work = fold(&events);
         assert_eq!(work.status, Status::Ready { step: 0 });
         assert_eq!((work.rounds_used, work.flow.rounds), (3, 3));
@@ -1457,25 +1463,16 @@ mod tests {
         events.push(ended(1, not_passed()));
         assert_eq!(fold(&events).status, stopped(1, StopReason::RoundLimit));
 
-        events.push(retried(Some(3)));
+        events.push(retried_to(6, Some(3)));
         let work = fold(&events);
         assert_eq!((work.rounds_used, work.flow.rounds), (4, 6));
-    }
-
-    #[test]
-    fn a_retry_with_more_rounds_than_the_limit_can_count_leaves_the_limit_at_its_top() {
-        let mut events = reviews_not_passed(3);
-        events.push(retried(Some(u32::MAX)));
-        let work = fold(&events);
-        assert_eq!(work.status, Status::Ready { step: 0 });
-        assert_eq!((work.rounds_used, work.flow.rounds), (3, u32::MAX));
     }
 
     #[test]
     fn a_retry_at_another_stop_runs_the_stopped_step_in_a_new_visit() {
         let mut events = filed();
         events.push(ended(0, not_passed()));
-        events.push(retried(None));
+        events.push(retried());
         let work = fold(&events);
         assert_eq!(work.status, Status::Ready { step: 0 });
         assert_eq!(work.visit(0), 2);
@@ -1664,7 +1661,7 @@ mod tests {
             lost: false,
         });
         let mut retried = reviews_not_passed(3);
-        retried.push(self::retried(None));
+        retried.push(retried_to(3, None));
         let mut back = reviews_not_passed(3);
         back.push(Event::WorkSentBack {
             work: "w1".into(),
@@ -1908,7 +1905,7 @@ mod tests {
             [Command::Retry, Command::Back, Command::End]
         );
 
-        events.push(retried(None));
+        events.push(retried());
         let work = fold(&events);
         assert_eq!(work.status, Status::Ready { step: 2 });
         assert_eq!(work.visit(2), 3, "the retry runs Wait for checks again");
@@ -2069,7 +2066,7 @@ mod tests {
         assert_eq!(work.visit(0), 1, "fresh starts belong to the visit");
         assert_eq!(work.sessions, [10, 30, 50], "each start by its time");
 
-        events.push(retried(None));
+        events.push(retried());
         let work = fold(&events);
         assert_eq!(work.fresh_starts, 0, "a new visit has its own fresh starts");
         assert_eq!(work.start_reason(0), StartReason::OwnerCommand);
@@ -2158,7 +2155,7 @@ mod tests {
             let work = fold(&events);
             assert_eq!(work.status, stopped(step, StopReason::Restored));
             assert!(work.session.is_none());
-            events.push(retried(None));
+            events.push(retried());
             let work = fold(&events);
             assert_eq!(work.status, Status::Ready { step });
             assert_eq!(work.visit(step), 2, "the step runs again as a new visit");
@@ -2307,7 +2304,7 @@ mod tests {
             ),
             (vec![ended(0, asked()), answered], AfterAnswer),
             (vec![ended(0, PASSED), ended(1, not_passed())], Round),
-            (vec![ended(0, not_passed()), retried(None)], OwnerCommand),
+            (vec![ended(0, not_passed()), retried()], OwnerCommand),
             (vec![ended(0, not_passed()), sent_back], OwnerCommand),
         ] {
             let mut events = filed_with(FLOW, Some("checking"));
@@ -2459,7 +2456,7 @@ mod tests {
                 cause: "none listed".into(),
             },
         });
-        events.push(retried(None));
+        events.push(retried());
         let work = fold(&events);
         assert_eq!(
             (work.status, work.ready_at),
@@ -2505,7 +2502,7 @@ mod tests {
                 },
                 false,
             ),
-            (retried(None), true),
+            (retried(), true),
             (ended(0, not_passed()), false),
             (
                 Event::WorkSentBack {
@@ -2561,7 +2558,7 @@ mod tests {
         assert_eq!(work.status, stopped(0, unknown.clone()));
         assert_eq!(work.fresh_starts, 0, "no fresh start was tried");
 
-        events.push(retried(None));
+        events.push(retried());
         let work = fold(&events);
         assert_eq!(work.status, Status::Ready { step: 0 });
         assert_eq!(work.visit(0), 2, "the retry begins a new visit");
@@ -3037,7 +3034,7 @@ mod tests {
                     file: "factory/remarks/9.md".into(),
                 });
                 events.push(harness_changed("kilo"));
-                events.push(retried(None));
+                events.push(retried());
                 let work = fold(&events);
                 assert_eq!(
                     (work.status.clone(), work.ready_at),
@@ -3076,7 +3073,7 @@ mod tests {
             },
             flow_changed(FIX, 0),
             ended(0, not_passed()),
-            retried(None),
+            retried(),
         ]);
         assert_eq!(fold(&events).start_reason(0), StartReason::OwnerCommand);
     }
@@ -3093,7 +3090,7 @@ mod tests {
                 open: Vec::new(),
             },
         });
-        events.push(retried(None));
+        events.push(retried());
         let work = fold(&events);
         assert_eq!(work.status, Status::Ready { step: 1 });
         assert_eq!(work.visit(1), 2, "the operation ran and runs again");
@@ -3251,28 +3248,19 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_sets_the_limit_it_names_and_one_of_an_older_build_raises_that_of_the_flow() {
+    fn a_retry_sets_the_limit_it_names_where_the_rounds_used_lie_above_that_of_the_flow() {
         // two rounds were used when the owner changed to a flow that allows one
         let shorter = FLOW.replace("rounds 2", "rounds 1");
         let mut events = reviews_not_passed(3);
         events.extend([flow_changed(&shorter, 1), ended(1, not_passed())]);
-        for (rounds, limit, counted) in [
-            (Some(2), None, (3, 3)),
-            (None, None, (4, 4)),
-            // the rounds alone would give 8
-            (Some(4), Some(9), (9, 9)),
-        ] {
+        for (rounds, limit) in [(Some(2), 4), (None, 5)] {
             assert_eq!(fold(&events).status, stopped(1, StopReason::RoundLimit));
-            events.push(Event::WorkRetried {
-                work: "w1".into(),
-                rounds,
-                limit,
-            });
+            events.push(retried_to(limit, rounds));
             while fold(&events).status == (Status::Ready { step: 0 }) {
                 events.extend([ended(0, PASSED), ended(1, not_passed())]);
             }
             let work = fold(&events);
-            assert_eq!((work.rounds_used, work.flow.rounds), counted);
+            assert_eq!((work.rounds_used, work.flow.rounds), (limit, limit));
         }
     }
 
@@ -3346,7 +3334,7 @@ mod tests {
             (&nothing, instructions, "no project `client`"),
             (&nothing, filed_nowhere.remove(0), "no project `client`"),
             (&ready, answered(), "work `w1` waits for no answer"),
-            (&ready, retried(None), "work `w1` is not stopped"),
+            (&ready, retried(), "work `w1` is not stopped"),
             (&ready, back(0), "work `w1` is not stopped"),
             (&ready, passed(), "work `w1` is not stopped"),
             (&ready, cleaned(), "work `w1` has not ended"),
@@ -3356,6 +3344,11 @@ mod tests {
                 "work `w1` does not wait for the owner",
             ),
             (&stopped, flow_changed(FIX, 2), "flow `fix` has no step 2"),
+            (
+                &stopped,
+                retried(),
+                "the retry of work `w1` at its round limit names no limit",
+            ),
             (&ended_work, ended_by_owner(), "work `w1` has ended"),
             (&ended_work, harness_changed("kilo"), "work `w1` has ended"),
         ];
@@ -3376,7 +3369,7 @@ mod tests {
             unfinished(0, true),
             stopped_at(0),
             answered(),
-            retried(None),
+            retried(),
             back(0),
             passed(),
             Event::RemarkSent {
@@ -3563,7 +3556,7 @@ mod tests {
         assert_eq!(left(&moved), build(1), "no session of Review started");
         moved.push(self::started(1, StartReason::FirstRun));
         assert_eq!(left(&moved), None);
-        events.push(retried(None));
+        events.push(retried());
         assert_eq!(
             left(&events),
             build(1),

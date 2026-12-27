@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+use crate::install::tree;
 use crate::session_limit::{filing, set_up};
 use crate::support::Factory;
 
@@ -38,6 +39,14 @@ fn owned(factory: &Factory, program: &str, directory: &str) -> String {
         ),
         _ => format!("{program}: another executor owns the state at {place}\n"),
     }
+}
+
+// what a program tells of a store that it refuses, behind its fault, where `kept` is the ending of the free place
+pub fn aside(factory: &Factory, store: &str, kept: &str) -> String {
+    let place = factory.path(store).display().to_string();
+    format!(
+        "nothing in it was changed, and after `mv -T '{place}' '{place}.{kept}'` the engine starts with a new store"
+    )
 }
 
 pub fn signal(pid: u32, signal: &str) {
@@ -205,6 +214,7 @@ fn an_engine_starts_on_no_log_it_cannot_read_and_says_so_in_one_line() {
     // an event of a later engine
     let log = r#"{"record":1,"at":5,"events":[{"event":"work-\u001b[2Jpaused","work":"w1"}]}"#;
     factory.write(&format!("{store}/events.jsonl"), &format!("{log}\n"));
+    factory.write(&format!("{store}/format"), "1\n");
     factory.git(store, &["init", "--quiet", "--initial-branch=main"]);
     factory.git(store, &["add", "--all"]);
     factory.git(
@@ -221,8 +231,72 @@ fn an_engine_starts_on_no_log_it_cannot_read_and_says_so_in_one_line() {
         factory.path(store).display()
     );
     assert!(told.starts_with(&start), "{told}");
-    let end = "; nothing in it was changed, and the owner may move the directory away for the engine to start with a new store\n";
-    assert!(told.ends_with(end), "{told}");
+    let end = format!("; {}\n", aside(&factory, store, "old"));
+    assert!(told.ends_with(&end), "{told}");
     assert_eq!(factory.git(store, &["status", "--porcelain"]), "");
     assert!(!factory.path(ENGINE_CHANNEL).exists());
+}
+
+#[test]
+fn a_store_without_a_format_version_is_refused_and_stays_until_the_owner_sets_it_aside() {
+    let mut factory = Factory::without_programs("store-unnumbered");
+    for (directory, file) in [
+        ("data/factory/credentials/hosting", "github.com"),
+        ("state/factory/works/w1", "notes.md"),
+    ] {
+        fs::create_dir_all(factory.path(directory)).unwrap();
+        factory.write(&format!("{directory}/{file}"), "of the earlier build\n");
+    }
+    let run = |command: &str| Command::new("sh").args(["-c", command]).output().unwrap();
+    let mut command = String::new();
+    for (kept, build, log) in [
+        (
+            "old",
+            "the proof of November 2026",
+            r#"{"record":1,"events":[{"event":"project-added","project":"shop"}]}"#,
+        ),
+        (
+            "old-2",
+            "a build that gave its store no format, whose log reads as one of today",
+            r#"{"record":1,"at":1798365300,"events":[{"event":"factory-suspended"}]}"#,
+        ),
+    ] {
+        factory.note(&format!("The store is of {build}."));
+        fs::create_dir_all(factory.path(&format!("{STORE}/works/w1"))).unwrap();
+        factory.write(&format!("{STORE}/events.jsonl"), &format!("{log}\n"));
+        factory.write(&format!("{STORE}/works/w1/request.md"), "Add alerts.\n");
+        factory.git(STORE, &["init", "--quiet", "--initial-branch=main"]);
+        factory.write(&format!("{STORE}/.git/factory.lock"), "");
+        factory.git(STORE, &["add", "--all"]);
+        let commit = ["commit", "--quiet", "--message", "record 1: a record"];
+        factory.git(STORE, &commit);
+        let before = tree(&factory);
+        let refused = factory.program("factory-engine").output().unwrap();
+        assert_eq!(refused.status.code(), Some(1));
+        let told = format!(
+            "factory-engine: cannot open the store at {}: it has no format version, so an early build or another program made it, and this engine reads format 1 alone; {}\n",
+            factory.path(STORE).display(),
+            aside(&factory, STORE, kept)
+        );
+        assert_eq!(String::from_utf8(refused.stderr).unwrap(), told);
+        assert_eq!(tree(&factory), before);
+
+        factory.note("The owner gives the command that the engine named.");
+        command = told.split('`').nth(1).unwrap().to_string();
+        assert!(run(&command).status.success());
+        let held = tree(&factory);
+        assert!(!held.contains_key(STORE));
+        assert!(held.contains_key(&format!("{STORE}.{kept}/works/w1/request.md")));
+        assert!(held.contains_key("data/factory/credentials/hosting/github.com"));
+    }
+
+    factory.note(
+        "The engine starts with a new store, which the command given once more leaves where it is.",
+    );
+    factory.spawn("factory-engine", &[], ENGINE_CHANNEL);
+    assert!(works(&factory).is_empty());
+    let before = tree(&factory);
+    assert!(before.contains_key(&format!("{STORE}.old/works/w1/request.md")));
+    assert!(!run(&command).status.success());
+    assert_eq!(tree(&factory), before);
 }

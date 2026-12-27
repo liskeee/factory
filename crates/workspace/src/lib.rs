@@ -17,6 +17,12 @@ pub use backup::{Backup, Fault, Unfit, read as read_backup, unpack};
 pub use sha256::Sha256;
 
 const EVENTS_FILE: &str = "events.jsonl";
+const FORMAT_FILE: &str = "format";
+// The format of the store that this engine writes, and the only one it reads. Every change after which this engine, or
+// the one before it, would read a log otherwise raises it: a new or another event, field or value, a stricter parser,
+// another transition of the fold, and a stricter reading of a flow or of a harness configuration. The sample in
+// `tests/format_1` holds what this one reads, and what its fold makes of it.
+pub(crate) const STORE_FORMAT: u32 = 1;
 const LOCK_FILE: &str = "factory.lock";
 // the message of the commit that begins a store and holds no log
 const OPENING: &str = "record 0: open the store";
@@ -211,6 +217,12 @@ impl Store {
             }
             fs::write(target, content)?;
         }
+        // once, with the first record: on a full disk one written anew would stay cut, and no file be read until there
+        // is room
+        let format = self.root.join(FORMAT_FILE);
+        if !format.exists() {
+            fs::write(format, format!("{STORE_FORMAT}\n"))?;
+        }
         let record = self.records()?.last().map_or(0, |(record, ..)| *record) + 1;
         let at = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -321,9 +333,20 @@ fn take(lock: &File) -> io::Result<()> {
 pub fn look(root: &Path) -> io::Result<Option<State>> {
     seen(root).map_err(|error| match error.kind() {
         // of a fault of the store alone: a system or a Git that did not do its part has another kind
-        io::ErrorKind::Other => io::Error::other(format!(
-            "{error}; nothing in it was changed, and the owner may move the directory away for the engine to start with a new store"
-        )),
+        io::ErrorKind::Other => {
+            // A free place: `mv` would put the store into a directory that is there, and the engine that opens this one
+            // again would remove it. With `-T` the command also moves nothing when it is given once more.
+            let mut kept = root.with_added_extension("old");
+            let mut next = 2;
+            while fs::symlink_metadata(&kept).is_ok() {
+                kept = root.with_added_extension(format!("old-{next}"));
+                next += 1;
+            }
+            let (place, kept) = (root.display(), kept.display());
+            io::Error::other(format!(
+                "{error}; nothing in it was changed, and after `mv -T '{place}' '{kept}'` the engine starts with a new store"
+            ))
+        }
         _ => error,
     })
 }
@@ -348,6 +371,18 @@ fn seen(root: &Path) -> io::Result<Option<State>> {
     let events = match message.trim_end() {
         OPENING => Vec::new(),
         _ => {
+            // before the log, whose form it tells
+            let format = format_at(root, "HEAD")?;
+            if format != Some(STORE_FORMAT) {
+                return Err(io::Error::other(match format {
+                    Some(format) => format!(
+                        "its format is {format}, and this engine reads {STORE_FORMAT}: update the engine, or restore a backup of format {STORE_FORMAT} with `factory restore <file>`"
+                    ),
+                    None => format!(
+                        "it has no format version, so an early build or another program made it, and this engine reads format {STORE_FORMAT} alone"
+                    ),
+                }));
+            }
             let log = format!("HEAD:{EVENTS_FILE}");
             let log = git_output(root, Stdio::null(), &["cat-file", "blob", &log])?;
             parsed(&log)?
@@ -361,6 +396,23 @@ fn seen(root: &Path) -> io::Result<Option<State>> {
         Some((record, fault)) => Err(io::Error::other(format!("record {record}: {fault}"))),
         None => Ok(Some(state)),
     }
+}
+
+// The format of the store that the commit holds. Record 0 holds none, and no build before the first format wrote one.
+fn format_at(root: &Path, commit: &str) -> io::Result<Option<u32>> {
+    let listed = git(root, &["ls-tree", commit, "--", FORMAT_FILE])?;
+    if listed.is_empty() {
+        return Ok(None);
+    }
+    let format = format!("{commit}:{FORMAT_FILE}");
+    let told = git(root, &["cat-file", "blob", &format])?;
+    let told = told.trim_end();
+    let unread = |_| {
+        io::Error::other(format!(
+            "its format is `{told}`, which this engine cannot read"
+        ))
+    };
+    told.parse().map(Some).map_err(unread)
 }
 
 // The events of a log, each with the number and the time of its record.
@@ -562,6 +614,8 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
         path
     }
+
+    const UNNUMBERED: &str = "it has no format version, so an early build or another program made it, and this engine reads format 1 alone;";
 
     fn removed(id: u32) -> Event {
         Event::StandingAnswerRemoved { id }
@@ -961,46 +1015,69 @@ mod tests {
         };
         let known = r#"{"event":"standing-answer-removed","id":1}"#;
         let first = line(1, known);
-        for (name, log, fault) in [
+        for (name, format, log, fault) in [
             (
                 "unknown-event",
+                Some("1"),
                 first.clone() + &line(2, r#"{"event":"work-paused","work":"w1"}"#),
                 "record 2: unknown variant `work-paused`, expected one of `project-set`, ",
             ),
             (
                 "proof",
+                None,
                 r#"{"record":1,"events":[{"event":"project-added","project":"shop"}]}"#.to_string()
                     + "\n",
-                "record 1: unknown variant `project-added`, expected one of `project-set`, ",
+                UNNUMBERED,
+            ),
+            ("unnumbered", None, first.clone(), UNNUMBERED),
+            (
+                "newer",
+                Some("2"),
+                "a log of another form\n".into(),
+                "its format is 2, and this engine reads 1: update the engine, or restore a backup of format 1 with `factory restore <file>`;",
+            ),
+            (
+                "word",
+                Some("one"),
+                first.clone(),
+                "its format is `one`, which this engine cannot read;",
             ),
             (
                 "no-time",
+                Some("1"),
                 format!("{{\"record\":1,\"events\":[{known}]}}\n"),
                 "record 1: missing field `at` at line 1 column ",
             ),
             (
                 "gap",
+                Some("1"),
                 first.clone() + &line(3, known),
                 "record 2: record 3 stands in its place;",
             ),
             (
                 "no-event",
+                Some("1"),
                 first.clone() + &line(2, ""),
                 "record 2: it holds no event;",
             ),
             (
                 "cut-line",
+                Some("1"),
                 first.clone() + &line(2, known)[..20],
                 "record 2: EOF while parsing ",
             ),
             (
                 "no-work",
+                Some("1"),
                 first.clone() + &line(2, r#"{"event":"work-ended","work":"w9"}"#),
                 "record 2: no work `w9`;",
             ),
         ] {
             let root = made(name, true);
             commit(&root, OPENING);
+            if let Some(format) = format {
+                fs::write(root.join("format"), format!("{format}\n")).unwrap();
+            }
             fs::write(root.join(EVENTS_FILE), log).unwrap();
             commit(&root, "record 1: by hand");
             // what the engine that wrote it had not recorded yet
@@ -1021,8 +1098,7 @@ mod tests {
         fs::write(root.join("notes.md"), "kept").unwrap();
         commit(&root, "notes of the owner");
         fs::write(root.join("notes.md"), "not yet committed").unwrap();
-        let fault = "git cat-file blob HEAD:events.jsonl failed: fatal: path 'events.jsonl' does not exist in 'HEAD';";
-        cases.push((root, fault));
+        cases.push((root, UNNUMBERED));
         let root = made("no-branch", true);
         commit(&root, OPENING);
         fs::write(root.join(".git/refs/heads/main"), "").unwrap();
@@ -1060,12 +1136,38 @@ mod tests {
                 let told = refusal(&root);
                 let place = format!("cannot open the store at {}: ", root.display());
                 assert!(told.starts_with(&(place + fault)), "{told}");
-                let may = "; nothing in it was changed, and the owner may move the directory away for the engine to start with a new store";
-                assert!(told.ends_with(may), "{told}");
+                let may = format!(
+                    "; nothing in it was changed, and after `mv -T '{0}' '{0}.old'` the engine starts with a new store",
+                    root.display()
+                );
+                assert!(told.ends_with(&may), "{told}");
                 assert!(everything(&root) == before, "{told}");
             }
             fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn a_store_holds_its_format_from_its_first_record_on() {
+        let root = temporary("format");
+        drop(Store::open(&root).unwrap());
+        assert_eq!(git(&root, &["ls-tree", "-r", "HEAD"]).unwrap(), "");
+        let store = Store::open(&root).unwrap();
+        // the file is written once, with the first record
+        let written = [1, 2].map(|id| {
+            store.record(&[], &[], &[removed(id)], "a record").unwrap();
+            let format = fs::metadata(root.join("format")).unwrap();
+            format.modified().unwrap()
+        });
+        assert_eq!(written[0], written[1]);
+        assert_eq!(store.read_at(0, "format").unwrap(), None);
+        for record in [1, 2] {
+            let format = store.read_at(record, "format").unwrap();
+            assert_eq!(format.unwrap(), b"1\n", "record {record}");
+        }
+        drop(store);
+        assert_eq!(numbers(&Store::open(&root).unwrap()), [1, 2]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

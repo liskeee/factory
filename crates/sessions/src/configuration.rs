@@ -416,6 +416,25 @@ mod tests {
         assert_eq!(configuration.capabilities(), [Capability::Remark]);
     }
 
+    // Neither the fold nor the store reads the text of a configuration: one in the log that this parser refuses would
+    // leave its harness out without a word.
+    #[test]
+    fn the_configuration_in_the_log_of_a_store_of_format_1_is_read() {
+        let log = include_str!("../../workspace/tests/format_1/events.jsonl");
+        let records = log.lines().map(|line| serde_json::from_str(line).unwrap());
+        let events = records.flat_map(|record: Value| record["events"].as_array().unwrap().clone());
+        let texts = events.filter(|event| event["event"] == "harness-added");
+        let read: Vec<_> = texts
+            .map(|event| AcpConfiguration::read(event["text"].as_str().unwrap()).unwrap())
+            .collect();
+        assert_eq!(read.len(), 1);
+        // it leaves no field out
+        let told = format!("{:#?}", read[0]);
+        let empty = [": None", ": []", ": {}", ": false"].map(|value| told.matches(value).count());
+        // the efforts of the two classes that set none
+        assert_eq!(empty, [2, 0, 0, 0], "{told}");
+    }
+
     #[test]
     fn an_unknown_field_or_a_missing_one_is_the_sentence_of_the_reader() {
         let unknown = faults(&with(r#""capabilities": []"#));

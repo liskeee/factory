@@ -213,6 +213,7 @@ fn a_program_that_cannot_use_its_directory_publishes_no_socket() {
     let store = "data/factory/workspace";
     fs::create_dir_all(factory.path(store)).unwrap();
     factory.git(store, &["init", "--quiet", "--initial-branch=main"]);
+    factory.write(&format!("{store}/format"), "1\n");
     factory.write(&format!("{store}/events.jsonl"), "no event\n");
     factory.git(store, &["add", "--all"]);
     factory.git(store, &["commit", "--quiet", "--message", "a record"]);

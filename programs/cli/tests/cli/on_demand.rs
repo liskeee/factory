@@ -13,6 +13,7 @@ use crate::lifecycle::{
     PASSED, RESUMED, STOPS, executor_status, held, intent, let_go, running,
 };
 use crate::session_limit::{filing, set_up};
+use crate::store::aside;
 use crate::support::Factory;
 
 const ADD: [&str; 7] = [
@@ -219,6 +220,24 @@ fn an_engine_that_cannot_come_up_is_told_within_seconds_and_in_words() {
     refused(&failed("engine"));
     soon(asked);
     drop(lock);
+
+    factory.note(
+        "The store is of a later format. The journal says so, with the command that the owner gives.",
+    );
+    let store = "data/factory/workspace";
+    factory.write(&format!("{store}/format"), "2\n");
+    factory.git(store, &["add", "--all"]);
+    factory.git(store, &["commit", "--quiet", "--message", "a record"]);
+    let start = ["engine", "start"];
+    assert_refused(&factory, &start, "engine-unreachable", &failed("engine"));
+    let journal = fs::read_to_string(factory.path("factory-engine.log")).unwrap();
+    let end = format!("{}\n", aside(&factory, store, "old"));
+    assert!(journal.ends_with(&end), "{journal}");
+    let command = end.split('`').nth(1).unwrap();
+    let moved = Command::new("sh").args(["-c", command]).status().unwrap();
+    assert!(moved.success());
+    assert_eq!(factory.ok(&start), "started the engine\n");
+    factory.kill_service(ENGINE);
     calls(&factory);
 
     factory.note("The service manager of the user cannot be asked.");

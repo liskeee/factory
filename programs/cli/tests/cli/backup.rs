@@ -20,7 +20,7 @@ use crate::lifecycle::{
 use crate::receipts::{ONE, OTHER, last_events, log, look_up, receipt, refusal, under};
 use crate::restored::next_second;
 use crate::session_limit::{filing, set_up};
-use crate::store::{ENGINE_CHANNEL, STORE};
+use crate::store::{ENGINE_CHANNEL, STORE, aside};
 use crate::support::{Factory, identified, read};
 
 // A bundle waits until the scenario writes `scenes/go`, and fails after half a minute: a request of the scenario that
@@ -1197,6 +1197,54 @@ fn a_work_goes_on_from_a_restored_backup_once_the_owner_answers_and_resumes_the_
     factory.ok(&["executor", "resume"]);
     let shown = show_work_until(&factory, "w1", AT_APPROVE);
     assert!(shown.contains("  Build visit 2: passed"), "{shown}");
+    let ended = factory.exits(0, &["consent", "w1", "pass", "--wait"]);
+    assert!(ended.contains("status: ended\n"), "{ended}");
+}
+
+#[test]
+fn the_backup_made_before_an_update_brings_the_works_back_from_a_store_of_a_later_format() {
+    let Some(mut factory) = started("restore-format") else {
+        return;
+    };
+    scene_of(&factory, "w1", 1, PASSED);
+    factory.ok(&filing("quick", "stand-in", false));
+    let stood = show_work_until(&factory, "w1", AT_APPROVE);
+    factory.ok(&["backup", "copy.tar"]);
+    for program in ["engine", "executor"] {
+        factory.ok(&[program, "stop", "--wait"]);
+    }
+
+    factory.note("The engine of the update raised the format of the store and was stopped. The one of the build before it reads the older format alone.");
+    factory.write(&format!("{STORE}/format"), "2\n");
+    let commit = ["commit", "--quiet", "--all", "--message", "record 5: later"];
+    factory.git(STORE, &commit);
+    let before = tree(&factory);
+    let refused = factory.program(ENGINE).output().unwrap();
+    assert_eq!(refused.status.code(), Some(1));
+    let told = format!(
+        "factory-engine: cannot open the store at {}: its format is 2, and this engine reads 1: update the engine, or restore a backup of format 1 with `factory restore <file>`; {}\n",
+        factory.path(STORE).display(),
+        aside(&factory, STORE, "old")
+    );
+    assert_eq!(String::from_utf8(refused.stderr).unwrap(), told);
+    assert_eq!(tree(&factory), before);
+
+    factory.note("The owner restores the backup that he made before the update, and the works stand as they stood.");
+    let replaced = restored(&factory, "copy.tar");
+    assert_eq!(
+        read(&factory.path(&format!("{}/format", replaced[0]))),
+        "2\n"
+    );
+    factory.start_again(EXECUTOR);
+    factory.ok(&["executor", "resume"]);
+    factory.start_again(ENGINE);
+    let shown = factory.ok(&["work", "show", "w1"]);
+    // the time of a work that waits goes on
+    let [shown, stood] = [&shown, &stood].map(|told| {
+        let lines = told.lines().filter(|line| !line.starts_with("work time: "));
+        lines.collect::<Vec<_>>()
+    });
+    assert_eq!(shown, stood);
     let ended = factory.exits(0, &["consent", "w1", "pass", "--wait"]);
     assert!(ended.contains("status: ended\n"), "{ended}");
 }

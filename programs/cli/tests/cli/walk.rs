@@ -610,6 +610,18 @@ fn a_limit_of_three_rounds_stops_at_the_fourth_red_and_the_owner_answers_the_sto
     red_round(stand_in);
     let stopped = factory.exits(11, &["work", "retry", "w1", "--rounds", "2", "--wait"]);
     assert!(stopped.contains("rounds used: 6 of 6"), "{stopped}");
+    factory.note(
+        "The owner gives more rounds than the limit can count, which leaves the limit at its top.",
+    );
+    stand_in.then("Build", question("Which lint?", "the strict one"));
+    let most = u32::MAX.to_string();
+    let waits = factory.exits(10, &["work", "retry", "w1", "--rounds", &most, "--wait"]);
+    assert!(
+        waits.contains(&format!("rounds used: 7 of {most}")),
+        "{waits}"
+    );
+    red_round(stand_in);
+    factory.exits(11, &changed);
 
     factory
         .note("The owner passes the step against its red checks, and the work walks to its end.");
