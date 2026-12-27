@@ -1308,6 +1308,7 @@ mod tests {
         Order::RunSession(RunSession {
             order: RunSessionOrder::RunSession,
             work: "w1".into(),
+            filed_at: 1,
             step: "Build".into(),
             visit: 1,
             sessions: vec![7],

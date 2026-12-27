@@ -44,6 +44,7 @@ pub enum Task {
     Step(Box<StepRequest>),
     CleanUp {
         work: String,
+        filed_at: u64,
         repositories: Vec<StepRepository>,
         cancelled: bool,
         before_restore: bool,
@@ -267,6 +268,7 @@ impl Core {
             self.in_flight.insert(work.id.clone(), None);
             return Some(Task::CleanUp {
                 work: work.id.clone(),
+                filed_at: work.filed_at,
                 cancelled: work.status == Status::Ended { by_owner: true },
                 before_restore: state.ended_before_restore(work),
                 repositories: work
@@ -525,13 +527,13 @@ impl Core {
         Some(state.work(work).is_some_and(holds))
     }
 
-    // the step and the visit whose files rest on the executor, if any, and the starts of the sessions of the work
-    pub fn unfinished_step(&self, work: &str) -> Result<Option<(String, u32, Vec<u64>)>, Refusal> {
+    // the step and the visit whose files rest on the executor, if any, and the work
+    pub fn unfinished_step(&self, work: &str) -> Result<Option<(String, u32, Work)>, Refusal> {
         let state = self.factory.state()?;
         let known = state.work(work).ok_or_else(|| unknown_work(work))?;
         Ok(known
             .unfinished_step()
-            .map(|(step, visit)| (step.to_string(), visit, known.sessions.clone())))
+            .map(|(step, visit)| (step.to_string(), visit, known.clone())))
     }
 
     fn reply(&mut self, request: Request) -> Result<Reply, Refusal> {
@@ -1488,6 +1490,25 @@ exit 1";
             "the engine looks again after a while, not at once"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_the_machine_gets_of_a_work_carries_the_time_of_its_filing() {
+        let (root, mut core) = core_with_w1("time-of-the-filing");
+        let state = core.factory.state().unwrap();
+        let filed_at = state.work("w1").unwrap().filed_at;
+        assert!(filed_at > 0);
+        let request = step(&mut core).expect("the step of w1 is due");
+        assert_eq!(request.filed_at, filed_at);
+        let request = core.record_start(&request, &[]).unwrap();
+        assert_eq!(request.filed_at, filed_at);
+        core.handle(Request::End { work: "w1".into() });
+        core.finish(&request, Ok(passed()));
+        let Some(Task::CleanUp { filed_at: of, .. }) = core.next_task() else {
+            panic!("the owner ended w1");
+        };
+        assert_eq!(of, filed_at);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

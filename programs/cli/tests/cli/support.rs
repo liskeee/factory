@@ -284,7 +284,14 @@ impl Machine for StandIn {
         }
     }
 
-    fn end_work(&self, work: &str, _: &[StepRepository], cancelled: bool, _: bool) -> Vec<String> {
+    fn end_work(
+        &self,
+        work: &str,
+        _: u64,
+        _: &[StepRepository],
+        cancelled: bool,
+        _: bool,
+    ) -> Vec<String> {
         if self.running.lock().unwrap().contains(work) {
             self.fault(format!(
                 "the engine cleaned {work} up while a step of it ran"

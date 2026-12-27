@@ -66,6 +66,8 @@ pub enum Start {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StepRequest {
     pub work: String,
+    // it tells the work from one that another store gave the same number
+    pub filed_at: u64,
     pub project: String,
     pub harness: String,
     // the text of the configuration of a harness the owner added
@@ -151,6 +153,7 @@ pub trait Machine: Send + Sync {
     fn end_work(
         &self,
         _work: &str,
+        _filed_at: u64,
         _repositories: &[StepRepository],
         _cancelled: bool,
         _before_restore: bool,
@@ -173,7 +176,7 @@ pub trait Machine: Send + Sync {
     }
 
     fn unfinished_files(&self) -> UnfinishedFiles {
-        Arc::new(|_, _, _| Err("this machine keeps no files of an unfinished step".into()))
+        Arc::new(|_, _, _, _| Err("this machine keeps no files of an unfinished step".into()))
     }
 }
 
@@ -181,11 +184,13 @@ pub type Stopper = Arc<dyn Fn(&str) + Send + Sync>;
 // the last running total of tokens of the running session of a work, as the machine last heard it
 pub type RunningTotal = Arc<dyn Fn(&str) -> Option<u64> + Send + Sync>;
 
-// the files of steps an unfinished step of a work left on the machine, where the last session there is one of these
-// starts, and the content of the one named, if it is there; the outer error is a machine that cannot be reached
+// the files of steps an unfinished step of a work, filed at this time, left on the machine, where the last session there
+// is one of these starts, and the content of the one named, if it is there; the outer error is a machine that cannot be
+// reached
 pub type UnfinishedFiles = Arc<
     dyn Fn(
             &str,
+            u64,
             &[u64],
             Option<&str>,
         ) -> Result<Result<(Vec<String>, Option<Vec<u8>>), String>, String>
@@ -1317,6 +1322,7 @@ impl<S: Store> Factory<S> {
         };
         Ok(StepRequest {
             work: work.id.clone(),
+            filed_at: work.filed_at,
             project: work.project.clone(),
             harness: harness.into(),
             configuration: state.harnesses.get(harness).cloned(),

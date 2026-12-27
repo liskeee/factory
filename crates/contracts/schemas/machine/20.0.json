@@ -155,6 +155,13 @@
       "properties": {
         "order": { "type": "string", "const": "prepare-work" },
         "work": { "type": "string" },
+        "filed_at": {
+          "description": "as in the order of a session",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
         "harness": { "type": "string" },
         "configuration": {
           "description": "as in the order of the session",
@@ -164,7 +171,7 @@
         "toolchains": { "type": "array", "items": { "type": "string" } },
         "host_tools": { "type": "array", "items": { "type": "string" } }
       },
-      "required": ["order", "work", "harness", "repositories", "toolchains", "host_tools"],
+      "required": ["order", "work", "filed_at", "harness", "repositories", "toolchains", "host_tools"],
       "additionalProperties": false
     },
     "SessionStart": {
@@ -215,6 +222,13 @@
       "properties": {
         "order": { "type": "string", "const": "run-session" },
         "work": { "type": "string" },
+        "filed_at": {
+          "description": "The time the work was filed in seconds since the Unix epoch. Every store counts its works from w1, so the machine may hold the files of another work with the same number.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
         "step": { "type": "string" },
         "visit": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 },
         "sessions": {
@@ -264,6 +278,7 @@
       "required": [
         "order",
         "work",
+        "filed_at",
         "step",
         "visit",
         "sessions",
@@ -287,21 +302,35 @@
       "properties": {
         "order": { "type": "string", "const": "push-branch" },
         "work": { "type": "string" },
+        "filed_at": {
+          "description": "as in the order of a session",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
         "repository": { "type": "string" },
         "commit": { "type": "string" },
         "slug": { "type": "string" },
         "branch": { "type": "string" }
       },
-      "required": ["order", "work", "repository", "commit", "slug", "branch"],
+      "required": ["order", "work", "filed_at", "repository", "commit", "slug", "branch"],
       "additionalProperties": false
     },
     "EndWork": {
       "type": "object",
       "properties": {
         "order": { "type": "string", "const": "end-work" },
-        "work": { "type": "string" }
+        "work": { "type": "string" },
+        "filed_at": {
+          "description": "as in the order of a session",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
       },
-      "required": ["order", "work"],
+      "required": ["order", "work", "filed_at"],
       "additionalProperties": false
     },
     "ReadUnfinished": {
@@ -310,6 +339,13 @@
       "properties": {
         "order": { "type": "string", "const": "read-unfinished" },
         "work": { "type": "string" },
+        "filed_at": {
+          "description": "as in the order of a session",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
         "sessions": {
           "description": "as in the order of a session: files that another session left are not those of the unfinished step",
           "type": "array",
@@ -320,7 +356,7 @@
           "type": ["string", "null"]
         }
       },
-      "required": ["order", "work", "sessions"],
+      "required": ["order", "work", "filed_at", "sessions"],
       "additionalProperties": false
     },
     "Order": {

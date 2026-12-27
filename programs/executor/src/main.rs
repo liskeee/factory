@@ -338,9 +338,18 @@ mod tests {
         }
     }
 
+    // the directory of w1 as the filing that every order of these tests is of made it
+    pub fn directory_of_w1(options: &Options) -> PathBuf {
+        let work = options.state.join("works/w1");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("filed"), "1").unwrap();
+        work
+    }
+
     pub fn session_order(repositories: serde_json::Value) -> RunSession {
         serde_json::from_value(serde_json::json!({
-            "order": "run-session", "work": "w1", "step": "Build", "visit": 1, "sessions": [1],
+            "order": "run-session", "work": "w1", "filed_at": 1, "step": "Build", "visit": 1,
+            "sessions": [1],
             "harness": session::STAND_IN, "configuration": null,
             "skill": null, "skills": [], "request": "", "start": {"start": "first"},
             "branch": "factory/main/w1", "toolchains": [], "reason": null, "answered": [],
@@ -354,11 +363,12 @@ mod tests {
     fn isolated_orders() -> [serde_json::Value; 3] {
         let session = Order::RunSession(session_order(serde_json::json!([])));
         [
-            serde_json::json!({"order": "prepare-work", "work": "w1", "harness": session::STAND_IN,
+            serde_json::json!({"order": "prepare-work", "work": "w1", "filed_at": 1,
+                "harness": session::STAND_IN,
                 "configuration": null, "toolchains": [], "host_tools": [],
                 "repositories": [{"name": "api", "address": "github:owner/api", "base": "main"}]}),
-            serde_json::json!({"order": "push-branch", "work": "w1", "repository": "api",
-                "commit": "0".repeat(40), "slug": "owner/api", "branch": "factory/main/w1"}),
+            serde_json::json!({"order": "push-branch", "work": "w1", "filed_at": 1,
+                "repository": "api", "commit": "0".repeat(40), "slug": "owner/api", "branch": "factory/main/w1"}),
             serde_json::to_value(session).unwrap(),
         ]
     }
@@ -500,11 +510,12 @@ mod tests {
         let orders = |work: &'static str| {
             // a preparation with no repository and a push of one that handed nothing over ask the hosting nothing
             for order in [
-                serde_json::json!({"order": "prepare-work", "work": work, "harness": session::STAND_IN,
+                serde_json::json!({"order": "prepare-work", "work": work, "filed_at": 1,
+                    "harness": session::STAND_IN,
                     "configuration": null, "repositories": [], "toolchains": [], "host_tools": []}),
-                serde_json::json!({"order": "push-branch", "work": work, "repository": "api",
-                    "commit": "", "slug": "", "branch": ""}),
-                serde_json::json!({"order": "end-work", "work": work}),
+                serde_json::json!({"order": "push-branch", "work": work, "filed_at": 1,
+                    "repository": "api", "commit": "", "slug": "", "branch": ""}),
+                serde_json::json!({"order": "end-work", "work": work, "filed_at": 1}),
             ] {
                 let order = serde_json::from_value(order).unwrap();
                 let (options, says) = (Arc::clone(&options), says.clone());
@@ -524,6 +535,7 @@ mod tests {
         assert!(heard.recv_timeout(Duration::from_millis(200)).is_err());
         drop(first);
         assert_eq!([next(), next(), next()], [Ok("w1"); 3]);
+        fs::remove_dir_all(&options.state).unwrap();
     }
 
     #[test]
@@ -623,7 +635,7 @@ mod tests {
         for order in isolated_orders() {
             assert_eq!(served(Some(order)), (false, String::new()));
         }
-        let cleanup = serde_json::json!({"order": "end-work", "work": "w1"});
+        let cleanup = serde_json::json!({"order": "end-work", "work": "w1", "filed_at": 1});
         let removed = "{\"end\":\"removed\"}\n".to_string();
         assert_eq!(served(Some(cleanup)), (true, removed));
         // an engine that has only new work orders nothing
@@ -792,7 +804,9 @@ mod tests {
             eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
             return;
         }
-        let state = options("unconfirmed").state;
+        let options = options("unconfirmed");
+        directory_of_w1(&options);
+        let state = options.state;
         // a preparation, a push and a session run their first Git in these, without a network, and never get past it
         let [mirror, handed_over, clone] = [
             "mirrors/github/owner/api.git",
@@ -862,7 +876,7 @@ mod tests {
         }
         let options = options("old-git");
         // without a commit that was handed over a push ends before it starts anything
-        let handed_over = options.state.join("works/w1/verification/api.git");
+        let handed_over = directory_of_w1(&options).join("verification/api.git");
         fs::create_dir_all(&handed_over).unwrap();
         fs::write(handed_over.join("HEAD"), "").unwrap();
         if std::env::var_os("FACTORY_TEST_MACHINE").is_none() {
@@ -903,10 +917,11 @@ mod tests {
             let report = report(order);
             assert!(report.contains(missing), "{report}");
         }
-        let read = serde_json::json!({"order": "read-unfinished", "work": "w1", "sessions": [], "path": null});
+        let read = serde_json::json!({"order": "read-unfinished", "work": "w1", "filed_at": 1,
+            "sessions": [], "path": null});
         let found = "{\"unfinished\":\"found\",\"files\":[]}\n";
         assert_eq!(report(read), found);
-        let ended = report(serde_json::json!({"order": "end-work", "work": "w1"}));
+        let ended = report(serde_json::json!({"order": "end-work", "work": "w1", "filed_at": 1}));
         assert_eq!(ended, "{\"end\":\"removed\"}\n");
         assert!(!options.state.join("works/w1").exists());
         fs::remove_dir_all(&options.state).unwrap();

@@ -2054,7 +2054,7 @@ exec /usr/bin/git "$@"
     Some(factory)
 }
 
-// the scene of an order that the executor refuses before it touches a file of the work
+// the scene of an order that the executor refuses before it writes a file for the session
 const REFUSED: &str = "exit 1\n";
 const REFUSAL: &str = "a session did not finish: this machine has no commit identity; session ";
 
@@ -2067,7 +2067,7 @@ fn a_fresh_start_after_a_first_order_the_executor_refused_is_prepared_like_a_fir
     factory.write("scenes/order-1.sh", REFUSED);
     factory.write(
         "scenes/prepare-2.sh",
-        "[ -e state/factory/works/w1 ] || touch scenes/nothing-held\n",
+        "[ \"$(ls state/factory/works/w1)\" != filed ] || touch scenes/nothing-held\n",
     );
     scene(
         &factory,
@@ -2083,7 +2083,7 @@ printf '{"verdict":"passed"}' > "$result"
     scene(&factory, 2, PASSED);
     scene(&factory, 3, PASSED);
 
-    factory.note("The executor refuses the first order of the work before it holds a file of it, and the step starts fresh, with nothing left to it.");
+    factory.note("The executor refuses the first order of the work before it holds a file for its session, and the step starts fresh, with nothing left to it.");
     let run = file_build_work(&factory, REQUEST);
     assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
     let show = run.stdout;

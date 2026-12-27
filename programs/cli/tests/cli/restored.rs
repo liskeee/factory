@@ -1,5 +1,6 @@
 use std::fs::{self, File};
-use std::process::{Child, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -528,6 +529,127 @@ git commit --quiet --message mail
     }
 }
 
+// every name below the directory of a work on the executor, and the sum of the content of each file
+fn listing(directory: &Path) -> String {
+    let list = "find . | sort; find . -type f -exec sha256sum {} + | sort";
+    let listed = Command::new("sh")
+        .args(["-ec", list])
+        .current_dir(directory)
+        .output()
+        .unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    String::from_utf8(listed.stdout).unwrap()
+}
+
+// what the executor set aside of the works of this number, the oldest first
+fn set_aside(factory: &Factory, work: &str) -> Vec<PathBuf> {
+    let works = fs::read_dir(factory.path("state/factory/works")).unwrap();
+    let mut aside: Vec<_> = works
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            name.starts_with(&format!("{work}.replaced-"))
+        })
+        .collect();
+    aside.sort();
+    aside
+}
+
+#[test]
+fn a_work_takes_over_no_files_of_another_store_and_removes_none_of_them() {
+    let Some(mut factory) = Factory::start_processes("another-store") else {
+        return;
+    };
+    set_up(&factory);
+    let (file, flow) = FLOWS[1];
+    factory.write(file, flow);
+    factory.ok(&["flow", "add", file]);
+    let leaves = r#"cd "$(repository api)"
+echo kept.txt >> .git/info/exclude
+echo kept > kept.txt
+echo draft > draft.rs
+"#;
+    let mut filing = session_limit::filing("quick", "stand-in", true);
+    filing.extend(["--repository", "api"]);
+    factory.note("Two works of a store wait for the owner, and their files are on the executor.");
+    let [first, second] = ["w1", "w2"].map(|work| {
+        scene_of(&factory, work, 1, &format!("{leaves}{PASSED}\n"));
+        factory.exits(10, &filing);
+        let directory = factory.path(&format!("state/factory/works/{work}"));
+        let listed = listing(&directory);
+        assert!(listed.contains("./repositories/api/kept.txt\n"), "{listed}");
+        (directory, listed)
+    });
+
+    factory.note("A new store takes the place of that one, and counts its works from w1 again.");
+    factory.kill("factory-engine");
+    fs::remove_dir_all(factory.path(STORE)).unwrap();
+    next_second();
+    factory.start_again("factory-engine");
+    let mut project = vec!["project", "add", "bookshop"];
+    project.extend(["--repository", "api=github:owner/api", "--base", "main"]);
+    factory.ok(&project);
+    factory.ok(&["flow", "add", file]);
+
+    factory.note(
+        "The new w1 is ended before its preparation passed, and the files of the other w1 stay.",
+    );
+    let host_tools = |tool| ["project", "host-tools", "bookshop", tool];
+    factory.ok(&host_tools("no-such-tool"));
+    let mut begun = filing.clone();
+    begun.retain(|argument| *argument != "--wait");
+    assert_eq!(factory.ok(&begun), "filed w1\n");
+    show_work_until(
+        &factory,
+        "w1",
+        "status: stopped at Build: the machine has no",
+    );
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    assert!(!ended.contains("cleanup left"), "{ended}");
+    assert_eq!(listing(&first.0), first.1);
+    assert!(set_aside(&factory, "w1").is_empty());
+
+    factory.note("The new w2 starts in a clone of its own, and the directory of the other one lies beside it as it was.");
+    factory.ok(&host_tools("sh"));
+    let looks = r#"cd "$(repository api)"
+{ git log --format=%s; git status --short --ignored; ls "$folder/steps"; } > "$scenes/found"
+"#;
+    let asks = r#"echo half > draft.rs
+printf '{"verdict":"question","questions":[{"question":"By mail or by SMS?"}]}' > "$result"
+"#;
+    scene_of(&factory, "w2", 2, &format!("{looks}{asks}"));
+    scene_of(&factory, "w2", 3, &format!("{looks}{PASSED}\n"));
+    factory.exits(10, &filing);
+    let found = || read(&factory.path("scenes/w2/found"));
+    assert_eq!(found(), "base\n");
+    let aside = set_aside(&factory, "w2");
+    let [other] = &aside[..] else {
+        panic!("{aside:?}");
+    };
+    assert_eq!(listing(other), second.1);
+    let log = read(&factory.path("factory-executor.log"));
+    assert!(log.contains(&*other.to_string_lossy()), "{log}");
+
+    factory.note("A directory that tells no filing, as an older factory left it, is set aside too, and the session after an answer is told of nothing that was left.");
+    fs::remove_file(second.0.join("filed")).unwrap();
+    next_second();
+    factory.exits(10, &["answer", "w2", "By SMS.", "--wait"]);
+    assert_eq!(found(), "base\n");
+    let message = read(&second.0.join("session/first-message.md"));
+    assert!(message.contains("Answer: By SMS.\n"), "{message}");
+    assert!(!message.contains("left them"), "{message}");
+    let aside = set_aside(&factory, "w2");
+    assert_eq!(aside.len(), 2, "{aside:?}");
+    let half = read(&aside[1].join("repositories/api/draft.rs"));
+    assert_eq!(half, "half\n");
+    factory.exits(0, &["work", "end", "--wait", "w2"]);
+    assert!(
+        !second.0.exists(),
+        "the cleanup removes the files of its own"
+    );
+    assert_eq!(set_aside(&factory, "w2"), aside);
+}
+
 #[test]
 fn the_cleanup_of_a_work_that_had_ended_in_the_backup_asks_the_hosting_for_nothing() {
     let Some(mut factory) = Factory::start_processes("restored-ended") else {
@@ -545,6 +667,7 @@ fn the_cleanup_of_a_work_that_had_ended_in_the_backup_asks_the_hosting_for_nothi
     filing.extend(["--harness", "stand-in", "--repository", "api"]);
     filing.push("Fix the alert.");
     factory.exits(11, &filing);
+    let filed = read(&factory.path("state/factory/works/w1/filed"));
     let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
     let left = "cleanup left: the branch factory/main/w1 of api may still be there: ";
     let refused = format!("{left}the hosting login");
@@ -562,6 +685,7 @@ fn the_cleanup_of_a_work_that_had_ended_in_the_backup_asks_the_hosting_for_nothi
     let ran = read(&factory.path("ran"));
     let files = factory.path("state/factory/works/w1/repositories");
     fs::create_dir_all(&files).unwrap();
+    factory.write("state/factory/works/w1/filed", &filed);
     factory.start_again("factory-executor");
     factory.start_again("factory-engine");
     let why = "the backup that was restored does not say whether this cleanup ran, and it runs no second time\n";

@@ -196,12 +196,13 @@ fn carry_out(shared: &Shared, machine: &impl Machine, task: Task) {
         }
         Task::CleanUp {
             work,
+            filed_at,
             repositories,
             cancelled,
             before_restore,
         } => {
             let left = catch_unwind(AssertUnwindSafe(|| {
-                machine.end_work(&work, &repositories, cancelled, before_restore)
+                machine.end_work(&work, filed_at, &repositories, cancelled, before_restore)
             }))
             .unwrap_or_else(|death| vec![format!("the cleanup did not finish: {}", said(death))]);
             lock(&shared.core).cleaned(&work, left);
@@ -289,8 +290,9 @@ fn unfinished_files(shared: &Shared, work: &str, path: Option<&str>) -> Result<R
         refused("no-unfinished-step", "work", description)
     };
     let left = lock(&shared.core).unfinished_step(work).map_err(failure)?;
-    let (step, visit, sessions) = left.ok_or_else(none)?;
-    let (files, content) = (shared.unfinished_files)(work, &sessions, path)
+    let (step, visit, known) = left.ok_or_else(none)?;
+    let left = (shared.unfinished_files)(work, known.filed_at, &known.sessions, path);
+    let (files, content) = left
         .map_err(|description| failed("executor-unreachable", true, description))?
         .map_err(|description| failed("executor-failed", false, description))?;
     if files.is_empty() {

@@ -520,13 +520,28 @@ pub fn toolchains(
 }
 
 // Whether the session that was last here is one of these starts, all that the store knows; after a restore it may be one
-// that is newer than the backup. Where no start is told there is nothing to keep out.
+// that is newer than the backup. Where no start is told no session was here, and nothing here is of one. Where the file
+// is there and tells none, as after a loss of power, one was, and what it left is kept.
 // shortcut: a newer start in the same second as one that the store knows counts as known; compare the number of
 // its record too once that is met
-pub fn left_by(root: &Path, sessions: &[u64]) -> bool {
-    let started = fs::read_to_string(root.join(STARTED)).ok();
-    let started = started.and_then(|started| started.trim().parse().ok());
-    started.is_none_or(|started| sessions.contains(&started))
+pub fn left_by(root: &Path, sessions: &[u64]) -> Result<bool, String> {
+    Ok(match told_by(&root.join(STARTED))? {
+        Some(started) => {
+            let started = started.trim().parse();
+            started.map_or(true, |started| sessions.contains(&started))
+        }
+        None => false,
+    })
+}
+
+// What a file says that is kept beside the files of a work, none where it is not there. One that cannot be read is an
+// error, which may pass, and not a file that is not there: by that the files of an unfinished step would go.
+fn told_by(file: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(file) {
+        Ok(told) => Ok(Some(told)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot read {}: {error}", file.display())),
+    }
 }
 
 fn run_session(
@@ -549,7 +564,7 @@ fn run_session(
         self::toolchains(&options.state, harness.tools(), engine).map_err(|(tool, cause)| {
             format!("the install of the harness tool {tool} failed: {cause}")
         })?;
-    let root = options.state.join("works").join(name(&order.work)?);
+    let root = crate::operation::claimed(options, &order.work, order.filed_at)?;
     let layout = Layout {
         folder: root.join("folder"),
         inputs: root.join("inputs"),
@@ -566,10 +581,10 @@ fn run_session(
     // was refused or its preparation cut, there is none, and it is prepared like a first start
     let prepared = root.join("prepared");
     let visit = format!("{} {}\n", order.step, order.visit);
-    let known = left_by(&root, &order.sessions);
+    let known = left_by(&root, &order.sessions)?;
     let first = order.start == SessionStart::First
         || !known
-        || fs::read_to_string(&prepared).ok().as_deref() != Some(visit.as_str());
+        || told_by(&prepared)?.as_deref() != Some(visit.as_str());
     // after an unfinished step and after a question the clone stays as the session left it
     let kept = known && (!first || !order.answered.is_empty());
     if first {
@@ -630,7 +645,10 @@ fn run_session(
     // only now that nothing here is left of a session the store does not know
     if let Some(session) = order.sessions.last() {
         let started = root.join(STARTED);
-        fs::write(&started, session.to_string())
+        let draft = started.with_extension("new");
+        // a write that fails leaves the one before
+        fs::write(&draft, session.to_string())
+            .and_then(|()| fs::rename(&draft, &started))
             .map_err(|error| format!("{}: {error}", started.display()))?;
     }
     let repositories: Vec<SessionRepository> = clones
@@ -1738,6 +1756,72 @@ exit 1
             ]
         );
         assert_eq!(fs::read_to_string(state.join("ran")).unwrap(), "node@1.0\n");
+    }
+
+    #[test]
+    fn a_session_finds_what_the_one_before_it_left_unless_that_was_of_another_filing() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let mut options = crate::tests::options("left-here");
+        if std::env::var_os("FACTORY_TEST_ONCE_MORE").is_none() {
+            fs::create_dir_all(&options.state).unwrap();
+            let name = "session::tests::a_session_finds_what_the_one_before_it_left_unless_that_was_of_another_filing";
+            crate::tests::once_more(&options.state, name);
+            return fs::remove_dir_all(&options.state).unwrap();
+        }
+        // no session starts without a mediator, and all before it is done
+        options.roles = options.state.join("gone");
+        let work = crate::tests::directory_of_w1(&options);
+        let half = work.join("folder/steps/half.md");
+        fs::create_dir_all(half.parent().unwrap()).unwrap();
+        fs::write(&half, "half\n").unwrap();
+        fs::write(work.join("prepared"), "Build 1\n").unwrap();
+        fs::write(work.join("started"), "1").unwrap();
+        let mut order = crate::tests::session_order(serde_json::json!([]));
+        order.start = SessionStart::Fresh("the executor was lost".into());
+        order.sessions = vec![1, 2];
+        let told = |order: &RunSession| match run_session(&options, order, &EngineWatch::default())
+        {
+            Err(Failed::Other(told)) => told,
+            Err(_) => "another failure".into(),
+            Ok(report) => panic!("{report:?}"),
+        };
+        for file in ["started", "prepared"].map(|file| work.join(file)) {
+            let mode = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+            mode(0);
+            let refused = format!(
+                "cannot read {}: Permission denied (os error 13)",
+                file.display()
+            );
+            assert_eq!(told(&order), refused);
+            assert!(half.exists(), "{refused}");
+            mode(0o644);
+        }
+
+        // the start of this session takes the place of the one before it, which is never cut on the disk
+        let mut before = File::open(work.join("started")).unwrap();
+        let no_mediator = told(&order);
+        assert!(no_mediator.contains("No such file"), "{no_mediator}");
+        assert_eq!(fs::read_to_string(work.join("started")).unwrap(), "2");
+        assert_eq!(io::read_to_string(&mut before).unwrap(), "1");
+        assert!(half.exists());
+
+        // one that a loss of power emptied does not tell that no session was here
+        fs::write(work.join("started"), "").unwrap();
+        assert_eq!(told(&order), no_mediator);
+        assert!(half.exists());
+
+        order.filed_at = 2;
+        assert_eq!(told(&order), no_mediator);
+        assert_eq!(fs::read_to_string(work.join("filed")).unwrap(), "2");
+        assert!(!half.exists());
+        let works = fs::read_dir(options.state.join("works")).unwrap();
+        let mut names = works.map(|entry| entry.unwrap().path());
+        let aside = names.find(|path| *path != work).unwrap();
+        assert!(aside.join("folder/steps/half.md").exists());
+        fs::remove_dir_all(&options.state).unwrap();
     }
 
     #[test]

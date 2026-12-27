@@ -148,7 +148,7 @@ pub trait Hosting {
 pub trait Publisher {
     fn push(
         &mut self,
-        work: &str,
+        request: &StepRequest,
         repository: &HostedRepository,
         commit: &str,
     ) -> Result<Result<(), HostingError>, String>;
@@ -453,7 +453,7 @@ impl<H: Hosting, P: Publisher> Operations<'_, H, P> {
                     return Ok(closed(hosted));
                 }
                 existing => {
-                    let pushed = self.publisher.push(&request.work, hosted, &target.commit)?;
+                    let pushed = self.publisher.push(request, hosted, &target.commit)?;
                     if let Err(error) = pushed {
                         return Ok(self.failed(hosted, &error));
                     }
@@ -1194,7 +1194,7 @@ mod tests {
     impl Publisher for FakePublisher {
         fn push(
             &mut self,
-            _: &str,
+            _: &StepRequest,
             repository: &HostedRepository,
             commit: &str,
         ) -> Result<Result<(), HostingError>, String> {
@@ -1223,6 +1223,7 @@ mod tests {
     fn request(operation: Operation, description: Option<&str>) -> StepRequest {
         StepRequest {
             work: "w1".into(),
+            filed_at: 1,
             project: "shop".into(),
             harness: "harness".into(),
             configuration: None,

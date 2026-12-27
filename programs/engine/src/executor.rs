@@ -159,6 +159,7 @@ impl LocalExecutor {
         let order = Order::PrepareWork(PrepareWork {
             order: PrepareWorkOrder::PrepareWork,
             work: request.work.clone(),
+            filed_at: request.filed_at,
             harness: request.harness.clone(),
             configuration: request.configuration.clone(),
             repositories: request
@@ -295,13 +296,14 @@ struct ExecutorPublisher<'a>(&'a Place);
 impl Publisher for ExecutorPublisher<'_> {
     fn push(
         &mut self,
-        work: &str,
+        request: &StepRequest,
         repository: &HostedRepository,
         commit: &str,
     ) -> Result<Result<(), HostingError>, String> {
         let order = Order::PushBranch(PushBranch {
             order: PushBranchOrder::PushBranch,
-            work: work.into(),
+            work: request.work.clone(),
+            filed_at: request.filed_at,
             repository: repository.name.clone(),
             commit: commit.into(),
             slug: repository.slug.clone(),
@@ -335,10 +337,11 @@ impl Machine for LocalExecutor {
 
     fn unfinished_files(&self) -> UnfinishedFiles {
         let place = self.place.clone();
-        Arc::new(move |work, sessions, path| {
+        Arc::new(move |work, filed_at, sessions, path| {
             let order = Order::ReadUnfinished(ReadUnfinished {
                 order: ReadUnfinishedOrder::ReadUnfinished,
                 work: work.into(),
+                filed_at,
                 sessions: sessions.into(),
                 path: path.map(str::to_string),
             });
@@ -359,6 +362,7 @@ impl Machine for LocalExecutor {
     fn end_work(
         &self,
         work: &str,
+        filed_at: u64,
         repositories: &[StepRepository],
         cancelled: bool,
         before_restore: bool,
@@ -368,6 +372,7 @@ impl Machine for LocalExecutor {
         let order = Order::EndWork(EndWork {
             order: EndWorkOrder::EndWork,
             work: work.into(),
+            filed_at,
         });
         match self.place.exchange::<EndReport>(order) {
             Ok(EndReport::Removed(_)) => {}
@@ -461,6 +466,7 @@ impl Machine for LocalExecutor {
             let order = Order::RunSession(RunSession {
                 order: RunSessionOrder::RunSession,
                 work: request.work.clone(),
+                filed_at: request.filed_at,
                 step: request.step.clone(),
                 visit: request.visit,
                 sessions: request.sessions.clone(),
@@ -925,8 +931,18 @@ mod tests {
         stream
     }
 
+    // each order carries the time at which its work, that of `request`, was filed
     fn received(reader: &mut impl io::BufRead) -> Option<Order> {
-        contracts::receive_order(reader).unwrap()
+        let order = contracts::receive_order(reader).unwrap()?;
+        let filed_at = match &order {
+            Order::PrepareWork(order) => order.filed_at,
+            Order::RunSession(order) => order.filed_at,
+            Order::PushBranch(order) => order.filed_at,
+            Order::EndWork(order) => order.filed_at,
+            Order::ReadUnfinished(order) => order.filed_at,
+        };
+        assert_eq!(filed_at, 7, "{order:?}");
+        Some(order)
     }
 
     // whether the engine closes its end of the connection
@@ -939,6 +955,7 @@ mod tests {
     fn request(work: &str) -> StepRequest {
         StepRequest {
             work: work.into(),
+            filed_at: 7,
             project: "bookshop".into(),
             harness: "stand-in".into(),
             configuration: None,
@@ -1077,6 +1094,7 @@ mod tests {
         let order = Order::EndWork(EndWork {
             order: EndWorkOrder::EndWork,
             work: "w".repeat(4_000_000),
+            filed_at: 7,
         });
         let answer: SessionReport = connection.send(order).unwrap();
         assert_eq!(answer, SessionReport::Progress { tokens: 7 });
@@ -1171,7 +1189,7 @@ mod tests {
             assert!(closed(&mut refusing().1), "a session was ordered");
             assert_eq!(refused.join().unwrap(), Err(drains.clone()));
 
-            let ended = scope.spawn(|| executor.end_work("w1", &[], false, false));
+            let ended = scope.spawn(|| executor.end_work("w1", 7, &[], false, false));
             let (mut reader, mut writer) = refusing();
             let order = received(&mut reader).unwrap();
             assert!(matches!(order, Order::EndWork(_)), "{order:?}");
@@ -1179,7 +1197,7 @@ mod tests {
             let removed = EndReport::Removed(EndRemoved { end });
             send_message(&mut writer, removed).unwrap();
             assert_eq!(ended.join().unwrap(), [""; 0]);
-            let read = scope.spawn(|| Machine::unfinished_files(&executor)("w1", &[7], None));
+            let read = scope.spawn(|| Machine::unfinished_files(&executor)("w1", 7, &[7], None));
             let (mut reader, mut writer) = refusing();
             let order = received(&mut reader).unwrap();
             assert!(matches!(order, Order::ReadUnfinished(_)), "{order:?}");
@@ -1392,7 +1410,7 @@ mod tests {
         let mut publisher = ExecutorPublisher(&executor.place);
         let mut pushed = |report: PushReport| {
             std::thread::scope(|scope| {
-                let push = scope.spawn(|| publisher.push("w1", &repository, "1111"));
+                let push = scope.spawn(|| publisher.push(&request("w1"), &repository, "1111"));
                 send_message(&mut ordered(&listener), report).unwrap();
                 push.join().unwrap()
             })
@@ -1513,7 +1531,7 @@ mod tests {
         }
         assert!(lock(&executor.remembered).keys().eq(&visits));
 
-        executor.end_work("w1", &[], false, false);
+        executor.end_work("w1", 7, &[], false, false);
         assert!(lock(&executor.remembered).keys().eq(&visits[3..]));
     }
 }
