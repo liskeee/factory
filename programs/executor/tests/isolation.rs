@@ -350,7 +350,12 @@ ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o
         output.contains("direct -> exit 7") || output.contains("direct -> exit 6"),
         "{output}"
     );
-    assert!(output.contains("https git -> "), "{output}");
+    // GitHub turns the anonymous Git of a busy address away at times, and that answer crossed the mediator too
+    let answers = ["https git -> ", "The requested URL returned error: "];
+    assert!(
+        answers.iter().any(|answer| output.contains(answer)),
+        "{output}"
+    );
     assert!(output.contains("Permission denied (publickey)"), "{output}");
     let log = root.mediator_log();
     for target in ["registry.npmjs.org:443", "github.com:443", "github.com:22"] {
