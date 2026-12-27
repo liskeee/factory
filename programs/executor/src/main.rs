@@ -574,13 +574,13 @@ mod tests {
         let served = thread::scope(|scope| {
             let session = scope.spawn(|| serve(&options, &drain, connection));
             thread::sleep(Duration::from_millis(500));
-            let held = !session.is_finished() && drain.view().sessions.len() == 2;
+            let held = !session.is_finished() && drain.view().sessions.unwrap().len() == 2;
             engine.shutdown(Shutdown::Both).unwrap();
             let over = (0..500).any(|_| {
                 thread::sleep(Duration::from_millis(20));
                 session.is_finished()
             });
-            let sessions = drain.view().sessions.len();
+            let sessions = drain.view().sessions.unwrap().len();
             // the thread ends also where the session still waits for the place
             drop(left);
             assert!(held, "the session is not held back");

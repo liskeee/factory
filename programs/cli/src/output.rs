@@ -127,9 +127,39 @@ fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
         Reply::HarnessAdded { harness } => writeln!(out, "added harness {harness}")?,
         Reply::Harnesses { harnesses } => write!(out, "{}", harness_lines(harnesses))?,
         Reply::Harness { .. } => write!(out, "{}", harness(reply))?,
-        Reply::Status { executor, .. } => {
-            let lines = executor.as_ref().map(executor_lines);
-            write!(out, "{}", lines.unwrap_or_default())?;
+        Reply::Status {
+            engine,
+            executor,
+            suspended,
+            store_bytes,
+            last_backup,
+            findings,
+        } => {
+            if let Some(engine) = engine {
+                writeln!(out, "engine: {}", program(&engine.state, &engine.version))?;
+            }
+            if let Some(executor) = executor {
+                writeln!(out, "{}", executor_line(executor))?;
+            }
+            match (executor, suspended, store_bytes) {
+                (Some(_), Some(suspended), Some(bytes)) => {
+                    let not = if *suspended { "" } else { "not " };
+                    writeln!(out, "factory work: {not}suspended\nstore: {bytes} bytes")?;
+                    let backup = last_backup.as_deref().unwrap_or("none");
+                    writeln!(out, "last backup: {backup}")?;
+                    for finding in findings.iter().flatten() {
+                        writeln!(out, "finding: {finding}")?;
+                    }
+                }
+                // the sessions stand in the status of the executor alone
+                (Some(executor), ..) if engine.is_none() => {
+                    for session in executor.sessions.iter().flatten() {
+                        let (work, step) = (&session.work, &session.step);
+                        writeln!(out, "session {work} {step}, {} s", session.seconds)?;
+                    }
+                }
+                _ => {}
+            }
         }
         Reply::Readiness { ready, checks } => {
             for check in checks {
@@ -145,25 +175,24 @@ fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
     Ok(())
 }
 
-// the line of the program and one for each session it runs
-fn executor_lines(view: &ExecutorView) -> String {
-    let mut lines = format!("executor: {}", view.state);
-    if let Some(version) = &view.version {
-        let sessions = match view.sessions.len() {
-            1 => "1 session".into(),
-            sessions => format!("{sessions} sessions"),
-        };
-        lines += &format!(", version {version}, {sessions}");
+fn program(state: &str, version: &Option<String>) -> String {
+    match version {
+        Some(version) => format!("{state}, version {version}"),
+        None => state.into(),
+    }
+}
+
+fn executor_line(view: &ExecutorView) -> String {
+    let mut line = format!("executor: {}", program(&view.state, &view.version));
+    match view.sessions.iter().flatten().count() {
+        0 => {}
+        1 => line += ", 1 session",
+        sessions => line += &format!(", {sessions} sessions"),
     }
     if view.stopped_by_owner {
-        lines += ", stopped by the owner";
+        line += ", stopped by the owner";
     }
-    lines.push('\n');
-    for session in &view.sessions {
-        let (work, step) = (&session.work, &session.step);
-        lines += &format!("session {work} {step}, {} s\n", session.seconds);
-    }
-    lines
+    line
 }
 
 // columns divided by two spaces: the name, the state, the sessions of the limit and the limit state
@@ -472,6 +501,9 @@ fn status(status: &StatusView) -> String {
             harness,
             reason,
         } => format!("waiting for {harness} to be resumed at {step}: {reason}"),
+        StatusView::Suspended { step } => {
+            format!("suspended at {step}: factory work is suspended")
+        }
         StatusView::WaitingAnswer { step, questions } => {
             let mut text = format!("waiting for the owner's answer at {step}");
             for (index, asked) in questions.iter().enumerate() {
@@ -717,4 +749,42 @@ fn consent_text(consent: &ConsentView, published: &[String]) -> String {
         text.push_str(&format!("    {file} deleted\n"));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use contracts::{EngineView, ExecutorSession};
+
+    use super::*;
+
+    #[test]
+    fn a_status_with_no_word_of_the_engine_shows_no_session_of_the_executor() {
+        let session = ExecutorSession {
+            work: "w1".into(),
+            step: "Build".into(),
+            seconds: 40,
+        };
+        let status = Reply::Status {
+            engine: Some(EngineView {
+                state: "stopped".into(),
+                version: None,
+            }),
+            executor: Some(ExecutorView {
+                state: "running".into(),
+                version: Some("1.0.0".into()),
+                stopped_by_owner: false,
+                sessions: Some(vec![session]),
+            }),
+            suspended: None,
+            store_bytes: None,
+            last_backup: None,
+            findings: None,
+        };
+        let mut out = Vec::new();
+        plain(&mut out, &status, "").unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "engine: stopped\nexecutor: running, version 1.0.0, 1 session\n"
+        );
+    }
 }

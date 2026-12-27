@@ -16,6 +16,7 @@ fn a_bare_invocation_prints_help_without_an_engine() {
 
 Entry points:
   factory install --from <directory>        set up this machine from a local build
+  factory status                            the engine, the executor, the store and the last backup
   factory check                             the readiness of this machine
   factory pending                           decisions waiting for the owner
 
@@ -34,8 +35,9 @@ Entry points:
   factory work retry|back|pass|end <work>   answer a stop, or end a work
   factory work flow|harness <work> ...
 
-  factory engine stop|autostart
+  factory engine stop|status|autostart
   factory executor stop|status|resume|autostart
+  factory suspend | factory resume
   factory update <component>... --from <directory>
 
 Every command takes --json. The commands that move a work take --wait.

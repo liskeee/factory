@@ -7,7 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use contracts::{
-    CLIENT, Failure, Instance, Reply, Request, Response, SentRequest, receive_message, send_message,
+    CLIENT, Failure, Hello, Instance, Reply, Request, Response, SentRequest, receive_message,
+    send_message,
 };
 
 pub fn local(description: String) -> Failure {
@@ -37,6 +38,10 @@ fn peer(instance: &Instance, request: &Request) -> Result<(&'static str, PathBuf
     Ok((peer, channel.map_err(local)?))
 }
 
+fn own() -> Hello {
+    CLIENT.hello("factory", env!("CARGO_PKG_VERSION"))
+}
+
 pub fn send(instance: &Instance, request: Request) -> Result<Reply, Failure> {
     exchange(instance, request).map(|(reply, _)| reply)
 }
@@ -47,8 +52,7 @@ pub fn exchange(
     request: Request,
 ) -> Result<(Reply, BufReader<UnixStream>), Failure> {
     let (peer, channel) = peer(instance, &request)?;
-    let own = CLIENT.hello("factory", env!("CARGO_PKG_VERSION"));
-    let (mut reader, mut writer) = contracts::connect(&channel, peer, &CLIENT, &own)?;
+    let (mut reader, mut writer) = contracts::connect(&channel, peer, &CLIENT, &own())?;
     let view = changes_nothing(&request);
     let request = SentRequest::new(request)
         .map_err(|error| local(format!("cannot make the identity of the command: {error}")))?;
@@ -90,6 +94,12 @@ pub fn exchange_if_it_runs(
     Ok(None)
 }
 
+// the version that the program which takes the request tells, also where the two do not work together
+pub fn other_version(instance: &Instance, request: &Request) -> Option<String> {
+    let (peer, channel) = peer(instance, request).ok()?;
+    contracts::peer_version(&channel, peer, &CLIENT, &own())
+}
+
 // Whether a request is a view, which may be sent again whatever became of it.
 fn changes_nothing(request: &Request) -> bool {
     matches!(
@@ -110,6 +120,7 @@ fn changes_nothing(request: &Request) -> bool {
             | Request::ShowHarness { .. }
             | Request::ShowReceipt { .. }
             | Request::CheckReadiness
+            | Request::ShowEngine
             | Request::ShowExecutor
     )
 }

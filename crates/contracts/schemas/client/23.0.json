@@ -637,6 +637,26 @@
           "additionalProperties": false
         },
         {
+          "description": "No step starts until `resume`. The reply `stopping` tells how many sessions finish theirs.",
+          "type": "object",
+          "properties": { "command": { "type": "string", "const": "suspend" } },
+          "required": ["command"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": { "command": { "type": "string", "const": "resume" } },
+          "required": ["command"],
+          "additionalProperties": false
+        },
+        {
+          "description": "what the engine knows for the reply `status`",
+          "type": "object",
+          "properties": { "command": { "type": "string", "const": "show-engine" } },
+          "required": ["command"],
+          "additionalProperties": false
+        },
+        {
           "description": "for the control channel of the executor, as every one after it; the engine refuses them",
           "type": "object",
           "properties": {
@@ -1019,7 +1039,7 @@
           ]
         },
         {
-          "description": "the program was asked to stop",
+          "description": "the program was asked to stop, or the engine to suspend factory work",
           "type": "object",
           "properties": {
             "reply": { "type": "string", "const": "stopping" },
@@ -1043,7 +1063,7 @@
           "required": ["reply", "executor"]
         },
         {
-          "description": "What the command line program prints of the states that the programs tell. What none of them told is absent.",
+          "description": "The engine tells all but `executor`, which the command line program adds. What no program told is absent.",
           "type": "object",
           "properties": {
             "reply": { "type": "string", "const": "status" },
@@ -1057,7 +1077,7 @@
               "maximum": 18446744073709551615
             },
             "last_backup": {
-              "description": "text of RFC 3339 in UTC to the second",
+              "description": "text of RFC 3339 in UTC to the second, absent also where no backup was made",
               "type": ["string", "null"]
             },
             "findings": { "type": ["array", "null"], "items": { "type": "string" } }
@@ -1260,6 +1280,15 @@
             "reason": { "description": "that of the hold, which the owner ends", "type": "string" }
           },
           "required": ["state", "step", "harness", "reason"]
+        },
+        {
+          "description": "between two steps, until the owner resumes factory work",
+          "type": "object",
+          "properties": {
+            "state": { "type": "string", "const": "suspended" },
+            "step": { "type": "string" }
+          },
+          "required": ["state", "step"]
         },
         {
           "type": "object",
@@ -1860,9 +1889,13 @@
         "state": { "$ref": "#/definitions/ExecutorState" },
         "version": { "description": "absent where no executor runs", "type": ["string", "null"] },
         "stopped_by_owner": { "type": "boolean" },
-        "sessions": { "type": "array", "items": { "$ref": "#/definitions/ExecutorSession" } }
+        "sessions": {
+          "description": "absent where the executor is of another version and does not tell them",
+          "type": ["array", "null"],
+          "items": { "$ref": "#/definitions/ExecutorSession" }
+        }
       },
-      "required": ["state", "stopped_by_owner", "sessions"]
+      "required": ["state", "stopped_by_owner"]
     },
     "ExecutorSession": {
       "type": "object",

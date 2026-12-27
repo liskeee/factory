@@ -46,6 +46,7 @@ impl Options {
 
 struct Shared {
     core: Mutex<Core>,
+    workspace: PathBuf,
     work_arrived: Condvar,
     answered: Condvar,
     // how the engine ended: at a stop, or with a thread that died
@@ -97,6 +98,7 @@ pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<En
     )?;
     let shared = Arc::new(Shared {
         core: Mutex::new(core),
+        workspace: options.workspace,
         work_arrived: Condvar::new(),
         answered: Condvar::new(),
         over: OnceLock::new(),
@@ -241,7 +243,7 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
             Err(failure) => Response::Refused(failure),
         },
         Ok(mut sent) => {
-            let response = match sent.identity.take() {
+            let mut response = match sent.identity.take() {
                 Some(identity) => {
                     // with the core free, since a command may bring large files
                     let lines = checksum(&mut sent);
@@ -251,6 +253,15 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
             };
             if !polled {
                 shared.work_arrived.notify_all();
+            }
+            // with the core free too, since the store may have many files
+            if let Response::Ok(Reply::Status { store_bytes, .. }) = &mut response {
+                match workspace::size(&shared.workspace) {
+                    Ok(bytes) => *store_bytes = Some(bytes),
+                    Err(error) => {
+                        response = Response::Refused(failure(Refusal::Store(error.to_string())));
+                    }
+                }
             }
             response
         }

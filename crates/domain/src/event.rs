@@ -165,6 +165,9 @@ pub enum Event {
     HarnessResumed {
         harness: String,
     },
+    // no step starts until the owner resumes factory work
+    FactorySuspended,
+    FactoryResumed,
     // the owner's session limit of a harness in place of that of its configuration; `None` withdraws it
     HarnessLimitSet {
         harness: String,

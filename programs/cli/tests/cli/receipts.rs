@@ -400,7 +400,7 @@ fn a_command_whose_identity_the_engine_called_unknown_is_refused_when_it_arrives
 #[test]
 fn each_command_that_changes_the_store_needs_an_identity_and_a_time_and_no_other_request_takes_one()
 {
-    const CHANGES: [&str; 27] = [
+    const CHANGES: [&str; 29] = [
         "add-flow",
         "add-harness",
         "add-project",
@@ -416,6 +416,7 @@ fn each_command_that_changes_the_store_needs_an_identity_and_a_time_and_no_other
         "pass",
         "remark",
         "remove-standing-answer",
+        "resume",
         "resume-harness",
         "retry",
         "set-default-flow",
@@ -428,6 +429,7 @@ fn each_command_that_changes_the_store_needs_an_identity_and_a_time_and_no_other
         "set-owner-default-flow",
         "set-repository",
         "set-toolchains",
+        "suspend",
     ];
     let factory = Factory::start("receipts-forms");
     set_up(&factory);

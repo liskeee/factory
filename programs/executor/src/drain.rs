@@ -149,13 +149,15 @@ impl Drain {
             state: if drains { "draining" } else { "running" }.into(),
             version: Some(crate::VERSION.into()),
             stopped_by_owner: contracts::stopped_by_owner(&self.state),
-            sessions: sessions
-                .map(|session| ExecutorSession {
-                    work: session.work.clone(),
-                    step: session.step.clone(),
-                    seconds: session.since.elapsed().as_secs(),
-                })
-                .collect(),
+            sessions: Some(
+                sessions
+                    .map(|session| ExecutorSession {
+                        work: session.work.clone(),
+                        step: session.step.clone(),
+                        seconds: session.since.elapsed().as_secs(),
+                    })
+                    .collect(),
+            ),
         }
     }
 }
@@ -243,7 +245,12 @@ mod tests {
         });
         assert!(died.join().is_err());
         let view = drain.view();
-        let works: Vec<_> = view.sessions.iter().map(|of| of.work.as_str()).collect();
+        let works: Vec<_> = view
+            .sessions
+            .iter()
+            .flatten()
+            .map(|of| of.work.as_str())
+            .collect();
         assert_eq!((view.state.as_str(), works), ("running", vec!["w1"]));
 
         // a connection that was welcomed and has no order yet counts for the end, and as no session

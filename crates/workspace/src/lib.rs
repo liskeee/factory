@@ -415,6 +415,32 @@ fn is_lock(path: &Path) -> bool {
         .is_some_and(|extension| extension == "lock")
 }
 
+// The sum of the lengths of the regular files of the store, whose directory alone may be a link.
+pub fn size(store: &Path) -> io::Result<u64> {
+    length(&fs::canonicalize(store)?)
+}
+
+// What goes away meanwhile counts nothing: Git writes, packs and removes files as this reads.
+fn length(path: &Path) -> io::Result<u64> {
+    let measured = || {
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.is_dir() {
+            return Ok(if metadata.is_file() {
+                metadata.len()
+            } else {
+                0
+            });
+        }
+        fs::read_dir(path)?
+            .map(|entry| length(&entry?.path()))
+            .sum()
+    };
+    match measured() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+        measured => measured,
+    }
+}
+
 // every file in the directory and below it
 fn files(directory: &Path) -> io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
@@ -582,6 +608,22 @@ mod tests {
         let mut shell = Command::new("sh");
         shell.args(["-c", write, "sh", name, script]);
         assert!(shell.current_dir(root).status().unwrap().success());
+    }
+
+    #[test]
+    fn the_size_of_a_store_counts_its_files_alone_and_nothing_that_is_gone() {
+        let root =
+            std::env::temp_dir().join(format!("factory-workspace-size-{}", std::process::id()));
+        fs::create_dir_all(root.join(".git/objects")).unwrap();
+        fs::write(root.join("events.jsonl"), "12345").unwrap();
+        fs::write(root.join(".git/objects/pack"), "123").unwrap();
+        symlink(root.join("events.jsonl"), root.join("link")).unwrap();
+        symlink(&root, root.join("loop")).unwrap();
+        assert_eq!(size(&root).unwrap(), 8);
+        // a store that the owner moved away and left a link to
+        assert_eq!(size(&root.join("loop")).unwrap(), 8);
+        assert_eq!(length(&root.join("gone")).unwrap(), 0);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

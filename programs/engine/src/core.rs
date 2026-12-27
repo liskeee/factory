@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use contracts::{
-    Bytes, Failure, FieldProblem, Reply, Request, Response, SentFile, SentRequest, SkillView,
-    StandingAnswerView, StatusView,
+    Bytes, EngineView, Failure, FieldProblem, Reply, Request, Response, SentFile, SentRequest,
+    SkillView, StandingAnswerView, StatusView,
 };
 use domain::{
     ClassEntry, CommandFailure, CommandProblem, ProjectData, ProjectRepository, Receipt, State,
@@ -79,9 +79,12 @@ pub struct Core {
     // shortcut: a step that is being prepared when the owner lowers the session limit keeps its place and starts its
     // session over the new limit; refuse that start, as on a harness in its limit, once an owner meets it
     in_flight: BTreeMap<String, Option<String>>,
-    // those of them whose start was refused, as their harness was held, in its limit or configured anew, or the engine
-    // stops
+    // those of them whose start was refused, as their harness was held, in its limit or configured anew, or as factory
+    // work is suspended or the engine stops
     limited: BTreeSet<String>,
+    // the works whose operation had a turn in this visit, which goes on to its end while factory work is suspended; an
+    // engine that starts again does not know of it, and waits there as between two steps
+    begun: BTreeSet<String>,
     // whether the engine was asked to stop: it hands out no task and records no start any more
     pub stopping: bool,
     // the clients whose request the server took and whose answer it has not sent yet
@@ -119,6 +122,7 @@ impl Core {
             unrecorded: BTreeMap::new(),
             in_flight: BTreeMap::new(),
             limited: BTreeSet::new(),
+            begun: BTreeSet::new(),
             stopping: false,
             answering: 0,
             stop_session,
@@ -143,7 +147,8 @@ impl Core {
             .record_start(request, starts, now())
             .map_err(|refusal| {
                 let failure = failure(refusal);
-                if ["harness-limited", "harness-replaced"].contains(&failure.code.as_str()) {
+                let waits = ["harness-limited", "harness-replaced", "factory-suspended"];
+                if waits.contains(&failure.code.as_str()) {
                     self.limited.insert(request.work.clone());
                 }
                 failure.description
@@ -304,7 +309,7 @@ impl Core {
         loop {
             let next = self
                 .factory
-                .next_request(&state, &self.skip(), &self.taken(), clock);
+                .next_request(&state, &self.skip(&state), &self.taken(), clock);
             match next {
                 Ok(request) => {
                     return request.map(|request| {
@@ -337,9 +342,9 @@ impl Core {
         self.stopping && self.in_flight.is_empty() && self.unrecorded.is_empty()
     }
 
-    // The sessions that this engine waits for: those whose start has no end in the store yet, or each that it holds
-    // where the store cannot be read.
-    fn sessions(&self) -> usize {
+    // The sessions that a stop of this engine waits for and that a suspension lets end: those whose start has no end in
+    // the store yet, or each that it holds where the store cannot be read.
+    fn sessions(&self) -> u32 {
         let state = self.factory.state().ok();
         let open = |work: &&String| {
             let recorded = state.as_ref().map(|state| state.work(work));
@@ -353,13 +358,13 @@ impl Core {
         let held = running
             .map(|(work, _)| work)
             .chain(ended.map(|(work, _)| work));
-        held.filter(open).count()
+        u32::try_from(held.filter(open).count()).unwrap_or(u32::MAX)
     }
 
     pub fn finish(&mut self, request: &StepRequest, end: Result<StepEnd, String>) {
         self.in_flight.remove(&request.work);
-        // a start refused for the hold, the limit, a new configuration or a stop is no order that failed, also where
-        // that is over since: the executor took the order, so the wait for it starts over
+        // a start refused for the hold, the limit, a new configuration, a suspension or a stop is no order that failed,
+        // also where that is over since: the executor took the order, so the wait for it starts over
         if self.limited.remove(&request.work) {
             self.waiting.remove(&request.work);
             return;
@@ -381,6 +386,13 @@ impl Core {
                 Err(refusal) => self.record_later(request, end, failure(refusal).description),
             }
             return;
+        }
+        // A turn that ends as not yet while the budget is spent may have asked the hosting for nothing, so the
+        // operation has not begun: a suspension then holds the work, as after a restart.
+        let turned_away =
+            matches!(end, Ok(StepEnd::NotYet { .. })) && self.budget.spent(now()).is_some();
+        if matches!(request.kind, StepKind::Operation(_)) && end.is_ok() && !turned_away {
+            self.begun.insert(request.work.clone());
         }
         let is_open = |core: &Core| core.work_is(&request.work, |work| work.session.is_some());
         let open = |core: &Core| is_open(core) == Some(true);
@@ -413,6 +425,9 @@ impl Core {
         match recorded.map_err(|refusal| failure(refusal).description) {
             Ok(()) => {
                 self.waiting.remove(&request.work);
+                if !matches!(end, Ok(StepEnd::NotYet { .. })) {
+                    self.begun.remove(&request.work);
+                }
             }
             // a state that cannot be read may hide an open session, and the next try tells
             Err(reason)
@@ -480,10 +495,24 @@ impl Core {
         self.later.insert(work.to_string(), Instant::now() + wait);
     }
 
-    // the works that start nothing now, as their task is in flight or they come back later
-    fn skip(&self) -> Vec<String> {
+    // the works that start nothing now, as their task is in flight, they come back later or factory work is suspended
+    fn skip(&self, state: &State) -> Vec<String> {
+        let suspended = state
+            .works
+            .iter()
+            .filter(|work| self.suspended(state, work));
         let skip = self.later.keys().chain(self.in_flight.keys());
-        skip.cloned().collect()
+        skip.chain(suspended.map(|work| &work.id))
+            .cloned()
+            .collect()
+    }
+
+    // Whether the suspension of factory work holds back the step that the work is ready at: not one whose session has a
+    // recorded start, nor an operation that runs or had a turn.
+    fn suspended(&self, state: &State, work: &Work) -> bool {
+        let operates = self.begun.contains(&work.id) || self.in_flight.get(&work.id) == Some(&None);
+        let ready = matches!(work.status, Status::Ready { .. }) && work.session.is_none();
+        state.suspended && ready && !operates
     }
 
     // the harness of each place that is taken
@@ -497,9 +526,10 @@ impl Core {
         let waiting = self.waiting.get(&work.id).filter(|_| holds);
         views::status_view(
             work,
+            self.suspended(state, work),
             waiting.map(|(reason, _)| reason.as_str()),
             self.budget.spent(now()),
-            workflow::waits_for(state, work, &self.skip(), &self.taken(), now()),
+            workflow::waits_for(state, work, &self.skip(state), &self.taken(), now()),
         )
     }
 
@@ -926,11 +956,32 @@ impl Core {
                 };
                 views::receipt_view(*at, receipt)
             }
+            Request::Suspend => {
+                factory.suspend(true)?;
+                Reply::Stopping {
+                    sessions: self.sessions(),
+                }
+            }
+            Request::Resume => {
+                factory.suspend(false)?;
+                Reply::Done
+            }
+            // the server adds the size of the store
+            Request::ShowEngine => Reply::Status {
+                engine: Some(EngineView {
+                    state: if self.stopping { "stopping" } else { "running" }.into(),
+                    version: Some(crate::VERSION.into()),
+                }),
+                executor: None,
+                suspended: Some(factory.state()?.suspended),
+                store_bytes: None,
+                last_backup: None,
+                findings: Some(Vec::new()),
+            },
             Request::StopEngine => {
                 self.stopping = true;
-                let sessions = self.sessions();
                 Reply::Stopping {
-                    sessions: u32::try_from(sessions).unwrap_or(u32::MAX),
+                    sessions: self.sessions(),
                 }
             }
             Request::NameHarnessProgram { .. }
@@ -2402,6 +2453,227 @@ exit 1"
             assert!(core.has_ended(), "{named}: the engine never stops");
             fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    // suspends factory work and gives the number of sessions that finish their steps
+    fn suspend(core: &mut Core) -> u32 {
+        match core.handle(Request::Suspend) {
+            Response::Ok(Reply::Stopping { sessions }) => sessions,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn runs(step: &str) -> StatusView {
+        StatusView::Running { step: step.into() }
+    }
+
+    fn is_suspended(step: &str) -> StatusView {
+        StatusView::Suspended { step: step.into() }
+    }
+
+    #[test]
+    fn suspended_factory_work_starts_no_step_and_lets_sessions_and_cleanups_run() {
+        let (root, mut core) = core_with_w1("suspended");
+        for _ in 0..3 {
+            core.handle(filing());
+        }
+        let [running, prepared] = [(); 2].map(|()| step(&mut core).unwrap());
+        core.record_start(&running, &[]).unwrap();
+        core.handle(Request::End { work: "w4".into() });
+
+        assert_eq!(suspend(&mut core), 1, "the step of w2 is only prepared");
+        assert!(matches!(core.next_task(), Some(Task::CleanUp { work, .. }) if work == "w4"));
+        core.cleaned("w4", Vec::new());
+        assert!(core.next_task().is_none(), "a step starts");
+        assert_eq!(w1(&mut core).status, runs("Build"));
+        for work in ["w2", "w3"] {
+            assert_eq!(view(&mut core, work).status, is_suspended("Build"));
+        }
+
+        // the start of the prepared step is refused, which is no failed try and uses no fresh start
+        let refused = core.record_start(&prepared, &[]).unwrap_err();
+        assert_eq!(refused, "factory work is suspended");
+        core.finish(&prepared, Err(refused));
+        assert!(core.waiting.is_empty() && core.later.is_empty());
+        assert!(view(&mut core, "w2").history.is_empty());
+
+        // the session of w1 ends, and the next step waits
+        core.finish(&running, Ok(passed()));
+        assert_eq!(w1(&mut core).history.len(), 1);
+        assert_eq!(suspend(&mut core), 0);
+
+        // nothing is tried by itself, also where the engine starts again
+        for _ in 0..2 {
+            assert!(core.next_task().is_none(), "a step starts");
+            assert_eq!(core.next_wake(), None);
+            assert_eq!(w1(&mut core).status, is_suspended("wait-for-checks"));
+            drop(core);
+            core = started(&root).unwrap();
+        }
+        assert_eq!(core.handle(Request::Resume), Response::Ok(Reply::Done));
+        let next = [(); 3].map(|()| {
+            let next = step(&mut core).expect("a work is due");
+            assert_eq!(next.start, Start::First);
+            next.work
+        });
+        assert_eq!(next, ["w2", "w3", "w1"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_operation_that_had_a_turn_goes_on_while_factory_work_is_suspended_and_no_other_step_does()
+    {
+        let (root, mut core) = core_with_w1("suspended-operation");
+        for _ in 0..3 {
+            core.handle(filing());
+        }
+        let after = Duration::from_secs(3600);
+        let not_yet = || Ok(StepEnd::NotYet { after });
+        let builds = [(); 3].map(|()| step(&mut core).unwrap());
+        for build in &builds {
+            core.record_start(build, &[]).unwrap();
+            core.finish(build, Ok(passed()));
+        }
+        // the Build of w4 waits for its next refresh, which began nothing
+        let refreshed = step(&mut core).unwrap();
+        assert_eq!(refreshed.step, "Build");
+        core.finish(&refreshed, not_yet());
+        // w1 polls, the order of w2 fails, and the store refuses the end of w3
+        let [polls, failed, refused] = [(); 3].map(|()| step(&mut core).unwrap());
+        let checks = "wait-for-checks";
+        // the first turn runs
+        assert_eq!(suspend(&mut core), 0);
+        assert_eq!(w1(&mut core).status, runs(checks));
+        assert_eq!(core.handle(Request::Resume), Response::Ok(Reply::Done));
+        core.finish(&polls, not_yet());
+        core.finish(&failed, Err("no executor".into()));
+        refuse_records(&root, 1);
+        core.finish(&refused, Ok(passed()));
+
+        assert_eq!(suspend(&mut core), 0);
+        assert_eq!(w1(&mut core).status, runs(checks));
+        assert_eq!(view(&mut core, "w2").status, is_suspended(checks));
+        assert_eq!(view(&mut core, "w4").status, is_suspended("Build"));
+        core.later.clear();
+        let mut goes_on = [(); 2].map(|()| step(&mut core).expect("a turn is due").work);
+        goes_on.sort();
+        assert_eq!(goes_on, ["w1", "w3"]);
+        assert!(core.next_task().is_none(), "a step starts");
+        // a turn that runs, and one whose order fails after it
+        assert_eq!(w1(&mut core).status, runs(checks));
+        core.finish(&polls, Err("no executor".into()));
+        core.later.clear();
+        assert_eq!(step(&mut core).unwrap().work, "w1");
+
+        // the owner sends a work back to an operation that polled before: it is another visit
+        core.finish(&polls, Ok(StepEnd::Stopped(StopReason::NoCommitIdentity)));
+        let retried = Request::Retry {
+            work: "w1".into(),
+            rounds: None,
+        };
+        assert_eq!(core.handle(retried), Response::Ok(Reply::Done));
+        assert_eq!(w1(&mut core).status, is_suspended(checks));
+
+        // after a start of the engine nothing tells that an operation began
+        core.finish(&refused, not_yet());
+        assert_eq!(view(&mut core, "w3").status, runs(checks));
+        drop(core);
+        let mut core = started(&root).unwrap();
+        assert_eq!(view(&mut core, "w3").status, is_suspended(checks));
+        assert!(core.next_task().is_none(), "a step starts");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_suspension_is_told_before_all_that_a_work_waits_for_and_not_before_the_owner_himself() {
+        let (root, mut core) = core_with_w1("suspended-first");
+        for _ in 0..3 {
+            core.handle(filing());
+        }
+        let [checked, asked] = [(); 2].map(|()| step(&mut core).unwrap());
+        for build in [&checked, &asked] {
+            core.record_start(build, &[]).unwrap();
+        }
+        core.finish(&checked, Ok(passed()));
+        let mut question = passed();
+        if let StepEnd::Handed(outcome) = &mut question {
+            outcome.verdict = Verdict::Question {
+                questions: Vec::new(),
+            };
+        }
+        core.finish(&asked, Ok(question));
+        core.budget.spend(now() + 3600);
+        let [failed, cut] = [(); 2].map(|()| step(&mut core).unwrap());
+        core.finish(&failed, Err("no executor".into()));
+        core.later.insert("w3".into(), in_an_hour());
+        core.record_start(&cut, &[]).unwrap();
+        core.finish(&cut, Ok(caused("log in", Cause::Login)));
+        // the spent budget turned the first turn of w1 away, which began nothing
+        let turn = step(&mut core).unwrap();
+        let after = Duration::from_secs(3600);
+        core.finish(&turn, Ok(StepEnd::NotYet { after }));
+
+        let shown = |core: &mut Core| ["w1", "w2", "w3", "w4"].map(|work| view(core, work).status);
+        let before = shown(&mut core);
+        assert!(
+            matches!(
+                before,
+                [
+                    StatusView::WaitingForBudget { .. },
+                    StatusView::WaitingAnswer { .. },
+                    StatusView::WaitingForExecutor { .. },
+                    StatusView::WaitingForHarness { .. },
+                ]
+            ),
+            "{before:?}"
+        );
+        assert_eq!(suspend(&mut core), 0);
+        assert_eq!(
+            shown(&mut core),
+            [
+                is_suspended("wait-for-checks"),
+                before[1].clone(),
+                is_suspended("Build"),
+                is_suspended("Build"),
+            ]
+        );
+        // the hold of the harness is not ended with the suspension
+        assert_eq!(core.handle(Request::Resume), Response::Ok(Reply::Done));
+        assert_eq!(shown(&mut core), before);
+
+        // a turn with a result began, also where the budget is spent and the store refuses its record
+        core.later.remove("w1");
+        let turn = step(&mut core).unwrap();
+        refuse_records(&root, 1);
+        core.finish(&turn, Ok(passed()));
+        assert_eq!(suspend(&mut core), 0);
+        assert_eq!(w1(&mut core).status, before[0]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_engine_tells_its_state_and_whether_factory_work_is_suspended() {
+        let (root, mut core) = core_with_w1("show-engine");
+        let told = |core: &mut Core| match core.handle(Request::ShowEngine) {
+            Response::Ok(Reply::Status {
+                engine: Some(engine),
+                executor: None,
+                suspended: Some(suspended),
+                store_bytes: None,
+                last_backup: None,
+                findings: Some(findings),
+            }) if findings.is_empty() => {
+                assert_eq!(engine.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+                (engine.state, suspended)
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(told(&mut core), ("running".into(), false));
+        suspend(&mut core);
+        assert_eq!(told(&mut core), ("running".into(), true));
+        stop(&mut core);
+        assert_eq!(told(&mut core), ("stopping".into(), true));
+        fs::remove_dir_all(root).unwrap();
     }
 
     // asks the engine to stop and gives the number of sessions it waits for

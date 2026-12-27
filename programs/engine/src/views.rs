@@ -49,10 +49,12 @@ pub fn work_line(work: &Work, status: StatusView) -> WorkLine {
     }
 }
 
-// `waiting` is why the work waits for an executor, `budget` the reset of the spent request budget of the hosting, and
-// `wait` what the work waits for on the harness of its step
+// `suspended` is whether factory work is suspended and nothing of the step has begun, `waiting` why the work waits for
+// an executor, `budget` the reset of the spent request budget of the hosting, and `wait` what the work waits for on the
+// harness of its step
 pub fn status_view(
     work: &Work,
+    suspended: bool,
     waiting: Option<&str>,
     budget: Option<u64>,
     wait: Option<Wait>,
@@ -61,6 +63,8 @@ pub fn status_view(
     // Git alone goes to the hosting for a session, and it spends no request
     let operates = |step: usize| matches!(work.flow.steps[step].kind, StepKind::Operation(_));
     match &work.status {
+        // nothing else that ends helps the work while the suspension lasts
+        Status::Ready { step } if suspended => StatusView::Suspended { step: name(*step) },
         Status::Ready { step } => match (waiting, budget.filter(|_| operates(*step)), wait) {
             // whatever ended the try before, the next one waits for the reset
             (_, Some(resets_at), _) => StatusView::WaitingForBudget {

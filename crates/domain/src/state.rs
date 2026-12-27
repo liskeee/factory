@@ -725,6 +725,8 @@ pub struct State {
     pub held: BTreeMap<String, String>,
     // the number of the record in which the owner last resumed each harness, by its name
     pub resumed: BTreeMap<String, u64>,
+    // whether the owner suspended factory work
+    pub suspended: bool,
     pub works: Vec<Work>,
     // the highest number that a work has or had, also in a store that a restore replaced
     last_work: u64,
@@ -920,6 +922,8 @@ impl State {
                 self.held.remove(&harness);
                 self.resumed.insert(harness, self.record);
             }
+            Event::FactorySuspended => self.suspended = true,
+            Event::FactoryResumed => self.suspended = false,
             Event::HarnessLimitSet { harness, limit } => {
                 match limit {
                     Some(limit) => self.session_limits.insert(harness, limit),
@@ -2752,6 +2756,29 @@ mod tests {
         assert_eq!(after(&events), std::slice::from_ref(&kilo));
         events.push(held("harness", "log in again"));
         assert_eq!(after(&events), [hold("harness", "log in again"), kilo]);
+    }
+
+    #[test]
+    fn factory_work_is_suspended_until_the_owner_resumes_it_and_no_work_moves() {
+        let after = |events: &[Event]| {
+            let state = folded(events.iter().map(|event| (0, 0, event)));
+            assert_eq!(state.fault, None);
+            (state.suspended, state.works)
+        };
+        let mut events = filed();
+        let (suspended, works) = after(&events);
+        assert!(!suspended);
+        // the resume of a harness is another one
+        let harness = "harness".to_string();
+        for (event, suspended) in [
+            (Event::FactorySuspended, true),
+            (Event::HarnessResumed { harness }, true),
+            (Event::FactoryResumed, false),
+            (Event::FactorySuspended, true),
+        ] {
+            events.push(event);
+            assert_eq!(after(&events), (suspended, works.clone()), "{events:?}");
+        }
     }
 
     #[test]

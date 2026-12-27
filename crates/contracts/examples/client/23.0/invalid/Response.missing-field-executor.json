@@ -1,1 +1,1 @@
-{"ok": {"reply": "executor", "executor": {"state": "draining", "version": "0.3.0", "stopped_by_owner": true}}}
+{"ok": {"reply": "executor", "executor": {"state": "draining", "version": "0.3.0", "sessions": []}}}

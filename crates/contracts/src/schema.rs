@@ -866,7 +866,7 @@ mod tests {
             state: "stopped".into(),
             version: None,
             stopped_by_owner: false,
-            sessions: Vec::new(),
+            sessions: Some(Vec::new()),
         };
         let status = Response::Ok(Reply::Status {
             engine: None,

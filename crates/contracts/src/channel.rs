@@ -222,14 +222,30 @@ pub fn connect_for_work(
     }
 }
 
-// Gives beside the connection the code with which the peer takes no new work.
-fn connect_within(
+// The version of the `engine` or the `executor` that serves the channel, also of one that this program cannot talk to
+// because of it.
+pub fn peer_version(
+    channel: &Path,
+    peer: &str,
+    contract: &Contract,
+    own: &Hello,
+) -> Option<String> {
+    let (greeting, _) = first_answer(GREETING_LIMIT, channel, peer, contract, own).ok()?;
+    let (component, version) = match greeting {
+        Greeting::Welcome(welcome) => (welcome.component, welcome.version),
+        Greeting::Refused(refusal) => (refusal.component, refusal.version),
+    };
+    (component == format!("factory-{peer}")).then(|| escaped(&version))
+}
+
+// what the program that serves the channel answers to the hello, whether it takes the connection or not
+fn first_answer(
     limit: Duration,
     channel: &Path,
     peer: &str,
     contract: &Contract,
     own: &Hello,
-) -> Result<(Connection, Option<String>), Failure> {
+) -> Result<(Greeting, Connection), Failure> {
     let foreign = |error: io::Error| failed("foreign-peer", false, error.to_string());
     let unreachable = |told| failed(&format!("{peer}-unreachable"), true, told);
     let served = format!("{peer} at {}", channel.display());
@@ -270,6 +286,18 @@ fn connect_within(
                 }
             }
         })?;
+    Ok((greeting, (reader, stream)))
+}
+
+// Gives beside the connection the code with which the peer takes no new work.
+fn connect_within(
+    limit: Duration,
+    channel: &Path,
+    peer: &str,
+    contract: &Contract,
+    own: &Hello,
+) -> Result<(Connection, Option<String>), Failure> {
+    let (greeting, connection) = first_answer(limit, channel, peer, contract, own)?;
     let welcome = match greeting {
         Greeting::Welcome(welcome) => welcome,
         Greeting::Refused(refusal) => {
@@ -292,10 +320,11 @@ fn connect_within(
     let range = &own.protocol;
     if major != range.major || !(range.min..=range.max).contains(&minor) {
         let (name, asked) = (contract.name, asked(own));
-        let told = format!("the {served} chose the {name} {major}.{minor}, {asked}");
+        let channel = channel.display();
+        let told = format!("the {peer} at {channel} chose the {name} {major}.{minor}, {asked}");
         return Err(failed("protocol-incompatible", true, told));
     }
-    Ok(((reader, stream), welcome.refuses_work))
+    Ok((connection, welcome.refuses_work))
 }
 
 fn greeted(
@@ -1077,6 +1106,26 @@ mod tests {
         let told = "the peer on the local channel is factory-executor\\u{a} and not factory-engine";
         assert_eq!(asking.unwrap_err(), foreign(told.into()));
         assert!(answering.is_some());
+
+        // the version of the component that belongs there is told, whether it refuses or takes the connection
+        let version = |component: &str, version: &str, requires: &str| {
+            let mut own = program(component, version);
+            own.requires = requires.into();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let (stream, _) = listener.accept().unwrap();
+                    greet(stream, "factory", &CLIENT, &own).unwrap()
+                });
+                peer_version(&channel, "engine", &CLIENT, &client())
+            })
+        };
+        for (component, requires, told) in [
+            ("factory-engine", ">=0.5.0 <1.0.0", Some("0.3.1\\u{a}")),
+            ("factory-engine", ">=0.3.0 <1.0.0", Some("0.3.1\\u{a}")),
+            ("factory-executor", ">=0.3.0 <1.0.0", None),
+        ] {
+            assert_eq!(version(component, "0.3.1\n", requires).as_deref(), told);
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

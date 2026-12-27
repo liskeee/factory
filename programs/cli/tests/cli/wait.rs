@@ -120,6 +120,26 @@ fn a_waiting_command_returns_with_the_status_of_the_state_the_work_reaches() {
             "{held}"
         );
     }
+
+    factory.note("Suspended factory work gives 12 at once, whatever else the work waits for.");
+    assert_eq!(
+        factory.ok(&["suspend"]),
+        "suspended factory work: 0 sessions finish their steps\n"
+    );
+    let suspended = "status: suspended at Build: factory work is suspended\n";
+    let filed = factory.exits(12, &file_quick("Add a voucher."));
+    assert!(
+        filed.starts_with("filed w6\n") && filed.contains(suspended),
+        "{filed}"
+    );
+    let shown = factory.ok(&["work", "show", "w4"]);
+    assert!(shown.contains(suspended), "{shown}");
+
+    factory.note("The resume of factory work resumes no harness.");
+    assert_eq!(factory.ok(&["resume"]), "resumed factory work\n");
+    let shown = factory.ok(&["work", "show", "w4"]);
+    let held = "status: waiting for stand-in to be resumed at Build: ";
+    assert!(shown.contains(held), "{shown}");
 }
 
 #[test]

@@ -13,7 +13,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use contracts::{
-    CLIENT, ChannelError, ClassEntry, ExecutorView, Failure, Instance, Keep, Reply,
+    CLIENT, ChannelError, ClassEntry, EngineView, ExecutorView, Failure, Instance, Keep, Reply,
     RepositoryChoice, RepositorySetting, Request, Response, SentFile, StatusView, receive_message,
 };
 
@@ -24,6 +24,7 @@ const HELP: &str = "factory - the native Software Factory
 
 Entry points:
   factory install --from <directory>        set up this machine from a local build
+  factory status                            the engine, the executor, the store and the last backup
   factory check                             the readiness of this machine
   factory pending                           decisions waiting for the owner
 
@@ -42,8 +43,9 @@ Entry points:
   factory work retry|back|pass|end <work>   answer a stop, or end a work
   factory work flow|harness <work> ...
 
-  factory engine stop|autostart
+  factory engine stop|status|autostart
   factory executor stop|status|resume|autostart
+  factory suspend | factory resume
   factory update <component>... --from <directory>
 
 Every command takes --json. The commands that move a work take --wait.
@@ -64,8 +66,13 @@ enum Plan {
         program: &'static str,
         wait: bool,
     },
-    ShowExecutor,
+    // of the engine, of the executor or of both
+    ShowStatus {
+        of_engine: bool,
+        of_executor: bool,
+    },
     ResumeExecutor,
+    Suspend,
     Install {
         build: String,
     },
@@ -355,11 +362,15 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
         }
         "work" => work_plan(arguments)?,
         "engine" => {
-            let action = arguments.word("stop or autostart")?;
+            let action = arguments.word("stop, status or autostart")?;
             match action.as_str() {
                 "stop" => Plan::Stop {
                     program: "engine",
                     wait: arguments.flag("--wait"),
+                },
+                "status" => Plan::ShowStatus {
+                    of_engine: true,
+                    of_executor: false,
                 },
                 "autostart" => autostart_plan(arguments, "engine")?,
                 other => return Err(format!("unknown action `engine {other}`").into()),
@@ -372,7 +383,10 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
                     program: "executor",
                     wait: arguments.flag("--wait"),
                 },
-                "status" => Plan::ShowExecutor,
+                "status" => Plan::ShowStatus {
+                    of_engine: false,
+                    of_executor: true,
+                },
                 "resume" => Plan::ResumeExecutor,
                 "autostart" => autostart_plan(arguments, "executor")?,
                 other => return Err(format!("unknown action `executor {other}`").into()),
@@ -395,7 +409,13 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
             }
             Plan::Update { components, build }
         }
+        "status" => Plan::ShowStatus {
+            of_engine: true,
+            of_executor: true,
+        },
         "check" => send(Request::CheckReadiness, String::new()),
+        "suspend" => Plan::Suspend,
+        "resume" => send(Request::Resume, "resumed factory work".into()),
         "pending" => {
             let project = arguments.option("--project");
             send(Request::Pending { project }, String::new())
@@ -850,16 +870,17 @@ fn run(instance: &Instance, plan: Plan, json: bool) -> Result<ExitCode, Failure>
             stop(instance, program, wait, json)?;
             Ok(ExitCode::SUCCESS)
         }
-        Plan::ShowExecutor => {
-            // only the engine knows the rest
-            let status = Reply::Status {
-                engine: None,
-                executor: Some(executor(instance)?),
-                suspended: None,
-                store_bytes: None,
-                last_backup: None,
-                findings: None,
+        Plan::ShowStatus {
+            of_engine,
+            of_executor,
+        } => {
+            let mut status = match of_engine {
+                true => engine(instance)?,
+                false => without_the_engine(None),
             };
+            if of_executor && let Reply::Status { executor: view, .. } = &mut status {
+                *view = Some(executor(instance)?);
+            }
             output::reply(status, "", json)?;
             Ok(ExitCode::SUCCESS)
         }
@@ -873,6 +894,19 @@ fn run(instance: &Instance, plan: Plan, json: bool) -> Result<ExitCode, Failure>
                     output::reply(Reply::Done, &told, json)?;
                 }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Plan::Suspend => {
+            let reply = client::send(instance, Request::Suspend)?;
+            let Reply::Stopping { sessions } = reply else {
+                return Err(client::unexpected(&reply));
+            };
+            let finish = match sessions {
+                1 => "1 session finishes its step".into(),
+                _ => format!("{sessions} sessions finish their steps"),
+            };
+            let done = format!("suspended factory work: {finish}");
+            output::reply(Reply::Done, &done, json)?;
             Ok(ExitCode::SUCCESS)
         }
         Plan::Install { build } => {
@@ -1010,20 +1044,59 @@ fn until_closed(
     }
 }
 
-// the state of the executor as it tells it itself, or as its state directory does where it does not run
-fn executor(instance: &Instance) -> Result<ExecutorView, Failure> {
-    match client::exchange_if_it_runs(instance, Request::ShowExecutor)? {
-        Some((Reply::Executor { executor }, _)) => Ok(executor),
-        Some((reply, _)) => Err(client::unexpected(&reply)),
-        None => {
-            let state = instance.state().map_err(client::local)?;
-            Ok(ExecutorView {
-                state: "stopped".into(),
-                version: None,
-                stopped_by_owner: contracts::stopped_by_owner(&state),
-                sessions: Vec::new(),
-            })
+// What a program tells of itself. One that does not run and one of a version that this program cannot talk to tell
+// nothing, and it is their state and that version.
+type Told = Result<Reply, (&'static str, Option<String>)>;
+
+fn told(instance: &Instance, request: Request) -> Result<Told, Failure> {
+    match client::exchange_if_it_runs(instance, request.clone()) {
+        Ok(Some((reply, _))) => Ok(Ok(reply)),
+        Ok(None) => Ok(Err(("stopped", None))),
+        Err(failure) if failure.code == "protocol-incompatible" => {
+            let version = client::other_version(instance, &request).ok_or(failure)?;
+            Ok(Err(("running", Some(version))))
         }
+        Err(failure) => Err(failure),
+    }
+}
+
+// the reply `status` with all that the engine knows
+fn engine(instance: &Instance) -> Result<Reply, Failure> {
+    match told(instance, Request::ShowEngine)? {
+        Ok(status @ Reply::Status { .. }) => Ok(status),
+        Ok(reply) => Err(client::unexpected(&reply)),
+        Err((state, version)) => Ok(without_the_engine(Some(EngineView {
+            state: state.into(),
+            version,
+        }))),
+    }
+}
+
+// the same where no engine told anything
+fn without_the_engine(engine: Option<EngineView>) -> Reply {
+    Reply::Status {
+        engine,
+        executor: None,
+        suspended: None,
+        store_bytes: None,
+        last_backup: None,
+        findings: None,
+    }
+}
+
+fn executor(instance: &Instance) -> Result<ExecutorView, Failure> {
+    match told(instance, Request::ShowExecutor)? {
+        Ok(Reply::Executor { executor }) => Ok(executor),
+        Ok(reply) => Err(client::unexpected(&reply)),
+        Err((state, version)) => Ok(ExecutorView {
+            state: state.into(),
+            // one that does not run runs none, and of one of another version nobody knows
+            sessions: version.is_none().then(Vec::new),
+            version,
+            stopped_by_owner: contracts::stopped_by_owner(
+                &instance.state().map_err(client::local)?,
+            ),
+        }),
     }
 }
 
@@ -1085,7 +1158,9 @@ fn exit_status(status: &StatusView, ending: bool) -> Option<u8> {
         | StatusView::WaitingConsent { .. }
         | StatusView::WaitingProposal { .. } => 10,
         StatusView::Stopped { .. } => 11,
-        StatusView::WaitingForExecutor { .. } | StatusView::WaitingForHarness { .. } => 12,
+        StatusView::WaitingForExecutor { .. }
+        | StatusView::WaitingForHarness { .. }
+        | StatusView::Suspended { .. } => 12,
         StatusView::Ended { cleaned: false, .. } if ending => return None,
         StatusView::Ended { outcome, .. } if outcome == "cancelled" && !ending => 13,
         StatusView::Ended { .. } => 0,

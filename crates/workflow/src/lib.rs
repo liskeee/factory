@@ -476,6 +476,18 @@ impl<S: Store> Factory<S> {
         self.record(&[], &[event], &format!("resume harness {harness}"))
     }
 
+    // Suspends factory work, or resumes it. What holds already is not recorded again.
+    pub fn suspend(&self, suspended: bool) -> Result<(), Refusal> {
+        if self.state()?.suspended == suspended {
+            return Ok(());
+        }
+        let (event, message) = match suspended {
+            true => (Event::FactorySuspended, "suspend factory work"),
+            false => (Event::FactoryResumed, "resume factory work"),
+        };
+        self.record(&[], &[event], message)
+    }
+
     // The session limit of a harness in place of that of its configuration; `None` returns it to that one.
     pub fn set_harness_limit(&self, harness: &str, limit: Option<u32>) -> Result<(), Refusal> {
         let state = self.state()?;
@@ -1485,6 +1497,14 @@ impl<S: Store> Factory<S> {
         let step = running_step(work, request)?;
         let prepared = &request.configuration;
         let request = self.request(&state, work, step)?;
+        // the owner suspended factory work while this one was prepared
+        if state.suspended {
+            return Err(Refusal::Problems(vec![Problem {
+                code: "factory-suspended",
+                field: None,
+                description: "factory work is suspended".into(),
+            }]));
+        }
         // another session met the dead login or the limit while this one was prepared
         if state.held.contains_key(&request.harness) || state.limit(&request.harness, now).is_some()
         {

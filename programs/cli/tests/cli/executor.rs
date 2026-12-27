@@ -2876,6 +2876,65 @@ fn a_wait_for_checks_stops_at_each_close_of_its_pull_request_and_ends_between_tw
 }
 
 #[test]
+fn an_operation_that_began_and_a_cleanup_go_on_while_factory_work_is_suspended() {
+    let root =
+        std::env::temp_dir().join(format!("factory-executor-suspended-{}", std::process::id()));
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let Some(factory) = Factory::start_processes_with(
+        "executor-suspended",
+        &[],
+        &[("PATH", path), ("FACTORY_POLL_SECONDS", "1".into())],
+    ) else {
+        return;
+    };
+    program(&factory, "gh", "echo token");
+    program(&factory, "curl", ONE_PULL_REQUEST);
+    set_up(&factory);
+    factory.write(
+        "checked.flow",
+        "flow checked\nrounds 1\nsession Build class=standard\noperation wait-for-checks back=Build\nsession Polish class=standard\n",
+    );
+    factory.ok(&["flow", "add", "checked.flow"]);
+    let commit = "git rev-parse HEAD > \"$scenes/commit\"\n";
+    scene(&factory, 1, &format!("{COMMITTED}{commit}"));
+    factory.write("scenes/pull", "open\n");
+    factory.write("scenes/check", "in_progress\n");
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "checked"];
+    filing.extend(["--harness", "stand-in", "--repository", "api"]);
+    filing.push("Fix the alert.");
+    factory.ok(&filing);
+    let polls = || {
+        fs::read_to_string(factory.path("asked")).map_or(0, |a| a.matches("/check-runs?").count())
+    };
+    let polled = |times: usize| {
+        let polled = (0..1500).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            polls() >= times
+        });
+        assert!(polled, "{} polls and not {times}", polls());
+    };
+    polled(1);
+
+    factory
+        .note("The owner suspends factory work between two polls of the checks, and they go on.");
+    assert_eq!(
+        factory.ok(&["suspend"]),
+        "suspended factory work: 0 sessions finish their steps\n"
+    );
+    polled(polls() + 2);
+    let show = factory.ok(&["work", "show", "w1"]);
+    assert!(show.contains("status: running wait-for-checks\n"), "{show}");
+    factory.write("scenes/check", "completed\n");
+    let suspended = "status: suspended at Polish: factory work is suspended\n";
+    let show = show_until(&factory, suspended);
+    assert!(show.contains("  wait-for-checks visit 1: passed"), "{show}");
+
+    factory.note("He ends the work, and its cleanup runs all the same.");
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    assert!(ended.contains("status: ended by the owner\n"), "{ended}");
+}
+
+#[test]
 fn a_work_whose_pull_request_conflicts_once_that_of_another_is_merged_stops_for_the_owner() {
     let root =
         std::env::temp_dir().join(format!("factory-executor-conflict-{}", std::process::id()));
