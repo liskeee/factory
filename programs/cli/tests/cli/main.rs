@@ -14,6 +14,7 @@ mod opencode;
 mod peers;
 mod projects;
 mod remarks;
+mod restored;
 mod session_limit;
 mod side_by_side;
 mod store;

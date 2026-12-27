@@ -287,4 +287,13 @@ pub enum Event {
         passed: bool,
         remark: Option<String>,
     },
+    // The store is a restored backup from this record on. Its fields are what the marker of the restore said, and the
+    // highest number of a work that is known from before the restore, 0 where none is.
+    Restored {
+        // when the backup was restored, in seconds since the Unix epoch
+        at: u64,
+        // the path of the backup
+        file: String,
+        last_work: u64,
+    },
 }

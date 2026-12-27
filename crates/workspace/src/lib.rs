@@ -47,6 +47,11 @@ impl Store {
         })
     }
 
+    // Whether a store stands at the place, where `open` would make none. One that `open` refuses is there too.
+    pub fn stands(root: &Path) -> bool {
+        root.exists() && !matches!(look(root), Ok(false))
+    }
+
     // The store is locked, read, and then refused or mended: one that is refused keeps every byte.
     fn opened(root: &Path) -> io::Result<Store> {
         let repository = root.join(".git");

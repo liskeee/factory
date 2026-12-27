@@ -8,8 +8,8 @@ use std::time::Duration;
 use crate::session_limit::{filing, set_up};
 use crate::support::Factory;
 
-const STORE: &str = "data/factory/workspace";
-const ENGINE_CHANNEL: &str = "run/factory/engine.sock";
+pub const STORE: &str = "data/factory/workspace";
+pub const ENGINE_CHANNEL: &str = "run/factory/engine.sock";
 // what each program owns: the directory for which it looks below a variable, its lock file and the channel at which it
 // listens then
 const OWNERS: [(&str, &str, &str, &str, &str); 2] = [
@@ -40,7 +40,7 @@ fn owned(factory: &Factory, program: &str, directory: &str) -> String {
     }
 }
 
-fn signal(pid: u32, signal: &str) {
+pub fn signal(pid: u32, signal: &str) {
     let mut kill = Command::new("kill");
     let sent = kill.args([signal, &pid.to_string()]).status().unwrap();
     assert!(sent.success());
@@ -49,7 +49,7 @@ fn signal(pid: u32, signal: &str) {
 // Git runs the script at the next such hook of a record, where `$engine` is the program that started this Git. A shell
 // writes it: had this process written it, a program that another scenario starts meanwhile would hold it open, and Git
 // could not run it.
-fn at_next(factory: &Factory, hooks: &str, hook: &str, script: &str) {
+pub fn at_next(factory: &Factory, hooks: &str, hook: &str, script: &str) {
     let write = r#"mkdir -p "$1" && printf '%s\n' "$3" > "$1/$2" && chmod +x "$1/$2""#;
     // the hook of a reference runs once more after its change is made
     let script = format!(

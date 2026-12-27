@@ -22,7 +22,7 @@ operation wait-for-checks back=Build
 
 const REQUEST: &str = "Readers get an email when a book they follow drops in price.";
 
-const PASSED: &str = r#"printf '{"verdict":"passed"}' > "$result""#;
+pub const PASSED: &str = r#"printf '{"verdict":"passed"}' > "$result""#;
 
 // the mirror of github:owner/<name> with no remote, which the executor takes as it is
 pub fn origin(factory: &Factory, name: &str, file: &str) {
@@ -75,7 +75,7 @@ fn scene_file(factory: &Factory, name: &str) -> String {
     read(&factory.path(&format!("scenes/{name}")))
 }
 
-fn set_up(factory: &Factory) {
+pub fn set_up(factory: &Factory) {
     origin(factory, "api", "alert.rs");
     origin(factory, "web", "index.html");
     factory.write("build.flow", BUILD_FLOW);
@@ -2708,6 +2708,22 @@ printf '{"verdict":"question","questions":[{"question":"Which alert?"}]}' > "$re
     assert!(log.contains(line), "{log}");
 }
 
+// a `curl` that plays the hosting: the pull request on the commit of the session and its one check, in the states that
+// the test leaves them in
+pub const ONE_PULL_REQUEST: &str = r#"request=$(cat)
+case $request in *PATCH*)
+[ -e scenes/gone ] && printf 'HTTP/1.1 422 Refused\r\n\r\n{"message":"the branch was deleted"}' && exit
+echo open > scenes/pull ;;
+esac
+case $request in
+*pulls\?*) found='[{"number":7}]' ;;
+*pulls/7*) found='{"number":7,"state":"'$(cat scenes/pull)'","mergeable":true,"head":{"sha":"'$(cat scenes/commit)'"}}' ;;
+*check-runs*) found='{"total_count":1,"check_runs":[{"id":1,"status":"'$(cat scenes/check)'","conclusion":"success"}]}' ;;
+*/status*) found='{"statuses":[]}' ;;
+esac
+echo "$request" >> asked
+printf 'HTTP/1.1 200 OK\r\n\r\n%s' "$found""#;
+
 #[test]
 fn a_wait_for_checks_stops_at_each_close_of_its_pull_request_and_ends_between_two_polls() {
     let root = std::env::temp_dir().join(format!("factory-executor-polls-{}", std::process::id()));
@@ -2724,24 +2740,7 @@ fn a_wait_for_checks_stops_at_each_close_of_its_pull_request_and_ends_between_tw
         return;
     };
     program(&factory, "gh", "[ ! -e scenes/logged-out ] && echo token");
-    // the pull request on the commit of the session and its one check, in the states that the test leaves them in
-    program(
-        &factory,
-        "curl",
-        r#"request=$(cat)
-case $request in *PATCH*)
-[ -e scenes/gone ] && printf 'HTTP/1.1 422 Refused\r\n\r\n{"message":"the branch was deleted"}' && exit
-echo open > scenes/pull ;;
-esac
-case $request in
-*pulls\?*) found='[{"number":7}]' ;;
-*pulls/7*) found='{"number":7,"state":"'$(cat scenes/pull)'","mergeable":true,"head":{"sha":"'$(cat scenes/commit)'"}}' ;;
-*check-runs*) found='{"total_count":1,"check_runs":[{"id":1,"status":"'$(cat scenes/check)'","conclusion":"success"}]}' ;;
-*/status*) found='{"statuses":[]}' ;;
-esac
-echo "$request" >> asked
-printf 'HTTP/1.1 200 OK\r\n\r\n%s' "$found""#,
-    );
+    program(&factory, "curl", ONE_PULL_REQUEST);
     set_up(&factory);
     factory.write(
         "checked.flow",
@@ -3677,7 +3676,7 @@ fn an_end_that_cannot_be_confirmed_ends_the_executor_and_the_sessions_of_the_oth
     assert_eq!(factory.kill("factory-executor"), Some(10));
 }
 
-const COMMITTED: &str = r#"cd "$(repository api)"
+pub const COMMITTED: &str = r#"cd "$(repository api)"
 printf 'fn alert() {}\n' > alert.rs
 git commit --quiet --all --message 'fix the alert'
 mkdir -p "$folder/steps/pull-request"

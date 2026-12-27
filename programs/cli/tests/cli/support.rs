@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -574,10 +574,17 @@ fn program(name: &str) -> PathBuf {
     Path::new(env!("CARGO_BIN_EXE_factory")).with_file_name(name)
 }
 
-// The socket of a program that was killed stays, so only a connection that is taken tells that the new one listens.
-fn wait_for(channel: &Path, log: &Path) {
+// the socket that stands at the path, if any
+fn socket_at(channel: &Path) -> Option<u64> {
+    Some(fs::metadata(channel).ok()?.ino())
+}
+
+// The socket of a program that was killed stays until the new one puts its own in the place, and a child that the killed
+// one was just starting may still take a connection there. So the new one listens once another socket than `before`
+// takes one.
+fn wait_for(channel: &Path, before: Option<u64>, log: &Path) {
     for _ in 0..500 {
-        if UnixStream::connect(channel).is_ok() {
+        if socket_at(channel) != before && UnixStream::connect(channel).is_ok() {
             return;
         }
         thread::sleep(Duration::from_millis(10));
@@ -599,6 +606,7 @@ impl Factory {
         let options = factory_engine::Options {
             instance: "main".into(),
             workspace: factory.path("data/factory/workspace"),
+            works: factory.path("state/factory/works"),
             channel: factory.path("run/factory/engine.sock"),
         };
         let engine = factory_engine::start(options, factory.stand_in.clone()).unwrap();
@@ -811,8 +819,10 @@ impl Factory {
                     .unwrap(),
             )
             .envs(variables.iter().map(|(variable, value)| (variable, value)));
+        let channel = self.root.join(channel);
+        let before = socket_at(&channel);
         let child = command.spawn().unwrap();
-        wait_for(&self.root.join(channel), &log);
+        wait_for(&channel, before, &log);
         child
     }
 

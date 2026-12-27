@@ -10,10 +10,12 @@ use std::time::{Duration, Instant};
 use contracts::{
     CLIENT, Failure, FileView, Instance, Reply, Request, Response, read_message, write_message,
 };
-use workflow::{Machine, Problem, Refusal, UnfinishedFiles};
+use workflow::{Factory, Machine, Problem, Refusal, UnfinishedFiles};
 
 use crate::core::{Core, Task, failure};
 use crate::executor::lock;
+use crate::restore;
+use crate::store::GitStore;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -24,6 +26,8 @@ pub struct Options {
     // the name of the instance in the branch of every work, `main` for the default one
     pub instance: String,
     pub workspace: PathBuf,
+    // where the executor of this machine keeps the files of each work
+    pub works: PathBuf,
     pub channel: PathBuf,
 }
 
@@ -32,6 +36,7 @@ impl Options {
         Ok(Options {
             instance: instance.name().into(),
             workspace: instance.store()?,
+            works: instance.state()?.join("works"),
             channel: instance.channel_path()?,
         })
     }
@@ -73,10 +78,16 @@ impl Engine {
 }
 
 pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<Engine> {
-    let store = workspace::Store::open(&options.workspace)?;
+    // before the store is opened, since that would make an empty one beside the marker of a restore that was cut short
+    restore::marker(&options.workspace)?;
+    let factory = Factory::new(GitStore(workspace::Store::open(&options.workspace)?));
+    // once more behind the lock of the store, as a restore may have put this one here meanwhile
+    if let Some(marker) = restore::marker(&options.workspace)? {
+        restore::take_over(marker, &options, &factory)?;
+    }
     let core = Core::new(
         options.instance,
-        store,
+        factory,
         machine.stopper(),
         machine.running_total(),
         machine.budget(),
@@ -306,6 +317,7 @@ mod tests {
         let options = Options {
             instance: "main".into(),
             workspace: root.join("workspace"),
+            works: root.join("works"),
             channel: root.join("run/engine.sock"),
         };
         let machine = LocalExecutor::from_env(root.join("run/executor.sock"), "main".into());

@@ -1,0 +1,91 @@
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+
+use domain::work_number;
+use serde::Deserialize;
+use workflow::Factory;
+
+use crate::core::failure;
+use crate::server::Options;
+use crate::store::GitStore;
+
+// What a restore leaves beside the store for the first start of the engine on it.
+#[derive(Deserialize)]
+pub struct Marker {
+    // when the backup was restored, in seconds since the Unix epoch
+    at: u64,
+    // the path of the backup
+    file: String,
+    // the highest number of a work in the store that the restore replaced, where it told one
+    last_work: Option<u64>,
+}
+
+fn place(workspace: &Path) -> PathBuf {
+    workspace.with_file_name("restored")
+}
+
+// The marker of a restore that no engine has taken over. An engine that passed over one it cannot read would start the
+// steps of the backup by itself, and beside one with no store it would begin with an empty one.
+pub fn marker(workspace: &Path) -> io::Result<Option<Marker>> {
+    let place = place(workspace);
+    let refused = |what: String, file: &str| {
+        let place = place.display();
+        io::Error::other(format!(
+            "the marker of a restore at {place} {what}; restore the backup again with `factory restore {file}`"
+        ))
+    };
+    let marker: Marker = match fs::read(&place) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        read => read
+            .and_then(|marker| Ok(serde_json::from_slice(&marker)?))
+            .map_err(|error| refused(format!("cannot be read: {error}"), "<file>"))?,
+    };
+    match workspace::Store::stands(workspace) {
+        true => Ok(Some(marker)),
+        false => Err(refused("has no store beside it".into(), &marker.file)),
+    }
+}
+
+// Takes the restored store as the truth: records the restore with the stops of the steps that were in progress, and
+// only then removes the marker, which an engine that ends in between finds again.
+pub fn take_over(marker: Marker, options: &Options, factory: &Factory<GitStore>) -> io::Result<()> {
+    let last_work = marker.last_work.max(highest_work(&options.works)?);
+    let recorded = factory.record_restore(marker.at, &marker.file, last_work.unwrap_or(0));
+    recorded.map_err(|refusal| {
+        let reason = failure(refusal).description;
+        io::Error::other(format!("cannot record the restore of the store: {reason}"))
+    })?;
+    let place = place(&options.workspace);
+    fs::remove_file(&place).map_err(|error| {
+        let place = place.display();
+        io::Error::other(format!(
+            "cannot remove the marker of the restore at {place}: {error}"
+        ))
+    })
+}
+
+// The highest number of a work whose files the executor of this machine holds, also of one it set aside as
+// `w5.replaced-<time>`.
+// shortcut: a work that was filed after the backup, and of which neither these files nor the marker tell, is not known:
+// on a new machine none is, and the files of an ended one are gone. A new work gets its number and may take over its
+// branch and its pull request; skip a thousand numbers after a restore once the owner lets the count leave some out
+fn highest_work(works: &Path) -> io::Result<Option<u64>> {
+    let told = |error: io::Error| {
+        let place = works.display();
+        io::Error::other(format!(
+            "cannot read the works of the executor at {place}: {error}"
+        ))
+    };
+    let entries = match fs::read_dir(works) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        entries => entries.map_err(told)?,
+    };
+    let mut highest = None;
+    for entry in entries {
+        let name = entry.map_err(told)?.file_name();
+        let work = name.to_str().and_then(|name| name.split('.').next());
+        highest = highest.max(work.and_then(work_number));
+    }
+    Ok(highest)
+}

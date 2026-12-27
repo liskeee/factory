@@ -79,12 +79,11 @@ pub struct Core {
 impl Core {
     pub fn new(
         instance: String,
-        store: workspace::Store,
+        factory: Factory<GitStore>,
         stop_session: Stopper,
         running_total: RunningTotal,
         budget: Arc<Budget>,
     ) -> io::Result<Core> {
-        let factory = Factory::new(GitStore(store));
         // a work whose session has no recorded end gets no step, so an engine that cannot record it does not start
         factory.close_lost_sessions().map_err(|refusal| {
             io::Error::other(format!(
@@ -952,7 +951,7 @@ mod tests {
         let total = Arc::new(|_: &str| None);
         Core::new(
             "main".into(),
-            store,
+            Factory::new(GitStore(store)),
             Arc::new(|_| {}),
             total,
             Arc::default(),

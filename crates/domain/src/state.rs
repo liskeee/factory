@@ -193,6 +193,8 @@ pub enum StopReason {
     // a harness killed by a signal from outside the factory; the entry of the session names it and quotes the log,
     // where the harness has one
     UnknownEnd,
+    // the backup that the store was restored from holds the step as in progress
+    Restored,
 }
 
 impl StopReason {
@@ -211,6 +213,7 @@ impl StopReason {
             StopReason::HostToolMissing { .. } => "host-tool-missing",
             StopReason::UnreadableQuestion => "unreadable-question",
             StopReason::UnknownEnd => "unknown-end",
+            StopReason::Restored => "restored",
         }
     }
 
@@ -230,7 +233,8 @@ impl StopReason {
             | StopReason::MergeIncomplete { .. }
             | StopReason::NoCommitIdentity
             | StopReason::ToolchainInstallFailed { .. }
-            | StopReason::HostToolMissing { .. } => &[Command::Retry, Command::End],
+            | StopReason::HostToolMissing { .. }
+            | StopReason::Restored => &[Command::Retry, Command::End],
         }
     }
 }
@@ -703,6 +707,10 @@ pub struct State {
     // the number of the record in which the owner last resumed each harness, by its name
     pub resumed: BTreeMap<String, u64>,
     pub works: Vec<Work>,
+    // the highest number that a work has or had, also in a store that a restore replaced
+    last_work: u64,
+    // the time and the file of the last restore
+    pub restored: Option<(u64, String)>,
     // the first event that does not apply, by the number of its record; no engine starts on a log with one
     pub fault: Option<(u64, String)>,
     // the number and the time of the record being folded
@@ -753,7 +761,7 @@ impl State {
     }
 
     pub fn next_work_id(&self) -> String {
-        format!("w{}", self.works.len() + 1)
+        format!("w{}", self.last_work + 1)
     }
 
     pub fn next_standing_answer_id(&self) -> u32 {
@@ -825,6 +833,14 @@ impl State {
     // know what the one that wrote it meant.
     fn apply(&mut self, event: &Event) -> Result<(), String> {
         match event.clone() {
+            Event::Restored {
+                at,
+                file,
+                last_work,
+            } => {
+                self.restored = Some((at, file));
+                self.last_work = self.last_work.max(last_work);
+            }
             Event::ProjectSet(data) => {
                 let mut forbidden = Vec::new();
                 for id in &data.forbidden {
@@ -956,6 +972,7 @@ impl State {
                     ready_record: self.record,
                 };
                 work.enter(0);
+                self.last_work = self.last_work.max(work_number(&work.id).unwrap_or(0));
                 self.works.push(work);
             }
             Event::StepEnded {
@@ -1200,6 +1217,11 @@ impl State {
         }
         Ok(())
     }
+}
+
+// the number of a work in its identifier, as 7 in `w7`
+pub fn work_number(id: &str) -> Option<u64> {
+    id.strip_prefix('w')?.parse().ok()
 }
 
 fn flow_of(work: &str, text: &str) -> Result<Flow, String> {
@@ -1868,6 +1890,74 @@ mod tests {
             StopReason::UnreadableQuestion.takes(),
             [Command::Retry, Command::Back, Command::End]
         );
+    }
+
+    fn restored(last_work: u64) -> Event {
+        Event::Restored {
+            at: 5,
+            file: "/backups/factory.tar".into(),
+            last_work,
+        }
+    }
+
+    #[test]
+    fn a_step_that_a_restored_backup_holds_in_progress_is_a_stop_that_takes_retry_and_end() {
+        let stop = StopReason::Restored;
+        assert_eq!(stop.id(), "restored");
+        assert_eq!(stop.takes(), [Command::Retry, Command::End]);
+
+        let mut session = filed();
+        session.extend([started(0, StartReason::FirstRun), restored(0)]);
+        let mut event = unfinished(0, true);
+        if let Event::StepUnfinished { stop, .. } = &mut event {
+            *stop = Some(StopReason::Restored);
+        }
+        session.push(event);
+        // an operation has no session
+        let mut operation = filed_with(HOSTED, None);
+        operation.extend([
+            ended(0, PASSED),
+            restored(0),
+            Event::StepStopped {
+                work: "w1".into(),
+                step: 1,
+                reason: StopReason::Restored,
+            },
+        ]);
+        for (step, mut events) in [(0, session), (1, operation)] {
+            let work = fold(&events);
+            assert_eq!(work.status, stopped(step, StopReason::Restored));
+            assert!(work.session.is_none());
+            events.push(retried(None));
+            let work = fold(&events);
+            assert_eq!(work.status, Status::Ready { step });
+            assert_eq!(work.visit(step), 2, "the step runs again as a new visit");
+            assert_eq!(work.start_reason(step), StartReason::OwnerCommand);
+        }
+    }
+
+    #[test]
+    fn a_new_work_gets_the_number_above_the_highest_there_is_or_was_before_a_restore() {
+        let numbered = |work: &str| {
+            let mut events = filed();
+            if let Event::WorkFiled { work: id, .. } = &mut events[0] {
+                *id = work.into();
+            }
+            events.remove(0)
+        };
+        let mut events: Vec<Event> = Vec::new();
+        for (event, next) in [
+            (numbered("w1"), "w2"),
+            (numbered("w2"), "w3"),
+            (restored(7), "w8"),
+            (numbered("w8"), "w9"),
+            // a later restore that knows no higher one
+            (restored(3), "w9"),
+        ] {
+            events.push(event);
+            let state = folded(events.iter().map(|event| (0, 0, event)));
+            assert_eq!(state.next_work_id(), next, "after {:?}", events.last());
+        }
     }
 
     // a work of the flow that recorded this checking harness at its filing

@@ -420,6 +420,7 @@ fn stop_reason(work: &Work, reason: &StopReason) -> String {
         StopReason::UnreadableQuestion => with_cause(work, UNREADABLE),
         // the entry of the session names the signal and quotes the end of the log, where the harness has one
         StopReason::UnknownEnd => with_cause(work, UNKNOWN_END),
+        StopReason::Restored => "the step was in progress in the restored backup".into(),
     }
 }
 

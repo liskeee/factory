@@ -338,6 +338,7 @@ fn every_work_that_is_ready_as_the_engine_starts_runs_its_step_with_no_command_o
     let options = factory_engine::Options {
         instance: "main".into(),
         workspace: factory.path("data/again"),
+        works: factory.path("state/factory/works"),
         channel: factory.path("run/again/engine.sock"),
     };
     let engine = factory_engine::start(options, again.clone()).unwrap();

@@ -115,6 +115,12 @@ fn no_program_takes_a_place_from_the_directory_it_runs_in() {
             &[("XDG_STATE_HOME", "./state")],
             relative("XDG_STATE_HOME", "./state"),
         ),
+        // where it looks for the works that the executor holds from before a restore
+        (
+            "factory-engine",
+            &[("XDG_STATE_HOME", "./state")],
+            relative("XDG_STATE_HOME", "./state"),
+        ),
         // the logins of the harnesses rest there, also where the state has a variable of its own
         ("factory-executor", &[("HOME", "")], relative("HOME", "")),
         (

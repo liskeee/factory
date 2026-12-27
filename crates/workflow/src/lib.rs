@@ -1567,6 +1567,47 @@ impl<S: Store> Factory<S> {
         self.record(&[], &[event], &message)
     }
 
+    // Records that the store is the backup `file`, restored at `at`, and stops each step it holds as in progress: every
+    // session with no recorded end, and every operation, since the log does not tell whether one ran after the backup.
+    // A restore that is recorded already is not recorded again.
+    pub fn record_restore(&self, at: u64, file: &str, last_work: u64) -> Result<(), Refusal> {
+        let state = self.state()?;
+        if state.restored == Some((at, file.to_string())) {
+            return Ok(());
+        }
+        let mut events = vec![Event::Restored {
+            at,
+            file: file.into(),
+            last_work,
+        }];
+        events.extend(state.works.iter().filter_map(|work| {
+            let Status::Ready { step } = work.status else {
+                return None;
+            };
+            let operation = matches!(work.flow.steps[step].kind, StepKind::Operation(_));
+            let (work, session) = (work.id.clone(), work.session.is_some());
+            if session {
+                Some(Event::StepUnfinished {
+                    work,
+                    step,
+                    reason: "the backup was made during the session".into(),
+                    known: true,
+                    usage: None,
+                    stop: Some(StopReason::Restored),
+                    cause: None,
+                    lost: true,
+                })
+            } else {
+                operation.then_some(Event::StepStopped {
+                    work,
+                    step,
+                    reason: StopReason::Restored,
+                })
+            }
+        }));
+        self.record(&[], &events, "the store was restored from a backup")
+    }
+
     // At its start the engine ends each session whose start has no end: the engine stopped during it. That of a work
     // the owner ended stays without one.
     pub fn close_lost_sessions(&self) -> Result<(), Refusal> {
