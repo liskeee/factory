@@ -254,11 +254,12 @@ fn a_program_that_crashes_is_back_after_a_second_and_after_the_fourth_time_the_o
     let show = show_work_until(factory, "w2", AT_APPROVE);
     assert_eq!(unfinished(&show), 0, "{show}");
 
-    factory.note("Each crashes once more, the engine under a stop that waits and the executor before its stop.");
+    factory.note("Each crashes once more, the engine under a stop that waits and under one that does not, and the executor before its stop.");
     let stays_down = |name| {
         thread::sleep(Duration::from_millis(1500));
         assert_eq!(services.property(name, "MainPID"), "0", "{name}");
     };
+    scene_of(factory, "w3", 2, &held());
     file_held(factory, "w3");
     let mut waits = factory.begin(&["engine", "stop", "--wait"]);
     assert_eq!(waits.accepted(), STOPS);
@@ -266,6 +267,11 @@ fn a_program_that_crashes_is_back_after_a_second_and_after_the_fourth_time_the_o
     let run = waits.finish(factory);
     let stopped = format!("{STOPS}stopped the engine\n");
     assert_eq!((run.status, run.stdout), (0, stopped), "{}", run.stderr);
+    stays_down(ENGINE);
+    assert_eq!(factory.ok(&["engine", "start"]), "started the engine\n");
+    wait_for_file(factory, "w3/2.runs");
+    assert_eq!(factory.ok(&["engine", "stop"]), STOPS);
+    kill(services.main_process(ENGINE));
     stays_down(ENGINE);
     kill(services.main_process(EXECUTOR));
     let stop = ["executor", "stop", "--wait"];
@@ -306,9 +312,7 @@ fn an_executor_that_is_killed_as_it_launches_leaves_no_process_behind() {
     let left = |round: usize| -> Vec<i32> {
         let serves = (0..1000).any(|_| {
             thread::sleep(Duration::from_millis(5));
-            // it is refused where the program begins to listen in the moment of the command
-            let status = factory.run(&["executor", "status"]);
-            status.stdout == running("running")
+            executor_status(factory) == running("running")
         });
         assert!(serves, "round {round}");
         let old = services.main_process(EXECUTOR);
@@ -390,8 +394,8 @@ fn a_stop_by_the_service_manager_waits_for_the_session_and_an_executor_with_stat
     );
     assert_built_at_once(factory, "w1");
 
-    factory.note("The owner stops both, and each program ends by itself.");
-    // no `--wait`, with which the command would tell the service manager of the end too
+    factory.note("The owner stops both, and the executor ends by itself.");
+    // no `--wait`, with which the command would tell the service manager of its end too, as of each stop of the engine
     factory.ok(&["executor", "start"]);
     let drains = "the executor drains: 0 sessions run\n";
     assert_eq!(factory.ok(&["executor", "stop"]), drains);

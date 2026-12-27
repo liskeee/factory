@@ -1,9 +1,11 @@
 use std::fs::{self, Permissions};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::thread;
+use std::time::Duration;
 
-use contracts::CLIENT;
+use contracts::{CLIENT, Request};
 use serde_json::{Value, json};
 
 use crate::executor::show_until;
@@ -464,6 +466,44 @@ fn ctrl_c_ends_only_the_waiting_and_a_lost_engine_ends_it_with_wait_lost() {
         fs::remove_file(directory.join("engine.sock")).unwrap()
     });
     stand_in.release();
+}
+
+#[test]
+fn ctrl_c_ends_the_waiting_while_the_engine_holds_an_answer_and_a_late_answer_is_taken() {
+    let factory = Factory::without_programs("wait-held");
+    let channel = factory.path("run/factory/engine.sock");
+    let listener = contracts::bind_private(&channel).unwrap();
+    let own = CLIENT.hello("factory-engine", env!("CARGO_PKG_VERSION"));
+    // an engine, played here, that has taken a request and holds its answer, as it does while Git maintains the store
+    let taken = || {
+        let (stream, _) = listener.accept().unwrap();
+        let opened = contracts::greet(stream, "factory", &CLIENT, &own);
+        let (mut reader, writer) = opened.unwrap().unwrap();
+        let sent = contracts::receive_request(&mut reader).unwrap();
+        (sent.request, writer)
+    };
+    let looks = || {
+        let mut waiting = factory.begin(&file_quick("Add price alerts."));
+        let filed = json!({"ok": {"reply": "work-filed", "work": "w1"}});
+        contracts::write_message(&mut taken().1, &filed).unwrap();
+        assert_eq!(waiting.accepted(), "filed w1\n");
+        let (asked, holds) = taken();
+        assert_eq!(asked, Request::ShowWork { work: "w1".into() });
+        (waiting, holds)
+    };
+    let (waiting, _holds) = looks();
+    waiting.interrupt();
+    let run = waiting.finish(&factory);
+    let told = "factory: refused (wait-interrupted): stopped waiting; the command was accepted and w1 goes on: see factory work show w1\n";
+    assert_eq!((run.status, run.stderr.as_str()), (130, told));
+
+    let (waiting, mut holds) = looks();
+    thread::sleep(Duration::from_millis(200));
+    let at_consent =
+        include_str!("../../../../crates/contracts/examples/client/23.0/valid/Response.work.json");
+    holds.write_all(at_consent.as_bytes()).unwrap();
+    let run = waiting.finish(&factory);
+    assert_eq!((run.status, run.stderr.as_str()), (10, ""));
 }
 
 #[test]

@@ -626,6 +626,9 @@ fn a_stop_with_no_executor_keeps_the_word_of_the_owner_and_the_end_signal_leaves
     assert!(show.contains(drains), "{show}");
     let draining = running("draining, 1 session") + "session w2 Build, <n> s\n";
     assert_eq!(executor_status(&factory), draining);
+    let told = "the executor ends once its sessions have ended: `factory engine interrupt` ends them at once, and `factory executor start` starts it again after that";
+    let start = ["executor", "start"];
+    assert_refused(&factory, &start, "executor-draining", told);
 
     factory.note("A resume ends the word of the owner alone, and the executor still ends.");
     let mut waits = factory.begin(&["executor", "stop", "--wait"]);

@@ -4,6 +4,7 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use contracts::CLIENT;
 use serde_json::{Value, json};
 
 use crate::executor::{origin, scene_of, show_work_until, wait_for_file};
@@ -375,6 +376,35 @@ fn a_start_that_meets_the_end_of_the_old_program_is_sent_again() {
 }
 
 #[test]
+fn a_command_that_meets_the_start_of_the_next_program_connects_again() {
+    let factory = Factory::without_programs("demand-next");
+    let channel = factory.path("run/factory/executor-control.sock");
+    let listener = contracts::bind_private(&channel).unwrap();
+    thread::spawn(move || {
+        let own = CLIENT.hello(EXECUTOR, env!("CARGO_PKG_VERSION"));
+        // the first connection of each command ends with a program that is killed, and the next program takes the rest
+        let mut killed = true;
+        for stream in listener.incoming() {
+            if std::mem::take(&mut killed) {
+                continue;
+            }
+            // a look at the socket says nothing
+            let opened = contracts::greet(stream.unwrap(), "factory", &CLIENT, &own);
+            let Ok(Some((mut reader, mut writer))) = opened else {
+                continue;
+            };
+            contracts::receive_request(&mut reader).unwrap();
+            contracts::write_message(&mut writer, &json!({"ok": {"reply": "done"}})).unwrap();
+            killed = true;
+        }
+    });
+    assert_eq!(factory.ok(&["executor", "resume"]), RESUMED);
+    let names = ["harness", "program", "codex", "/opt/codex"];
+    let named = "set the program of codex to /opt/codex\n";
+    assert_eq!(factory.ok(&names), named);
+}
+
+#[test]
 fn the_owner_starts_either_program_by_hand_also_one_that_failed() {
     let factory = Factory::without_programs("demand-by-hand");
     factory.note("Nothing is installed.");
@@ -450,21 +480,26 @@ fn a_program_that_is_about_to_end_is_not_started_and_a_waiting_command_starts_no
     let waits = factory.begin(&filing("twice", "stand-in", true));
     wait_for_file(&factory, "w1/runs");
     calls(&factory);
-    let ends = |program: &str| {
-        format!(
-            "the {program} ends once its sessions have ended: `factory engine interrupt` ends them at once, and `factory {program} start` starts it again after that"
-        )
-    };
 
     assert_eq!(factory.ok(&["executor", "stop"]), DRAINS);
     let start = ["executor", "start"];
-    assert_refused(&factory, &start, "executor-draining", &ends("executor"));
+    let told = "the executor ends once its sessions have ended, since the owner stopped it: `factory executor resume` takes that stop back and ends no session";
+    assert_refused(&factory, &start, "executor-draining", told);
     assert_eq!(factory.ok(&["executor", "resume"]), RESUMED);
+    assert_eq!(calls(&factory), "");
 
-    factory.note("The engine stops under a command that waits.");
-    assert_eq!(factory.ok(&["engine", "stop"]), STOPS);
+    factory.note("The engine stops under a command that waits, and its service is told at once.");
+    let stop = ["engine", "stop"];
+    factory.write("systemctl.says", "Failed to connect to bus: no medium\n");
+    let told = "the engine stops once its sessions have ended, but its service may start it again: `systemctl --user stop --no-block factory-engine.service` ended with exit status: 1 and said: Failed to connect to bus: no medium";
+    assert_refused(&factory, &stop, "client-failed", told);
+    fs::remove_file(factory.path("systemctl.says")).unwrap();
+    calls(&factory);
+    assert_eq!(factory.ok(&stop), STOPS);
+    assert_eq!(calls(&factory), stop_of("engine"));
     let start = ["engine", "start"];
-    assert_refused(&factory, &start, "engine-stopping", &ends("engine"));
+    let told = "the engine ends once its sessions have ended: `factory engine interrupt` ends them at once, and `factory engine start` starts it again after that";
+    assert_refused(&factory, &start, "engine-stopping", told);
     let_go(&factory, "w1");
     let run = waits.finish(&factory);
     assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);

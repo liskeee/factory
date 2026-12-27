@@ -4,6 +4,7 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use contracts::{
@@ -11,6 +12,7 @@ use contracts::{
     receive_message, send_message,
 };
 
+use crate::interrupt::Interrupt;
 use crate::receipts;
 
 pub fn local(description: String) -> Failure {
@@ -62,10 +64,24 @@ pub fn exchange(
     ask(instance, connection, request, identity).map(|(reply, _)| reply)
 }
 
-// The same for a request that starts nothing.
-pub fn look(instance: &Instance, request: Request) -> Result<Reply, RequestRefusal> {
-    let connection = connect(instance, &request)?;
-    ask(instance, connection, request, &mut None).map(|(reply, _)| reply)
+// The same for the view that a waiting command asks for. It starts nothing, and gives nothing where Ctrl-C comes before
+// the answer, which an engine holds for as long as Git works on its store.
+// shortcut: Ctrl-C waits for the greeting, at most its limit of 10 s; end that wait too when an engine holds it as well
+pub fn look(
+    instance: &Instance,
+    request: Request,
+    interrupt: &Interrupt,
+) -> Result<Option<Reply>, RequestRefusal> {
+    let (mut reader, mut writer) = connect(instance, &request)?;
+    let sent = SentRequest::new(request).and_then(|sent| send_message(&mut writer, sent));
+    let heard = sent.and_then(|()| interrupt.until_heard(&mut reader));
+    if !heard.map_err(|error| lost(&error, true, None))? {
+        return Ok(None);
+    }
+    match receive_message(&CLIENT, &mut reader).map_err(|error| lost(&error, true, None))? {
+        Response::Ok(reply) => Ok(Some(reply)),
+        Response::Refused(refusal) => Err(refusal),
+    }
 }
 
 fn connect(instance: &Instance, request: &Request) -> Result<Connection, Failure> {
@@ -83,17 +99,36 @@ fn connect(instance: &Instance, request: &Request) -> Result<Connection, Failure
     })
 }
 
-fn connect_on_demand(instance: &Instance, request: &Request) -> Result<Connection, Failure> {
-    let (peer, channel) = peer(instance, request)?;
+// Gives the connection, or in its place why there is none where no program runs. A connection can meet the end of one
+// program while the next takes the socket. Nothing was asked on it yet, so it is made again within a second, which a
+// program that hangs has used up already.
+fn connect_if_it_runs(
+    instance: &Instance,
+    request: &Request,
+) -> Result<Result<Connection, Failure>, Failure> {
+    let (_, channel) = peer(instance, request)?;
     let asked = Instant::now();
-    let absent = match connect(instance, request) {
-        Err(failure)
-            if failure.code.ends_with("-unreachable") && contracts::gone(&channel, asked) =>
-        {
-            failure
+    loop {
+        let failure = match connect(instance, request) {
+            Err(failure) if failure.code.ends_with("-unreachable") => failure,
+            connected => return connected.map(Ok),
+        };
+        if contracts::unserved(&channel) {
+            return Ok(Err(failure));
         }
-        connected => return connected,
+        if asked.elapsed() > Duration::from_secs(1) {
+            return Err(failure);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn connect_on_demand(instance: &Instance, request: &Request) -> Result<Connection, Failure> {
+    let absent = match connect_if_it_runs(instance, request)? {
+        Ok(connection) => return Ok(connection),
+        Err(absent) => absent,
     };
+    let (peer, _) = peer(instance, request)?;
     let told = if !instance.service(peer).map_err(local)?.is_installed() {
         contracts::not_installed(peer).description
     } else if peer == "engine" {
@@ -157,11 +192,18 @@ fn ask(
             .map_err(|error| lost(&error, view, identity.as_deref())),
         Err(error) => unsent(&error, view, identity, &mut reader, &writer),
     };
+    let uncertain = |refusal: &RequestRefusal| refusal.state.as_deref() == Some("uncertain");
     let answer = answer.and_then(|answer| match answer {
         Response::Ok(reply) => Ok(reply),
-        Response::Refused(refusal) => Err(refusal),
+        Response::Refused(mut refusal) => {
+            if let Some(identity) = identity
+                && uncertain(&refusal)
+            {
+                refusal.description = in_doubt(&refusal.description, identity);
+            }
+            Err(refusal)
+        }
     });
-    let uncertain = |refusal: &RequestRefusal| refusal.state.as_deref() == Some("uncertain");
     // its file is held until here
     if let Some((identity, _file)) = kept
         && !answer.as_ref().is_err_and(uncertain)
@@ -176,19 +218,18 @@ pub fn exchange_if_it_runs(
     instance: &Instance,
     request: Request,
 ) -> Result<Option<(Reply, BufReader<UnixStream>)>, RequestRefusal> {
+    let Ok(connection) = connect_if_it_runs(instance, &request)? else {
+        return Ok(None);
+    };
     let (_, channel) = peer(instance, &request)?;
     let asked = Instant::now();
     // an engine that goes away while it interrupts its sessions has confirmed no end
     let may_be_lost = !matches!(request, Request::InterruptSessions);
-    let connection = connect(instance, &request).map_err(RequestRefusal::from);
-    let answer = connection.and_then(|open| ask(instance, open, request, &mut None));
-    match answer {
+    match ask(instance, connection, request, &mut None) {
         Err(failure)
-            if match failure.code.as_str() {
-                "engine-unreachable" | "executor-unreachable" => true,
-                "connection-lost" => may_be_lost,
-                _ => false,
-            } && contracts::gone(&channel, asked) =>
+            if may_be_lost
+                && failure.code == "connection-lost"
+                && contracts::gone(&channel, asked) =>
         {
             Ok(None)
         }
@@ -234,14 +275,18 @@ fn changes_nothing(request: &Request) -> bool {
     )
 }
 
+fn in_doubt(told: &dyn Display, identity: &str) -> String {
+    format!(
+        "{told}; the command {identity} may or may not have been applied: see factory receipt show {identity}"
+    )
+}
+
 // the answer to a request did not come, or it breaks the document
 pub fn lost(error: &dyn Display, view: bool, identity: Option<&str>) -> RequestRefusal {
     let description = match identity {
         _ if view => error.to_string(),
         None => format!("{error}; the command may or may not have been applied"),
-        Some(identity) => format!(
-            "{error}; the command {identity} may or may not have been applied: see factory receipt show {identity}"
-        ),
+        Some(identity) => in_doubt(error, identity),
     };
     let failure = Failure {
         code: "connection-lost".into(),
@@ -273,7 +318,7 @@ fn unsent(
             return Ok(answer);
         }
         if view {
-            // `wait-lost` quotes it beside a command that was carried out
+            // there was nothing to carry out
             return Err(lost(error, view, None));
         }
         Failure {

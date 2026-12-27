@@ -170,6 +170,15 @@ fn an_argument_that_is_not_utf_8_is_a_usage_error() {
 }
 
 #[test]
+fn a_path_that_cannot_be_made_absolute_is_a_failure_with_its_cause_and_no_usage_error() {
+    let factory = Factory::without_programs("commands-no-path");
+    for words in [&["harness", "program", "codex", ""][..], &["backup", ""]] {
+        let told = "``: cannot make an empty path absolute";
+        crate::on_demand::assert_refused(&factory, words, "client-failed", told);
+    }
+}
+
+#[test]
 fn an_option_a_command_does_not_take_and_a_flag_given_twice_are_usage_errors() {
     let factory = Factory::without_programs("usage-options");
     for (line, surplus) in [

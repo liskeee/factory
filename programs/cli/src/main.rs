@@ -7,7 +7,7 @@ mod receipts;
 mod restore;
 
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufReader, Write};
 use std::num::NonZeroU32;
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
@@ -253,11 +253,7 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
             match action.as_str() {
                 "program" => {
                     let harness = arguments.word("a harness")?;
-                    let path = arguments.word("the location of its program")?;
-                    let path = std::path::absolute(&path)
-                        .ok()
-                        .and_then(|path| path.to_str().map(str::to_string))
-                        .ok_or_else(|| format!("`{path}` cannot be made an absolute path"))?;
+                    let path = absolute(&arguments.word("the location of its program")?)?;
                     let done = format!("set the program of {harness} to {path}");
                     send(Request::NameHarnessProgram { harness, path }, done)
                 }
@@ -446,14 +442,7 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
             of_executor: true,
         },
         "backup" => {
-            let word = arguments.word("a path")?;
-            // the engine has another working directory
-            let path = std::path::absolute(&word).map_err(|error| error.to_string());
-            let path = path.and_then(|path| {
-                let path = path.into_os_string().into_string();
-                path.map_err(|_| "its directory has a name that is not UTF-8".to_string())
-            });
-            let path = path.map_err(|error| client::local(format!("`{word}`: {error}")))?;
+            let path = absolute(&arguments.word("a path")?)?;
             send(Request::Backup { path }, String::new())
         }
         "restore" => Plan::Restore {
@@ -545,6 +534,16 @@ fn autostart_plan(arguments: &mut Arguments, program: &'static str) -> Result<Pl
         other => return Err(format!("autostart takes on or off, not `{other}`").into()),
     };
     Ok(Plan::Autostart { program, on })
+}
+
+// the path for a program that has another working directory
+fn absolute(word: &str) -> Result<String, Failure> {
+    let path = std::path::absolute(word).map_err(|error| error.to_string());
+    let path = path.and_then(|path| {
+        let path = path.into_os_string().into_string();
+        path.map_err(|_| "its directory has a name that is not UTF-8".to_string())
+    });
+    path.map_err(|error| client::local(format!("`{word}`: {error}")))
 }
 
 // `<name>=<address>` of a repository, with the base branch `--base` gave for it
@@ -1112,17 +1111,19 @@ fn start(instance: &Instance, program: &'static str, json: bool) -> Result<(), R
         "engine" => Request::ShowEngine,
         _ => Request::ShowExecutor,
     };
-    let state = match client::exchange_if_it_runs(instance, request.clone())? {
+    let (state, by_owner) = match client::exchange_if_it_runs(instance, request.clone())? {
         Some((
             Reply::Status {
                 engine: Some(engine),
                 ..
             },
             _,
-        )) => Some(engine.state),
-        Some((Reply::Executor { executor }, _)) => Some(executor.state),
+        )) => (Some(engine.state), false),
+        Some((Reply::Executor { executor }, _)) => {
+            (Some(executor.state), executor.stopped_by_owner)
+        }
         Some((reply, _)) => return Err(client::unexpected(&reply).into()),
-        None => None,
+        None => (None, false),
     };
     let ends = match state.as_deref() {
         Some("stopping") => Some("engine-stopping"),
@@ -1132,9 +1133,13 @@ fn start(instance: &Instance, program: &'static str, json: bool) -> Result<(), R
     if let Some(code) = ends {
         let ends = Failure {
             code: code.into(),
-            description: format!(
-                "the {program} ends once its sessions have ended: `factory engine interrupt` ends them at once, and `factory {program} start` starts it again after that"
-            ),
+            description: match by_owner {
+                // his word outlives the program, and one that is started after this end would take no work
+                true => "the executor ends once its sessions have ended, since the owner stopped it: `factory executor resume` takes that stop back and ends no session".into(),
+                false => format!(
+                    "the {program} ends once its sessions have ended: `factory engine interrupt` ends them at once, and `factory {program} start` starts it again after that"
+                ),
+            },
             retry_safe: true,
             problems: Vec::new(),
         };
@@ -1153,7 +1158,11 @@ fn start(instance: &Instance, program: &'static str, json: bool) -> Result<(), R
 
 // Asks the engine or the executor to stop and, with `wait`, waits until its program has exited. An object of JSON is
 // written once, as the command returns. A second after a crash the service manager would start the program again, so it
-// is told of the stop wherever the program is gone.
+// is told of the stop wherever the program is gone, and of that of the engine at once: nothing takes it back, and a
+// second end signal changes nothing.
+// shortcut: an executor that crashes as it drains, after a stop without `wait`, is started again and takes no work, as
+// the word of the owner holds. Its service is told at its end alone, since `factory executor resume` can take back a
+// drain and no end signal; tell it at once too when a resume can take back both.
 fn stop(
     instance: &Instance,
     program: &'static str,
@@ -1175,10 +1184,10 @@ fn stop(
         asked => asked?,
     };
     let service = instance.service(program).map_err(client::local)?;
-    let starts_no_more = || match service.is_installed() {
+    let starts_no_more = |state: &str| match service.is_installed() {
         true => service.stop().map_err(|said| {
             client::local(format!(
-                "the {program} does not run, but its service may start it again: {said}"
+                "the {program} {state}, but its service may start it again: {said}"
             ))
         }),
         false => Ok(()),
@@ -1188,7 +1197,7 @@ fn stop(
             // the next one takes no work either
             contracts::keep_stop_intent(&instance.state().map_err(client::local)?)?;
         }
-        starts_no_more()?;
+        starts_no_more("does not run")?;
         if wait && service.is_installed() {
             // one that still comes up answers nobody yet
             until_stopped(program, &service, &Interrupt::block())?;
@@ -1200,6 +1209,9 @@ fn stop(
     let Reply::Stopping { sessions } = reply else {
         return Err(client::unexpected(&reply).into());
     };
+    if of_engine {
+        starts_no_more("stops once its sessions have ended")?;
+    }
     let interrupt = Interrupt::block();
     if !(wait && json) {
         let told = match (of_engine, sessions) {
@@ -1212,7 +1224,9 @@ fn stop(
     }
     if wait {
         until_closed(program, connection, &interrupt)?;
-        starts_no_more()?;
+        if !of_engine {
+            starts_no_more("does not run")?;
+        }
         output::reply(Reply::Done, &format!("stopped the {program}"), json)?;
     }
     Ok(())
@@ -1330,19 +1344,9 @@ fn until_closed(
     mut connection: BufReader<UnixStream>,
     interrupt: &Interrupt,
 ) -> Result<(), RequestRefusal> {
-    let look = Duration::from_millis(20);
-    let limited = connection.get_ref().set_read_timeout(Some(look));
-    limited.map_err(|error| client::local(format!("cannot wait for the {program}: {error}")))?;
-    while let Err(error) = connection.fill_buf()
-        // a command that the owner suspends and brings back is interrupted here, and the program is there still
-        && matches!(
-            error.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-        )
-    {
-        if interrupt.came_within(Duration::ZERO) {
-            return Err(stopped_waiting(program).into());
-        }
+    let heard = interrupt.until_heard(&mut connection);
+    if !heard.map_err(|error| client::local(format!("cannot wait for the {program}: {error}")))? {
+        return Err(stopped_waiting(program).into());
     }
     match receive_message(&CLIENT, &mut connection) {
         Err(ChannelError::Closed | ChannelError::Io(_)) => Ok(()),
@@ -1437,7 +1441,10 @@ fn wait(
             work: work.to_string(),
         };
         // a stop of the engine is the word of the owner, and this command does not undo it
-        let reply = client::look(instance, shown).map_err(|refusal| lost(work, &refusal))?;
+        let looked = client::look(instance, shown, interrupt);
+        let Some(reply) = looked.map_err(|refusal| lost(work, &refusal))? else {
+            break;
+        };
         let Reply::Work { status, .. } = &reply else {
             return Err(client::unexpected(&reply).into());
         };
@@ -1447,17 +1454,18 @@ fn wait(
             return Ok(ExitCode::from(status));
         }
         if interrupt.came_within(Duration::from_millis(20)) {
-            return Err(Failure {
-                code: "wait-interrupted".into(),
-                description: format!(
-                    "stopped waiting; the command was accepted and {work} goes on: see factory work show {work}"
-                ),
-                retry_safe: false,
-                problems: Vec::new(),
-            }
-            .into());
+            break;
         }
     }
+    let interrupted = Failure {
+        code: "wait-interrupted".into(),
+        description: format!(
+            "stopped waiting; the command was accepted and {work} goes on: see factory work show {work}"
+        ),
+        retry_safe: false,
+        problems: Vec::new(),
+    };
+    Err(interrupted.into())
 }
 
 fn exit_status(status: &StatusView, ending: bool) -> Option<u8> {

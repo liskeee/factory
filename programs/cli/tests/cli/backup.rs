@@ -460,8 +460,16 @@ fn a_backup_of_a_named_instance_holds_its_configuration_and_is_restored_into_tha
     for program in ["engine", "executor"] {
         factory.ok(&[program, "stop", "--wait"]);
     }
+    factory.note(
+        "The instance has an engine of its own, and the command is that of another installation.",
+    );
+    let own = "../data/factory-mobile/components/factory-engine";
+    let engine = crate::support::program(ENGINE);
+    program(&factory, own, &format!("exec {} \"$@\"", engine.display()));
     let before = tree(&factory);
     let replaced = restored(&factory, "copy.tar");
+    let ran = read(&factory.path("ran"));
+    assert_eq!(ran, format!("none {own} restore copy.tar\n"));
     let after = tree(&factory);
     let [store, configuration] = &replaced[..] else {
         panic!("{replaced:?}");

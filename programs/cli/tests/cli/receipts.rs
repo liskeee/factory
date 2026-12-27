@@ -570,6 +570,22 @@ fn keep(factory: &Factory, name: &str, content: &str) {
 
 const NONE: &str = "no command waits for a reply\n";
 
+// the end of every failure that leaves open whether its command was carried out
+fn either_way(identity: &str) -> String {
+    format!(
+        "; the command {identity} may or may not have been applied: see factory receipt show {identity}"
+    )
+}
+
+// the identity that such a failure tells on the terminal
+fn in_doubt<'a>(told: &'a str, code: &str) -> &'a str {
+    let identity = told.trim_end().rsplit(' ').next().unwrap();
+    let told_whole = told.starts_with(&format!("factory: refused ({code}): "))
+        && told.ends_with(&format!("{}\n", either_way(identity)));
+    assert!(told_whole, "{told}");
+    identity
+}
+
 // the one object that a command with `--json` printed
 fn object(printed: &str) -> Value {
     assert_eq!(printed.lines().count(), 1, "{printed}");
@@ -592,17 +608,7 @@ fn a_command_that_lost_its_reply_tells_its_identity_and_a_lookup_tells_whether_i
     at_next(&factory, &hooks, "pre-commit", KILL);
     let run = factory.run(&filing("Add price alerts."));
     assert_eq!((run.status, run.stdout.as_str()), (1, ""));
-    let identity = run.stderr.trim_end().rsplit(' ').next().unwrap();
-    let told = format!(
-        "; the command {identity} may or may not have been applied: see factory receipt show {identity}\n"
-    );
-    assert!(
-        run.stderr
-            .starts_with("factory: refused (connection-lost): ")
-            && run.stderr.ends_with(&told),
-        "{}",
-        run.stderr
-    );
+    let identity = in_doubt(&run.stderr, "connection-lost");
     assert_eq!(kept(&factory), [format!("{identity}.json")]);
     factory.ended("factory-engine");
     factory.start_again("factory-engine");
@@ -712,6 +718,9 @@ fn the_client_keeps_a_command_in_a_file_of_its_own_until_the_reply_arrives() {
                     [&told["identity"], &told["state"]],
                     [&json!(identity), &state]
                 );
+                let in_doubt = format!("no{}", either_way(&identity));
+                let words = if stays { &*in_doubt } else { "no" };
+                assert_eq!(told["description"], words);
             }
         }
         assert_eq!(kept(&factory).len(), usize::from(stays), "{answer}");
@@ -999,6 +1008,8 @@ fn with_json_a_change_tells_its_identity_and_a_failure_the_state_of_its_receipt_
     );
     let identity = failed["identity"].as_str().unwrap();
     assert_eq!(kept(&factory), [format!("{identity}.json")]);
+    at_next(&factory, &hooks, "pre-commit", "exit 1");
+    in_doubt(&factory.run(&add).stderr, "store-failed");
 
     // a view changes nothing and has no identity
     let unknown = told(1, &["work", "show", "w9"])["refused"].take();
