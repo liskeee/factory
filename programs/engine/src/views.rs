@@ -1,21 +1,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use contracts::{
-    ClassView, ConsentView, ContextSpread, CostView, EntryView, FileView, FlowView, HarnessView,
-    HeldHarness, LimitWindow, LimitsView, OutcomeView, PendingDecision, ProjectRepositoryView,
-    ProjectView, PullRequestView, ReportView, RepositoryChoice, RepositoryCommit,
+    ClassView, ConsentView, ContextSpread, CostView, EntryView, Failure, FieldProblem, FileView,
+    FlowView, HarnessView, HeldHarness, LimitWindowView, LimitsView, OutcomeView, PendingDecision,
+    ProjectRepositoryView, PullRequestView, Reply, ReportView, RepositoryCommit,
     RunningSessionView, SessionView, Spread, StatusView, TokensSpread, UsageView, WorkLine,
-    WorkView,
+    WorkRepositoryView, utc,
 };
 use domain::{
-    Asked, CLASSES, Command, Cost, Entry, Origin, Project, Session, StartReason, State, Status,
-    StepKind, StopReason, Verdict, Work,
+    Asked, CLASSES, Cleanup, Command, Cost, Entry, Origin, Project, Receipt, Session, StartReason,
+    State, Status, StepKind, StopReason, Verdict, Work,
 };
 use workflow::Wait;
 
-pub fn project_view(project: &Project) -> ProjectView {
+pub fn project_view(project: &Project) -> Reply {
     let data = &project.data;
-    ProjectView {
+    Reply::Project {
         project: data.project.clone(),
         repositories: data
             .repositories
@@ -49,10 +49,12 @@ pub fn work_line(work: &Work, status: StatusView) -> WorkLine {
     }
 }
 
-// `waiting` is why the work waits for an executor, `budget` the reset of the spent request budget of the hosting, and
-// `wait` what the work waits for on the harness of its step
+// `suspended` is whether factory work is suspended and nothing of the step has begun, `waiting` why the work waits for
+// an executor, `budget` the reset of the spent request budget of the hosting, and `wait` what the work waits for on the
+// harness of its step
 pub fn status_view(
     work: &Work,
+    suspended: bool,
     waiting: Option<&str>,
     budget: Option<u64>,
     wait: Option<Wait>,
@@ -61,6 +63,8 @@ pub fn status_view(
     // Git alone goes to the hosting for a session, and it spends no request
     let operates = |step: usize| matches!(work.flow.steps[step].kind, StepKind::Operation(_));
     match &work.status {
+        // nothing else that ends helps the work while the suspension lasts
+        Status::Ready { step } if suspended => StatusView::Suspended { step: name(*step) },
         Status::Ready { step } => match (waiting, budget.filter(|_| operates(*step)), wait) {
             // whatever ended the try before, the next one waits for the reset
             (_, Some(resets_at), _) => StatusView::WaitingForBudget {
@@ -75,7 +79,7 @@ pub fn status_view(
             (_, None, Some(Wait::Limit { harness, resets_at })) => StatusView::WaitingForLimit {
                 step: name(*step),
                 harness: harness.into(),
-                resets_at,
+                resets_at: resets_at.map(utc),
             },
             (_, None, Some(Wait::Place { harness })) => StatusView::WaitingForPlace {
                 step: name(*step),
@@ -115,20 +119,85 @@ pub fn status_view(
     }
 }
 
-// `tokens` is the running total of the running session, `now` the engine's time in seconds
+fn cleanup_left(cleanup: &Cleanup, asked_again: Option<&str>) -> Vec<String> {
+    let files = cleanup.files_stayed.iter().map(|recorded| {
+        let reason = asked_again.unwrap_or(recorded);
+        format!("the files of the work stayed on the executor, which is asked again: {reason}")
+    });
+    files.chain(cleanup.left.iter().cloned()).collect()
+}
+
+// The time of the restore of this store, where a command of this time was made before it, or where none tells when it was
+// made: the replaced store may have carried it out.
+// shortcut: where the clock was ahead at the restore and was put right since, every new command counts as one from before
+// it until that time has passed, or the backup is restored again; keep the clock of the restore apart once an owner meets
+// it. Where the clock was set back between a command and the restore, that command counts as one made since, and is
+// carried out once more where its reply was lost and the owner sends it again; carry the identities of the replaced store
+// over the restore once an owner meets that
+pub fn restored_after(state: &State, sent_at: Option<&str>) -> Option<String> {
+    let (at, _) = state.restored.as_ref()?;
+    let restored = utc(*at);
+    // both are text of one form
+    let since = sent_at.is_some_and(|sent_at| *sent_at >= *restored);
+    (!since).then_some(restored)
+}
+
+pub fn receipt_view(at: u64, receipt: &Receipt) -> Reply {
+    let failure = receipt.failure.clone();
+    Reply::Receipt {
+        identity: receipt.identity.clone(),
+        authority: receipt.authority.clone(),
+        command: receipt.command.clone(),
+        target: receipt.target.clone(),
+        precondition: receipt.precondition.clone(),
+        digest: receipt.digest.clone(),
+        state: receipt_state(receipt).into(),
+        // what was carried out is not to be carried out again
+        retry_safe: failure.as_ref().is_some_and(|failure| failure.retry_safe),
+        accepted_at: utc(at),
+        failure: failure.map(|failure| Failure {
+            code: failure.code,
+            description: failure.description,
+            retry_safe: failure.retry_safe,
+            problems: failure
+                .problems
+                .into_iter()
+                .map(|problem| FieldProblem {
+                    code: problem.code,
+                    field: problem.field,
+                    description: problem.description,
+                })
+                .collect(),
+        }),
+    }
+}
+
+// The engine answers no other request while it carries a command out, except beside a backup.
+pub fn receipt_state(receipt: &Receipt) -> &'static str {
+    match &receipt.failure {
+        Some(failure) if failure.code == domain::OUTCOME_UNKNOWN => "uncertain",
+        Some(_) => "failed",
+        None if receipt.executing => "executing",
+        None => "completed",
+    }
+}
+
+// `asked_again` is why the last try left the files of the ended work on the executor, `tokens` the running total of the
+// running session, `now` the engine's time in seconds
 pub fn work_view(
     work: &Work,
     branch: String,
     status: StatusView,
+    asked_again: Option<&str>,
     tokens: Option<u64>,
     now: u64,
     harnesses: &[sessions::Description],
-) -> WorkView {
+) -> Reply {
     let consent = match work.status {
         Status::WaitingConsent { step } => Some(consent_view(work, step)),
         _ => None,
     };
-    WorkView {
+    Reply::Work {
         work: work.id.clone(),
         project: work.project.clone(),
         flow: work.flow.name.clone(),
@@ -137,10 +206,9 @@ pub fn work_view(
         repositories: work
             .repositories
             .iter()
-            .map(|repository| RepositoryChoice {
+            .map(|repository| WorkRepositoryView {
                 name: repository.name.clone(),
                 writable: repository.writable,
-                base: Some(repository.base.clone()),
             })
             .collect(),
         status,
@@ -160,7 +228,11 @@ pub fn work_view(
             .map(|entry| entry_view(work, entry))
             .collect(),
         consent,
-        cleanup_left: work.cleanup.clone().unwrap_or_default(),
+        cleanup_left: work
+            .cleanup
+            .as_ref()
+            .map(|cleanup| cleanup_left(cleanup, asked_again))
+            .unwrap_or_default(),
         session: running_session(work, tokens, now),
         usage: {
             let usage = work.usage(now);
@@ -237,15 +309,15 @@ pub fn harness_view(
         .iter()
         .rfind(|session| !session.usage.limits.is_empty())
         .map(|session| LimitsView {
-            read_at: session.ended,
+            read_at: utc(session.ended),
             windows: session
                 .usage
                 .limits
                 .iter()
-                .map(|limit| LimitWindow {
+                .map(|limit| LimitWindowView {
                     window: limit.window.clone(),
                     used_percent: limit.used_percent,
-                    resets_at: limit.resets_at,
+                    resets_at: utc(limit.resets_at),
                 })
                 .collect(),
         });
@@ -280,6 +352,40 @@ pub fn harness_view(
             .collect(),
         version_installed: installed,
         limits,
+    }
+}
+
+// the same view as the reply about that one harness
+pub fn harness_reply(view: HarnessView) -> Reply {
+    let HarnessView {
+        harness,
+        built_in,
+        state,
+        reason,
+        program,
+        session_limit,
+        session_limit_default,
+        sessions_running,
+        classes,
+        versions_run_against,
+        version_installed,
+        limits,
+        warnings,
+    } = view;
+    Reply::Harness {
+        harness,
+        built_in,
+        state,
+        reason,
+        program,
+        session_limit,
+        session_limit_default,
+        sessions_running,
+        classes,
+        versions_run_against,
+        version_installed,
+        limits,
+        warnings,
     }
 }
 
@@ -420,6 +526,7 @@ fn stop_reason(work: &Work, reason: &StopReason) -> String {
         StopReason::UnreadableQuestion => with_cause(work, UNREADABLE),
         // the entry of the session names the signal and quotes the end of the log, where the harness has one
         StopReason::UnknownEnd => with_cause(work, UNKNOWN_END),
+        StopReason::Restored => "the step was in progress in the restored backup".into(),
     }
 }
 
@@ -698,4 +805,131 @@ pub fn held_harnesses(state: &State) -> Vec<HeldHarness> {
         commands: vec![format!("factory harness resume {harness}")],
     })
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::iter::successors;
+
+    use serde_json::Value;
+
+    use super::*;
+
+    // The command line program takes no other word, and a view with one would be a lost connection there. Each word
+    // leads to the next in a match, which does not compile while one that `domain` has is missing.
+    #[test]
+    fn the_document_holds_every_word_that_domain_gives_and_no_other() {
+        let document = include_str!("../../../crates/contracts/schemas/client/23.0.json");
+        let document: Value = serde_json::from_str(document).unwrap();
+        let held = |list: &str, given: Vec<String>| {
+            let words = document["definitions"][list]["enum"].as_array().unwrap();
+            let words: BTreeSet<_> = words.iter().map(|word| word.as_str().unwrap()).collect();
+            let given: BTreeSet<_> = given.iter().map(String::as_str).collect();
+            assert_eq!(given, words, "{list}");
+        };
+
+        let cause = || "a cause".to_string();
+        let stops = successors(Some(StopReason::RoundLimit), |stop| {
+            Some(match stop {
+                StopReason::RoundLimit => StopReason::NoWayBack,
+                StopReason::NoWayBack => StopReason::Unfinished,
+                StopReason::Unfinished => StopReason::ConflictReturned {
+                    repository: "api".into(),
+                    base: "main".into(),
+                },
+                StopReason::ConflictReturned { .. } => {
+                    StopReason::ChecksWithoutResult { cause: cause() }
+                }
+                StopReason::ChecksWithoutResult { .. } => StopReason::PullRequestClosed {
+                    repository: "api".into(),
+                },
+                StopReason::PullRequestClosed { .. } => StopReason::HostingRefused {
+                    cause: cause(),
+                    open: Vec::new(),
+                },
+                StopReason::HostingRefused { .. } => StopReason::MergeIncomplete {
+                    repository: "api".into(),
+                    cause: cause(),
+                },
+                StopReason::MergeIncomplete { .. } => StopReason::NoCommitIdentity,
+                StopReason::NoCommitIdentity => StopReason::ToolchainInstallFailed {
+                    toolchain: "node@22".into(),
+                    cause: cause(),
+                },
+                StopReason::ToolchainInstallFailed { .. } => StopReason::HostToolMissing {
+                    tool: "ffmpeg".into(),
+                },
+                StopReason::HostToolMissing { .. } => StopReason::UnreadableQuestion,
+                StopReason::UnreadableQuestion => StopReason::UnknownEnd,
+                StopReason::UnknownEnd => StopReason::Restored,
+                StopReason::Restored => return None,
+            })
+        });
+        held("StopName", stops.map(|stop| stop.id().into()).collect());
+
+        let commands = successors(Some(Command::Retry), |command| {
+            Some(match command {
+                Command::Retry => Command::Back,
+                Command::Back => Command::Pass,
+                Command::Pass => Command::End,
+                Command::End => Command::Flow,
+                Command::Flow => Command::Harness,
+                Command::Harness => return None,
+            })
+        });
+        held(
+            "CommandName",
+            commands.map(|command| command.id().into()).collect(),
+        );
+
+        let reasons = successors(Some(StartReason::FirstRun), |reason| {
+            Some(match reason {
+                StartReason::FirstRun => StartReason::Round,
+                StartReason::Round => StartReason::FreshStart,
+                StartReason::FreshStart => StartReason::AfterLimit,
+                StartReason::AfterLimit => StartReason::AfterAnswer,
+                StartReason::AfterAnswer => StartReason::OwnerCommand,
+                StartReason::OwnerCommand => return None,
+            })
+        });
+        held("StartReason", reasons.map(reason_id).collect());
+
+        let report = || "steps/plan.md".to_string();
+        let verdicts = successors(Some(Verdict::Passed { report: None }), |verdict| {
+            Some(match verdict {
+                Verdict::Passed { .. } => Verdict::NotPassed { report: report() },
+                Verdict::NotPassed { .. } => Verdict::Question {
+                    questions: Vec::new(),
+                },
+                Verdict::Question { .. } => Verdict::FlowProposal { report: report() },
+                Verdict::FlowProposal { .. } => return None,
+            })
+        });
+        held(
+            "VerdictName",
+            verdicts
+                .map(|verdict| verdict_name(&verdict).into())
+                .collect(),
+        );
+
+        held("ClassName", CLASSES.map(String::from).to_vec());
+    }
+
+    #[test]
+    fn a_receipt_shows_the_time_of_its_command_and_not_that_of_the_lookup() {
+        let receipt = Receipt {
+            identity: "0".repeat(32),
+            authority: "owner".into(),
+            command: "file-work".into(),
+            target: Some("w1".into()),
+            precondition: String::new(),
+            digest: "0".repeat(64),
+            executing: false,
+            failure: None,
+        };
+        let Reply::Receipt { accepted_at, .. } = receipt_view(0, &receipt) else {
+            panic!("no receipt");
+        };
+        assert_eq!(accepted_at, "1970-01-01T00:00:00Z");
+    }
 }

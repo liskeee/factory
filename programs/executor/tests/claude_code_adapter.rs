@@ -653,6 +653,28 @@ sleep 60
 }
 
 #[test]
+fn a_claude_code_session_whose_end_is_asked_for_comes_back_and_is_asked_to_end() {
+    // it ends at the first key
+    let script = "stty raw\necho up > /factory/folder/up\nhead -c 1 > /dev/null\n";
+    let Some(root) = root("asked", script) else {
+        return;
+    };
+    let mut session = start(&root, None, "Write the result file.").unwrap();
+    wait_for(&root.path("folder/up"), "up");
+    // asked from another thread while the adapter waits for a word of the harness
+    let killer = session.killer();
+    let asks = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        killer.ask();
+    });
+    let begun = std::time::Instant::now();
+    assert_eq!(session.observe().unwrap(), Observation::StopAsked);
+    asks.join().unwrap();
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
+}
+
+#[test]
 fn a_killed_claude_code_gives_its_signal_and_nothing_of_its_terminal() {
     let script = "printf 'out of memory'\nkill -KILL $$\n";
     let Some(root) = root("killed", script) else {

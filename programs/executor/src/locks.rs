@@ -1,20 +1,43 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, TryLockError};
+use std::thread;
+use std::time::Duration;
+
+// how often an order that waits for a place looks whether it is given up
+const LOOK: Duration = Duration::from_millis(20);
 
 // The lock of a place in the state directory that one order at a time enters: the directory of a work, and what the
 // works of this machine share, such as a mirror or the installs of the toolchains. An order takes that of its work
 // first. One executor owns the state (`executor.lock`), so a mutex for each place in its memory is enough, and each
 // stays for the life of the executor.
 pub fn lock(place: &Path) -> MutexGuard<'static, ()> {
+    of(place)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// The same for an order that may be given up, which then gets nothing and waits no longer.
+pub fn lock_unless(place: &Path, given_up: impl Fn() -> bool) -> Option<MutexGuard<'static, ()>> {
+    let lock = of(place);
+    while !given_up() {
+        match lock.try_lock() {
+            Ok(held) => return Some(held),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => thread::sleep(LOOK),
+        }
+    }
+    None
+}
+
+fn of(place: &Path) -> &'static Mutex<()> {
     static LOCKS: Mutex<BTreeMap<PathBuf, &Mutex<()>>> = Mutex::new(BTreeMap::new());
-    // the table is free again before this waits for the place
-    let lock = *LOCKS
+    // the table is free again before anyone waits for the place
+    LOCKS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .entry(place.to_path_buf())
-        .or_insert_with(|| Box::leak(Box::default()));
-    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        .or_insert_with(|| Box::leak(Box::default()))
 }
 
 #[cfg(test)]

@@ -1,18 +1,23 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::io::{self, Write};
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use contracts::{
-    ExportedFile, Failure, FieldProblem, Reply, Request, Response, SentFile, SkillView,
-    StandingAnswerView, StatusView,
+    Bytes, EngineView, Failure, FieldProblem, Reply, Request, Response, SentFile, SentRequest,
+    SkillView, StandingAnswerView, StatusView,
 };
-use domain::{ClassEntry, ProjectData, ProjectRepository, State, Status, StepKind, Work};
+use domain::{
+    ClassEntry, Cleanup, CommandFailure, CommandProblem, ProjectData, ProjectRepository, Receipt,
+    State, Status, StepKind, Work,
+};
 use workflow::{
     Budget, ChosenRepository, Factory, FileEntry, Filing, Keep, Problem, ProjectChange, Refusal,
     RunningTotal, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper,
 };
+use workspace::Sha256;
 
 use crate::store::GitStore;
 use crate::views;
@@ -20,21 +25,63 @@ use crate::views;
 // how long the engine waits where it could not read its state, or the system refused a thread for a task
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
 // how long a work whose step failed with no session started, or whose cleanup the store refused to record, waits at
-// most for the next try: doubled at each failure in a row
-const FIRST_WAIT: Duration = Duration::from_secs(1);
-const LONGEST_WAIT: Duration = Duration::from_secs(30);
+// most for the next try, as one does whose files the executor has not removed: doubled at each failure in a row
+pub const FIRST_WAIT: Duration = Duration::from_secs(1);
+pub const LONGEST_WAIT: Duration = Duration::from_secs(30);
 // how long the engine waits at most before it reads the clock again while a harness is limited: the limit passes at a time
 // of that clock, which runs on while the machine sleeps
 const READ_CLOCK: Duration = Duration::from_secs(60);
+// how a line ends in which Git, or the system by itself, tells of a full disk
+const FULL_DISK: [&str; 5] = [
+    "No space left on device",
+    "No space left on device (os error 28)",
+    "Out of diskspace",
+    "Disk quota exceeded",
+    "Disk quota exceeded (os error 122)",
+];
 
-// What a thread of the engine carries out: a step of a work, or the built-in cleanup of a work that ended.
+// What a thread of the engine carries out: a step of a work, the built-in cleanup of a work that ended, or the part of it
+// that the executor did not do then.
 pub enum Task {
     Step(Box<StepRequest>),
     CleanUp {
         work: String,
+        filed_at: u64,
         repositories: Vec<StepRepository>,
         cancelled: bool,
+        before_restore: bool,
     },
+    RemoveFiles {
+        work: String,
+        filed_at: u64,
+    },
+}
+
+// What a task that ended left and the store refused to record. The record alone is tried again.
+enum Unrecorded {
+    // the end of a session of a step: its work gets no other start before the record
+    Session(Box<(StepRequest, Result<StepEnd, String>)>),
+    // what the cleanup of a work left; it runs once more only where the engine starts again before the record
+    CleanUp(Cleanup),
+}
+
+// The place on a harness that a step has until its thread returns.
+struct Place {
+    harness: String,
+    step: String,
+    // whether the start of its session is recorded; until then the step is being prepared
+    started: bool,
+    // told how its session ended, where the owner interrupted it
+    interrupted: Option<Arc<OnceLock<bool>>>,
+}
+
+// A step that the owner interrupted.
+pub struct Interrupted {
+    pub work: String,
+    // none where the step was still being prepared
+    pub step: Option<String>,
+    // known once the thread of the step has returned: whether the executor confirmed the end of the session
+    pub ended: Arc<OnceLock<bool>>,
 }
 
 pub struct Core {
@@ -44,37 +91,52 @@ pub struct Core {
     // works whose step failed with no session started, and those of `unrecorded`: why, which the status of a work that
     // has not ended shows until the next try is due, and the longest wait before that one
     waiting: BTreeMap<String, (String, Duration)>,
-    // when a work comes back to its step, for its next try or the next poll of an operation, or to the record of its
-    // cleanup; kept in memory
+    // when a work comes back to its step, for its next try or the next poll of an operation, or to its record in
+    // `unrecorded`; kept in memory
     later: BTreeMap<String, Instant>,
     // when to look for a task again after a look that failed, or whether the limit of a harness has passed
     look_again: Option<Instant>,
-    // what each cleanup left that ran and whose record the store refused: the record alone is tried again, and the
-    // cleanup runs once more only where the engine starts again before that
-    unrecorded: BTreeMap<String, Vec<String>>,
-    // works whose step or cleanup a thread carries out: a work has one task at a time. A session step has a place on
-    // the harness kept with it until its thread returns, also where the owner ended the work meanwhile
-    // shortcut: an engine that starts again counts the places from zero, while the executor may still be ending the
-    // sessions of the engine before it; count those the executor says it runs once a harness is seen past its limit
+    unrecorded: BTreeMap<String, Unrecorded>,
+    // Works whose step or cleanup a thread carries out: a work has one task at a time. A session step has a place on
+    // the harness kept with it until its thread returns, also where the owner ended the work meanwhile. An engine that
+    // starts again counts the places from zero: the executor begins none of its sessions on a harness on which one of
+    // the engine before it still ends.
     // shortcut: a step that is being prepared when the owner lowers the session limit keeps its place and starts its
     // session over the new limit; refuse that start, as on a harness in its limit, once an owner meets it
-    in_flight: BTreeMap<String, Option<String>>,
-    // those of them whose start was refused, as their harness was held or in its limit
+    in_flight: BTreeMap<String, Option<Place>>,
+    // those of them whose start is refused, as their harness was held, in its limit or configured anew, factory work is
+    // suspended, the engine stops or the owner interrupted the preparation
     limited: BTreeSet<String>,
+    // the works whose operation had a turn in this visit, which goes on to its end while factory work is suspended; an
+    // engine that starts again does not know of it, and waits there as between two steps
+    begun: BTreeSet<String>,
+    // whether the engine was asked to stop: it hands out no task and records no start any more, and the machine starts no
+    // program
+    stopping: Arc<AtomicBool>,
+    // the clients whose request the server took and whose answer it has not sent yet
+    pub answering: u32,
+    // the backups that are being made, which the end of an engine that stops waits for
+    pub backups: u32,
     stop_session: Stopper,
     running_total: RunningTotal,
     budget: Arc<Budget>,
+    // The identities that a lookup did not find. Its client was told that the command may be given again, so one that
+    // arrives with such an identity later is refused. An engine that ends takes with it every connection on which one
+    // may still come.
+    called_unknown: BTreeSet<String>,
+    // what is newer than the restored backup, by the one who was asked for it, as the looks tell
+    pub findings: BTreeMap<Option<String>, Vec<String>>,
 }
 
 impl Core {
     pub fn new(
         instance: String,
-        store: workspace::Store,
+        factory: Factory<GitStore>,
         stop_session: Stopper,
         running_total: RunningTotal,
         budget: Arc<Budget>,
+        stopping: Arc<AtomicBool>,
     ) -> io::Result<Core> {
-        let factory = Factory::new(GitStore(store));
         // a work whose session has no recorded end gets no step, so an engine that cannot record it does not start
         factory.close_lost_sessions().map_err(|refusal| {
             io::Error::other(format!(
@@ -91,10 +153,24 @@ impl Core {
             unrecorded: BTreeMap::new(),
             in_flight: BTreeMap::new(),
             limited: BTreeSet::new(),
+            begun: BTreeSet::new(),
+            stopping,
+            answering: 0,
+            backups: 0,
             stop_session,
             running_total,
             budget,
+            called_unknown: BTreeSet::new(),
+            findings: BTreeMap::new(),
         })
+    }
+
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    pub fn stops(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
     }
 
     pub fn record_start(
@@ -102,25 +178,174 @@ impl Core {
         request: &StepRequest,
         starts: &[domain::RecordedCommit],
     ) -> Result<StepRequest, String> {
+        // the next engine starts the step, and this refusal is no failed try, as that of a held harness is none
+        if self.stops() {
+            self.limited.insert(request.work.clone());
+        }
+        if self.limited.contains(&request.work) {
+            return Err("the engine stops or the owner interrupted the preparation".into());
+        }
         let request = self
             .factory
             .record_start(request, starts, now())
             .map_err(|refusal| {
                 let failure = failure(refusal);
-                if failure.code == "harness-limited" {
+                let waits = ["harness-limited", "harness-replaced", "factory-suspended"];
+                if waits.contains(&failure.code.as_str()) {
                     self.limited.insert(request.work.clone());
                 }
                 failure.description
             })?;
         self.waiting.remove(&request.work);
+        if let Some(Some(place)) = self.in_flight.get_mut(&request.work) {
+            place.started = true;
+        }
         Ok(request)
     }
 
-    pub fn handle(&mut self, request: Request) -> Response {
-        match self.reply(request) {
-            Ok(reply) => Response::Ok(reply),
-            Err(refusal) => Response::Refused(failure(refusal)),
+    // Begins to interrupt every session that runs and every preparation, and gives them. The rule of a crash holds for a
+    // session. A preparation records no start, so its step comes back with no fresh start used.
+    pub fn interrupt(&mut self) -> Vec<Interrupted> {
+        let mut interrupted = Vec::new();
+        for (work, place) in &mut self.in_flight {
+            let Some(place) = place else {
+                continue;
+            };
+            if !place.started {
+                self.limited.insert(work.clone());
+            }
+            interrupted.push(Interrupted {
+                work: work.clone(),
+                step: place.started.then(|| place.step.clone()),
+                ended: Arc::clone(place.interrupted.get_or_insert_default()),
+            });
         }
+        interrupted
+    }
+
+    // Asks the machine to stop each of them that has not ended, and gives whether there was one.
+    pub fn stop_interrupted(&self, interrupted: &[Interrupted]) -> bool {
+        let runs = |one: &&Interrupted| one.ended.get().is_none();
+        let running = interrupted.iter().filter(runs);
+        running.map(|one| (self.stop_session)(&one.work)).count() > 0
+    }
+
+    pub fn handle(&mut self, request: Request) -> Response {
+        response(self.reply(request))
+    }
+
+    // Carries out a command that changes the store and keeps its receipt, or answers one that came before from its
+    // receipt. `lines` is the checksum of its lines, and `sent_at` the time at which its client made it.
+    pub fn carry_out(
+        &mut self,
+        identity: &str,
+        sent_at: &str,
+        lines: &Sha256,
+        request: Request,
+    ) -> Response {
+        commanded(self.receive(identity, sent_at, lines, request))
+    }
+
+    fn receive(
+        &mut self,
+        identity: &str,
+        sent_at: &str,
+        lines: &Sha256,
+        request: Request,
+    ) -> Result<Reply, Refusal> {
+        let state = self.factory.state()?;
+        if let Some((at, receipt)) = state.receipts.get(identity) {
+            // the work may have moved on since, so what counts is the state that the receipt names
+            if digest(lines, &receipt.precondition) == receipt.digest {
+                return Ok(views::receipt_view(*at, receipt));
+            }
+            let target = receipt.target.iter().map(|target| format!(" {target}"));
+            return Err(refused_identity(
+                "identity-reused",
+                format!(
+                    "`{identity}` is the identity of another command: {}{}, {} at {}; a changed command needs an identity of its own",
+                    receipt.command,
+                    target.collect::<String>(),
+                    views::receipt_state(receipt),
+                    contracts::utc(*at)
+                ),
+            ));
+        }
+        if let Some(restored) = views::restored_after(&state, Some(sent_at)) {
+            return Err(Refusal::Problems(vec![Problem {
+                code: "before-restore",
+                field: Some("sent_at"),
+                description: format!(
+                    "the command `{identity}` was made at {sent_at}, before the store was restored from a backup at {restored}, and may have been carried out then; give it again as a new command if it is still to be done"
+                ),
+            }]));
+        }
+        if self.called_unknown.contains(identity) {
+            return Err(refused_identity(
+                "unknown-command",
+                format!(
+                    "the command `{identity}` arrived after a lookup did not find it, and is not carried out; give it again as a new command"
+                ),
+            ));
+        }
+        let known = request.text("work").and_then(|work| state.work(&work));
+        let precondition = known.map(Work::precondition).unwrap_or_default();
+        let receipt = Receipt {
+            identity: identity.into(),
+            authority: "owner".into(),
+            command: request.text("command").unwrap_or_default(),
+            target: request.target(),
+            digest: digest(lines, &precondition),
+            precondition,
+            executing: false,
+            failure: None,
+        };
+        // shortcut: a command that panics leaves its receipt there, and the next record takes it as one of a command that
+        // was carried out; none is known to panic, so take it out on the unwind too once one can
+        self.factory.receipt.replace(Some(receipt));
+        let answered = self.reply(request);
+        // it is here still where the command made no record
+        let receipt = self.factory.receipt.take();
+        let failure = match &answered {
+            Ok(_) => None,
+            // the command was not carried out, and the store takes no receipt of it either
+            Err(Refusal::Store(_)) => return answered,
+            Err(Refusal::Problems(problems)) => Some(kept(problems.clone())),
+        };
+        if let Some(receipt) = receipt {
+            let receipt = Receipt { failure, ..receipt };
+            self.factory.record_receipt(receipt)?;
+        }
+        answered
+    }
+
+    pub fn state(&self) -> Result<State, Refusal> {
+        self.factory.state()
+    }
+
+    // Records what became of a backup that was made up to the time `at`, or why there is none, and answers its command.
+    // shortcut: where the store refuses this record, the receipt says `executing` until the engine starts again; keep the
+    // outcome for a later record, as that of a session is, once an owner meets it
+    pub fn end_backup(
+        &mut self,
+        identity: &str,
+        path: String,
+        at: String,
+        made: Result<u64, Problem>,
+    ) -> Response {
+        self.backups -= 1;
+        let became = made.as_ref().map(|_| at);
+        let became = became.map_err(|problem| kept(vec![problem.clone()]));
+        let recorded = self.factory.record_backup(identity, became);
+        commanded(match (made, recorded) {
+            (Ok(bytes), Ok(())) => Ok(Reply::Backup { path, bytes }),
+            (Err(problem), _) => Err(problem.into()),
+            // the file is whole and stays
+            (Ok(_), Err(Refusal::Store(error))) => Err(Refusal::Store(format!(
+                "the backup at `{path}` is complete, but the store did not record it: {error}"
+            ))),
+            (Ok(_), Err(refusal)) => Err(refusal),
+        })
     }
 
     // The next task that can start now, with its work marked as in flight until `finish`, `cleaned` or `hand_back`.
@@ -139,8 +364,22 @@ impl Core {
             .unrecorded
             .extract_if(.., |work, _| !self.later.contains_key(work))
             .collect();
-        for (work, left) in due {
-            self.cleaned(&work, left);
+        for (work, unrecorded) in due {
+            match unrecorded {
+                Unrecorded::Session(ended) => {
+                    let (request, end) = *ended;
+                    self.finish(&request, end);
+                }
+                Unrecorded::CleanUp(cleanup) => self.cleaned(&work, cleanup),
+            }
+        }
+        // the signal counts from its coming, also while the engine starts or hands out what is ready
+        if contracts::end_asked() {
+            self.stop();
+        }
+        if self.stops() {
+            self.look_again = None;
+            return None;
         }
         // read after these records, or it would owe their cleanups still
         let state = self.factory.state();
@@ -152,7 +391,9 @@ impl Core {
             self.in_flight.insert(work.id.clone(), None);
             return Some(Task::CleanUp {
                 work: work.id.clone(),
+                filed_at: work.filed_at,
                 cancelled: work.status == Status::Ended { by_owner: true },
+                before_restore: state.ended_before_restore(work),
                 repositories: work
                     .repositories
                     .iter()
@@ -163,6 +404,18 @@ impl Core {
                     })
                     .map(|repository| StepRepository::of(work, repository))
                     .collect(),
+            });
+        }
+        // after every whole cleanup, since most of these find no executor again
+        if let Ok(state) = &state
+            && let Some(work) = state.owed_files().find(|work| {
+                !self.later.contains_key(&work.id) && !self.in_flight.contains_key(&work.id)
+            })
+        {
+            self.in_flight.insert(work.id.clone(), None);
+            return Some(Task::RemoveFiles {
+                work: work.id.clone(),
+                filed_at: work.filed_at,
             });
         }
         let state = match state {
@@ -186,12 +439,17 @@ impl Core {
         loop {
             let next = self
                 .factory
-                .next_request(&state, &self.skip(), &self.taken(), clock);
+                .next_request(&state, &self.skip(&state), &self.taken(), clock);
             match next {
                 Ok(request) => {
                     return request.map(|request| {
                         let session = matches!(request.kind, StepKind::Session { .. });
-                        let place = session.then(|| request.harness.clone());
+                        let place = session.then(|| Place {
+                            harness: request.harness.clone(),
+                            step: request.step.clone(),
+                            started: false,
+                            interrupted: None,
+                        });
                         self.in_flight.insert(request.work.clone(), place);
                         Task::Step(Box::new(request))
                     });
@@ -213,34 +471,82 @@ impl Core {
         self.later.values().copied().chain(self.look_again).min()
     }
 
-    pub fn finish(&mut self, request: &StepRequest, end: Result<StepEnd, String>) {
-        self.in_flight.remove(&request.work);
-        // a start refused for the hold or the limit is no order that failed, also where that is over since: the
-        // executor took the order, so the wait for it starts over
+    // Whether an engine that stops has nothing left to wait for, a backup that it took included. An operation that waits
+    // for its next turn and a cleanup that did not start are for the next engine.
+    pub fn has_ended(&self) -> bool {
+        let idle = self.in_flight.is_empty() && self.unrecorded.is_empty() && self.backups == 0;
+        self.stops() && idle
+    }
+
+    // The sessions that a stop of this engine waits for and that a suspension lets end: those whose start has no end in
+    // the store yet, or each that it holds where the store cannot be read.
+    fn sessions(&self) -> u32 {
+        let state = self.factory.state().ok();
+        let open = |work: &&String| {
+            let recorded = state.as_ref().map(|state| state.work(work));
+            recorded.is_none_or(|work| work.is_some_and(|work| work.session.is_some()))
+        };
+        let running = self.in_flight.iter().filter(|(_, place)| place.is_some());
+        let ended = self
+            .unrecorded
+            .iter()
+            .filter(|(_, left)| matches!(left, Unrecorded::Session(_)));
+        let held = running
+            .map(|(work, _)| work)
+            .chain(ended.map(|(work, _)| work));
+        u32::try_from(held.filter(open).count()).unwrap_or(u32::MAX)
+    }
+
+    pub fn finish(&mut self, request: &StepRequest, mut end: Result<StepEnd, String>) {
+        let place = self.in_flight.remove(&request.work).flatten();
+        if let Some(ended) = place.and_then(|place| place.interrupted) {
+            // every report of the executor on a session carries its usage, and an end that nobody confirmed has none
+            let confirmed = matches!(
+                &end,
+                Ok(StepEnd::Handed(StepOutcome { usage: Some(_), .. })
+                    | StepEnd::Unfinished { usage: Some(_), .. })
+            );
+            let _ = ended.set(confirmed);
+            // an end with a cause of its own keeps it
+            if let Ok(StepEnd::Unfinished { reason, .. }) = &mut end
+                && reason == contracts::GIVEN_UP
+            {
+                *reason = "the owner interrupted the session".into();
+            }
+        }
+        // a start refused for the hold, the limit, a new configuration, a suspension or a stop is no order that failed,
+        // also where that is over since: the executor took the order, so the wait for it starts over
         if self.limited.remove(&request.work) {
             self.waiting.remove(&request.work);
             return;
         }
         // the session of a work the owner ended was stopped: what it used is recorded, and the rest of its end dropped
-        if self.work_is(&request.work, |work| work.status.is_ended()) {
-            let usage = match end {
+        if self.work_is(&request.work, |work| work.status.is_ended()) == Some(true) {
+            let usage = match &end {
                 Ok(
                     StepEnd::Handed(StepOutcome { usage, .. }) | StepEnd::Unfinished { usage, .. },
-                ) => usage,
+                ) => usage.clone(),
                 _ => None,
             };
             let record = || self.factory.record_stopped_session(request, usage.clone());
             // once more, as every end of a session
-            if let Err(refusal) = record().or_else(|_| record()) {
-                contracts::log(&format!(
-                    "factory-engine: cannot record the end of the session of {}: {}",
-                    request.work,
-                    failure(refusal).description
-                ));
+            match record().or_else(|_| record()) {
+                Ok(()) => {
+                    self.waiting.remove(&request.work);
+                }
+                Err(refusal) => self.record_later(request, end, failure(refusal).description),
             }
             return;
         }
-        let open = |core: &Core| core.work_is(&request.work, |work| work.session.is_some());
+        // A turn that ends as not yet while the budget is spent may have asked the hosting for nothing, so the
+        // operation has not begun: a suspension then holds the work, as after a restart.
+        let turned_away =
+            matches!(end, Ok(StepEnd::NotYet { .. })) && self.budget.spent(now()).is_some();
+        if matches!(request.kind, StepKind::Operation(_)) && end.is_ok() && !turned_away {
+            self.begun.insert(request.work.clone());
+        }
+        let is_open = |core: &Core| core.work_is(&request.work, |work| work.session.is_some());
+        let open = |core: &Core| is_open(core) == Some(true);
         let unfinished = |reason, usage| StepEnd::Unfinished {
             reason,
             known: true,
@@ -258,27 +564,56 @@ impl Core {
         if recorded.is_err() && open(self) {
             recorded = self.record_end(request, end.clone());
         }
-        // a handover that is refused again is one the engine cannot take
-        if let (Err(reason), Ok(StepEnd::Handed(StepOutcome { usage, .. }))) = (&recorded, end)
+        // a handover that is refused again is one the engine cannot take, but not on a full disk: that may have room for
+        // this smaller record alone, and the result would be lost
+        if let (Err(refusal), Ok(StepEnd::Handed(StepOutcome { usage, .. }))) = (&recorded, &end)
+            && !tells_of_a_full_disk(refusal)
             && open(self)
         {
-            recorded = self.record_end(request, Ok(unfinished(reason.clone(), usage)));
+            let reason = failure(refusal.clone()).description;
+            recorded = self.record_end(request, Ok(unfinished(reason, usage.clone())));
         }
-        match recorded {
+        match recorded.map_err(|refusal| failure(refusal).description) {
             Ok(()) => {
                 self.waiting.remove(&request.work);
+                if !matches!(end, Ok(StepEnd::NotYet { .. })) {
+                    self.begun.remove(&request.work);
+                }
             }
-            // shortcut: a work whose start still has no end, as the store refused every record of it, gets no second
-            // start and waits until the engine starts again; record the end at its next try once a store meets it
+            // a state that cannot be read may hide an open session, and the next try tells
+            Err(reason)
+                if matches!(request.kind, StepKind::Session { .. })
+                    && is_open(self) != Some(false) =>
+            {
+                self.record_later(request, end, reason)
+            }
             Err(reason) => self.try_later(&request.work, reason),
         }
+    }
+
+    // keeps the end of a session of which the store refused every record, for the next try
+    // shortcut: a session lasts until its end is recorded, so its time holds this wait too; record the time of the end
+    // with it once an owner meets a session time that is too long
+    fn record_later(
+        &mut self,
+        request: &StepRequest,
+        end: Result<StepEnd, String>,
+        reason: String,
+    ) {
+        let work = &request.work;
+        contracts::log(&format!(
+            "factory-engine: cannot record the end of the session of {work}: {reason}"
+        ));
+        let session = Unrecorded::Session(Box::new((request.clone(), end)));
+        self.unrecorded.insert(work.clone(), session);
+        self.try_later(work, reason);
     }
 
     fn record_end(
         &mut self,
         request: &StepRequest,
         end: Result<StepEnd, String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Refusal> {
         match end? {
             StepEnd::Handed(outcome) => self.factory.hand_over(request, outcome),
             StepEnd::Unfinished {
@@ -299,7 +634,6 @@ impl Core {
                 Ok(())
             }
         }
-        .map_err(|refusal| failure(refusal).description)
     }
 
     // The status of the work shows the reason until the next try is due, and each try that fails doubles the wait.
@@ -312,32 +646,49 @@ impl Core {
         self.later.insert(work.to_string(), Instant::now() + wait);
     }
 
-    // the works that start nothing now, as their task is in flight or they come back later
-    fn skip(&self) -> Vec<String> {
+    // the works that start nothing now, as their task is in flight, they come back later or factory work is suspended
+    fn skip(&self, state: &State) -> Vec<String> {
+        let suspended = state
+            .works
+            .iter()
+            .filter(|work| self.suspended(state, work));
         let skip = self.later.keys().chain(self.in_flight.keys());
-        skip.cloned().collect()
+        skip.chain(suspended.map(|work| &work.id))
+            .cloned()
+            .collect()
+    }
+
+    // Whether the suspension of factory work holds back the step that the work is ready at: not one whose session has a
+    // recorded start, nor an operation that runs or had a turn.
+    fn suspended(&self, state: &State, work: &Work) -> bool {
+        let operates =
+            self.begun.contains(&work.id) || matches!(self.in_flight.get(&work.id), Some(None));
+        let ready = matches!(work.status, Status::Ready { .. }) && work.session.is_none();
+        state.suspended && ready && !operates
     }
 
     // the harness of each place that is taken
     fn taken(&self) -> Vec<String> {
-        self.in_flight.values().flatten().cloned().collect()
+        let places = self.in_flight.values().flatten();
+        places.map(|place| place.harness.clone()).collect()
     }
 
     fn status(&self, state: &State, work: &Work) -> StatusView {
-        // the reason is over once the next try is due, and a session with no recorded end gets no next try
-        let holds = self.later.contains_key(&work.id) || work.session.is_some();
+        // the reason is over once the next try is due
+        let holds = self.later.contains_key(&work.id);
         let waiting = self.waiting.get(&work.id).filter(|_| holds);
         views::status_view(
             work,
+            self.suspended(state, work),
             waiting.map(|(reason, _)| reason.as_str()),
             self.budget.spent(now()),
-            workflow::waits_for(state, work, &self.skip(), &self.taken(), now()),
+            workflow::waits_for(state, work, &self.skip(state), &self.taken(), now()),
         )
     }
 
-    pub fn cleaned(&mut self, work: &str, left: Vec<String>) {
+    pub fn cleaned(&mut self, work: &str, cleanup: Cleanup) {
         self.in_flight.remove(work);
-        match self.factory.record_cleanup(work, left.clone()) {
+        match self.factory.record_cleanup(work, cleanup.clone()) {
             Ok(()) => {
                 self.waiting.remove(work);
             }
@@ -346,25 +697,47 @@ impl Core {
                 contracts::log(&format!(
                     "factory-engine: cannot record the cleanup of {work}: {reason}"
                 ));
-                self.unrecorded.insert(work.to_string(), left);
+                let cleanup = Unrecorded::CleanUp(cleanup);
+                self.unrecorded.insert(work.to_string(), cleanup);
                 self.try_later(work, reason);
             }
         }
     }
 
-    fn work_is(&self, work: &str, holds: impl Fn(&Work) -> bool) -> bool {
-        self.factory
-            .state()
-            .is_ok_and(|state| state.work(work).is_some_and(holds))
+    // Ends the task `RemoveFiles`. Until its record stands the files are asked for again, which finds none.
+    pub fn files_removed(&mut self, work: &str, removed: Result<(), String>) {
+        self.in_flight.remove(work);
+        let recorded = removed.and_then(|()| {
+            let recorded = self.factory.record_files_removed(work);
+            recorded.map_err(|refusal| {
+                let reason = failure(refusal).description;
+                contracts::log(&format!(
+                    "factory-engine: cannot record that the files of {work} are gone: {reason}"
+                ));
+                reason
+            })
+        });
+        match recorded {
+            Ok(()) => {
+                self.waiting.remove(work);
+            }
+            Err(reason) => self.try_later(work, reason),
+        }
     }
 
-    // the step and the visit whose files rest on the executor, if any
-    pub fn unfinished_step(&self, work: &str) -> Result<Option<(String, u32)>, Refusal> {
+    // nothing where the state cannot be read
+    fn work_is(&self, work: &str, holds: impl Fn(&Work) -> bool) -> Option<bool> {
+        let state = self.factory.state().ok()?;
+        Some(state.work(work).is_some_and(holds))
+    }
+
+    // the step and the visit whose files rest on the executor, if any, and the work
+    pub fn unfinished_step(&self, work: &str) -> Result<Option<(String, u32, Work)>, Refusal> {
         let state = self.factory.state()?;
         let known = state.work(work).ok_or_else(|| unknown_work(work))?;
         Ok(known
             .unfinished_step()
-            .map(|(step, visit)| (step.to_string(), visit)))
+            .map(|(step, visit)| (step.to_string(), visit, known.clone())))
     }
 
     fn reply(&mut self, request: Request) -> Result<Reply, Refusal> {
@@ -419,9 +792,7 @@ impl Core {
             }
             Request::ShowProject { project } => {
                 let state = factory.state()?;
-                Reply::Project(Box::new(views::project_view(workflow::known_project(
-                    &state, &project,
-                )?)))
+                views::project_view(workflow::known_project(&state, &project)?)
             }
             Request::AddFlow { project, text } => Reply::FlowAdded {
                 flow: factory.add_flow(project.as_deref(), &text)?,
@@ -547,15 +918,17 @@ impl Core {
             Request::ShowWork { work } => {
                 let state = factory.state()?;
                 let work = state.work(&work).ok_or_else(|| unknown_work(&work))?;
+                let asked_again = self.waiting.get(&work.id);
                 let tokens = (self.running_total)(&work.id);
-                Reply::Work(Box::new(views::work_view(
+                views::work_view(
                     work,
                     workflow::work_branch(&self.instance, &work.id),
                     self.status(&state, work),
+                    asked_again.map(|(reason, _)| reason.as_str()),
                     tokens,
                     now(),
                     &workflow::harness_descriptions(&state),
-                )))
+                )
             }
             Request::ListWorks { project, all } => {
                 let state = factory.state()?;
@@ -572,7 +945,7 @@ impl Core {
                         .collect(),
                 }
             }
-            Request::UnfinishedFiles { .. } => {
+            Request::UnfinishedFiles { .. } | Request::InterruptSessions => {
                 unreachable!("the server answers it with the core free")
             }
             Request::ListFiles { work } => {
@@ -588,7 +961,7 @@ impl Core {
                 step,
                 visit,
             } => Reply::Content {
-                content: factory.read_file(&work, &path, step.as_deref(), visit)?,
+                content: Bytes(factory.read_file(&work, &path, step.as_deref(), visit)?),
             },
             Request::ExportWork { work } => {
                 factory
@@ -598,10 +971,7 @@ impl Core {
                 let files = factory
                     .folder(&work)?
                     .into_iter()
-                    .map(|file| ExportedFile {
-                        path: file.path,
-                        content: file.content,
-                    })
+                    .map(|file| SentFile::new(file.path, file.content))
                     .collect();
                 Reply::Export { files }
             }
@@ -636,7 +1006,7 @@ impl Core {
                 Reply::Done
             }
             Request::Retry { work, rounds } => {
-                factory.retry(&work, rounds)?;
+                factory.retry(&work, rounds.map(NonZeroU32::get))?;
                 Reply::Done
             }
             Request::Back {
@@ -729,11 +1099,7 @@ impl Core {
             Request::ShowHarness { harness } => {
                 let state = factory.state()?;
                 let described = workflow::known_harness(&state, "harness", &harness)?;
-                Reply::Harness(Box::new(views::harness_view(
-                    &state,
-                    &described,
-                    &self.taken(),
-                )))
+                views::harness_reply(views::harness_view(&state, &described, &self.taken()))
             }
             Request::ResumeHarness { harness } => {
                 factory.resume_harness(&harness)?;
@@ -755,18 +1121,164 @@ impl Core {
                 factory.set_harness_class(&harness, &class, entry)?;
                 Reply::Done
             }
+            Request::ShowReceipt { identity, sent_at } => {
+                let state = factory.state()?;
+                let Some((at, receipt)) = state.receipts.get(&identity) else {
+                    let mut told = format!("the engine has no command `{identity}`");
+                    let restored = views::restored_after(&state, sent_at.as_deref());
+                    if let Some(at) = &restored {
+                        told += &format!(
+                            ", but its store was restored from a backup at {at} and does not know what was carried out before that"
+                        );
+                    }
+                    self.called_unknown.insert(identity);
+                    return Err(Refusal::Problems(vec![Problem {
+                        code: "unknown-command",
+                        field: Some(restored.map_or("identity", |_| "sent_at")),
+                        description: told,
+                    }]));
+                };
+                views::receipt_view(*at, receipt)
+            }
+            Request::Suspend => {
+                factory.suspend(true)?;
+                Reply::Stopping {
+                    sessions: self.sessions(),
+                }
+            }
+            Request::Resume => {
+                factory.suspend(false)?;
+                Reply::Done
+            }
+            // the server adds the size of the store
+            Request::ShowEngine => {
+                let state = factory.state()?;
+                Reply::Status {
+                    engine: Some(EngineView {
+                        state: if self.stops() { "stopping" } else { "running" }.into(),
+                        version: Some(crate::VERSION.into()),
+                    }),
+                    executor: None,
+                    suspended: Some(state.suspended),
+                    store_bytes: None,
+                    last_backup: state.last_backup,
+                    findings: Some(self.findings.values().flatten().cloned().collect()),
+                }
+            }
+            // The server makes the file once this record stands, with the core free, and `end_backup` ends the command.
+            Request::Backup { .. } => {
+                if self.stops() {
+                    return Err(Refusal::Problems(vec![Problem {
+                        code: "engine-stopping",
+                        field: None,
+                        description: "the engine stops and begins no backup".into(),
+                    }]));
+                }
+                if let Some(receipt) = factory.receipt.borrow_mut().as_mut() {
+                    receipt.executing = true;
+                }
+                Reply::Done
+            }
+            Request::StopEngine => {
+                self.stop();
+                Reply::Stopping {
+                    sessions: self.sessions(),
+                }
+            }
             Request::NameHarnessProgram { .. }
-            | Request::ShowHarnessProgram { .. }
-            | Request::CheckReadiness => {
+            | Request::CheckReadiness
+            | Request::StopExecutor
+            | Request::ShowExecutor
+            | Request::ResumeExecutor => {
                 return Err(Refusal::Problems(vec![workflow::Problem {
                     code: "wrong-channel",
                     field: None,
                     description:
-                        "the programs and the readiness of a machine belong to its executor".into(),
+                        "the programs and the readiness of a machine and the stop of its executor belong to that executor".into(),
                 }]));
             }
         })
     }
+}
+
+fn response(answered: Result<Reply, Refusal>) -> Response {
+    match answered {
+        Ok(reply) => Response::Ok(reply),
+        Err(refusal) => Response::Refused(failure(refusal).into()),
+    }
+}
+
+// the same for a command that changes the store, which tells the state of its receipt where it is refused
+pub fn commanded(answered: Result<Reply, Refusal>) -> Response {
+    let mut response = response(answered);
+    if let Response::Refused(refusal) = &mut response {
+        refusal.state = match refusal.code.as_str() {
+            // neither left a receipt of this command
+            "identity-reused" | "unknown-command" | "before-restore" => None,
+            // a record that failed may be in the store all the same
+            "store-failed" => Some("uncertain".into()),
+            _ => Some("failed".into()),
+        };
+    }
+    response
+}
+
+// the checksum of the lines of a command
+pub fn checksum(sent: &mut SentRequest) -> Sha256 {
+    let mut lines = Sha256::default();
+    contracts::write_lines(&mut lines, sent).expect("a checksum takes every line of a request");
+    lines
+}
+
+// that of the lines and of what the command rests on
+fn digest(lines: &Sha256, precondition: &str) -> String {
+    let mut whole = lines.clone();
+    let written = whole.write_all(precondition.as_bytes());
+    written.expect("a checksum takes every byte");
+    whole.hex()
+}
+
+fn refused_identity(code: &'static str, description: String) -> Refusal {
+    Refusal::Problems(vec![Problem {
+        code,
+        field: Some("identity"),
+        description,
+    }])
+}
+
+// why a command was refused, as its receipt keeps it for good
+fn kept(mut problems: Vec<Problem>) -> CommandFailure {
+    for problem in &mut problems {
+        problem.description = unquoted(&problem.description);
+    }
+    let failure = failure(Refusal::Problems(problems));
+    let problems = failure.problems.into_iter();
+    CommandFailure {
+        code: failure.code,
+        description: failure.description,
+        retry_safe: failure.retry_safe,
+        problems: problems
+            .map(|problem| CommandProblem {
+                code: problem.code,
+                field: problem.field,
+                description: problem.description,
+            })
+            .collect(),
+    }
+}
+
+// The sentence of a refusal without what it quotes, which may be a secret that the owner typed. It goes from the first
+// mark to the last, since a quote may hold such marks too.
+fn unquoted(sentence: &str) -> String {
+    const MARKS: [char; 2] = ['`', '"'];
+    // the one refusal that repeats a word of its quote behind these words with no marks around it
+    const REPEATED: &str = "` names no harness capability";
+    let repeated = sentence.find(REPEATED);
+    let sentence = repeated.map_or(sentence, |at| &sentence[..at + REPEATED.len()]);
+    let (Some(first), Some(last)) = (sentence.find(MARKS), sentence.rfind(MARKS)) else {
+        return sentence.into();
+    };
+    format!("{}…{}", &sentence[..=first], &sentence[last..])
 }
 
 // in seconds since the Unix epoch
@@ -784,6 +1296,16 @@ fn unknown_work(work: &str) -> Refusal {
     }])
 }
 
+// A refusal also quotes the files that a session handed over, and a quote never ends a line with a name. The text is the
+// one before `failure` escapes it: a name may hold what the end of a line looks like there.
+fn tells_of_a_full_disk(refusal: &Refusal) -> bool {
+    let Refusal::Store(error) = refusal else {
+        return false;
+    };
+    let mut lines = error.lines();
+    lines.any(|line| FULL_DISK.iter().any(|told| line.ends_with(told)))
+}
+
 pub fn failure(refusal: Refusal) -> Failure {
     match refusal {
         Refusal::Problems(problems) => Failure {
@@ -797,7 +1319,13 @@ pub fn failure(refusal: Refusal) -> Failure {
                 .map(|problem| problem.description.as_str())
                 .collect::<Vec<_>>()
                 .join("; "),
-            retry_safe: false,
+            // the engine never took such a command, or it left nothing of it; of one that was made before a restore,
+            // which its time tells, it does not know that
+            retry_safe: matches!(
+                &problems[..],
+                [only] if ["unknown-command", "engine-stopping", "backup-failed"].contains(&only.code)
+                    && only.field != Some("sent_at")
+            ),
             problems: problems
                 .into_iter()
                 .map(|problem| FieldProblem {
@@ -851,11 +1379,13 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use contracts::{EntryView, WorkView};
+    use contracts::EntryView;
     use domain::{Cause, RecordedPullRequest, StopReason, Usage, Verdict};
     use workflow::Start;
 
     use super::*;
+
+    const IDENTITY: &str = "9f2c4e0b7a6d4c1e8f3a5b2d7c9e0f1a";
 
     fn filing() -> Request {
         filing_on("stand-in")
@@ -879,17 +1409,17 @@ mod tests {
         let total = Arc::new(|_: &str| None);
         Core::new(
             "main".into(),
-            store,
+            Factory::new(GitStore(store)),
             Arc::new(|_| {}),
             total,
+            Arc::default(),
             Arc::default(),
         )
     }
 
     // the core of an engine on a store of its own, which holds the work w1 at the first step of its flow
     fn core_with_w1(name: &str) -> (PathBuf, Core) {
-        let root =
-            std::env::temp_dir().join(format!("factory-engine-{name}-{}", std::process::id()));
+        let root = crate::tests::root(name);
         let mut core = started(&root).unwrap();
         for request in [
             Request::AddProject {
@@ -918,9 +1448,22 @@ mod tests {
     fn step(core: &mut Core) -> Option<Box<StepRequest>> {
         match core.next_task() {
             Some(Task::Step(request)) => Some(request),
-            Some(Task::CleanUp { work, .. }) => panic!("the cleanup of {work} came first"),
+            Some(Task::CleanUp { work, .. } | Task::RemoveFiles { work, .. }) => {
+                panic!("the cleanup of {work} came first")
+            }
             None => None,
         }
+    }
+
+    // the view of a work, whole in `reply`, and what the tests look at in it
+    #[derive(Debug, PartialEq)]
+    struct WorkView {
+        work: String,
+        harness: String,
+        status: StatusView,
+        history: Vec<EntryView>,
+        cleanup_left: Vec<String>,
+        reply: Reply,
     }
 
     fn w1(core: &mut Core) -> WorkView {
@@ -928,9 +1471,28 @@ mod tests {
     }
 
     fn view(core: &mut Core, work: &str) -> WorkView {
-        match core.handle(Request::ShowWork { work: work.into() }) {
-            Response::Ok(Reply::Work(view)) => *view,
-            other => panic!("{other:?}"),
+        let response = core.handle(Request::ShowWork { work: work.into() });
+        let Response::Ok(reply) = response else {
+            panic!("{response:?}");
+        };
+        let Reply::Work {
+            work,
+            harness,
+            status,
+            history,
+            cleanup_left,
+            ..
+        } = reply.clone()
+        else {
+            panic!("{reply:?}");
+        };
+        WorkView {
+            work,
+            harness,
+            status,
+            history,
+            cleanup_left,
+            reply,
         }
     }
 
@@ -946,9 +1508,194 @@ mod tests {
     fn taken(core: &mut Core) -> u32 {
         let harness = "stand-in".to_string();
         match core.handle(Request::ShowHarness { harness }) {
-            Response::Ok(Reply::Harness(view)) => view.sessions_running,
+            Response::Ok(Reply::Harness {
+                sessions_running, ..
+            }) => sessions_running,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_request_takes_the_numbers_that_a_flow_and_a_harness_take_themselves() {
+        let request = |fields: &str| {
+            let line = format!(
+                "{{\"identity\":\"{IDENTITY}\",\"sent_at\":\"2026-12-01T10:15:00Z\",\"request\":{{\"command\":{fields}}}}}\n"
+            );
+            contracts::receive_request(&mut line.as_bytes()).is_ok()
+        };
+        for (number, right) in [
+            ("-1", false),
+            ("0", false),
+            ("1", true),
+            ("4294967295", true),
+            ("4294967296", false),
+        ] {
+            let flow = format!("flow quick\nrounds {number}\nsession Build class=standard\n");
+            let harness = format!(
+                r#"{{"name": "kilo", "title": "Kilo", "program": "kilo", "login": [], "session_limit": {number}, "versions": ["1.0.0"]}}"#
+            );
+            assert_eq!(domain::Flow::parse(&flow).is_ok(), right, "{number}");
+            let harness = sessions::AcpConfiguration::read(&harness);
+            assert_eq!(harness.is_ok(), right, "{number}");
+            let rounds = format!(r#""retry","work":"w1","rounds":{number}"#);
+            let limit = format!(r#""set-harness-limit","harness":"kilo","limit":{number}"#);
+            assert_eq!([rounds, limit].map(|fields| request(&fields)), [right; 2]);
+        }
+    }
+
+    fn carry_out(core: &mut Core, identity: &str, request: Request) -> Response {
+        let sent_at = "2026-12-01T10:15:00Z";
+        let (identity, sent_at) = (Some(identity.to_string()), Some(sent_at.to_string()));
+        let mut sent = SentRequest {
+            identity,
+            sent_at,
+            request,
+        };
+        let lines = checksum(&mut sent);
+        let [identity, sent_at] = [sent.identity, sent.sent_at].map(Option::unwrap);
+        core.carry_out(&identity, &sent_at, &lines, sent.request)
+    }
+
+    fn code(response: Response) -> String {
+        match response {
+            Response::Refused(failure) => failure.code,
+            Response::Ok(reply) => panic!("{reply:?}"),
+        }
+    }
+
+    #[test]
+    fn the_digest_of_a_command_runs_over_its_request_the_contents_of_its_files_and_the_state() {
+        let (root, mut core) = core_with_w1("digest");
+        let digest = |core: &mut Core, identity: &str, contents: [&[u8]; 2]| {
+            let named = ["a", "b"].into_iter().zip(contents);
+            let request = Request::Remark {
+                work: "w1".into(),
+                text: "See these.".into(),
+                attachments: named
+                    .map(|(path, content)| SentFile::new(path.into(), content.to_vec()))
+                    .collect(),
+            };
+            carry_out(core, identity, request);
+            let (identity, sent_at) = (identity.to_string(), None);
+            match core.handle(Request::ShowReceipt { identity, sent_at }) {
+                Response::Ok(Reply::Receipt {
+                    precondition,
+                    digest,
+                    ..
+                }) => (precondition, digest),
+                other => panic!("{other:?}"),
+            }
+        };
+        // that of `sha256sum` over these lines and, with no line feed behind it, `running Build 1`
+        // {"attachments":[{"bytes":3,"path":"a"},{"bytes":3,"path":"b"}],"command":"remark","text":"See these.","work":"w1"}
+        // {"content":"b25l"}
+        // {"content":"dHdv"}
+        let sum = "2de36f10280edaec85089a9c24989cbd4591f14f28266b15b83cadab3ddd9a1b";
+        let [first, second, third, fourth] =
+            ["9", "8", "7", "6"].map(|digit| IDENTITY.replace('9', digit));
+        let stood = |state: &str, sum: &str| (state.to_string(), sum.to_string());
+        let running = "running Build 1";
+        let one = digest(&mut core, &first, [b"one", b"two"]);
+        assert_eq!(one, stood(running, sum));
+        let (state, lengths_alone) = digest(&mut core, &second, [b"one", b"six"]);
+        assert_eq!(state, running);
+        assert_ne!(lengths_alone, sum);
+        let again = digest(&mut core, &third, [b"one", b"two"]);
+        assert_eq!(again, stood(running, sum), "the identity is no part of it");
+        core.handle(Request::End { work: "w1".into() });
+        let (state, later) = digest(&mut core, &fourth, [b"one", b"two"]);
+        assert_eq!(state, "ended");
+        assert_ne!(later, sum);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_command_whose_record_the_store_refuses_has_no_receipt_and_may_arrive_again() {
+        let (root, mut core) = core_with_w1("receipt-refused");
+        let end = || Request::End { work: "w1".into() };
+        let pass = || Request::Pass { work: "w1".into() };
+        let receipts = |core: &Core| core.factory.state().unwrap().receipts.len();
+        refuse_records(&root, 2);
+        // a command that a rule refuses is no different: without its receipt the second copy would be a new command
+        for request in [end(), pass()] {
+            assert_eq!(
+                code(carry_out(&mut core, IDENTITY, request)),
+                "store-failed"
+            );
+            assert_eq!(receipts(&core), 0);
+        }
+        // nothing of them is left for the record of another change
+        core.handle(filing());
+        assert_eq!(receipts(&core), 0);
+        assert_eq!(
+            carry_out(&mut core, IDENTITY, end()),
+            Response::Ok(Reply::Done)
+        );
+        assert_eq!(receipts(&core), 1);
+        log_can_be_read(&root, false);
+        assert_eq!(code(carry_out(&mut core, IDENTITY, end())), "store-failed");
+        log_can_be_read(&root, true);
+        assert!(matches!(
+            carry_out(&mut core, IDENTITY, end()),
+            Response::Ok(Reply::Receipt { .. })
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_backup_holds_the_end_of_the_engine_and_one_that_is_not_recorded_is_uncertain_at_the_next_start()
+     {
+        let (root, mut core) = core_with_w1("backup-refused");
+        let path = || String::from("/copies/a.tar");
+        let command = Request::Backup { path: path() };
+        let begun = carry_out(&mut core, IDENTITY, command);
+        assert_eq!(begun, Response::Ok(Reply::Done));
+        core.backups = 1;
+        stop(&mut core);
+        assert!(!core.has_ended(), "the engine ends within a backup");
+
+        refuse_records(&root, 1);
+        let at = "2026-12-01T10:15:00Z".into();
+        let failure = match core.end_backup(IDENTITY, path(), at, Ok(10_240)) {
+            Response::Refused(failure) => failure,
+            Response::Ok(reply) => panic!("{reply:?}"),
+        };
+        assert_eq!(
+            (failure.code.as_str(), failure.retry_safe),
+            ("store-failed", false)
+        );
+        assert_eq!(failure.state.as_deref(), Some("uncertain"));
+        let told = "the backup at `/copies/a.tar` is complete, but the store did not record it: ";
+        assert!(failure.description.starts_with(told), "{failure:?}");
+        assert!(core.has_ended());
+        let state = core.factory.state().unwrap();
+        assert!(state.receipts[IDENTITY].1.executing);
+
+        drop(core);
+        let state = started(&root).unwrap().factory.state().unwrap();
+        let receipt = &state.receipts[IDENTITY].1;
+        assert!(!receipt.executing);
+        assert_eq!(views::receipt_state(receipt), "uncertain");
+        assert_eq!(state.last_backup, None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_receipt_of_a_command_names_the_harness_that_it_added() {
+        let (root, mut core) = core_with_w1("receipt-harness");
+        let text = r#"{"name": "kilo", "title": "Kilo", "program": "kilo", "login": [], "session_limit": 1, "versions": ["1.0.0"]}"#;
+        let add = || Request::AddHarness { text: text.into() };
+        let added = carry_out(&mut core, IDENTITY, add());
+        assert!(
+            matches!(added, Response::Ok(Reply::HarnessAdded { .. })),
+            "{added:?}"
+        );
+        let Response::Ok(Reply::Receipt { target, .. }) = carry_out(&mut core, IDENTITY, add())
+        else {
+            panic!("no receipt");
+        };
+        assert_eq!(target.as_deref(), Some("kilo"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     // a time no test reaches, however slow its machine is
@@ -967,6 +1714,17 @@ mod tests {
             pull_requests: Vec::new(),
             usage: None,
         })
+    }
+
+    fn passed_with(path: &str) -> StepEnd {
+        let mut end = passed();
+        if let StepEnd::Handed(outcome) = &mut end {
+            outcome.files.push(FileEntry {
+                path: path.into(),
+                content: b"built".to_vec(),
+            });
+        }
+        end
     }
 
     // the end of a session that its harness ended for the cause
@@ -1007,6 +1765,17 @@ exit 1";
         hook(root, "pre-commit", script);
     }
 
+    // whether the log of the store at the root can be read from now on: a link to itself stands in its place until then
+    fn log_can_be_read(root: &Path, readable: bool) {
+        let (log, kept) = (root.join("events.jsonl"), root.join("kept"));
+        if readable {
+            fs::rename(&kept, &log).unwrap();
+        } else {
+            fs::rename(&log, &kept).unwrap();
+            symlink("events.jsonl", &log).unwrap();
+        }
+    }
+
     #[test]
     fn a_task_that_got_no_thread_is_handed_out_again() {
         let (root, mut core) = core_with_w1("no-thread");
@@ -1035,6 +1804,25 @@ exit 1";
             "the engine looks again after a while, not at once"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_the_machine_gets_of_a_work_carries_the_time_of_its_filing() {
+        let (root, mut core) = core_with_w1("time-of-the-filing");
+        let state = core.factory.state().unwrap();
+        let filed_at = state.work("w1").unwrap().filed_at;
+        assert!(filed_at > 0);
+        let request = step(&mut core).expect("the step of w1 is due");
+        assert_eq!(request.filed_at, filed_at);
+        let request = core.record_start(&request, &[]).unwrap();
+        assert_eq!(request.filed_at, filed_at);
+        core.handle(Request::End { work: "w1".into() });
+        core.finish(&request, Ok(passed()));
+        let Some(Task::CleanUp { filed_at: of, .. }) = core.next_task() else {
+            panic!("the owner ended w1");
+        };
+        assert_eq!(of, filed_at);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1243,7 +2031,7 @@ exit 1";
                     StatusView::WaitingForLimit {
                         step: "Build".into(),
                         harness: "stand-in".into(),
-                        resets_at
+                        resets_at: resets_at.map(contracts::utc)
                     }
                 );
                 let wake = core
@@ -1286,7 +2074,7 @@ exit 1";
                 StatusView::WaitingForLimit {
                     step: "Build".into(),
                     harness: harness.into(),
-                    resets_at: Some(resets_at)
+                    resets_at: Some(contracts::utc(resets_at))
                 }
             );
         }
@@ -1307,6 +2095,36 @@ exit 1";
             core.next_wake().is_some(),
             "w1 waits for a command of the owner"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_step_prepared_for_another_configuration_of_its_harness_is_prepared_again_before_its_start()
+    {
+        let (root, mut core) = core_with_w1("configured-anew");
+        let first = step(&mut core).unwrap();
+        core.record_start(&first, &[]).unwrap();
+        let add = |core: &mut Core, tool: &str| {
+            let text = format!(
+                r#"{{"name": "kilo", "title": "Kilo", "program": "kilo", "login": [".local/share/kilo"],
+                "versions": ["1.0.0"], "tools": ["{tool}"]}}"#
+            );
+            let added = core.handle(Request::AddHarness { text });
+            assert!(matches!(added, Response::Ok(_)), "{added:?}");
+        };
+        add(&mut core, "lens@1.0");
+        core.handle(filing_on("kilo"));
+        let prepared = step(&mut core).unwrap();
+        assert_eq!(prepared.work, "w2");
+
+        // the tool of the new configuration was not there when the step was prepared
+        add(&mut core, "lens@9.9");
+        let refused = core.record_start(&prepared, &[]).unwrap_err();
+        core.finish(&prepared, Err(refused));
+        let again = step(&mut core).expect("w2 waits, as after an order that failed");
+        assert_eq!(again.work, "w2");
+        assert!(again.configuration.as_ref().unwrap().contains("lens@9.9"));
+        core.record_start(&again, &[]).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1598,16 +2416,13 @@ exit 1";
     #[test]
     fn the_engine_looks_again_by_itself_after_a_state_it_cannot_read() {
         let (root, mut core) = core_with_w1("unreadable-state");
-        // the log cannot be read while a link to itself stands in its place
-        let (log, kept) = (root.join("events.jsonl"), root.join("kept"));
-        fs::rename(&log, &kept).unwrap();
-        symlink("events.jsonl", &log).unwrap();
+        log_can_be_read(&root, false);
         assert!(step(&mut core).is_none());
         assert!(
             core.next_wake().is_some(),
             "every work stands still until a command of the owner"
         );
-        fs::rename(&kept, &log).unwrap();
+        log_can_be_read(&root, true);
         assert!(step(&mut core).is_some());
         fs::remove_dir_all(root).unwrap();
     }
@@ -1731,23 +2546,635 @@ exit 1";
     }
 
     #[test]
-    fn a_session_whose_end_the_store_refuses_gets_no_second_start_over_it() {
-        let (root, mut core) = core_with_w1("refused-end");
+    fn a_session_whose_end_the_store_refuses_gets_no_second_start_until_the_end_is_recorded() {
+        // three records are tried for a handover, and two for any other end
+        for (name, end, refusals) in [
+            ("lost", Err("the session was lost".to_string()), 2),
+            ("passed", Ok(passed()), 3),
+        ] {
+            let (root, mut core) = core_with_w1(&format!("refused-end-{name}"));
+            let request = step(&mut core).unwrap();
+            core.record_start(&request, &[]).unwrap();
+            refuse_records(&root, 2 * refusals);
+            core.finish(&request, end.clone());
+            for _ in 0..2 {
+                assert!(step(&mut core).is_none(), "{name}: w1 was started again");
+                let reason = waits(&mut core).expect("w1 waits for the record");
+                assert!(reason.contains("refused for a moment"), "{name}: {reason}");
+                assert!(core.next_wake().is_some(), "{name}: nothing records it");
+                // the wait is over
+                core.later.clear();
+            }
+            let next = step(&mut core).expect("w1 goes on");
+            match end {
+                Ok(_) => assert_eq!(next.step, "wait-for-checks"),
+                Err(interrupted) => assert_eq!(next.start, Start::Fresh { interrupted }),
+            }
+            assert_eq!(waits(&mut core), None, "{name}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_session_the_owner_ended_is_recorded_later_too_and_before_the_cleanup() {
+        // the owner ends the work before its session ends, and while the end of the session waits for its record
+        for before in [true, false] {
+            let (root, mut core) = core_with_w1(&format!("refused-stopped-{before}"));
+            let request = step(&mut core).unwrap();
+            core.record_start(&request, &[]).unwrap();
+            let end = || Request::End { work: "w1".into() };
+            if before {
+                core.handle(end());
+            }
+            refuse_records(&root, if before { 2 } else { 3 });
+            core.finish(&request, Ok(passed()));
+            if !before {
+                core.handle(end());
+            }
+            // an end of the work takes the wait away, and the record is made at the next look
+            if before {
+                assert!(core.next_task().is_none(), "the cleanup came first");
+                assert_eq!(w1(&mut core).history.len(), 1);
+                core.later.clear();
+            }
+            assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
+            let history = w1(&mut core).history;
+            assert!(
+                matches!(&history[..], [_, EntryView::Unfinished { .. }]),
+                "{history:?}"
+            );
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_session_is_recorded_as_it_is_once_the_log_can_be_read_again() {
+        for ended in [false, true] {
+            let (root, mut core) = core_with_w1(&format!("unreadable-end-{ended}"));
+            let request = step(&mut core).unwrap();
+            core.record_start(&request, &[]).unwrap();
+            if ended {
+                core.handle(Request::End { work: "w1".into() });
+            }
+            stop(&mut core);
+            log_can_be_read(&root, false);
+            core.finish(&request, Ok(passed()));
+            for _ in 0..2 {
+                assert!(!core.has_ended(), "ended {ended}: the end of w1 is lost");
+                // the next try is due
+                core.later.clear();
+                assert!(core.next_task().is_none());
+            }
+            log_can_be_read(&root, true);
+            assert_eq!(stop(&mut core), 1, "ended {ended}");
+            core.later.clear();
+            assert!(core.next_task().is_none());
+            assert!(core.has_ended(), "ended {ended}");
+            let history = w1(&mut core).history;
+            let recorded = match &history[..] {
+                [EntryView::Step { .. }] => !ended,
+                [_, EntryView::Unfinished { .. }] => ended,
+                _ => false,
+            };
+            assert!(recorded, "ended {ended}: {history:?}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_preparation_that_fails_while_the_log_cannot_be_read_is_no_session_that_did_not_finish() {
+        let (root, mut core) = core_with_w1("unreadable-prepared");
+        let request = step(&mut core).unwrap();
+        log_can_be_read(&root, false);
+        core.finish(&request, Err("no executor answers".into()));
+        log_can_be_read(&root, true);
+        core.later.clear();
+        // the look that finds no session behind the end waits once more
+        assert!(step(&mut core).is_none());
+        assert_eq!(waits(&mut core).as_deref(), Some("no executor answers"));
+        core.later.clear();
+        assert_eq!(step(&mut core).unwrap().start, Start::First);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_result_that_a_full_disk_refuses_is_kept_until_it_has_room() {
+        // what the system says, and Git as it writes its index
+        for (case, told) in [
+            "No space left on device (os error 28)",
+            "write error. Out of diskspace",
+            "unable to write loose object file: Disk quota exceeded",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (root, mut core) = core_with_w1(&format!("full-disk-{case}"));
+            let request = step(&mut core).unwrap();
+            core.record_start(&request, &[]).unwrap();
+            // the disk has room for a record with no file, as that of a session that did not finish is
+            let script = format!(
+                "[ -e .git/full ] || exit 0
+git diff --cached --name-only | grep -q report.md || exit 0
+echo '{told}' >&2
+echo 'fatal: adding files failed' >&2
+exit 1"
+            );
+            hook(&root, "pre-commit", &script);
+            fs::write(root.join(".git/full"), "").unwrap();
+            core.finish(&request, Ok(passed_with("report.md")));
+            for _ in 0..2 {
+                assert!(step(&mut core).is_none(), "{told}: w1 was started again");
+                let reason = waits(&mut core).expect("w1 waits for the record");
+                assert!(reason.contains(told), "{reason}");
+                // the wait is over
+                core.later.clear();
+            }
+            fs::remove_file(root.join(".git/full")).unwrap();
+            assert_eq!(step(&mut core).unwrap().step, "wait-for-checks", "{told}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_name_that_speaks_of_a_full_disk_keeps_no_result_that_the_store_never_takes() {
+        // the second one writes an end of a line as a refusal shows it
+        for (case, named) in ["No space left on device", r"No space left on device\u{a}"]
+            .into_iter()
+            .enumerate()
+        {
+            let (root, mut core) = core_with_w1(&format!("named-full-disk-{case}"));
+            let request = step(&mut core).unwrap();
+            core.record_start(&request, &[]).unwrap();
+            // Git refuses each name that NTFS reads as `.git`
+            core.finish(&request, Ok(passed_with(&format!("{named}/git~1"))));
+            let history = w1(&mut core).history;
+            assert!(
+                matches!(&history[..], [EntryView::Unfinished { .. }]),
+                "{named}: {history:?}"
+            );
+            stop(&mut core);
+            assert!(core.has_ended(), "{named}: the engine never stops");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    // suspends factory work and gives the number of sessions that finish their steps
+    fn suspend(core: &mut Core) -> u32 {
+        match core.handle(Request::Suspend) {
+            Response::Ok(Reply::Stopping { sessions }) => sessions,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn runs(step: &str) -> StatusView {
+        StatusView::Running { step: step.into() }
+    }
+
+    fn is_suspended(step: &str) -> StatusView {
+        StatusView::Suspended { step: step.into() }
+    }
+
+    #[test]
+    fn suspended_factory_work_starts_no_step_and_lets_sessions_and_cleanups_run() {
+        let (root, mut core) = core_with_w1("suspended");
+        for _ in 0..3 {
+            core.handle(filing());
+        }
+        let [running, prepared] = [(); 2].map(|()| step(&mut core).unwrap());
+        core.record_start(&running, &[]).unwrap();
+        core.handle(Request::End { work: "w4".into() });
+
+        assert_eq!(suspend(&mut core), 1, "the step of w2 is only prepared");
+        assert!(matches!(core.next_task(), Some(Task::CleanUp { work, .. }) if work == "w4"));
+        core.cleaned("w4", Cleanup::default());
+        assert!(core.next_task().is_none(), "a step starts");
+        assert_eq!(w1(&mut core).status, runs("Build"));
+        for work in ["w2", "w3"] {
+            assert_eq!(view(&mut core, work).status, is_suspended("Build"));
+        }
+
+        // the start of the prepared step is refused, which is no failed try and uses no fresh start
+        let refused = core.record_start(&prepared, &[]).unwrap_err();
+        assert_eq!(refused, "factory work is suspended");
+        core.finish(&prepared, Err(refused));
+        assert!(core.waiting.is_empty() && core.later.is_empty());
+        assert!(view(&mut core, "w2").history.is_empty());
+
+        // the session of w1 ends, and the next step waits
+        core.finish(&running, Ok(passed()));
+        assert_eq!(w1(&mut core).history.len(), 1);
+        assert_eq!(suspend(&mut core), 0);
+
+        // nothing is tried by itself, also where the engine starts again
+        for _ in 0..2 {
+            assert!(core.next_task().is_none(), "a step starts");
+            assert_eq!(core.next_wake(), None);
+            assert_eq!(w1(&mut core).status, is_suspended("wait-for-checks"));
+            drop(core);
+            core = started(&root).unwrap();
+        }
+        assert_eq!(core.handle(Request::Resume), Response::Ok(Reply::Done));
+        let next = [(); 3].map(|()| {
+            let next = step(&mut core).expect("a work is due");
+            assert_eq!(next.start, Start::First);
+            next.work
+        });
+        assert_eq!(next, ["w2", "w3", "w1"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_operation_that_had_a_turn_goes_on_while_factory_work_is_suspended_and_no_other_step_does()
+    {
+        let (root, mut core) = core_with_w1("suspended-operation");
+        for _ in 0..3 {
+            core.handle(filing());
+        }
+        let after = Duration::from_secs(3600);
+        let not_yet = || Ok(StepEnd::NotYet { after });
+        let builds = [(); 3].map(|()| step(&mut core).unwrap());
+        for build in &builds {
+            core.record_start(build, &[]).unwrap();
+            core.finish(build, Ok(passed()));
+        }
+        // the Build of w4 waits for its next refresh, which began nothing
+        let refreshed = step(&mut core).unwrap();
+        assert_eq!(refreshed.step, "Build");
+        core.finish(&refreshed, not_yet());
+        // w1 polls, the order of w2 fails, and the store refuses the end of w3
+        let [polls, failed, refused] = [(); 3].map(|()| step(&mut core).unwrap());
+        let checks = "wait-for-checks";
+        // the first turn runs
+        assert_eq!(suspend(&mut core), 0);
+        assert_eq!(w1(&mut core).status, runs(checks));
+        assert_eq!(core.handle(Request::Resume), Response::Ok(Reply::Done));
+        core.finish(&polls, not_yet());
+        core.finish(&failed, Err("no executor".into()));
+        refuse_records(&root, 1);
+        core.finish(&refused, Ok(passed()));
+
+        assert_eq!(suspend(&mut core), 0);
+        assert_eq!(w1(&mut core).status, runs(checks));
+        assert_eq!(view(&mut core, "w2").status, is_suspended(checks));
+        assert_eq!(view(&mut core, "w4").status, is_suspended("Build"));
+        core.later.clear();
+        let mut goes_on = [(); 2].map(|()| step(&mut core).expect("a turn is due").work);
+        goes_on.sort();
+        assert_eq!(goes_on, ["w1", "w3"]);
+        assert!(core.next_task().is_none(), "a step starts");
+        // a turn that runs, and one whose order fails after it
+        assert_eq!(w1(&mut core).status, runs(checks));
+        core.finish(&polls, Err("no executor".into()));
+        core.later.clear();
+        assert_eq!(step(&mut core).unwrap().work, "w1");
+
+        // the owner sends a work back to an operation that polled before: it is another visit
+        core.finish(&polls, Ok(StepEnd::Stopped(StopReason::NoCommitIdentity)));
+        let retried = Request::Retry {
+            work: "w1".into(),
+            rounds: None,
+        };
+        assert_eq!(core.handle(retried), Response::Ok(Reply::Done));
+        assert_eq!(w1(&mut core).status, is_suspended(checks));
+
+        // after a start of the engine nothing tells that an operation began
+        core.finish(&refused, not_yet());
+        assert_eq!(view(&mut core, "w3").status, runs(checks));
+        drop(core);
+        let mut core = started(&root).unwrap();
+        assert_eq!(view(&mut core, "w3").status, is_suspended(checks));
+        assert!(core.next_task().is_none(), "a step starts");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_suspension_is_told_before_all_that_a_work_waits_for_and_not_before_the_owner_himself() {
+        let (root, mut core) = core_with_w1("suspended-first");
+        for _ in 0..3 {
+            core.handle(filing());
+        }
+        let [checked, asked] = [(); 2].map(|()| step(&mut core).unwrap());
+        for build in [&checked, &asked] {
+            core.record_start(build, &[]).unwrap();
+        }
+        core.finish(&checked, Ok(passed()));
+        let mut question = passed();
+        if let StepEnd::Handed(outcome) = &mut question {
+            outcome.verdict = Verdict::Question {
+                questions: Vec::new(),
+            };
+        }
+        core.finish(&asked, Ok(question));
+        core.budget.spend(now() + 3600);
+        let [failed, cut] = [(); 2].map(|()| step(&mut core).unwrap());
+        core.finish(&failed, Err("no executor".into()));
+        core.later.insert("w3".into(), in_an_hour());
+        core.record_start(&cut, &[]).unwrap();
+        core.finish(&cut, Ok(caused("log in", Cause::Login)));
+        // the spent budget turned the first turn of w1 away, which began nothing
+        let turn = step(&mut core).unwrap();
+        let after = Duration::from_secs(3600);
+        core.finish(&turn, Ok(StepEnd::NotYet { after }));
+
+        let shown = |core: &mut Core| ["w1", "w2", "w3", "w4"].map(|work| view(core, work).status);
+        let before = shown(&mut core);
+        assert!(
+            matches!(
+                before,
+                [
+                    StatusView::WaitingForBudget { .. },
+                    StatusView::WaitingAnswer { .. },
+                    StatusView::WaitingForExecutor { .. },
+                    StatusView::WaitingForHarness { .. },
+                ]
+            ),
+            "{before:?}"
+        );
+        assert_eq!(suspend(&mut core), 0);
+        assert_eq!(
+            shown(&mut core),
+            [
+                is_suspended("wait-for-checks"),
+                before[1].clone(),
+                is_suspended("Build"),
+                is_suspended("Build"),
+            ]
+        );
+        // the hold of the harness is not ended with the suspension
+        assert_eq!(core.handle(Request::Resume), Response::Ok(Reply::Done));
+        assert_eq!(shown(&mut core), before);
+
+        // a turn with a result began, also where the budget is spent and the store refuses its record
+        core.later.remove("w1");
+        let turn = step(&mut core).unwrap();
+        refuse_records(&root, 1);
+        core.finish(&turn, Ok(passed()));
+        assert_eq!(suspend(&mut core), 0);
+        assert_eq!(w1(&mut core).status, before[0]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_engine_tells_its_state_and_whether_factory_work_is_suspended() {
+        let (root, mut core) = core_with_w1("show-engine");
+        let told = |core: &mut Core| match core.handle(Request::ShowEngine) {
+            Response::Ok(Reply::Status {
+                engine: Some(engine),
+                executor: None,
+                suspended: Some(suspended),
+                store_bytes: None,
+                last_backup: None,
+                findings: Some(findings),
+            }) if findings.is_empty() => {
+                assert_eq!(engine.version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+                (engine.state, suspended)
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(told(&mut core), ("running".into(), false));
+        suspend(&mut core);
+        assert_eq!(told(&mut core), ("running".into(), true));
+        stop(&mut core);
+        assert_eq!(told(&mut core), ("stopping".into(), true));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // asks the engine to stop and gives the number of sessions it waits for
+    fn stop(core: &mut Core) -> u32 {
+        match core.handle(Request::StopEngine) {
+            Response::Ok(Reply::Stopping { sessions }) => sessions,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_engine_that_stops_starts_nothing_and_has_ended_once_its_tasks_have() {
+        let (root, mut core) = core_with_w1("stopping");
+        for _ in 0..3 {
+            core.handle(filing());
+        }
+        let [running, prepared] = [(); 2].map(|()| step(&mut core).unwrap());
+        core.record_start(&running, &[]).unwrap();
+        core.handle(Request::End { work: "w4".into() });
+        assert!(!core.has_ended());
+
+        // w3 is ready, w4 owes its cleanup, and w2 has no session yet
+        assert_eq!(stop(&mut core), 1);
+        assert!(core.next_task().is_none(), "the engine starts a task");
+        assert_eq!(core.next_wake(), None);
+        let refused = core.record_start(&prepared, &[]).unwrap_err();
+        core.finish(&prepared, Err(refused));
+        assert_eq!(waits(&mut core), None);
+        assert!(core.next_task().is_none(), "the engine starts a task");
+        assert!(!core.has_ended(), "the session of w1 runs");
+        core.finish(&running, Ok(passed()));
+        assert!(core.next_task().is_none(), "the engine starts a task");
+        assert!(core.has_ended());
+        assert_eq!(stop(&mut core), 0);
+
+        // the next engine takes each of them up, and the start that was refused is none that failed
+        drop(core);
+        let mut core = started(&root).unwrap();
+        assert!(matches!(core.next_task(), Some(Task::CleanUp { work, .. }) if work == "w4"));
+        let next = [(); 3].map(|()| {
+            let next = step(&mut core).unwrap();
+            (next.work.clone(), next.step.clone(), next.start.clone())
+        });
+        let of = |work: &str, step: &str| (work.to_string(), step.to_string(), Start::First);
+        for expected in [
+            of("w1", "wait-for-checks"),
+            of("w2", "Build"),
+            of("w3", "Build"),
+        ] {
+            assert!(next.contains(&expected), "{next:?}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_engine_that_cannot_read_its_log_stops_all_the_same_and_counts_the_sessions_it_holds() {
+        let (root, mut core) = core_with_w1("stopping-unreadable");
+        core.handle(filing());
+        let [ended, running] = [(); 2].map(|()| step(&mut core).unwrap());
+        for request in [&ended, &running] {
+            core.record_start(request, &[]).unwrap();
+        }
+        log_can_be_read(&root, false);
+        core.finish(&ended, Ok(passed()));
+        // the end of the one has no record yet, and the other runs
+        assert_eq!(stop(&mut core), 2);
+        assert!(core.stops());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_interrupt_confirms_the_end_that_the_executor_reported_and_no_other() {
+        const LOST: &str = "the executor stopped during the session";
+        let ended = |reason: &str, known, usage, cause| {
+            Ok(StepEnd::Unfinished {
+                reason: reason.into(),
+                known,
+                usage,
+                stop: None,
+                cause,
+            })
+        };
+        let reported = || Some(Usage::default());
+        let mut handed = passed();
+        if let StepEnd::Handed(outcome) = &mut handed {
+            outcome.usage = reported();
+        }
+        for (name, end, confirmed, told) in [
+            (
+                "asked",
+                ended(contracts::GIVEN_UP, true, reported(), None),
+                true,
+                "the owner interrupted the session",
+            ),
+            (
+                "refused",
+                ended("the handover was refused", true, reported(), None),
+                true,
+                "the handover was refused",
+            ),
+            // what ended the session before the interrupt came to it still counts
+            ("handed", Ok(handed), true, ""),
+            (
+                "killed",
+                ended("SIGKILL", false, reported(), None),
+                true,
+                "SIGKILL",
+            ),
+            (
+                "cut",
+                ended(
+                    "cut",
+                    true,
+                    reported(),
+                    Some(Cause::Limit { resets_at: None }),
+                ),
+                true,
+                "cut",
+            ),
+            ("lost", ended(LOST, true, None, None), false, LOST),
+            (
+                "dead",
+                Err("the thread of the step died".into()),
+                false,
+                "the thread of the step died",
+            ),
+        ] {
+            let (root, mut core) = core_with_w1(&format!("interrupt-{name}"));
+            let request = step(&mut core).unwrap();
+            core.record_start(&request, &[]).unwrap();
+            // two terminals ask, and both learn of the one end
+            let [first, second] = [(); 2].map(|()| core.interrupt());
+            assert!(core.stop_interrupted(&first), "{name}");
+            core.finish(&request, end);
+            for interrupted in [first, second] {
+                assert!(!core.stop_interrupted(&interrupted), "{name}");
+                let [one] = &interrupted[..] else {
+                    panic!("{name}: {} steps", interrupted.len());
+                };
+                assert_eq!(
+                    (one.work.as_str(), one.step.as_deref()),
+                    ("w1", Some("Build"))
+                );
+                assert_eq!(one.ended.get(), Some(&confirmed), "{name}");
+            }
+            let unfinished = match &w1(&mut core).history[0] {
+                EntryView::Unfinished { description, .. } => description.clone(),
+                _ => String::new(),
+            };
+            let reason = unfinished.trim_start_matches("a session did not finish: ");
+            assert_eq!(reason, told, "{name}");
+            assert!(core.interrupt().is_empty(), "{name}: the end is recorded");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_interrupted_preparation_starts_no_session_and_its_step_comes_back_at_once() {
+        for stops in [false, true] {
+            let (root, mut core) = core_with_w1(&format!("interrupt-prepared-{stops}"));
+            let request = step(&mut core).unwrap();
+            if stops {
+                stop(&mut core);
+            }
+            let [one] = &core.interrupt()[..] else {
+                panic!("the preparation is left out");
+            };
+            assert_eq!(one.step, None);
+            // the machine had it prepared in the moment of the interrupt, or lost the connection of its order
+            let end = match stops {
+                true => Err("the connection to the executor was lost".into()),
+                false => core.record_start(&request, &[]).map(|_| passed()),
+            };
+            assert!(end.is_err());
+            core.finish(&request, end);
+            assert!(one.ended.get().is_some(), "the interrupt waits on");
+            assert_eq!(waits(&mut core), None);
+            assert_eq!(w1(&mut core).history, []);
+            match stops {
+                true => assert!(core.has_ended()),
+                false => assert_eq!(step(&mut core).unwrap().start, Start::First),
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_engine_that_stops_waits_for_a_turn_of_an_operation_and_for_a_cleanup_that_run() {
+        for cleans_up in [false, true] {
+            let (root, mut core) = core_with_w1(&format!("stopping-effect-{cleans_up}"));
+            let request = step(&mut core).unwrap();
+            core.record_start(&request, &[]).unwrap();
+            core.finish(&request, Ok(passed()));
+            if cleans_up {
+                core.handle(Request::End { work: "w1".into() });
+            }
+            let task = core.next_task().unwrap();
+            assert_eq!(matches!(task, Task::CleanUp { .. }), cleans_up);
+            assert_eq!(stop(&mut core), 0);
+            assert!(!core.has_ended(), "the engine ends within an effect");
+            match task {
+                Task::Step(request) => core.finish(&request, Ok(passed())),
+                Task::CleanUp { work, .. } => core.cleaned(&work, Cleanup::default()),
+                Task::RemoveFiles { .. } => unreachable!("no files stayed"),
+            }
+            assert!(core.has_ended());
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_engine_that_stops_waits_for_the_records_that_its_store_refused() {
+        let (root, mut core) = core_with_w1("stopping-refused");
+        core.handle(filing());
         let request = step(&mut core).unwrap();
         core.record_start(&request, &[]).unwrap();
-        // the store takes no record while a lock that another Git left stands
-        let lock = root.join(".git/index.lock");
-        std::fs::write(&lock, "").unwrap();
-        core.finish(&request, Err("the session was lost".into()));
-        std::fs::remove_file(&lock).unwrap();
+        // w2 ended and its cleanup is running
+        core.handle(Request::End { work: "w2".into() });
+        assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
+        refuse_records(&root, 8);
+        core.finish(&request, Ok(passed()));
+        core.cleaned("w2", Cleanup::default());
 
-        let reason = waits(&mut core).expect("w1 waits for an executor");
-        assert!(reason.contains("index.lock"), "{reason}");
-        core.later.clear();
-        assert!(step(&mut core).is_none(), "w1 was started again");
+        assert_eq!(
+            stop(&mut core),
+            1,
+            "the end of the session of w1 is no record"
+        );
+        for _ in 0..2 {
+            assert!(!core.has_ended(), "a record is owed");
+            assert!(core.next_wake().is_some(), "nothing makes it");
+            core.later.clear();
+            assert!(core.next_task().is_none(), "the engine starts a task");
+        }
+        assert!(core.has_ended());
         assert_eq!(core.next_wake(), None);
-        assert_eq!(waits(&mut core), Some(reason), "w1 gets no next try");
-        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(w1(&mut core).history.len(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1799,7 +3226,11 @@ exit 1";
         assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
         let left = ["the branch factory/main/w1 of api stayed: refused".to_string()];
         refuse_records(&root, 2);
-        core.cleaned("w1", left.to_vec());
+        let cleanup = Cleanup {
+            left: left.to_vec(),
+            files_stayed: None,
+        };
+        core.cleaned("w1", cleanup);
         for _ in 0..2 {
             assert!(core.next_task().is_none(), "the cleanup of w1 runs again");
             assert_eq!(w1(&mut core).cleanup_left, [""; 0]);
@@ -1816,6 +3247,61 @@ exit 1";
         );
         assert_eq!(shown.cleanup_left, left);
         assert_eq!(core.next_wake(), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_files_that_a_cleanup_left_on_the_executor_are_asked_for_again_until_they_are_gone() {
+        let (root, mut core) = core_with_w1("files-stayed");
+        core.handle(Request::End { work: "w1".into() });
+        assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
+        let refused = "the branch factory/main/w1 of api stayed: refused";
+        let stayed = |reason: &str| {
+            format!("the files of the work stayed on the executor, which is asked again: {reason}")
+        };
+        core.cleaned(
+            "w1",
+            Cleanup {
+                left: vec![refused.into()],
+                files_stayed: Some("no executor".into()),
+            },
+        );
+        for _ in 0..2 {
+            let shown = w1(&mut core);
+            let ended = StatusView::Ended {
+                outcome: "cancelled".into(),
+                cleaned: true,
+            };
+            assert_eq!(shown.status, ended, "the end waits for no executor");
+            assert_eq!(shown.cleanup_left, [stayed("no executor"), refused.into()]);
+            for _ in 0..2 {
+                let Some(Task::RemoveFiles { work, filed_at }) = core.next_task() else {
+                    panic!("nobody asks for the files");
+                };
+                assert!(work == "w1" && filed_at > 0);
+                assert!(core.next_task().is_none(), "it is asked twice at once");
+                core.files_removed("w1", Err("a file cannot be read".into()));
+                let last = stayed("a file cannot be read");
+                assert_eq!(w1(&mut core).cleanup_left, [last, refused.into()]);
+                assert!(core.next_task().is_none(), "it is asked with no wait");
+                assert!(core.next_wake().is_some());
+                assert_eq!(w1(&mut core).status, ended, "a work that ended waits");
+                // the wait is over
+                core.later.clear();
+            }
+            // the next engine knows of them too
+            drop(core);
+            core = started(&root).unwrap();
+        }
+        assert!(matches!(core.next_task(), Some(Task::RemoveFiles { .. })));
+        // the record is refused for a moment, and the executor finds no files the next time
+        refuse_records(&root, 1);
+        core.files_removed("w1", Ok(()));
+        core.later.clear();
+        assert!(matches!(core.next_task(), Some(Task::RemoveFiles { .. })));
+        core.files_removed("w1", Ok(()));
+        assert_eq!(w1(&mut core).cleanup_left, [refused]);
+        assert!(core.next_task().is_none() && core.next_wake().is_none());
         fs::remove_dir_all(root).unwrap();
     }
 

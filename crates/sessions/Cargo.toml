@@ -1,8 +1,11 @@
 [package]
-name = "sessions"
+name = "factory-sessions"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[lib]
+name = "sessions"
 
 [dependencies]
 sandbox.workspace = true

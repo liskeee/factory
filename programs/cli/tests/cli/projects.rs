@@ -1,5 +1,5 @@
 use crate::harnesses::KILO;
-use crate::support::Factory;
+use crate::support::{Factory, identified, passed};
 
 fn refused(factory: &Factory, arguments: &[&str], code: &str) {
     let run = factory.run(arguments);
@@ -145,11 +145,14 @@ checking harness: none
 default flow: quick
 "
     );
+    let built = passed(Vec::new());
+    factory
+        .stand_in
+        .then("Build", built.clone())
+        .then("Build", built);
     // the work takes the default flow and the active harness of the project
-    assert_eq!(
-        factory.ok(&["work", "file", "bookshop", "A request."]),
-        "filed w1\n"
-    );
+    let filed = factory.ok(&["work", "file", "bookshop", "A request."]);
+    assert_eq!(identified(&filed).1, "filed w1\n");
     let shown = factory.ok(&["work", "show", "w1"]);
     assert!(shown.contains("flow quick"), "{shown}");
     assert!(shown.contains("stand-in"), "{shown}");
@@ -157,26 +160,31 @@ default flow: quick
     let listed = factory.ok(&["--json", "flow", "list", "--project", "bookshop"]);
     assert!(listed.contains(r#""harness":"stand-in""#), "{listed}");
     // a base the filing names replaces the project's default for that work alone
+    let filed = factory.ok(&[
+        "work",
+        "file",
+        "bookshop",
+        "--repository",
+        "api=hotfix",
+        "--read-only",
+        "web",
+        "A hotfix.",
+    ]);
+    assert_eq!(identified(&filed).1, "filed w2\n");
+    let w2 = factory.stand_in.of("w2");
+    w2.wait_running("Build");
+    let repositories = w2.last_seen("Build").repositories;
+    let bases = repositories
+        .iter()
+        .map(|repository| (repository.name.as_str(), repository.base.as_str()));
     assert_eq!(
-        factory.ok(&[
-            "work",
-            "file",
-            "bookshop",
-            "--repository",
-            "api=hotfix",
-            "--read-only",
-            "web",
-            "A hotfix.",
-        ]),
-        "filed w2\n"
+        bases.collect::<Vec<_>>(),
+        [("api", "hotfix"), ("web", "dev")]
     );
     let shown = factory.ok(&["--json", "work", "show", "w2"]);
-    for repository in [
-        r#"{"name":"api","writable":true,"base":"hotfix"}"#,
-        r#"{"name":"web","writable":false,"base":"dev"}"#,
-    ] {
-        assert!(shown.contains(repository), "{shown}");
-    }
+    let repositories =
+        r#""repositories":[{"name":"api","writable":true},{"name":"web","writable":false}],"#;
+    assert!(shown.contains(repositories), "{shown}");
     factory.ok(&["project", "flow", "bookshop"]);
     refused(
         &factory,
@@ -255,6 +263,51 @@ fn a_project_takes_a_repository_named_by_one_plain_path_component_alone() {
         shown.contains("\n  1. c++ github:owner/api, base main, instructions none\nforbidden "),
         "{shown}"
     );
+}
+
+#[test]
+fn a_base_has_a_name_that_git_takes_for_a_branch_in_a_project_and_in_a_filing() {
+    let factory = Factory::start("project-bases");
+    let flow = "flow quick\nrounds 1\nsession Build class=fast\n";
+    factory.write("quick.flow", flow);
+    factory.ok(&["flow", "add", "quick.flow"]);
+    let api = "api=github:owner/api";
+    let add = ["project", "add", "bookshop", "--repository", api, "--base"];
+    factory.ok(&[&add[..], &["release/1.0+build"]].concat());
+    let set = ["project", "repository", "bookshop", api, "--base"];
+    for base in ["fix#12", "release@2", "główna"] {
+        factory.ok(&[&set[..], &[base]].concat());
+    }
+    let shown = factory.ok(&["project", "show", "bookshop"]);
+    assert!(
+        shown.contains(" api github:owner/api, base główna, "),
+        "{shown}"
+    );
+    let file = ["work", "file", "bookshop", "--flow", "quick"];
+    let file = [&file[..], &["--harness", "stand-in", "A request."]].concat();
+    for (base, shown) in [
+        ("main ", "main "),
+        ("", ""),
+        ("release/../main", "release/../main"),
+        ("main\n", "main\\n"),
+    ] {
+        let problem = format!("the base `{shown}` is no name that Git takes for a branch");
+        let refusal = format!(
+            "factory: refused (base-invalid): {problem}\n  repositories: {problem} (base-invalid)\n"
+        );
+        let mut other = add;
+        other[2] = "other";
+        let chosen = format!("api={base}");
+        for command in [
+            [&other[..], &[base]].concat(),
+            [&set[..], &[base]].concat(),
+            [&file[..], &["--repository", &chosen]].concat(),
+        ] {
+            let run = factory.run(&command);
+            assert_eq!(run.status, 1, "{command:?}: {}", run.stdout);
+            assert_eq!(run.stderr, refusal);
+        }
+    }
 }
 
 #[test]

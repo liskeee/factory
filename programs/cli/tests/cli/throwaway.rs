@@ -49,6 +49,12 @@ pub const INSTRUCTIONS: &str = "Every commit message in this repository starts w
 pub const STANDING_ANSWER: &str =
     "Every file you write under steps/ starts with the line `Standing answer applied.`";
 
+// an executor that finds the login of the installed harness in the home of the person who runs the tests
+pub fn start(name: &str) -> Option<Factory> {
+    let home = std::env::var("HOME").unwrap();
+    Factory::start_processes_with(name, &[("HOME", home)], &[])
+}
+
 pub fn prepare(factory: &Factory, harness: &str) {
     for (skill, text) in [("tiny-plan", PLAN_SKILL), ("tiny-review", REVIEW_SKILL)] {
         fs::create_dir_all(factory.path(&format!("skills/{skill}"))).unwrap();

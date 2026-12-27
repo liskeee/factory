@@ -1,0 +1,1 @@
+{"refused": {"code": "protocol-incompatible", "description": "an example", "retry_safe": true, "problems": [{"code": "missing-field", "field": "requires", "description": "the field is required", "new": 1}], "component": "factory-executor", "version": "0.3.0", "protocol": {"major": 20, "min": 0, "max": 4294967295, "new": 1}, "new": []}}

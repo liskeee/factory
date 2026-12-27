@@ -1,9 +1,18 @@
-use std::fs;
+use std::fs::{self, Permissions};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::thread;
+use std::time::Duration;
+
+use contracts::{CLIENT, Request};
+use serde_json::{Value, json};
 
 use crate::executor::show_until;
 use crate::hold::{cut, no_login, seconds_ahead};
+use crate::receipts::kept;
 use crate::session_limit::SOLO;
-use crate::support::{Factory, file, not_passed, passed, question};
+use crate::support::{Factory, Run, file, identified, not_passed, passed, question};
 
 const QUICK_FLOW: &str = "flow quick
 rounds 3
@@ -63,10 +72,7 @@ fn a_waiting_command_returns_with_the_status_of_the_state_the_work_reaches() {
     stand_in.then("Build", passed(vec![file("plan.md", "# Plan\n")]));
     let answered = factory.exits(10, &["--json", "answer", "--wait", "w1", "The lowest."]);
     assert_eq!(answered.lines().count(), 1, "{answered}");
-    assert!(
-        answered.starts_with(r#"{"ok":{"reply":"work""#),
-        "{answered}"
-    );
+    assert!(answered.contains(r#""reply":"work","#), "{answered}");
     assert!(
         answered.contains(r#""state":"waiting-consent""#),
         "{answered}"
@@ -122,6 +128,26 @@ fn a_waiting_command_returns_with_the_status_of_the_state_the_work_reaches() {
             "{held}"
         );
     }
+
+    factory.note("Suspended factory work gives 12 at once, whatever else the work waits for.");
+    assert_eq!(
+        factory.ok(&["suspend"]),
+        "suspended factory work: 0 sessions finish their steps\n"
+    );
+    let suspended = "status: suspended at Build: factory work is suspended\n";
+    let filed = factory.exits(12, &file_quick("Add a voucher."));
+    assert!(
+        filed.starts_with("filed w6\n") && filed.contains(suspended),
+        "{filed}"
+    );
+    let shown = factory.ok(&["work", "show", "w4"]);
+    assert!(shown.contains(suspended), "{shown}");
+
+    factory.note("The resume of factory work resumes no harness.");
+    assert_eq!(factory.ok(&["resume"]), "resumed factory work\n");
+    let shown = factory.ok(&["work", "show", "w4"]);
+    let held = "status: waiting for stand-in to be resumed at Build: ";
+    assert!(shown.contains(held), "{shown}");
 }
 
 #[test]
@@ -159,7 +185,7 @@ fn a_waiting_command_waits_on_in_silence_while_its_work_waits_for_a_free_place()
     let run = waiting.finish(&factory);
     assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
     assert!(
-        run.stdout.starts_with("filed w2\nwork w2 ")
+        identified(&run.stdout).1.starts_with("filed w2\nwork w2 ")
             && run.stdout.matches("status: ").count() == 1
             && run.stdout.contains("status: stopped at Build: ")
             && run.stderr.is_empty(),
@@ -191,7 +217,7 @@ fn a_waiting_command_waits_on_in_silence_until_the_limit_of_its_harness_passes()
     let run = waiting.finish(&factory);
     assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
     assert!(
-        run.stdout.starts_with("filed w1\nwork w1 ")
+        identified(&run.stdout).1.starts_with("filed w1\nwork w1 ")
             && run.stdout.matches("status: ").count() == 1
             && run
                 .stdout
@@ -204,14 +230,201 @@ fn a_waiting_command_waits_on_in_silence_until_the_limit_of_its_harness_passes()
 }
 
 #[test]
+fn each_command_that_moves_a_work_prints_its_identity_as_a_second_line_and_no_other_does() {
+    let factory = Factory::start("wait-identities");
+    set_up(&factory);
+    let checked = "flow checked
+rounds 1
+session Build class=standard
+session Review class=strong back=Build
+";
+    factory.write("checked.flow", checked);
+    factory.ok(&["flow", "add", "checked.flow"]);
+    let stand_in = &factory.stand_in;
+    let fails = || not_passed("build.md", vec![file("build.md", "It does not build.\n")]);
+    let passes = || passed(Vec::new());
+    stand_in
+        .then("Build", question("Which price?", "the lowest"))
+        .then("Build", fails())
+        .then("Build", fails())
+        .then("Build", passes())
+        .then("Build", passes())
+        .then("Build", passes())
+        .then("Review", fails())
+        .then("Build", passes())
+        .then("Review", fails());
+    let consents = "waiting for the owner's consent at Approve";
+    let mut met = Vec::new();
+    // each waits for the next state of the work
+    for (words, sentence, command, status, state) in [
+        (
+            "work file bookshop --flow quick --harness stand-in Alerts.",
+            "filed w1",
+            "file-work",
+            10,
+            "waiting for the owner's answer at Build",
+        ),
+        (
+            "answer w1 Lowest.",
+            "answered w1",
+            "answer",
+            11,
+            "stopped at Build: ",
+        ),
+        (
+            "work retry w1",
+            "retried w1",
+            "retry",
+            11,
+            "stopped at Build: ",
+        ),
+        (
+            "work back w1 --to Build --remark Again.",
+            "sent w1 back to Build",
+            "back",
+            10,
+            consents,
+        ),
+        (
+            "consent w1 fail --remark Again.",
+            "did not pass the consent of w1",
+            "consent",
+            10,
+            consents,
+        ),
+        (
+            "work flow w1 checked --at Build",
+            "changed the flow of w1 to checked",
+            "change-flow",
+            11,
+            "stopped at Review: ",
+        ),
+        (
+            "work pass w1",
+            "passed the stopped step of w1",
+            "pass",
+            0,
+            "ended\n",
+        ),
+    ] {
+        let words: Vec<_> = words.split(' ').chain(["--wait"]).collect();
+        let (identity, rest) = identified(&factory.exits(status, &words));
+        let view = format!("{sentence}\nwork w1 ");
+        assert!(rest.starts_with(&view), "{rest}");
+        assert!(rest.contains(&format!("\nstatus: {state}")), "{rest}");
+        assert!(!rest.contains(&identity), "{rest}");
+        let shown = factory.ok(&["receipt", "show", &identity]);
+        let first = format!("command {identity}: {command} w1\nstate: completed\n");
+        assert!(shown.starts_with(&first), "{shown}");
+        met.push(identity);
+    }
+    met.sort();
+    met.dedup();
+    assert_eq!(met.len(), 7, "each has an identity of its own");
+
+    factory.note("With --json the last view of a waiting command carries the identity.");
+    stand_in.then("Build", passed(Vec::new()));
+    let filing = [&["--json"], &file_quick("Add a wish list.")[..]].concat();
+    let filed: Value = serde_json::from_str(&factory.exits(10, &filing)).unwrap();
+    assert_eq!(filed["ok"]["reply"], "work");
+    let identity = filed["ok"]["identity"].as_str().unwrap();
+    let shown = factory.ok(&["receipt", "show", identity]);
+    assert!(shown.contains(": file-work w2\n"), "{shown}");
+
+    factory.note("One that does not wait prints the two lines alone, and any other command one.");
+    let remark = factory.ok(&["work", "remark", "w2", "Mind the prices."]);
+    assert_eq!(remark, "added a remark to w2\n");
+    let changed = factory.ok(&["work", "harness", "w2", "claude-code"]);
+    assert_eq!(changed, "changed the harness of w2 to claude-code\n");
+    let (identity, rest) = identified(&factory.ok(&["work", "end", "w2"]));
+    assert_eq!(rest, "ended w2\n");
+    let shown = factory.ok(&["receipt", "show", &identity]);
+    assert!(shown.contains(": end w2\n"), "{shown}");
+}
+
+// the failure of a waiting command with `--json` and with its identity taken out, whose receipt is looked up
+fn failed(factory: &Factory, run: &Run) -> Value {
+    assert_eq!((run.stdout.lines().count(), run.stderr.as_str()), (1, ""));
+    let mut failure = serde_json::from_str::<Value>(&run.stdout).unwrap()["refused"].take();
+    let identity = failure.as_object_mut().unwrap().remove("identity");
+    let file = format!(
+        "state/factory/client/{}.json",
+        identity.unwrap().as_str().unwrap()
+    );
+    assert!(!factory.path(&file).exists(), "its reply had arrived");
+    failure
+}
+
+#[test]
+fn a_wait_that_ends_early_says_with_json_that_the_command_was_carried_out() {
+    let factory = Factory::start("wait-json");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    stand_in.hold();
+    let begin = |request, work| {
+        let waiting = factory.begin(&[&["--json"], &file_quick(request)[..]].concat());
+        stand_in.of(work).wait_running("Build");
+        waiting
+    };
+    let waiting = begin("Add price alerts.", "w1");
+    waiting.takes_ctrl_c();
+    assert_eq!(kept(&factory), [""; 0], "the reply has arrived");
+    waiting.interrupt();
+    let run = waiting.finish(&factory);
+    assert_eq!(run.status, 130);
+    let told = "stopped waiting; the command was accepted and w1 goes on: see factory work show w1";
+    assert_eq!(
+        failed(&factory, &run),
+        json!({"code": "wait-interrupted", "description": told, "retry_safe": false,
+            "problems": [], "state": "completed"})
+    );
+
+    factory
+        .note("An engine of another version of the contract takes the place of the one that runs.");
+    let waiting = begin("Add stock alerts.", "w2");
+    let channel = factory.path("run/factory/engine.sock");
+    let other = factory.path("run/factory/other.sock");
+    let listener = UnixListener::bind(&other).unwrap();
+    let mut own = CLIENT.hello("factory-engine", env!("CARGO_PKG_VERSION"));
+    own.protocol.major += 1;
+    let run = thread::scope(|scope| {
+        scope.spawn(|| {
+            let (stream, _) = listener.accept().unwrap();
+            assert!(
+                contracts::greet(stream, "factory", &CLIENT, &own)
+                    .unwrap()
+                    .is_none()
+            );
+        });
+        fs::rename(&other, &channel).unwrap();
+        waiting.finish(&factory)
+    });
+    assert_eq!(run.status, 1);
+    let mut failure = failed(&factory, &run);
+    let told = failure["description"].take();
+    let told = told.as_str().unwrap();
+    assert!(
+        told.starts_with("lost the engine while waiting (")
+            && told.ends_with("); the command was accepted: see factory work show w2"),
+        "{told}"
+    );
+    assert_eq!(
+        failure,
+        json!({"code": "wait-lost", "description": null, "retry_safe": false, "problems": [],
+            "state": "completed"})
+    );
+    stand_in.release();
+}
+
+#[test]
 fn ctrl_c_ends_only_the_waiting_and_a_lost_engine_ends_it_with_wait_lost() {
     let factory = Factory::start("wait-interrupted");
     set_up(&factory);
     let stand_in = &factory.stand_in;
     stand_in.hold();
-    stand_in
-        .then("Build", passed(Vec::new()))
-        .then("Build", passed(Vec::new()));
+    for _ in 0..3 {
+        stand_in.then("Build", passed(Vec::new()));
+    }
 
     factory.note("The owner presses Ctrl-C on a waiting command while the session runs.");
     let mut waiting = factory.begin(&file_quick("Add price alerts."));
@@ -228,23 +441,69 @@ fn ctrl_c_ends_only_the_waiting_and_a_lost_engine_ends_it_with_wait_lost() {
     let shown = factory.ok(&["work", "show", "w1"]);
     assert!(shown.contains("status: running Build\n"), "{shown}");
 
+    let directory = factory.path("run/factory");
+    let open = |mode| fs::set_permissions(&directory, Permissions::from_mode(mode)).unwrap();
+    let lost = |work: &str, lose: &dyn Fn()| {
+        let mut waiting = factory.begin(&file_quick("Add stock alerts."));
+        assert_eq!(waiting.accepted(), format!("filed {work}\n"));
+        // the command has had its first look at the work by then, so it meets the loss at the start of another one
+        stand_in.of(work).wait_running("Build");
+        lose();
+        let run = waiting.finish(&factory);
+        assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+        assert!(
+            run.stderr.starts_with("factory: refused (wait-lost): ")
+                && run.stderr.contains(&format!("factory work show {work}")),
+            "{}",
+            run.stderr
+        );
+    };
+    factory.note("The directory of the channel is opened to others while a command waits for its work, and no command goes through it.");
+    lost("w2", &|| open(0o755));
+    open(0o700);
     factory.note("The engine goes away while a command waits for its work.");
-    let mut waiting = factory.begin(&file_quick("Add stock alerts."));
-    assert_eq!(waiting.accepted(), "filed w2\n");
-    fs::remove_file(factory.path("run/factory/engine.sock")).unwrap();
-    let run = waiting.finish(&factory);
+    lost("w3", &|| {
+        fs::remove_file(directory.join("engine.sock")).unwrap()
+    });
     stand_in.release();
-    assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
-    assert!(
-        run.stderr.starts_with("factory: refused (wait-lost): "),
-        "{}",
-        run.stderr
-    );
-    assert!(
-        run.stderr.contains("factory work show w2"),
-        "{}",
-        run.stderr
-    );
+}
+
+#[test]
+fn ctrl_c_ends_the_waiting_while_the_engine_holds_an_answer_and_a_late_answer_is_taken() {
+    let factory = Factory::without_programs("wait-held");
+    let channel = factory.path("run/factory/engine.sock");
+    let listener = contracts::bind_private(&channel).unwrap();
+    let own = CLIENT.hello("factory-engine", env!("CARGO_PKG_VERSION"));
+    // an engine, played here, that has taken a request and holds its answer, as it does while Git maintains the store
+    let taken = || {
+        let (stream, _) = listener.accept().unwrap();
+        let opened = contracts::greet(stream, "factory", &CLIENT, &own);
+        let (mut reader, writer) = opened.unwrap().unwrap();
+        let sent = contracts::receive_request(&mut reader).unwrap();
+        (sent.request, writer)
+    };
+    let looks = || {
+        let mut waiting = factory.begin(&file_quick("Add price alerts."));
+        let filed = json!({"ok": {"reply": "work-filed", "work": "w1"}});
+        contracts::write_message(&mut taken().1, &filed).unwrap();
+        assert_eq!(waiting.accepted(), "filed w1\n");
+        let (asked, holds) = taken();
+        assert_eq!(asked, Request::ShowWork { work: "w1".into() });
+        (waiting, holds)
+    };
+    let (waiting, _holds) = looks();
+    waiting.interrupt();
+    let run = waiting.finish(&factory);
+    let told = "factory: refused (wait-interrupted): stopped waiting; the command was accepted and w1 goes on: see factory work show w1\n";
+    assert_eq!((run.status, run.stderr.as_str()), (130, told));
+
+    let (waiting, mut holds) = looks();
+    thread::sleep(Duration::from_millis(200));
+    let at_consent =
+        include_str!("../../../../crates/contracts/examples/client/23.0/valid/Response.work.json");
+    holds.write_all(at_consent.as_bytes()).unwrap();
+    let run = waiting.finish(&factory);
+    assert_eq!((run.status, run.stderr.as_str()), (10, ""));
 }
 
 #[test]

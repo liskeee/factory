@@ -5,15 +5,17 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use contracts::{
-    FILE_LIMIT, FOLDER_LIMIT, Failure, FolderFile, LimitWindow, Progress, RepositoryCommit,
-    SessionCause, SessionOrder, SessionReport, SessionStart, SessionUsage, write_message,
+    Bytes, FILE_LIMIT, FOLDER_LIMIT, Failure, GIVEN_UP, LimitWindow, RepositoryCommit, RunSession,
+    SentFile, SessionCause, SessionReport, SessionStart, SessionUsage, send_message,
 };
 use repositories::{Handed, WorkClone};
+use rustix::io::Errno;
+use rustix::net::RecvFlags;
 use sandbox::{
     Execution, Exit, Grant, Killer, Mediation, Role, SESSION_HOME, entries, mend_tree, remove_tree,
 };
@@ -31,6 +33,8 @@ const LOGIN_REPLACED: &str = "the login of the harness on this machine was repla
 const STEPS: &str = "steps";
 const FACTORY_FILES: &str = "factory";
 const REQUEST: &str = "factory/request.md";
+// of the files of a work, the one that holds the number of the last start of a session
+pub const STARTED: &str = "started";
 const RESULT_LIMIT: u64 = 1_000_000;
 // of a path of steps, in bytes: it also bounds how deep they go, and the store takes any such path; a clone in which Git
 // failed is cut to it too, since Git holds each level open and may as a rule hold no more than 1024 files
@@ -82,50 +86,81 @@ struct HeldClone {
     clone: WorkClone,
 }
 
-// The engine closes its writing half of the connection of a session to stop it, as when the owner ends the work, and
-// waits for the report; a gone engine closes both. The connection also carries the running total of the session.
+// The watch of a session and of a preparation. The engine closes its writing half of the connection of a session to stop
+// it, as when the owner ends the work or interrupts its session, and waits for the report; a gone engine closes both.
+// The connection also carries the running total of the session.
 #[derive(Clone, Default)]
 pub struct EngineWatch {
-    held: Arc<Mutex<(bool, Option<Killer>)>>,
+    held: Arc<Mutex<Held>>,
     // the connection of the order and the running total last sent on it, with its time
     progress: Option<Arc<Mutex<ToEngine>>>,
+}
+
+#[derive(Default)]
+struct Held {
+    gave_up: bool,
+    // the session that runs
+    session: Option<Killer>,
+}
+
+impl Held {
+    // the thread of the session learns of it, asks the harness to end and forces the end where that is needed
+    fn stop_given_up(&self) {
+        if let (true, Some(killer)) = (self.gave_up, &self.session) {
+            killer.ask();
+        }
+    }
 }
 
 // a running total sent to the engine, and when
 type Sent = (u64, Instant);
 type ToEngine = (UnixStream, Option<Sent>);
 
+// Whether the engine closed its half of the connection of an order, on which it sends nothing after the contents of the
+// order.
+pub fn given_up(connection: &UnixStream) -> bool {
+    let read = rustix::net::recv(connection, &mut [0; 1][..], RecvFlags::DONTWAIT);
+    !matches!(read, Err(Errno::AGAIN))
+}
+
 impl EngineWatch {
-    // Started with the lock of the work held. A session given up before that is not begun: the cleanup of its work may
-    // be done already, and what the session makes would stay for good.
+    // Started with the lock of the work held. An order given up before that is known as such at once, and is not begun:
+    // the cleanup of its work may be done already, and what a session makes would stay for good.
     pub fn start(connection: &UnixStream) -> io::Result<EngineWatch> {
         let watch = EngineWatch {
-            held: Arc::default(),
+            held: Arc::new(Mutex::new(Held {
+                gave_up: given_up(connection),
+                session: None,
+            })),
             progress: Some(Arc::new(Mutex::new((connection.try_clone()?, None)))),
         };
         let mut connection = connection.try_clone()?;
-        // the engine sends nothing after the order, so a read returns only when it closes
-        connection.set_nonblocking(true)?;
-        let read = connection.read(&mut [0]);
-        connection.set_nonblocking(false)?;
-        if !read.is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock) {
-            return Err(io::Error::other(
-                "the engine gave up a session before it began",
-            ));
-        }
         let gone = watch.clone();
         thread::spawn(move || {
             let _ = connection.read(&mut [0]);
-            let mut held = gone
-                .held
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            held.0 = true;
-            if let Some(killer) = &held.1 {
-                let _ = killer.kill();
-            }
+            let mut held = gone.held();
+            held.gave_up = true;
+            held.stop_given_up();
         });
         Ok(watch)
+    }
+
+    // whether nobody waits any more for what the order still does
+    pub fn gave_up(&self) -> bool {
+        self.held().gave_up
+    }
+
+    fn held(&self) -> MutexGuard<'_, Held> {
+        let held = self.held.lock();
+        held.unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    // asked where a session that has not begun may stop with nothing to end
+    fn still_waits(&self) -> Result<(), Failed> {
+        match self.gave_up() {
+            true => Err(GIVEN_UP.into()),
+            false => Ok(()),
+        }
     }
 
     // a lost engine reads nothing, and the watch ends the session
@@ -138,21 +173,17 @@ impl EngineWatch {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = Instant::now();
         if due(progress.1, tokens, now)
-            && write_message(&mut progress.0, &Progress { tokens }).is_ok()
+            && send_message(&mut progress.0, SessionReport::Progress { tokens }).is_ok()
         {
             progress.1 = Some((tokens, now));
         }
     }
 
+    // the session runs from here on, and its adapter looks whether its end was asked for
     fn session_started(&self, killer: Killer) {
-        let mut held = self
-            .held
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if held.0 {
-            let _ = killer.kill();
-        }
-        held.1 = Some(killer);
+        let mut held = self.held();
+        held.session = Some(killer);
+        held.stop_given_up();
     }
 }
 
@@ -161,9 +192,22 @@ fn due(last: Option<Sent>, tokens: u64, now: Instant) -> bool {
     last.is_none_or(|(sent, at)| sent != tokens && now.duration_since(at) >= PROGRESS)
 }
 
-pub fn run(options: &Options, order: &SessionOrder, engine: &EngineWatch) -> SessionReport {
+pub fn run(options: &Options, order: &RunSession, engine: &EngineWatch) -> SessionReport {
     match run_session(options, order, engine) {
         Ok(report) => report,
+        // whatever it failed at, no session is left and the engine waits for that alone
+        Err(Failed::Other(_)) if engine.gave_up() => {
+            contracts::log(&format!(
+                "factory-executor: {} {} visit {}: no session started: {GIVEN_UP}",
+                order.work, order.step, order.visit
+            ));
+            SessionReport::Unfinished {
+                reason: GIVEN_UP.into(),
+                known: true,
+                cause: None,
+                usage: SessionUsage::default(),
+            }
+        }
         // a known reason, as when the role is lost during a session, so the step starts fresh
         Err(Failed::NotReady(role, said)) => {
             contracts::log(&format!(
@@ -266,12 +310,19 @@ impl Harness<'_> {
             Harness::Acp(configuration, ..) => configuration.capabilities(),
         }
     }
+
+    pub fn tools(&self) -> &[String] {
+        match self {
+            Harness::Acp(configuration, ..) => &configuration.tools,
+            _ => &[],
+        }
+    }
 }
 
 const NO_HOME: &str = "HOME names no home directory to find the login of a harness in";
 
 // The model of an order for a harness whose adapter starts no session on a default one.
-fn model(order: &SessionOrder) -> Result<&str, String> {
+fn model(order: &RunSession) -> Result<&str, String> {
     let named = order.model.as_deref();
     named.ok_or_else(|| format!("the order names no model for the harness {}", order.harness))
 }
@@ -404,13 +455,11 @@ fn acp_harness<'a>(
     Ok(Harness::Acp(Box::new(configuration), release, home.into()))
 }
 
-// The global Git identity of the machine, read before every session and recorded nowhere. The error is that of a Git
-// that told nothing, so that no owner is asked to set an identity that may be there.
+// The global Git identity of the machine as a commit carries it, read before every session and recorded nowhere. The
+// error is that of a Git that told nothing, so that no owner is asked to set an identity that may be there.
 pub fn identity(limit: Duration) -> Result<Option<(String, String)>, String> {
-    let read = |key: &str| {
-        let mut git = Command::new("git");
-        git.args(["config", "--global", "--get", key]);
-        let output = match sandbox::run_unisolated_within(&mut git, limit) {
+    let told = |git: &mut Command| {
+        let output = match sandbox::run_unisolated_within(git, limit) {
             Ok(output) => output,
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                 return Err(format!("cannot be read: `git` gave {error}"));
@@ -423,14 +472,32 @@ pub fn identity(limit: Duration) -> Result<Option<(String, String)>, String> {
             output.status.success() && !value.is_empty() && !value.contains(char::is_control);
         Ok(plain.then(|| value.to_string()))
     };
-    Ok(read("user.name")?.zip(read("user.email")?))
+    let read = |key: &str| told(Command::new("git").args(["config", "--global", "--get", key]));
+    let Some((name, email)) = read("user.name")?.zip(read("user.email")?) else {
+        return Ok(None);
+    };
+    // Git leaves out the angle brackets in both and such marks as quotes and commas at their ends, and the commits of a
+    // session are compared with what this gives. So the Git that a session has tells it: `<name> <<address>> <time>`.
+    let written = told(
+        Command::new(repositories::GIT)
+            .args(["var", "GIT_AUTHOR_IDENT"])
+            .envs(repositories::GIT_ENVIRONMENT)
+            .envs([("GIT_AUTHOR_NAME", name), ("GIT_AUTHOR_EMAIL", email)]),
+    )?;
+    Ok(written.and_then(|written| {
+        let (name, rest) = written.split_once(" <")?;
+        let (email, _) = rest.split_once('>')?;
+        (!email.is_empty()).then(|| (name.to_string(), email.to_string()))
+    }))
 }
 
 // Installs with mise, on the host and into a directory of the factory's own, what is not there
-// yet, one install at a time; a failure names the toolchain and its cause.
+// yet, one install at a time; a failure names the toolchain and its cause. An install ends with the engine that waits
+// for it.
 pub fn toolchains(
     state: &Path,
     list: &[String],
+    engine: &EngineWatch,
 ) -> Result<Vec<(String, PathBuf)>, (String, String)> {
     let data = state.join("toolchains");
     let mut installed = Vec::new();
@@ -448,19 +515,35 @@ pub fn toolchains(
             _ => return Err(failed("it is no name@version")),
         };
         let place = data.join("installs").join(name).join(version);
-        // mise makes `bin` before it is done, so a version that another work installs now is waited for
-        let _version = locks::lock(&place);
-        if !place.join("bin").is_dir() {
+        let hold = |place: &Path| {
+            locks::lock_unless(place, || engine.gave_up())
+                .ok_or_else(|| failed("the engine gave up its order"))
+        };
+        // mise makes `bin` before it is done, so a version that another work installs now is waited for, and one whose
+        // install did not end well has this file beside it
+        let _version = hold(&place)?;
+        let unfinished = state.join("installing").join(toolchain);
+        let unwritable = |error: io::Error| failed(&format!("{}: {error}", unfinished.display()));
+        if unfinished.exists() || !place.join("bin").is_dir() {
             // shortcut: an install has no time limit, and one that stalls holds every work that misses a version for
             // good; give it a time limit once an install is seen to stall
-            let _installs = locks::lock(&data);
+            let _installs = hold(&data)?;
+            fs::create_dir_all(state.join("installing"))
+                .and_then(|()| File::create(&unfinished))
+                .map_err(unwritable)?;
+            match remove_tree(&place) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(failed(&format!("{}: {error}", place.display())));
+                }
+                _ => {}
+            }
             let mut mise = Command::new("mise");
             mise.args(["install", "--yes", toolchain])
                 .env("MISE_DATA_DIR", &data)
                 .env("MISE_CACHE_DIR", data.join("cache"))
                 // without its Corepack shims a session has no pnpm and no yarn on a read-only Node
                 .env("MISE_NODE_COREPACK", "1");
-            let output = sandbox::run_unisolated(&mut mise)
+            let output = sandbox::run_unisolated_until(&mise, || engine.gave_up())
                 .map_err(|error| failed(&format!("cannot run mise: {error}")))?;
             if output.status.success() && !place.join("bin").is_dir() {
                 return Err(failed("mise installed it with no bin directory"));
@@ -470,15 +553,45 @@ pub fn toolchains(
                 let end: String = told.trim().chars().rev().take(500).collect();
                 return Err(failed(&end.chars().rev().collect::<String>()));
             }
+            // on the disk first, or a loss of power leaves a version with empty files that counts as whole
+            File::open(&place)
+                .and_then(|version| Ok(rustix::fs::syncfs(version)?))
+                .and_then(|()| fs::remove_file(&unfinished))
+                .map_err(unwritable)?;
         }
         installed.push((name.to_string(), place));
     }
     Ok(installed)
 }
 
+// Whether the session that was last here is one of these starts, all that the store knows; after a restore it may be one
+// that is newer than the backup. Where no start is told no session was here, and nothing here is of one. Where the file
+// is there and tells none, as after a loss of power, one was, and what it left is kept.
+// shortcut: a newer start in the same second as one that the store knows counts as known; compare the number of
+// its record too once that is met
+pub fn left_by(root: &Path, sessions: &[u64]) -> Result<bool, String> {
+    Ok(match told_by(&root.join(STARTED))? {
+        Some(started) => {
+            let started = started.trim().parse();
+            started.map_or(true, |started| sessions.contains(&started))
+        }
+        None => false,
+    })
+}
+
+// What a file says that is kept beside the files of a work, none where it is not there. One that cannot be read is an
+// error, which may pass, and not a file that is not there: by that the files of an unfinished step would go.
+pub fn told_by(file: &Path) -> Result<Option<String>, String> {
+    match fs::read_to_string(file) {
+        Ok(told) => Ok(Some(told)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot read {}: {error}", file.display())),
+    }
+}
+
 fn run_session(
     options: &Options,
-    order: &SessionOrder,
+    order: &RunSession,
     engine: &EngineWatch,
 ) -> Result<SessionReport, Failed> {
     if !crate::operation::branch(&order.branch) {
@@ -489,16 +602,16 @@ fn run_session(
     let identity = identity(readiness::ANSWER)
         .map_err(|fault| format!("the commit identity {fault}"))?
         .ok_or("this machine has no commit identity")?;
-    let toolchains = toolchains(&options.state, &order.toolchains)
+    // the preparation installed both, so only what went missing since is installed here
+    let toolchains = toolchains(&options.state, &order.toolchains, engine)
         .map_err(|(toolchain, cause)| format!("the install of {toolchain} failed: {cause}"))?;
-    let harness_tools = match &harness {
-        Harness::Acp(configuration, ..) => self::toolchains(&options.state, &configuration.tools)
-            .map_err(|(tool, cause)| {
+    let harness_tools =
+        self::toolchains(&options.state, harness.tools(), engine).map_err(|(tool, cause)| {
             format!("the install of the harness tool {tool} failed: {cause}")
-        })?,
-        _ => Vec::new(),
-    };
-    let root = options.state.join("works").join(name(&order.work)?);
+        })?;
+    // before any file of the work is made
+    engine.still_waits()?;
+    let root = crate::operation::claimed(options, &order.work, order.filed_at)?;
     let layout = Layout {
         folder: root.join("folder"),
         inputs: root.join("inputs"),
@@ -515,8 +628,12 @@ fn run_session(
     // was refused or its preparation cut, there is none, and it is prepared like a first start
     let prepared = root.join("prepared");
     let visit = format!("{} {}\n", order.step, order.visit);
+    let known = left_by(&root, &order.sessions)?;
     let first = order.start == SessionStart::First
-        || fs::read_to_string(&prepared).ok().as_deref() != Some(visit.as_str());
+        || !known
+        || told_by(&prepared)?.as_deref() != Some(visit.as_str());
+    // after an unfinished step and after a question the clone stays as the session left it
+    let kept = known && (!first || !order.answered.is_empty());
     if first {
         remove_file(&prepared)?;
         replace(
@@ -568,9 +685,18 @@ fn run_session(
                 .map(|file| (Path::new(FOLDER).join(&file.path), factory_kind(&file.path))),
         )
         .collect();
-    let clones = prepare_clones(options, order, &layout.repositories, first)?;
+    let clones = prepare_clones(options, order, &layout.repositories, kept, engine)?;
     if first {
         fs::write(&prepared, &visit).map_err(|error| format!("{}: {error}", prepared.display()))?;
+    }
+    // only now that nothing here is left of a session the store does not know
+    if let Some(session) = order.sessions.last() {
+        let started = root.join(STARTED);
+        let draft = started.with_extension("new");
+        // a write that fails leaves the one before
+        fs::write(&draft, session.to_string())
+            .and_then(|()| fs::rename(&draft, &started))
+            .map_err(|error| format!("{}: {error}", started.display()))?;
     }
     let repositories: Vec<SessionRepository> = clones
         .iter()
@@ -607,7 +733,7 @@ fn run_session(
     }
     let interrupted = match &order.start {
         SessionStart::First => None,
-        SessionStart::Fresh { interrupted } => Some(interrupted.as_str()),
+        SessionStart::Fresh(interrupted) => Some(interrupted.as_str()),
     };
     let message = FirstMessage {
         work: &order.work,
@@ -620,8 +746,10 @@ fn run_session(
         skill: order.skill.as_deref(),
         skill_delivery,
         repositories: &repositories,
+        branch: &order.branch,
         result_file: Path::new(RESULT_FILE),
         interrupted,
+        kept,
         reason: order.reason.as_deref(),
         answered: &order.answered,
     }
@@ -654,6 +782,9 @@ fn run_session(
         identity: Some(identity.clone()),
         ..Execution::default()
     };
+    // shortcut: from here on until the harness runs, up to a minute on a machine under load, nothing gives the session
+    // up, so an interrupt tells its end as not confirmed; end the launch too once an owner meets that
+    engine.still_waits()?;
     let mut session: Box<dyn HarnessSession> = match harness {
         Harness::StandIn(program) => {
             let stand_in = StandInHarness {
@@ -725,6 +856,7 @@ fn run_session(
                 release,
                 handshake: sessions::HANDSHAKE,
                 silence: sessions::SILENCE,
+                rest: sessions::REST,
             };
             let launch = AcpLaunch {
                 first_message: &message,
@@ -810,7 +942,7 @@ fn usage(session: &mut dyn HarnessSession) -> SessionUsage {
 
 struct Supervised<'a> {
     session: &'a mut dyn HarnessSession,
-    order: &'a SessionOrder,
+    order: &'a RunSession,
     layout: &'a Layout,
     clones: &'a [HeldClone],
     identity: &'a (String, String),
@@ -848,7 +980,7 @@ impl Supervised<'_> {
                 });
             }
             // a session may write its result long before it ends its turn
-            if observation != Observation::Working
+            if !matches!(observation, Observation::Working | Observation::StopAsked)
                 && self.layout.result_file.symlink_metadata().is_ok()
             {
                 if observation != Observation::TurnEnded {
@@ -863,10 +995,17 @@ impl Supervised<'_> {
                     });
                 }
                 // checked while the session lives, so that it may put a fault right; the check after its end counts alone
+                let engine = self.engine.clone();
+                let given_up = move || engine.gave_up();
                 let fault = match handed_back(self.layout, &self.order.folder, None) {
-                    Ok(_) => match commits(self.order, self.clones, self.identity)? {
-                        Commits::Descending(_) => None,
-                        Commits::Refused(fault) => Some(fault),
+                    Ok(_) => match commits(self.order, self.clones, self.identity, given_up) {
+                        Ok(Commits::Descending(_)) => None,
+                        Ok(Commits::Refused(fault)) => Some(fault),
+                        // Git may wait for good in the clone, and the harness is still to be asked to end
+                        Err(Failed::Other(_)) if self.engine.gave_up() => {
+                            return self.given_up(GIVEN_UP);
+                        }
+                        Err(error) => return Err(error),
                     },
                     Err(fault) => Some(fault),
                 };
@@ -907,6 +1046,7 @@ impl Supervised<'_> {
                 Observation::Silent => return self.given_up(SILENT),
                 // the harness is not held: a fresh session begins with the login the machine has now
                 Observation::LoginReplaced => return self.given_up(LOGIN_REPLACED),
+                Observation::StopAsked => return self.given_up(GIVEN_UP),
                 Observation::RoleLost(role) => return Ok(self.lost(role)),
                 Observation::Question(_) | Observation::Unreadable(_) | Observation::Working => {}
             }
@@ -923,9 +1063,12 @@ impl Supervised<'_> {
                 return Ok(self.unfinished(format!("the handover was refused: {problem}"), true));
             }
         };
-        Ok(match commits(self.order, self.clones, self.identity)? {
+        // shortcut: what a harness that has ended left still counts, so this check is not given up, and an interrupt that
+        // it outlasts tells the end as not confirmed; give it a limit of seconds then, once an owner meets that
+        let commits = commits(self.order, self.clones, self.identity, || false)?;
+        Ok(match commits {
             Commits::Descending(commits) => SessionReport::HandedOver {
-                result,
+                result: Bytes(result),
                 files,
                 removed,
                 commits,
@@ -1130,12 +1273,14 @@ enum Commits {
 }
 
 fn commits(
-    order: &SessionOrder,
+    order: &RunSession,
     clones: &[HeldClone],
     identity: &(String, String),
+    given_up: impl Fn() -> bool + Clone + Send + Sync + 'static,
 ) -> Result<Commits, Failed> {
     let mut commits = Vec::new();
     for clone in clones.iter().filter(|clone| clone.writable) {
+        let git = clone.clone.until(given_up.clone());
         let in_repository = |error: io::Error| failed(&format!("repository {}", clone.name), error);
         // both faults carry text of the session: what Git says of its clone, and the names in its commits
         let refused = |fault, problem: String| {
@@ -1143,16 +1288,14 @@ fn commits(
             let problem = format!("repository {}: {problem}", clone.name);
             Commits::Refused((fault, contracts::escaped(&problem)))
         };
-        let commit = match clone
-            .clone
+        let commit = match git
             .handed_back(&order.branch, &clone.start)
             .map_err(in_repository)?
         {
             Handed::Descends(commit) => commit,
             Handed::Refused(problem) => return Ok(refused(Fault::History, problem)),
         };
-        if let Some(foreign) = clone
-            .clone
+        if let Some(foreign) = git
             .foreign_commit(&commit, &clone.start, identity)
             .map_err(in_repository)?
         {
@@ -1169,9 +1312,10 @@ fn commits(
 // The mirrors were refreshed by the preparation the engine ordered just before the session.
 fn prepare_clones(
     options: &Options,
-    order: &SessionOrder,
+    order: &RunSession,
     places: &Path,
-    first: bool,
+    kept: bool,
+    engine: &EngineWatch,
 ) -> Result<Vec<HeldClone>, Failed> {
     let mut clones = Vec::new();
     for repository in &order.repositories {
@@ -1179,15 +1323,22 @@ fn prepare_clones(
         let directory = name(&repository.name)?;
         let in_repository =
             |error: io::Error| failed(&format!("repository {}", repository.name), error);
+        let watch = engine.clone();
         let clone = WorkClone::at(&mirror, &places.join(directory), options.git_limit)
-            .map_err(in_repository)?;
+            .map_err(in_repository)?
+            .until(move || watch.gave_up());
         let start = match (&repository.commit, repository.writable) {
             (Some(commit), true) => commit.clone(),
             _ => repository.start.clone(),
         };
-        // the mirror is held for a clone or a fetch and no longer: a checkout runs what a session left in its clone
+        // The mirror is held for a clone or a fetch and no longer: a checkout runs what a session left in its clone. An
+        // order that refreshes it holds it for up to half an hour, and a session that is given up does not wait for that.
+        let hold_mirror = || {
+            locks::lock_unless(&mirror, || engine.gave_up())
+                .ok_or_else(|| io::Error::other(GIVEN_UP))
+        };
         let fetch = || {
-            let _mirror = locks::lock(&mirror);
+            let _mirror = hold_mirror()?;
             clone.fetch()
         };
         let check_out = |clone: &WorkClone| {
@@ -1197,11 +1348,9 @@ fn prepare_clones(
                 clone.put_back_read_only(&start)
             }
         };
-        // after an unfinished step and after a question the clone stays as the session left it
-        let kept = !first || !order.answered.is_empty();
         let make_anew = || {
             let draft = {
-                let _mirror = locks::lock(&mirror);
+                let _mirror = hold_mirror()?;
                 clone.draft(&start)?
             };
             check_out(&draft)?;
@@ -1292,11 +1441,11 @@ fn prepare_clones(
     Ok(clones)
 }
 
-fn write_inputs(inputs: &Path, order: &SessionOrder) -> Result<Vec<PathBuf>, String> {
-    let standing_answers = FolderFile {
-        path: "standing-answers.md".into(),
-        content: order.standing_answers.clone().into_bytes(),
-    };
+fn write_inputs(inputs: &Path, order: &RunSession) -> Result<Vec<PathBuf>, String> {
+    let standing_answers = SentFile::new(
+        "standing-answers.md".into(),
+        order.standing_answers.clone().into_bytes(),
+    );
     let files = std::iter::once((Path::new(""), &standing_answers))
         .chain(
             order
@@ -1315,7 +1464,7 @@ fn write_inputs(inputs: &Path, order: &SessionOrder) -> Result<Vec<PathBuf>, Str
 
 fn replace<'a>(
     directory: &Path,
-    files: impl Iterator<Item = (&'a Path, &'a FolderFile)>,
+    files: impl Iterator<Item = (&'a Path, &'a SentFile)>,
 ) -> Result<Vec<PathBuf>, String> {
     fresh_directory(directory)?;
     write_files(directory, files)
@@ -1323,7 +1472,7 @@ fn replace<'a>(
 
 fn write_files<'a>(
     directory: &Path,
-    files: impl Iterator<Item = (&'a Path, &'a FolderFile)>,
+    files: impl Iterator<Item = (&'a Path, &'a SentFile)>,
 ) -> Result<Vec<PathBuf>, String> {
     let mut written = Vec::new();
     for (prefix, file) in files {
@@ -1371,12 +1520,12 @@ fn remove_file(path: &Path) -> Result<(), String> {
     }
 }
 
-type Handover = (Vec<u8>, Vec<FolderFile>, Vec<String>);
+type Handover = (Vec<u8>, Vec<SentFile>, Vec<String>);
 
 // The result, the files of steps that changed and those of the order the session deleted.
 fn handed_back(
     layout: &Layout,
-    sent: &[FolderFile],
+    sent: &[SentFile],
     asked: Option<Vec<u8>>,
 ) -> Result<Handover, (Fault, String)> {
     let size = |problem: String| (Fault::Size, problem);
@@ -1429,7 +1578,7 @@ fn handed_back(
             )));
         }
         if sent.get(path.as_str()) != Some(&content.as_slice()) {
-            changed.push(FolderFile { path, content });
+            changed.push(SentFile::new(path, content));
         }
     }
     Ok((result, changed, removed))
@@ -1561,38 +1710,77 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn an_install_holds_its_version_and_every_other_install_and_no_installed_version() {
-        let Some(state) = std::env::var_os("FACTORY_TEST_INSTALLS").map(PathBuf::from) else {
-            // this test once more, in a process whose `mise` is a script: it makes `bin` first, as mise does, and ends
-            // once it is let go
-            let state = crate::tests::options("installs").state;
-            fs::create_dir_all(state.join("toolchains/installs/node/1.0/bin")).unwrap();
-            let script = r#"#!/bin/sh
+    // The state of a test in a process whose `mise` is a script: it makes `bin` first, as mise does, and ends once it
+    // is let go. None where the test ran in such a process just now, or cannot run.
+    fn with_mise(test: &str) -> Option<PathBuf> {
+        if std::env::var_os("FACTORY_TEST_ONCE_MORE").is_some() {
+            return Some(std::env::current_dir().unwrap());
+        }
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return None;
+        }
+        let state = crate::tests::options(test).state;
+        fs::create_dir_all(&state).unwrap();
+        let script = r#"#!/bin/sh
 mkdir -p "$MISE_DATA_DIR/installs/${3%@*}/${3#*@}/bin"
 echo "$3" >> ran
 for i in $(seq 500); do [ -e go ] && exit; sleep 0.02; done
 exit 1
 "#;
-            crate::tests::program(&state, "mise", script);
-            let name = "session::tests::an_install_holds_its_version_and_every_other_install_and_no_installed_version";
-            let child = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", name])
-                .current_dir(&state)
-                .env("FACTORY_TEST_INSTALLS", &state)
-                .env("PATH", format!("{}:/usr/bin:/bin", state.display()))
-                .output()
-                .unwrap();
-            let told = String::from_utf8_lossy(&child.stdout);
-            assert!(told.contains("test result: ok. 1 passed"), "{told}");
-            fs::remove_dir_all(&state).unwrap();
+        crate::tests::program(&state, "mise", script);
+        crate::tests::once_more(&state, &format!("session::tests::{test}"));
+        fs::remove_dir_all(&state).unwrap();
+        None
+    }
+
+    // waits until the `mise` of the state was asked for the first version
+    fn wait_for_mise(state: &Path) {
+        let installs = (0..500).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            state.join("ran").exists()
+        });
+        assert!(installs, "mise was not asked");
+    }
+
+    #[test]
+    fn the_commit_identity_is_the_configured_one_in_the_form_in_which_git_writes_it() {
+        let state = crate::tests::options("written-identity").state;
+        if std::env::var_os("FACTORY_TEST_ONCE_MORE").is_none() {
+            fs::create_dir_all(&state).unwrap();
+            let test = "session::tests::the_commit_identity_is_the_configured_one_in_the_form_in_which_git_writes_it";
+            crate::tests::once_more(&state, test);
+            return fs::remove_dir_all(&state).unwrap();
+        }
+        let jan = Some(("Jan Kowalski".to_string(), "jan@example.org".to_string()));
+        for (name, email, written) in [
+            ("Jan Kowalski", "jan@example.org", &jan),
+            ("Jan Kowalski", "<jan@example.org>", &jan),
+            (r#"\"Jan Kowalski\","#, "jan@example.org", &jan),
+            // nothing is left of it
+            (r#"\",\""#, "jan@example.org", &None),
+            ("Jan Kowalski", "<>", &None),
+        ] {
+            // the global configuration of this process
+            let configured = format!("[user]\nname = {name}\nemail = {email}\n");
+            fs::write("gitconfig", configured).unwrap();
+            let read = identity(readiness::ANSWER).unwrap();
+            assert_eq!(&read, written, "{name} {email}");
+        }
+    }
+
+    #[test]
+    fn an_install_holds_its_version_and_every_other_install_and_no_installed_version() {
+        let test = "an_install_holds_its_version_and_every_other_install_and_no_installed_version";
+        let Some(state) = with_mise(test) else {
             return;
         };
+        fs::create_dir_all(state.join("toolchains/installs/node/1.0/bin")).unwrap();
         let (says, heard) = mpsc::channel();
         let ask = |list: &[&str]| {
             let list: Vec<_> = list.iter().map(|toolchain| toolchain.to_string()).collect();
             let (state, says) = (state.clone(), says.clone());
-            thread::spawn(move || says.send(toolchains(&state, &list)));
+            thread::spawn(move || says.send(toolchains(&state, &list, &EngineWatch::default())));
         };
         let installed = |name: &str| {
             let place = state.join("toolchains/installs").join(name).join("1.0");
@@ -1602,11 +1790,7 @@ exit 1
         let ran = || fs::read_to_string(state.join("ran")).unwrap_or_default();
 
         ask(&["rust@1.0"]);
-        let installs = (0..500).any(|_| {
-            thread::sleep(Duration::from_millis(20));
-            !ran().is_empty()
-        });
-        assert!(installs, "mise was not asked");
+        wait_for_mise(&state);
         ask(&["node@1.0"]);
         assert_eq!(soon(), Ok(vec![installed("node")]));
         // the version whose `bin` is there already, and another one behind an installed one
@@ -1627,6 +1811,242 @@ exit 1
     }
 
     #[test]
+    fn a_session_that_is_given_up_ends_its_install_and_begins_none_behind_another() {
+        let test = "a_session_that_is_given_up_ends_its_install_and_begins_none_behind_another";
+        let Some(state) = with_mise(test) else {
+            return;
+        };
+        let options = Options {
+            state: state.clone(),
+            ..crate::tests::options(test)
+        };
+        let (engine, connection) = UnixStream::pair().unwrap();
+        let watch = EngineWatch::start(&connection).unwrap();
+        let (says, heard) = mpsc::channel();
+        // the versions went missing after the preparation of the session
+        let session = |toolchain: &str| {
+            let mut order = crate::tests::session_order(serde_json::json!([]));
+            order.toolchains = vec![toolchain.into()];
+            says.send(match run_session(&options, &order, &watch) {
+                Err(Failed::Other(told)) => told,
+                _ => "it went past its installs".into(),
+            })
+        };
+        let ends = thread::scope(|scope| {
+            scope.spawn(|| session("node@1.0"));
+            wait_for_mise(&state);
+            scope.spawn(|| session("rust@1.0"));
+            // long enough for it to come to the installs
+            thread::sleep(Duration::from_millis(500));
+            engine.shutdown(std::net::Shutdown::Both).unwrap();
+            // mise ends by itself only later
+            [(); 2].map(|()| heard.recv_timeout(Duration::from_secs(5)))
+        });
+        let mut told = ends.map(|end| end.expect("an install goes on"));
+        told.sort();
+        assert_eq!(
+            told,
+            [
+                "the install of node@1.0 failed: ",
+                "the install of rust@1.0 failed: the engine gave up its order"
+            ]
+        );
+        assert_eq!(fs::read_to_string(state.join("ran")).unwrap(), "node@1.0\n");
+    }
+
+    #[test]
+    fn an_order_that_is_given_up_waits_for_no_install_of_another_work() {
+        let state = crate::tests::options("install-held").state;
+        let data = state.join("toolchains");
+        // the other work installs the same version, or another one
+        for place in [data.join("installs/rust/1.0"), data] {
+            let _installs = locks::lock(&place);
+            let (engine, connection) = UnixStream::pair().unwrap();
+            let watch = EngineWatch::start(&connection).unwrap();
+            let (state, (says, heard)) = (state.clone(), mpsc::channel());
+            thread::spawn(move || says.send(toolchains(&state, &["rust@1.0".into()], &watch)));
+            let early = heard.recv_timeout(Duration::from_millis(200));
+            assert!(early.is_err(), "it did not wait: {early:?}");
+            drop(engine);
+            let given_up = ("rust@1.0".into(), "the engine gave up its order".into());
+            let told = heard.recv_timeout(Duration::from_secs(5));
+            assert_eq!(told, Ok(Err(given_up)), "{}", place.display());
+        }
+    }
+
+    #[test]
+    fn a_session_finds_what_the_one_before_it_left_unless_that_was_of_another_filing() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let mut options = crate::tests::options("left-here");
+        if std::env::var_os("FACTORY_TEST_ONCE_MORE").is_none() {
+            fs::create_dir_all(&options.state).unwrap();
+            let name = "session::tests::a_session_finds_what_the_one_before_it_left_unless_that_was_of_another_filing";
+            crate::tests::once_more(&options.state, name);
+            return fs::remove_dir_all(&options.state).unwrap();
+        }
+        // no session starts without a mediator, and all before it is done
+        options.roles = options.state.join("gone");
+        let work = crate::tests::directory_of_w1(&options);
+        let half = work.join("folder/steps/half.md");
+        fs::create_dir_all(half.parent().unwrap()).unwrap();
+        fs::write(&half, "half\n").unwrap();
+        fs::write(work.join("prepared"), "Build 1\n").unwrap();
+        fs::write(work.join("started"), "1").unwrap();
+        let mut order = crate::tests::session_order(serde_json::json!([]));
+        order.start = SessionStart::Fresh("the executor was lost".into());
+        order.sessions = vec![1, 2];
+        let told = |order: &RunSession| match run_session(&options, order, &EngineWatch::default())
+        {
+            Err(Failed::Other(told)) => told,
+            Err(_) => "another failure".into(),
+            Ok(report) => panic!("{report:?}"),
+        };
+        for file in ["started", "prepared"].map(|file| work.join(file)) {
+            let mode = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+            mode(0);
+            let refused = format!(
+                "cannot read {}: Permission denied (os error 13)",
+                file.display()
+            );
+            assert_eq!(told(&order), refused);
+            assert!(half.exists(), "{refused}");
+            mode(0o644);
+        }
+
+        // the start of this session takes the place of the one before it, which is never cut on the disk
+        let mut before = File::open(work.join("started")).unwrap();
+        let no_mediator = told(&order);
+        assert!(no_mediator.contains("No such file"), "{no_mediator}");
+        assert_eq!(fs::read_to_string(work.join("started")).unwrap(), "2");
+        assert_eq!(io::read_to_string(&mut before).unwrap(), "1");
+        assert!(half.exists());
+
+        // one that a loss of power emptied does not tell that no session was here
+        fs::write(work.join("started"), "").unwrap();
+        assert_eq!(told(&order), no_mediator);
+        assert!(half.exists());
+
+        order.filed_at = 2;
+        assert_eq!(told(&order), no_mediator);
+        assert_eq!(fs::read_to_string(work.join("filed")).unwrap(), "2");
+        assert!(!half.exists());
+        let works = fs::read_dir(options.state.join("works")).unwrap();
+        let mut names = works.map(|entry| entry.unwrap().path());
+        let aside = names.find(|path| *path != work).unwrap();
+        assert!(aside.join("folder/steps/half.md").exists());
+        fs::remove_dir_all(&options.state).unwrap();
+    }
+
+    #[test]
+    fn a_session_given_up_between_two_clones_starts_no_harness_and_waits_for_no_mirror() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let options = crate::tests::options("given-up-between");
+        if std::env::var_os("FACTORY_TEST_ONCE_MORE").is_none() {
+            fs::create_dir_all(&options.state).unwrap();
+            let name = "session::tests::a_session_given_up_between_two_clones_starts_no_harness_and_waits_for_no_mirror";
+            crate::tests::once_more(&options.state, name);
+            return fs::remove_dir_all(&options.state).unwrap();
+        }
+        let api = crate::tests::mirror(&options);
+        let web = api.with_file_name("web.git");
+        std::os::unix::fs::symlink(&api, &web).unwrap();
+        let start = repositories::base_head(&api, "main", options.git_limit);
+        let start = start.unwrap().unwrap();
+        let repositories = ["api", "web"].map(|name| {
+            serde_json::json!({"name": name, "writable": true,
+                "address": format!("github:owner/{name}"), "start": start, "commit": null})
+        });
+        let order = crate::tests::session_order(serde_json::json!(repositories));
+        let (engine, connection) = UnixStream::pair().unwrap();
+        let watch = EngineWatch::start(&connection).unwrap();
+        let work = options.state.join("works/w1");
+        // another order refreshes the mirror of web, and does so for as long as this test runs
+        let _refreshed = locks::lock(&web);
+        let (says, heard) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| says.send(run(&options, &order, &watch)).unwrap());
+            let cloned = (0..500).any(|_| {
+                thread::sleep(Duration::from_millis(20));
+                work.join("repositories/api/notes.md").exists()
+            });
+            assert!(cloned, "api was not cloned");
+            let early = heard.recv_timeout(Duration::from_millis(200));
+            assert!(early.is_err(), "it did not wait for web: {early:?}");
+            engine.shutdown(std::net::Shutdown::Write).unwrap();
+            let report = heard.recv_timeout(Duration::from_secs(5));
+            // the thread ends also where it waits on
+            if report.is_err() {
+                std::process::exit(1);
+            }
+            let given_up = SessionReport::Unfinished {
+                reason: GIVEN_UP.into(),
+                known: true,
+                cause: None,
+                usage: SessionUsage::default(),
+            };
+            assert_eq!(report, Ok(given_up));
+        });
+        // the next session of the step prepares its files as a first one
+        for file in ["prepared", STARTED, "session/first-message.md"] {
+            assert!(!work.join(file).exists(), "{file}");
+        }
+
+        // a clone that a fresh start keeps is good without the heads of the mirror that it did not wait for
+        let mut order = order;
+        order.repositories.truncate(1);
+        let (_engine, connection) = UnixStream::pair().unwrap();
+        run(&options, &order, &EngineWatch::start(&connection).unwrap());
+        let launched = work.join("session/run");
+        assert!(launched.exists(), "no session was launched");
+        fs::remove_dir_all(&launched).unwrap();
+        order.start = SessionStart::Fresh("it was killed".into());
+        order.sessions.push(2);
+        let refreshed = locks::lock(&api);
+        let (engine, connection) = UnixStream::pair().unwrap();
+        let watch = EngineWatch::start(&connection).unwrap();
+        let report = thread::scope(|scope| {
+            let session = scope.spawn(|| run(&options, &order, &watch));
+            thread::sleep(Duration::from_millis(500));
+            assert!(!session.is_finished(), "it did not wait for api");
+            engine.shutdown(std::net::Shutdown::Write).unwrap();
+            session.join().unwrap()
+        });
+        let given_up = |report| matches!(report, SessionReport::Unfinished { reason, .. } if reason == GIVEN_UP);
+        assert!(
+            given_up(report) && !launched.exists(),
+            "a session was launched"
+        );
+
+        // nor does one wait for a Git that is held up in its clone
+        drop(refreshed);
+        order.sessions.push(3);
+        let held = crate::tests::hold_git(&work.join("repositories/api"));
+        let (engine, connection) = UnixStream::pair().unwrap();
+        let watch = EngineWatch::start(&connection).unwrap();
+        let report = thread::scope(|scope| {
+            scope.spawn(|| says.send(run(&options, &order, &watch)).unwrap());
+            let git = held();
+            engine.shutdown(std::net::Shutdown::Write).unwrap();
+            let report = heard.recv_timeout(Duration::from_secs(5));
+            // a Git that still waits goes on, and the thread ends
+            drop(git);
+            report
+        });
+        let report = report.expect("it waited for Git");
+        assert!(
+            given_up(report) && !launched.exists(),
+            "a session was launched"
+        );
+        fs::remove_dir_all(&options.state).unwrap();
+    }
+
+    #[test]
     fn a_clone_reads_its_mirror_alone_and_its_checkout_holds_no_mirror() {
         if !sandbox::available() {
             eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
@@ -1642,7 +2062,8 @@ exit 1
             "address": "github:owner/api", "start": start, "commit": null}]));
         let places = options.state.join("works/w1/repositories");
         let clone = places.join("api");
-        let prepare = || prepare_clones(&options, &order, &places, true).is_ok();
+        let prepare =
+            || prepare_clones(&options, &order, &places, false, &EngineWatch::default()).is_ok();
         thread::scope(|scope| {
             let let_go = crate::tests::hold_next_git(&mirror);
             let first = scope.spawn(prepare);
@@ -1697,7 +2118,8 @@ exit 1
             crate::tests::session_order(serde_json::json!([{"name": "api", "writable": true,
             "address": "github:owner/api", "start": start, "commit": null}]));
         let places = options.state.join("works/w1/repositories");
-        let passes = || prepare_clones(&options, &order, &places, true).unwrap();
+        let passes =
+            || prepare_clones(&options, &order, &places, false, &EngineWatch::default()).unwrap();
         let short = Options {
             state: options.state.clone(),
             // a clone is made within it too, on a machine under load
@@ -1707,7 +2129,7 @@ exit 1
         // only the first Git in the repository waits, so a second one after its limit would pass
         let held = |repository: &Path| {
             let first = thread::spawn(crate::tests::hold_git(repository));
-            let prepared = prepare_clones(&short, &order, &places, true);
+            let prepared = prepare_clones(&short, &order, &places, false, &EngineWatch::default());
             drop(first.join().unwrap());
             prepared
         };
@@ -1742,7 +2164,8 @@ exit 1
             crate::tests::session_order(serde_json::json!([{"name": "api", "writable": true,
             "address": "github:owner/api", "start": start, "commit": null}]));
         let places = options.state.join("works/w1/repositories");
-        let prepare = || prepare_clones(&options, &order, &places, true).unwrap();
+        let prepare =
+            || prepare_clones(&options, &order, &places, false, &EngineWatch::default()).unwrap();
         let release = mirror.join(".git/refs/heads/release");
         fs::write(&release, &start).unwrap();
         prepare();
@@ -1780,8 +2203,14 @@ exit 1
             work.join("repositories/api"),
             work.join("verification/api.git"),
         );
-        let prepare = |order: &SessionOrder, first| {
-            prepare_clones(&options, order, &work.join("repositories"), first)
+        let prepare = |order: &RunSession, kept| {
+            prepare_clones(
+                &options,
+                order,
+                &work.join("repositories"),
+                kept,
+                &EngineWatch::default(),
+            )
         };
         let commit = |content: &str| {
             fs::write(api.join("notes.md"), content).unwrap();
@@ -1793,7 +2222,7 @@ exit 1
             .to_string()
         };
         // a session commits and hands over, so the verification repository holds a commit that the mirror does not
-        let clones = prepare(&order, true).unwrap();
+        let clones = prepare(&order, false).unwrap();
         commit("half built\n");
         let built = commit("built\n");
         let handed = clones[0].clone.handed_back(&order.branch, &start);
@@ -1848,7 +2277,7 @@ exit 1
             // Git syncs the objects of the verification repository alone, so the same loss may empty the rest of it
             fs::write(verification.join("HEAD"), "").unwrap();
             let clones =
-                prepare(&order, true).unwrap_or_else(|error| panic!("{broken}: {error:?}"));
+                prepare(&order, false).unwrap_or_else(|error| panic!("{broken}: {error:?}"));
             is_put_back(broken);
             let merged = shell(
                 &api,
@@ -1863,32 +2292,26 @@ exit 1
         assert!(outside.exists(), "a link out of the clone was followed");
 
         // a clone that is to be kept stays as the session left it, also around a new repository where it holds none
-        let answered = SessionOrder {
-            answered: vec!["Email.".into()],
-            ..order.clone()
-        };
-        for (order, first) in [(&order, false), (&answered, true)] {
-            shell(&api, "echo left > left.txt; git config core.bare true");
-            prepare(order, first).unwrap();
-            assert!(api.join("left.txt").exists());
-            shell(&api, "rm -rf .git; chmod a-w .");
-            prepare(order, first).unwrap();
-            let state = "git status --porcelain --branch; git rev-parse HEAD";
-            let kept = format!("## factory/main/w1\n?? left.txt\n{built}\n");
-            assert_eq!(shell(&api, state), kept);
-            // a session can take away all that is in the directory of its clone, and another executor has no directory
-            for gone in ["find . -mindepth 1 -delete", "rm -rf ../api"] {
-                shell(&api, gone);
-                prepare(order, first).unwrap();
-                is_put_back(gone);
-            }
+        shell(&api, "echo left > left.txt; git config core.bare true");
+        prepare(&order, true).unwrap();
+        assert!(api.join("left.txt").exists());
+        shell(&api, "rm -rf .git; chmod a-w .");
+        prepare(&order, true).unwrap();
+        let state = "git status --porcelain --branch; git rev-parse HEAD";
+        let kept = format!("## factory/main/w1\n?? left.txt\n{built}\n");
+        assert_eq!(shell(&api, state), kept);
+        // a session can take away all that is in the directory of its clone, and another executor has no directory
+        for gone in ["find . -mindepth 1 -delete", "rm -rf ../api"] {
+            shell(&api, gone);
+            prepare(&order, true).unwrap();
+            is_put_back(gone);
         }
 
         // a commit that nothing but the clone holds leaves both where they are
         let alone = commit("alone\n");
         order.repositories[0].commit = Some(alone.clone());
         shell(&api, "git config core.bare true");
-        let Err(Failed::Other(told)) = prepare(&order, true) else {
+        let Err(Failed::Other(told)) = prepare(&order, false) else {
             panic!("a clone was taken without its recorded commit");
         };
         for part in [
@@ -2091,8 +2514,11 @@ exit 1
         .run();
         assert!(matches!(report, Ok(SessionReport::HandedOver { .. })));
         assert_eq!(session.0, [], "it was ended in the middle of its turn");
-        let told: Progress = contracts::read_message(&mut io::BufReader::new(engine)).unwrap();
-        assert_eq!(told.tokens, 1, "the total was told only as the turn ended");
+        let told: SessionReport =
+            contracts::receive_message(&contracts::MACHINE, &mut io::BufReader::new(engine))
+                .unwrap();
+        let first = SessionReport::Progress { tokens: 1 };
+        assert_eq!(told, first, "the total was told only as the turn ended");
         fs::remove_dir_all(&root).unwrap();
     }
 

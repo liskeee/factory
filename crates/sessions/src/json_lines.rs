@@ -178,12 +178,24 @@ impl JsonLines {
 
     // What an error of the handshake comes to. A harness that was killed from outside or lost a role before it answered
     // its start has not refused it: `observe` tells that end, as it does in a session that has begun. The sign of a cut
-    // wins over a kill, as it does there, and not over a lost role: a login may fail for the lost network alone.
+    // wins over a kill, as it does there, and not over a lost role: a login may fail for the lost network alone. Nor has
+    // one refused it that somebody asked to end.
     pub fn failed_start(&mut self, error: io::Error) -> io::Result<()> {
+        if error.kind() == io::ErrorKind::Interrupted {
+            return Ok(());
+        }
         match self.isolated.try_wait()?.map(ended) {
             Some(Observation::RoleLost(_)) => Ok(()),
             Some(Observation::Exited(Exit::Signal(_))) if cut(&error).is_none() => Ok(()),
             _ => Err(error),
+        }
+    }
+
+    // ends the wait for an answer of the start, for `failed_start`, where somebody asked for the end of the session
+    pub fn still_starts(&self) -> io::Result<()> {
+        match self.isolated.stop_asked() {
+            true => Err(io::ErrorKind::Interrupted.into()),
+            false => Ok(()),
         }
     }
 

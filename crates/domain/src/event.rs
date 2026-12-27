@@ -112,6 +112,45 @@ pub fn numbered(questions: &[Asked]) -> String {
     }
 }
 
+// What became of one command that changes the store. It holds nothing of the texts and the files that the command sent,
+// and the sentences of its failure leave out what they quoted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub identity: String,
+    // who gave the command
+    pub authority: String,
+    pub command: String,
+    pub target: Option<String>,
+    // `Work::precondition` of the work of the command as it arrived, empty for a command on no work
+    pub precondition: String,
+    pub digest: String,
+    // Whether the command is still carried out, as a backup is that goes on beside other records. What became of it comes
+    // with `command-ended`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub executing: bool,
+    // why the command was refused or failed, or why its outcome is not known; none where it was carried out
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<CommandFailure>,
+}
+
+// the code of a command of which nobody knows whether it was carried out
+pub const OUTCOME_UNKNOWN: &str = "outcome-unknown";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandFailure {
+    pub code: String,
+    pub description: String,
+    pub retry_safe: bool,
+    pub problems: Vec<CommandProblem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandProblem {
+    pub code: String,
+    pub field: Option<String>,
+    pub description: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
 pub enum Event {
@@ -133,6 +172,9 @@ pub enum Event {
     HarnessResumed {
         harness: String,
     },
+    // no step starts until the owner resumes factory work
+    FactorySuspended,
+    FactoryResumed,
     // the owner's session limit of a harness in place of that of its configuration; `None` withdraws it
     HarnessLimitSet {
         harness: String,
@@ -175,7 +217,6 @@ pub enum Event {
         earlier: Option<String>,
         repositories: Vec<WorkRepository>,
         // the toolchains of the project when the work was filed
-        #[serde(default)]
         toolchains: Vec<String>,
     },
     StepEnded {
@@ -239,6 +280,9 @@ pub enum Event {
     WorkRetried {
         work: String,
         rounds: Option<u32>,
+        // the round limit from then on, at that stop alone
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
     },
     WorkSentBack {
         work: String,
@@ -262,10 +306,13 @@ pub enum Event {
     WorkEnded {
         work: String,
     },
-    // the built-in cleanup of an ended work ran; `left` says what stayed and why
+    // The built-in cleanup of an ended work ran; `left` says what stayed and why. The files of the work are apart: while
+    // `files_stayed` says why the executor has not removed them, it is asked again, and the event comes once more.
     WorkCleanedUp {
         work: String,
         left: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        files_stayed: Option<String>,
     },
     // the owner changed the flow of a waiting work; it goes on at `at` of the new flow
     FlowChanged {
@@ -283,5 +330,27 @@ pub enum Event {
         step: usize,
         passed: bool,
         remark: Option<String>,
+    },
+    // The store is a restored backup from this record on. Its fields are what the marker of the restore said, and the
+    // highest number of a work that is known from before the restore, 0 where none is.
+    Restored {
+        // when the backup was restored, in seconds since the Unix epoch
+        at: u64,
+        // the path of the backup
+        file: String,
+        last_work: u64,
+    },
+    // in the record of the change that the command made, or in one of its own where it changed nothing
+    CommandReceived(Receipt),
+    // what became of a command whose receipt said that it is still carried out
+    CommandEnded {
+        identity: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<CommandFailure>,
+    },
+    // A backup is complete at its path. It does not hold this event.
+    BackupMade {
+        // the time up to which it holds the store, as its manifest writes it
+        at: String,
     },
 }

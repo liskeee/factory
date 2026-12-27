@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 use crate::app_server::{ECHOED_ID_BYTES, REFUSAL, live_question, said, unreadable_question};
 use crate::configuration::AcpConfiguration;
 use crate::harness::{
-    Capability, HarnessSession, LiveQuestion, Observation, Usage, ended, limited, no_login,
+    Capability, HarnessSession, LiveQuestion, Observation, OverLimit, Usage, ended, limited,
+    no_login,
 };
 use crate::json_lines::{CAPS, JsonLines};
 
@@ -20,7 +21,14 @@ const POLL: Duration = Duration::from_millis(200);
 const STOPPING: Duration = Duration::from_secs(10);
 const DRAINING: Duration = Duration::from_secs(2);
 const ID_BYTES: usize = 128;
+const CHILDREN: usize = 256;
+const OPEN_CHILDREN: &str = "the open subagents of the session";
+const CHILD_ID: &str = "the id of a subagent of the session";
 const LOGIN_REQUIRED: i64 = -32000;
+// OpenCode starts a turn by itself with what a subagent brought and tells its end to nobody. A prompt joins that turn,
+// or starts one, and its answer is the end the adapter can see. A subagent whose own command runs on in the background
+// is told as ended too, and runs again once the command is done.
+const GO_ON: &str = "No subagent you started is at work now. If one still waits for something it runs in the background, wait for its report in this turn. Otherwise go on with your task, or end your turn if it is done.";
 const BETWEEN_TURNS: &str = "the harness takes a remark only between turns";
 
 pub struct Acp {
@@ -28,6 +36,7 @@ pub struct Acp {
     pub release: PathBuf,
     pub handshake: Duration,
     pub silence: Duration,
+    pub rest: Duration,
 }
 
 pub struct AcpLaunch<'a> {
@@ -55,31 +64,58 @@ struct Agent {
     failure: Option<String>,
     tokens: Option<u64>,
     question_tool: Option<String>,
+    // the method of the notification that tells the state of a subagent, where the configuration names one
+    child_update: Option<String>,
     question_call: Option<String>,
     question: Option<(String, Vec<LiveQuestion>)>,
     unreadable: Option<String>,
     responses: BTreeMap<u64, Value>,
     awaited: Vec<u64>,
+    // the subagents that have not ended, at any depth, of an agent that tells of them
+    // shortcut: OpenCode tells of no command that runs in the background, so the end of a turn counts while one runs,
+    // of the main thread or of a subagent, and the texts of the reminder and of `GO_ON` have the session wait for it;
+    // count it here once OpenCode tells its end
+    children: BTreeSet<String>,
+    // the last turn ended while one of them ran, so its end does not count
+    held: bool,
 }
 
 impl Agent {
-    fn take(&mut self, message: &Value) -> Option<Value> {
+    fn in_turn(&self) -> bool {
+        self.prompt.is_some() || self.held
+    }
+
+    // a turn was held and its last subagent has ended
+    fn goes_on(&self) -> bool {
+        self.held && self.prompt.is_none() && self.children.is_empty()
+    }
+
+    fn take(&mut self, message: &Value) -> Result<Option<Value>, OverLimit> {
         let method = message["method"].as_str();
         let id = message.get("id").filter(|id| !id.is_null());
         match (method, id) {
-            (Some(method), Some(id)) => self.request(method, id, &message["params"]),
+            (Some(method), Some(id)) => Ok(self.request(method, id, &message["params"])),
             (Some("session/update"), None) => {
                 if message["params"]["sessionId"].as_str() == self.session.as_deref() {
                     self.update(&message["params"]["update"]);
                 }
-                None
+                Ok(None)
+            }
+            (Some(method), None) if self.child_update.as_deref() == Some(method) => {
+                self.child(&message["params"]).map(|()| None)
             }
             (None, Some(id)) => {
                 if let Some(id) = id.as_u64().filter(|id| self.awaited.contains(id)) {
                     self.awaited.retain(|awaited| *awaited != id);
                     if self.prompt == Some(id) {
                         self.prompt = None;
-                        self.turns_ended += 1;
+                        // shortcut: the turn counts where the last subagent ended right before it, though OpenCode
+                        // then starts one with what it brought, which the reminder joins; hold it here too once a
+                        // session is seen to lose its reminder to this
+                        self.held = !self.children.is_empty();
+                        if !self.held {
+                            self.turns_ended += 1;
+                        }
                         self.failure = message.get("error").map(said);
                         if message["error"]["code"] == LOGIN_REQUIRED {
                             self.login_refused = self.failure.clone();
@@ -97,9 +133,9 @@ impl Agent {
                         self.responses.insert(id, message.clone());
                     }
                 }
-                None
+                Ok(None)
             }
-            _ => None,
+            _ => Ok(None),
         }
     }
 
@@ -115,6 +151,38 @@ impl Agent {
         }
         // the code of an unknown method: an agent may end its prompt in this error, which is no sign of a login
         Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": REFUSAL } }))
+    }
+
+    // Of what comes about a subagent its status alone is read: only the main thread asks.
+    fn child(&mut self, params: &Value) -> Result<(), OverLimit> {
+        let over = |file: &str, limit: usize| OverLimit {
+            file: file.into(),
+            limit: limit as u64,
+        };
+        let ours =
+            self.session.is_some() && params["rootSessionId"].as_str() == self.session.as_deref();
+        let Some(child) = params["childSessionId"]
+            .as_str()
+            .filter(|_| ours && params["type"] == "status")
+        else {
+            return Ok(());
+        };
+        if child.len() > ID_BYTES {
+            return Err(over(CHILD_ID, ID_BYTES));
+        }
+        match params["status"].as_str() {
+            Some("created" | "running") => {
+                self.children.insert(child.to_string());
+            }
+            Some("completed" | "interrupted" | "failed") => {
+                self.children.remove(child);
+            }
+            _ => {}
+        }
+        if self.children.len() > CHILDREN {
+            return Err(over(OPEN_CHILDREN, CHILDREN));
+        }
+        Ok(())
     }
 
     fn update(&mut self, update: &Value) {
@@ -202,6 +270,8 @@ pub struct AcpSession {
     lines: JsonLines,
     agent: Agent,
     title: String,
+    // the capability that asks the harness for the news of its subagents
+    news: Option<String>,
     // once the harness has taken it
     model: Option<String>,
     version: Option<String>,
@@ -211,6 +281,7 @@ pub struct AcpSession {
     started: Instant,
     handshake: Duration,
     silence: Duration,
+    rest: Duration,
 }
 
 impl AcpSession {
@@ -262,6 +333,10 @@ impl AcpSession {
             lines: JsonLines::start(&execution, log, CAPS)?,
             agent: Agent {
                 question_tool: configuration.question_tool.clone(),
+                child_update: configuration
+                    .subagents
+                    .as_ref()
+                    .map(|news| news.notification.clone()),
                 limit_errors: configuration.limit_errors.clone(),
                 tokens: configuration
                     .capabilities()
@@ -270,6 +345,10 @@ impl AcpSession {
                 ..Agent::default()
             },
             title: configuration.title.clone(),
+            news: configuration
+                .subagents
+                .as_ref()
+                .map(|news| news.capability.clone()),
             model: None,
             version: None,
             next_id: 0,
@@ -278,6 +357,7 @@ impl AcpSession {
             started: Instant::now(),
             handshake: harness.handshake,
             silence: harness.silence,
+            rest: harness.rest,
         })
     }
 
@@ -289,14 +369,18 @@ impl AcpSession {
     }
 
     fn handshake(&mut self, launch: &AcpLaunch) -> io::Result<()> {
+        let mut capabilities = json!({
+            "fs": { "readTextFile": false, "writeTextFile": false },
+            "terminal": false,
+        });
+        if let Some(news) = &self.news {
+            capabilities["_meta"] = json!({ news.as_str(): true });
+        }
         let initialize = self.request(
             "initialize",
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
-                "clientCapabilities": {
-                    "fs": { "readTextFile": false, "writeTextFile": false },
-                    "terminal": false,
-                },
+                "clientCapabilities": capabilities,
                 "clientInfo": { "name": "factory", "version": env!("CARGO_PKG_VERSION") },
             }),
         )?;
@@ -380,6 +464,7 @@ impl AcpSession {
                 }
                 return Err(self.said(&format!("refused {label}: {}", said(error))));
             }
+            self.lines.still_starts()?;
             if Instant::now() > deadline {
                 return Err(self.said(&format!("did not answer {label} in time")));
             }
@@ -408,26 +493,29 @@ impl AcpSession {
         Ok(())
     }
 
-    fn take(&mut self, message: Option<Value>) -> bool {
+    fn take(&mut self, message: Option<Value>) -> io::Result<bool> {
         let Some(message) = message else {
-            return false;
+            return Ok(false);
         };
-        if let Some(reply) = self.agent.take(&message) {
-            let _ = self.lines.send(&reply);
+        match self.agent.take(&message) {
+            Ok(Some(reply)) => {
+                let _ = self.lines.send(&reply);
+                Ok(true)
+            }
+            Ok(None) => Ok(true),
+            Err(over) => Err(self.lines.fail(over)),
         }
-        true
     }
 
     fn pump(&mut self, wait: Duration) -> io::Result<()> {
         let message = self.lines.next(wait)?;
-        self.take(message);
-        Ok(())
+        self.take(message).map(drop)
     }
 
     fn pump_available(&mut self) -> io::Result<()> {
         for _ in 0..self.lines.per_poll() {
             let message = self.lines.available()?;
-            if !self.take(message) {
+            if !self.take(message)? {
                 return Ok(());
             }
         }
@@ -438,7 +526,7 @@ impl AcpSession {
         let deadline = Instant::now() + DRAINING;
         loop {
             let message = self.lines.until(deadline)?;
-            if !self.take(message) {
+            if !self.take(message)? {
                 return Ok(());
             }
         }
@@ -479,6 +567,15 @@ impl HarnessSession for AcpSession {
                 }
                 return Ok(ended(end));
             }
+            if self.lines.isolated.stop_asked() {
+                return Ok(Observation::StopAsked);
+            }
+            // OpenCode sends nothing of the step a prompt comes into, a question neither, so it is not prompted at work
+            // shortcut: a step that is silent for longer than the rest still loses its question; wait for the end of
+            // the turn that OpenCode starts by itself once it tells it
+            if self.agent.goes_on() && self.lines.quiet() > self.rest {
+                self.prompt(GO_ON)?;
+            }
             if self.lines.quiet() > self.silence {
                 return Ok(Observation::Silent);
             }
@@ -491,7 +588,7 @@ impl HarnessSession for AcpSession {
     }
 
     fn stop(&mut self) -> io::Result<Observation> {
-        if self.agent.prompt.is_some() {
+        if self.agent.in_turn() {
             let session = self.agent.session.clone();
             let _ = self.lines.send(&json!({
                 "jsonrpc": "2.0",
@@ -531,7 +628,7 @@ impl HarnessSession for AcpSession {
             tokens: self
                 .agent
                 .tokens
-                .filter(|_| started && self.agent.prompt.is_none()),
+                .filter(|_| started && !self.agent.in_turn()),
             // ACP reports no usage per model call, whatever `usage_update` carries (ticket 59)
             context_at_start: None,
             model: self.model.clone(),
@@ -550,13 +647,32 @@ mod tests {
         Agent {
             session: Some("ses_1".into()),
             question_tool: Some("question".into()),
+            child_update: Some("kilo/child".into()),
             tokens: Some(0),
             ..Agent::default()
         }
     }
 
     fn take(agent: &mut Agent, message: &str) -> Option<Value> {
-        agent.take(&serde_json::from_str(message).unwrap())
+        agent.take(&serde_json::from_str(message).unwrap()).unwrap()
+    }
+
+    fn status(child: &str, status: &str) -> Value {
+        json!({ "jsonrpc": "2.0", "method": "kilo/child", "params": {
+            "rootSessionId": "ses_1", "childSessionId": child, "parentSessionId": "ses_1",
+            "depth": 1, "type": "status", "status": status,
+        } })
+    }
+
+    // one turn of the agent, in which the subagents came to these states: the turns that count, and whether one waits
+    fn turn(agent: &mut Agent, states: &[(&str, &str)]) -> (u32, bool) {
+        agent.awaited.push(4);
+        agent.prompt = Some(4);
+        for (child, state) in states {
+            agent.take(&status(child, state)).unwrap();
+        }
+        take(agent, r#"{"jsonrpc":"2.0","id":4,"result":{}}"#);
+        (agent.turns_ended, agent.held)
     }
 
     #[test]
@@ -766,5 +882,89 @@ mod tests {
         );
         assert_eq!(option(&response, "thought_level"), None);
         assert_eq!(option(&json!({ "result": {} }), "model"), None);
+    }
+
+    #[test]
+    fn a_turn_that_ends_while_a_subagent_runs_is_held_and_one_after_the_last_has_ended_counts() {
+        for end in ["completed", "interrupted", "failed"] {
+            for open in ["created", "running"] {
+                let mut agent = agent();
+                assert_eq!(turn(&mut agent, &[("a", open)]), (0, true), "{open}");
+                assert!(!agent.goes_on());
+                agent.take(&status("a", end)).unwrap();
+                assert!(agent.goes_on(), "{end}");
+                assert_eq!(turn(&mut agent, &[]), (1, false), "{end}");
+            }
+        }
+        let mut agent = agent();
+        let ended = [("a", "created"), ("a", "running"), ("a", "completed")];
+        assert_eq!(turn(&mut agent, &ended), (1, false));
+        assert!(!agent.goes_on(), "no turn was held");
+    }
+
+    #[test]
+    fn every_subagent_has_to_end_also_one_inside_another_and_one_that_runs_again() {
+        let mut agent = agent();
+        let both = [("a", "running"), ("b", "running")];
+        assert_eq!(turn(&mut agent, &both), (0, true));
+        agent.take(&status("a", "completed")).unwrap();
+        assert!(!agent.goes_on(), "the one inside it still runs");
+        agent.take(&status("a", "running")).unwrap();
+        agent.take(&status("b", "completed")).unwrap();
+        assert!(!agent.goes_on(), "it got a follow-up");
+        agent.take(&status("a", "completed")).unwrap();
+        assert!(agent.goes_on());
+        assert_eq!(
+            turn(&mut agent, &[("c", "created")]),
+            (0, true),
+            "the turn that went on started another"
+        );
+        agent.take(&status("c", "failed")).unwrap();
+        assert!(agent.goes_on());
+        assert_eq!(turn(&mut agent, &[]), (1, false));
+    }
+
+    #[test]
+    fn a_status_of_no_subagent_of_the_session_changes_nothing_and_one_past_a_cap_ends_it() {
+        let mut agent = agent();
+        for (field, value) in [
+            ("rootSessionId", json!("ses_2")),
+            ("rootSessionId", Value::Null),
+            ("childSessionId", Value::Null),
+            ("childSessionId", json!(7)),
+            ("type", json!("update")),
+            ("status", json!("paused")),
+        ] {
+            let mut other = status("a", "running");
+            other["params"][field] = value;
+            assert_eq!(agent.take(&other).unwrap(), None);
+            assert!(agent.children.is_empty(), "{other}");
+        }
+        assert_eq!(turn(&mut agent, &[]), (1, false));
+
+        let mut early = Agent {
+            child_update: agent.child_update.clone(),
+            ..Agent::default()
+        };
+        let mut rootless = status("a", "running");
+        rootless["params"]["rootSessionId"].take();
+        early.take(&rootless).unwrap();
+        assert!(early.children.is_empty(), "no session has begun");
+
+        let mut unasked = self::agent();
+        unasked.child_update = None;
+        assert_eq!(turn(&mut unasked, &[("a", "running")]), (1, false));
+
+        let long = "c".repeat(ID_BYTES);
+        agent.take(&status(&long, "running")).unwrap();
+        agent.take(&status(&long, "completed")).unwrap();
+        let over = agent.take(&status(&format!("{long}c"), "running"));
+        assert_eq!(over.unwrap_err().limit, ID_BYTES as u64);
+        for child in 0..CHILDREN {
+            agent.take(&status(&child.to_string(), "running")).unwrap();
+        }
+        agent.take(&status("0", "running")).unwrap();
+        let over = agent.take(&status("one more", "running"));
+        assert_eq!(over.unwrap_err().limit, CHILDREN as u64);
     }
 }

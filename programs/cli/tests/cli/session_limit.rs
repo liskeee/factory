@@ -1,9 +1,11 @@
+use std::thread;
 use std::time::Duration;
 
 use workflow::StepEnd;
 
-use crate::executor::{show_until, show_work_until};
-use crate::support::{Factory, passed, question, read};
+use crate::executor::{origin, scene_of, show_until, show_work_until, wait_for_file};
+use crate::lifecycle::{assert_built_at_once, held, let_go};
+use crate::support::{Factory, passed, question};
 
 // a harness of the owner that runs one session at a time
 pub const SOLO: &str = r#"{"name": "solo", "title": "Solo", "program": "solo", "login": [],
@@ -93,7 +95,7 @@ w3  bookshop  quick  solo  waiting for a free place on solo at Build
     );
     let shown = factory.ok(&["--json", "work", "show", "w2"]);
     assert!(
-        shown.contains(r#""status":{"state":"waiting-for-place","step":"Build","harness":"solo"}"#),
+        shown.contains(r#""status":{"harness":"solo","state":"waiting-for-place","step":"Build"}"#),
         "{shown}"
     );
     let harness = factory.ok(&["harness", "show", "solo"]);
@@ -377,6 +379,51 @@ fn three_sessions_of_a_built_in_harness_run_at_once_and_a_fourth_work_waits() {
 }
 
 #[test]
+fn an_engine_that_starts_again_begins_no_session_beside_one_that_the_engine_before_it_left() {
+    let Some(mut factory) = Factory::start_processes("session-limit-lost-engine") else {
+        return;
+    };
+    origin(&factory, "api", "alert.rs");
+    set_up(&factory);
+    factory.ok(&["harness", "limit", "stand-in", "1"]);
+    // The harness of w1 holds a lock until it has ended, by itself or by force, and takes a moment to end once the test lets
+    // it go.
+    let ends_slowly = r#"exec 4> "$scenes/alive"
+flock 4
+touch "$scenes/runs"
+while [ ! -e "$scenes/go" ]; do sleep 0.05; done
+sleep 1
+"#;
+    scene_of(&factory, "w1", 1, ends_slowly);
+    let looks = r#"flock --nonblock "$STAND_IN_SCENES/w1/alive" true || touch "$scenes/beside""#;
+    scene_of(&factory, "w2", 1, &format!("{looks}\n{}", held()));
+
+    factory.note("The stand-in harness runs one session at a time: that of w1 runs, and w2 waits.");
+    factory.ok(&filing("quick", "stand-in", false));
+    wait_for_file(&factory, "w1/runs");
+    factory.ok(&filing("quick", "stand-in", false));
+
+    factory.note("The owner ends w1, and the engine is killed while the executor still ends its session. The next engine gives the place to w2, whose session begins once that of w1 is gone.");
+    factory.ok(&["work", "end", "w1"]);
+    factory.kill("factory-engine");
+    factory.start_again("factory-engine");
+    let ordered = (0..500).any(|_| {
+        thread::sleep(Duration::from_millis(20));
+        let status = factory.ok(&["executor", "status"]);
+        status.contains("session w2 Build, ")
+    });
+    assert!(ordered, "{}", factory.ok(&["executor", "status"]));
+    let show = factory.ok(&["work", "show", "w2"]);
+    assert!(show.contains("status: running Build\n"), "{show}");
+    let_go(&factory, "w1");
+    wait_for_file(&factory, "w2/runs");
+    let beside = factory.path("scenes/w2/beside");
+    assert!(!beside.exists(), "w2 runs beside w1");
+    let_go(&factory, "w2");
+    assert_built_at_once(&factory, "w2");
+}
+
+#[test]
 fn a_session_limit_the_owner_sets_holds_at_once_for_the_works_that_wait() {
     let factory = Factory::start("session-limit-set");
     set_up(&factory);
@@ -468,10 +515,6 @@ fn a_session_limit_the_owner_sets_holds_at_once_for_the_works_that_wait() {
     assert!(stand_in.faults().is_empty());
 }
 
-fn events(factory: &Factory) -> String {
-    read(&factory.path("data/factory/workspace/events.jsonl"))
-}
-
 #[test]
 fn a_session_limit_the_owner_set_stays_in_the_store_until_the_owner_withdraws_it() {
     let factory = Factory::start("session-limit-store");
@@ -483,12 +526,12 @@ fn a_session_limit_the_owner_set_stays_in_the_store_until_the_owner_withdraws_it
             "{show}"
         );
     };
-    // the event log after the command, to which the same command adds nothing
+    // the recorded changes after the command, to which the same command adds none
     let twice = |word: &str, said: &str, limit: &str| {
         let [first, second] = [(); 2].map(|()| {
             assert_eq!(factory.ok(&["harness", "limit", "solo", word]), said);
             shows(limit);
-            events(&factory)
+            factory.changes()
         });
         assert_eq!(first, second);
         first
@@ -518,7 +561,7 @@ fn a_session_limit_the_owner_set_stays_in_the_store_until_the_owner_withdraws_it
 fn a_session_limit_that_is_no_whole_number_from_1_or_of_no_harness_is_refused() {
     let factory = Factory::start("session-limit-refused");
     set_up(&factory);
-    let recorded = events(&factory);
+    let recorded = factory.changes();
     let whole = "the session limit is a whole number from 1";
     for (words, usage) in [
         (&["0"][..], whole),
@@ -537,5 +580,5 @@ fn a_session_limit_that_is_no_whole_number_from_1_or_of_no_harness_is_refused() 
         let refused = "factory: refused (unknown-harness): no harness `kilo`\n";
         assert!(run.stderr.starts_with(refused), "{}", run.stderr);
     }
-    assert_eq!(events(&factory), recorded);
+    assert_eq!(factory.changes(), recorded);
 }

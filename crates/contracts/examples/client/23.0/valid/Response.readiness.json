@@ -1,0 +1,1 @@
+{"ok": {"reply": "readiness", "ready": false, "checks": [{"subject": "gh", "outcome": "failed", "description": "not logged in on this machine"}]}}

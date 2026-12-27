@@ -7,7 +7,7 @@ use workflow::{StepEnd, StepOutcome};
 use crate::executor::{origin, show_work_until};
 use crate::harnesses::KILO;
 use crate::support::{
-    Factory, file, holds, not_passed, passed, proposal, question, questions, read, used,
+    Factory, file, holds, identified, not_passed, passed, proposal, question, questions, read, used,
 };
 
 const SPECIFICATION_FLOW: &str = "flow specification
@@ -159,7 +159,7 @@ fn walk_specification(factory: &Factory) {
     assert!(!answered.contains("branch: "), "{answered}");
     let shown = factory.ok(&["--json", "work", "show", "w1"]);
     assert!(
-        shown.contains(r#""branch":null,"pull_requests":[]"#),
+        shown.contains(r#""branch":null,"#) && shown.contains(r#""pull_requests":[],"#),
         "{shown}"
     );
 
@@ -598,6 +598,31 @@ fn a_limit_of_three_rounds_stops_at_the_fourth_red_and_the_owner_answers_the_sto
         Some("Plan the lint fix first.\n")
     );
 
+    factory.note("The owner changes to a flow with fewer rounds than the work has used, and then gives it two more.");
+    let short = BUILD_FLOW.replace("flow build\nrounds 3", "flow short\nrounds 1");
+    factory.write("short.flow", &short);
+    factory.ok(&["flow", "add", "short.flow"]);
+    red_round(stand_in);
+    let changed = ["work", "flow", "w1", "short", "--at", "Build", "--wait"];
+    let stopped = factory.exits(11, &changed);
+    assert!(stopped.contains("rounds used: 4 of 1"), "{stopped}");
+    red_round(stand_in);
+    red_round(stand_in);
+    let stopped = factory.exits(11, &["work", "retry", "w1", "--rounds", "2", "--wait"]);
+    assert!(stopped.contains("rounds used: 6 of 6"), "{stopped}");
+    factory.note(
+        "The owner gives more rounds than the limit can count, which leaves the limit at its top.",
+    );
+    stand_in.then("Build", question("Which lint?", "the strict one"));
+    let most = u32::MAX.to_string();
+    let waits = factory.exits(10, &["work", "retry", "w1", "--rounds", &most, "--wait"]);
+    assert!(
+        waits.contains(&format!("rounds used: 7 of {most}")),
+        "{waits}"
+    );
+    red_round(stand_in);
+    factory.exits(11, &changed);
+
     factory
         .note("The owner passes the step against its red checks, and the work walks to its end.");
     let run = factory.run(&["work", "pass", "w1", "--wait"]);
@@ -672,7 +697,7 @@ fn a_stop_refuses_the_commands_it_does_not_take_and_the_owner_ends_a_work_in_any
     assert!(no_pass.contains("takes retry, back, end"), "{no_pass}");
     refused(
         &["work", "retry", "w1", "--rounds", "2"],
-        "rounds-without-limit",
+        "(rounds-without-limit): work `w1` is not stopped at its round limit; it is now stopped Plan 1\n",
     );
     refused(
         &["work", "back", "w1", "--to", "Deploy", "--remark", "Go."],
@@ -697,7 +722,8 @@ fn a_stop_refuses_the_commands_it_does_not_take_and_the_owner_ends_a_work_in_any
             "This step did not pass and the owner runs it again; its report is steps/plan.md in the work folder."
         )
     );
-    assert_eq!(factory.ok(&["work", "end", "w1"]), "ended w1\n");
+    let ended = factory.ok(&["work", "end", "w1"]);
+    assert_eq!(identified(&ended).1, "ended w1\n");
     let show = factory.ok(&["work", "show", "w1"]);
     assert!(show.contains("status: ended by the owner\n"), "{show}");
     assert!(show.contains("  owner: end at Plan\n"), "{show}");

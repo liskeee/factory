@@ -1,8 +1,11 @@
 [package]
-name = "repositories"
+name = "factory-repositories"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[lib]
+name = "repositories"
 
 [dependencies]
 sandbox.workspace = true

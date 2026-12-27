@@ -1,18 +1,23 @@
 mod arguments;
 mod client;
+mod install;
 mod interrupt;
 mod output;
+mod receipts;
+mod restore;
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufReader, Write};
 use std::num::NonZeroU32;
+use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 use contracts::{
-    ClassEntry, Failure, Keep, Reply, RepositoryChoice, RepositorySetting, Request, Response,
-    SentFile, StatusView,
+    CLIENT, ChannelError, ClassEntry, EngineView, ExecutorView, Failure, FieldProblem, Instance,
+    Keep, Reply, RepositoryChoice, RepositorySetting, Request, RequestRefusal, Response, SentFile,
+    Service, StatusView, receive_message,
 };
 
 use arguments::Arguments;
@@ -21,6 +26,8 @@ use interrupt::Interrupt;
 const HELP: &str = "factory - the native Software Factory
 
 Entry points:
+  factory install --from <directory>        set up this machine from a local build
+  factory status                            the engine, the executor, the store and the last backup
   factory check                             the readiness of this machine
   factory pending                           decisions waiting for the owner
 
@@ -39,6 +46,13 @@ Entry points:
   factory work retry|back|pass|end <work>   answer a stop, or end a work
   factory work flow|harness <work> ...
 
+  factory engine start|stop|status|interrupt|autostart
+  factory executor start|stop|status|resume|autostart
+  factory suspend | factory resume
+  factory backup <path> | factory restore <file>
+  factory update <component>... --from <directory>
+  factory receipt show|list                 commands sent and their outcome
+
 Every command takes --json. The commands that move a work take --wait.
 ";
 
@@ -52,12 +66,47 @@ enum Plan {
         work: String,
         directory: String,
     },
+    // starts the `engine` or the `executor`
+    Start {
+        program: &'static str,
+    },
+    // stops one of the two
+    Stop {
+        program: &'static str,
+        wait: bool,
+    },
+    Interrupt,
+    // of the engine, of the executor or of both
+    ShowStatus {
+        of_engine: bool,
+        of_executor: bool,
+    },
+    ResumeExecutor,
+    Install {
+        build: String,
+    },
+    Update {
+        components: Vec<&'static str>,
+        build: String,
+    },
+    Restore {
+        file: String,
+    },
+    // of the `engine` or the `executor` at login
+    Autostart {
+        program: &'static str,
+        on: bool,
+    },
+    ShowReceipt {
+        identity: String,
+    },
+    ListReceipts,
 }
 
 // Why a command sent nothing: the owner wrote it wrong, or this program could not carry it out.
 enum Fault {
     Usage(String),
-    Failed(Failure),
+    Failed(RequestRefusal),
 }
 
 impl From<String> for Fault {
@@ -74,7 +123,13 @@ impl From<&str> for Fault {
 
 impl From<Failure> for Fault {
     fn from(failure: Failure) -> Fault {
-        Fault::Failed(failure)
+        Fault::Failed(failure.into())
+    }
+}
+
+impl From<RequestRefusal> for Fault {
+    fn from(refusal: RequestRefusal) -> Fault {
+        Fault::Failed(refusal)
     }
 }
 
@@ -92,27 +147,33 @@ fn main() -> ExitCode {
     }
     let mut arguments = Arguments::new(words);
     let json = arguments.flag("--json");
-    let done = match not_utf8 {
-        Some(argument) => Err(Fault::Usage(format!(
+    // that of a command that changes the store, once it has left this program
+    let mut identity = None;
+    let done = match (Instance::from_env(), not_utf8) {
+        (Err(refused), _) => Err(client::local(refused).into()),
+        (_, Some(argument)) => Err(Fault::Usage(format!(
             "the argument `{}` is not UTF-8",
             argument.to_string_lossy()
         ))),
-        None if arguments.is_empty() => output::write(HELP.as_bytes())
-            .map(|()| ExitCode::SUCCESS)
-            .map_err(Fault::Failed),
-        None => plan(&mut arguments).and_then(|plan| Ok(run(plan, json)?)),
+        _ if arguments.is_empty() => output::write(HELP.as_bytes())
+            .map(|_| ExitCode::SUCCESS)
+            .map_err(Fault::from),
+        (Ok(instance), _) => {
+            plan(&mut arguments).and_then(|plan| Ok(run(&instance, plan, &mut identity, json)?))
+        }
     };
     match done {
         Ok(code) => code,
         Err(Fault::Usage(usage)) => {
             // a failure that cannot be written, to either stream, is told by the status alone
             if json {
-                let _ = output::json(&Response::Refused(Failure {
+                let failure = Failure {
                     code: "usage".into(),
                     description: usage,
                     retry_safe: false,
                     problems: Vec::new(),
-                }));
+                };
+                let _ = output::json(&Response::Refused(failure.into()), None);
             } else {
                 let _ = write!(io::stderr(), "factory: {usage}\n\n{HELP}");
             }
@@ -125,7 +186,7 @@ fn main() -> ExitCode {
                 1
             };
             if json {
-                let _ = output::json(&Response::Refused(failure));
+                let _ = output::json(&Response::Refused(failure), identity.as_deref());
             } else {
                 let _ = writeln!(
                     io::stderr(),
@@ -192,11 +253,7 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
             match action.as_str() {
                 "program" => {
                     let harness = arguments.word("a harness")?;
-                    let path = arguments.word("the location of its program")?;
-                    let path = std::path::absolute(&path)
-                        .ok()
-                        .and_then(|path| path.to_str().map(str::to_string))
-                        .ok_or_else(|| format!("`{path}` cannot be made an absolute path"))?;
+                    let path = absolute(&arguments.word("the location of its program")?)?;
                     let done = format!("set the program of {harness} to {path}");
                     send(Request::NameHarnessProgram { harness, path }, done)
                 }
@@ -327,7 +384,90 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
             }
         }
         "work" => work_plan(arguments)?,
+        "engine" => {
+            let action = arguments.word("start, stop, status, interrupt or autostart")?;
+            match action.as_str() {
+                "start" => Plan::Start { program: "engine" },
+                "stop" => Plan::Stop {
+                    program: "engine",
+                    wait: arguments.flag("--wait"),
+                },
+                "status" => Plan::ShowStatus {
+                    of_engine: true,
+                    of_executor: false,
+                },
+                "interrupt" => Plan::Interrupt,
+                "autostart" => autostart_plan(arguments, "engine")?,
+                other => return Err(format!("unknown action `engine {other}`").into()),
+            }
+        }
+        "executor" => {
+            let action = arguments.word("start, stop, status, resume or autostart")?;
+            match action.as_str() {
+                "start" => Plan::Start {
+                    program: "executor",
+                },
+                "stop" => Plan::Stop {
+                    program: "executor",
+                    wait: arguments.flag("--wait"),
+                },
+                "status" => Plan::ShowStatus {
+                    of_engine: false,
+                    of_executor: true,
+                },
+                "resume" => Plan::ResumeExecutor,
+                "autostart" => autostart_plan(arguments, "executor")?,
+                other => return Err(format!("unknown action `executor {other}`").into()),
+            }
+        }
+        "install" => Plan::Install {
+            build: arguments.option("--from").ok_or("install needs --from")?,
+        },
+        "update" => {
+            let build = arguments.option("--from").ok_or("update needs --from")?;
+            let what = "cli, engine or executor";
+            let mut components = Vec::new();
+            for word in std::iter::once(arguments.word(what)?).chain(arguments.words()) {
+                let known = install::COMPONENTS.into_iter().find(|known| *known == word);
+                let component = known.ok_or_else(|| format!("expected {what}, found `{word}`"))?;
+                if components.contains(&component) {
+                    return Err(format!("update names {component} twice").into());
+                }
+                components.push(component);
+            }
+            Plan::Update { components, build }
+        }
+        "status" => Plan::ShowStatus {
+            of_engine: true,
+            of_executor: true,
+        },
+        "backup" => {
+            let path = absolute(&arguments.word("a path")?)?;
+            send(Request::Backup { path }, String::new())
+        }
+        "restore" => Plan::Restore {
+            file: arguments.word("a backup file")?,
+        },
+        "receipt" => {
+            let action = arguments.word("show or list")?;
+            match action.as_str() {
+                "show" => {
+                    let identity = arguments.word("a command identity")?;
+                    if !contracts::is_identity(&identity) {
+                        return Err(format!(
+                            "`{identity}` is no command identity, which has 32 lowercase hexadecimal digits"
+                        )
+                        .into());
+                    }
+                    Plan::ShowReceipt { identity }
+                }
+                "list" => Plan::ListReceipts,
+                other => return Err(format!("unknown action `receipt {other}`").into()),
+            }
+        }
         "check" => send(Request::CheckReadiness, String::new()),
+        "suspend" => send(Request::Suspend, "suspended factory work".into()),
+        "resume" => send(Request::Resume, "resumed factory work".into()),
         "pending" => {
             let project = arguments.option("--project");
             send(Request::Pending { project }, String::new())
@@ -385,6 +525,25 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
     };
     arguments.finish()?;
     Ok(plan)
+}
+
+fn autostart_plan(arguments: &mut Arguments, program: &'static str) -> Result<Plan, Fault> {
+    let on = match arguments.word("on or off")?.as_str() {
+        "on" => true,
+        "off" => false,
+        other => return Err(format!("autostart takes on or off, not `{other}`").into()),
+    };
+    Ok(Plan::Autostart { program, on })
+}
+
+// the path for a program that has another working directory
+fn absolute(word: &str) -> Result<String, Failure> {
+    let path = std::path::absolute(word).map_err(|error| error.to_string());
+    let path = path.and_then(|path| {
+        let path = path.into_os_string().into_string();
+        path.map_err(|_| "its directory has a name that is not UTF-8".to_string())
+    });
+    path.map_err(|error| client::local(format!("`{word}`: {error}")))
 }
 
 // `<name>=<address>` of a repository, with the base branch `--base` gave for it
@@ -610,10 +769,10 @@ fn work_plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
         "retry" => {
             let wait = arguments.flag("--wait");
             let rounds = match arguments.option("--rounds") {
-                Some(rounds) => match rounds.parse() {
-                    Ok(rounds) if rounds >= 1 => Some(rounds),
-                    _ => return Err("--rounds takes a whole number, 1 or more".into()),
-                },
+                Some(rounds) => {
+                    let rounds = rounds.parse::<NonZeroU32>();
+                    Some(rounds.map_err(|_| "--rounds takes a whole number, 1 or more")?)
+                }
                 None => None,
             };
             let work = arguments.word("a work")?;
@@ -712,11 +871,23 @@ fn skill_files(directory: &Path, prefix: &str, files: &mut Vec<SentFile>) -> Res
         if kind.is_dir() {
             skill_files(&entry.path(), &path, files)?;
         } else if kind.is_file() {
-            let content = fs::read(entry.path()).map_err(failed)?;
-            files.push(SentFile { path, content });
+            files.push(SentFile::new(path, read_file(&entry.path())?));
         }
     }
     Ok(())
+}
+
+// The content of a file that goes to the engine. One over the limit is not read.
+fn read_file(file: &Path) -> Result<Vec<u8>, Failure> {
+    let shown = file.display().to_string();
+    let failed = |error| unreadable(&shown, error);
+    if fs::metadata(file).map_err(failed)?.len() > contracts::FILE_LIMIT {
+        return Err(client::local(format!(
+            "{shown} holds more than the limit of {} bytes",
+            contracts::FILE_LIMIT
+        )));
+    }
+    fs::read(file).map_err(failed)
 }
 
 fn read_text(file: &str) -> Result<String, Failure> {
@@ -738,38 +909,115 @@ fn attachments(arguments: &mut Arguments) -> Result<Vec<SentFile>, Fault> {
         if files.iter().any(|file| file.path == name) {
             return Err(format!("two attachments are named `{name}`").into());
         }
-        let failed = |error| unreadable(&path, error);
-        // a file over the limit is not read
-        if fs::metadata(&path).map_err(failed)?.len() > contracts::FILE_LIMIT {
-            return Err(client::local(format!(
-                "{path} holds more than the limit of {} bytes",
-                contracts::FILE_LIMIT
-            ))
-            .into());
-        }
-        files.push(SentFile {
-            path: name.into(),
-            content: fs::read(&path).map_err(failed)?,
-        });
+        files.push(SentFile::new(name.into(), read_file(Path::new(&path))?));
     }
     Ok(files)
 }
 
-fn run(plan: Plan, json: bool) -> Result<ExitCode, Failure> {
+fn run(
+    instance: &Instance,
+    plan: Plan,
+    identity: &mut Option<String>,
+    json: bool,
+) -> Result<ExitCode, RequestRefusal> {
     match plan {
         Plan::Export { work, directory } => {
-            let reply = client::send(Request::ExportWork { work: work.clone() })?;
+            let reply = client::send(instance, Request::ExportWork { work: work.clone() })?;
             let Reply::Export { files } = &reply else {
-                return Err(client::unexpected(&reply));
+                return Err(client::unexpected(&reply).into());
             };
             for file in files {
                 export(&directory, &file.path, &file.content)?;
             }
-            if json {
-                output::exported(files)?;
-            } else {
-                let done = format!("exported {} files of {work} to {directory}\n", files.len());
-                output::write(done.as_bytes())?;
+            let done = format!("exported {} files of {work} to {directory}", files.len());
+            output::reply(reply, &done, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Plan::Start { program } => {
+            start(instance, program, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Plan::Stop { program, wait } => {
+            stop(instance, program, wait, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Plan::Interrupt => {
+            interrupt(instance, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Plan::ShowStatus {
+            of_engine,
+            of_executor,
+        } => {
+            let mut status = match of_engine {
+                true => engine(instance)?,
+                false => without_the_engine(None),
+            };
+            if of_executor && let Reply::Status { executor: view, .. } = &mut status {
+                *view = Some(executor(instance)?);
+            }
+            output::reply(status, "", json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Plan::ResumeExecutor => {
+            let asked = client::exchange_if_it_runs(instance, Request::ResumeExecutor)?;
+            let reply = match asked {
+                Some((reply, _)) => reply,
+                None => {
+                    contracts::end_stop_intent(&instance.state().map_err(client::local)?)?;
+                    let started = client::start(instance, "executor", Request::ShowExecutor);
+                    started.map_err(|refusal| RequestRefusal {
+                        description: format!(
+                            "the stop of the owner has ended, but {}",
+                            refusal.description
+                        ),
+                        ..refusal
+                    })?;
+                    Reply::Done
+                }
+            };
+            output::reply(reply, "resumed the executor", json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Plan::Install { build } => {
+            install::install(instance, &build)?;
+            let done = format!("installed cli, engine and executor from {build}");
+            output::reply(Reply::Done, &done, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Plan::Update { components, build } => {
+            install::update(instance, &components, &build)?;
+            let done: Vec<_> = components
+                .iter()
+                .map(|component| format!("updated {component} from {build}"))
+                .collect();
+            output::reply(Reply::Done, &done.join("\n"), json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Plan::Restore { file } => {
+            let mut done = format!("restored {file}");
+            for replaced in restore::restore(instance, &file)? {
+                done.push_str(&format!("\nthe replaced data is at {replaced}"));
+            }
+            output::reply(Reply::Done, &done, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Plan::Autostart { program, on } => {
+            install::autostart(instance, program, on)?;
+            let turned = if on { "on" } else { "off" };
+            let done = format!("turned the start of the {program} at login {turned}");
+            output::reply(Reply::Done, &done, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Plan::ShowReceipt { identity } => {
+            output::reply(receipts::show(instance, &identity)?, "", json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Plan::ListReceipts => {
+            let receipts = receipts::list(instance)?;
+            let told = receipts.clone();
+            if output::reply(Reply::Receipts { receipts }, "", json)? {
+                receipts::forget_told(instance, &told);
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -779,35 +1027,392 @@ fn run(plan: Plan, json: bool) -> Result<ExitCode, Failure> {
             wait_for,
         } => {
             let ending = matches!(request, Request::End { .. });
-            let mut reply = client::send(request)?;
-            let views = match &mut reply {
-                Reply::Harness(view) => std::slice::from_mut(&mut **view),
-                Reply::Harnesses { harnesses } => harnesses.as_mut_slice(),
-                _ => &mut [],
-            };
-            for view in views {
-                // no executor on this machine names no location
-                let asked = Request::ShowHarnessProgram {
-                    harness: view.harness.clone(),
-                };
-                if let Ok(Reply::HarnessProgram { program }) = client::send(asked) {
-                    view.program = program;
+            let moves = matches!(
+                request,
+                Request::FileWork { .. }
+                    | Request::Answer { .. }
+                    | Request::Consent { .. }
+                    | Request::Retry { .. }
+                    | Request::Back { .. }
+                    | Request::Pass { .. }
+                    | Request::End { .. }
+                    | Request::ChangeFlow { .. }
+            );
+            let reply = client::exchange(instance, request, identity)?;
+            // a stop has a plan of its own, so this is the suspension
+            let (reply, done) = match reply {
+                Reply::Stopping { sessions: 1 } => {
+                    (Reply::Done, format!("{done}: 1 session finishes its step"))
                 }
-            }
-            let Some(work) = wait_for else {
-                output::reply(&reply, &done, json)?;
-                return Ok(ExitCode::SUCCESS);
+                Reply::Stopping { sessions } => (
+                    Reply::Done,
+                    format!("{done}: {sessions} sessions finish their steps"),
+                ),
+                reply => (reply, done),
             };
-            let work = match &reply {
-                Reply::WorkFiled { work } => work.clone(),
-                _ => work,
-            };
-            let interrupt = Interrupt::block();
-            if !json {
-                output::reply(&reply, &done, json)?;
-            }
-            wait(&work, ending, &interrupt, json)
+            let identity = identity.as_deref();
+            let shown = identity.filter(|_| moves || json);
+            let told = tell(instance, reply, &done, wait_for, ending, shown, json);
+            // whatever fails from here on, the engine has carried the command out
+            told.map_err(|refusal| RequestRefusal {
+                state: identity.map(|_| "completed".into()),
+                ..refusal
+            })
         }
+    }
+}
+
+// Prints the reply to a request, with the identity of its command where that is shown, and waits for the work that a
+// command with `--wait` moves.
+fn tell(
+    instance: &Instance,
+    mut reply: Reply,
+    done: &str,
+    wait_for: Option<String>,
+    ending: bool,
+    identity: Option<&str>,
+    json: bool,
+) -> Result<ExitCode, RequestRefusal> {
+    let shown = match &mut reply {
+        Reply::Harness {
+            harness, program, ..
+        } => vec![(&*harness, program)],
+        // a line of the list shows no location
+        Reply::Harnesses { harnesses } if json => harnesses
+            .iter_mut()
+            .map(|view| (&view.harness, &mut view.program))
+            .collect(),
+        _ => Vec::new(),
+    };
+    if !shown.is_empty() {
+        let state = instance.state().map_err(client::local)?;
+        for (harness, program) in shown {
+            *program = contracts::harness_program(&state, harness);
+        }
+    }
+    let Some(work) = wait_for else {
+        output::reply_to(identity, reply, done, json)?;
+        return Ok(ExitCode::SUCCESS);
+    };
+    let work = match &reply {
+        Reply::WorkFiled { work } => work.clone(),
+        _ => work,
+    };
+    let interrupt = Interrupt::block();
+    if !json {
+        output::reply_to(identity, reply, done, json)?;
+    }
+    wait(instance, &work, ending, &interrupt, identity, json)
+}
+
+// Starts the service of the engine or of the executor where its program does not run, and waits until that is ready.
+fn start(instance: &Instance, program: &'static str, json: bool) -> Result<(), RequestRefusal> {
+    let request = match program {
+        "engine" => Request::ShowEngine,
+        _ => Request::ShowExecutor,
+    };
+    let (state, by_owner) = match client::exchange_if_it_runs(instance, request.clone())? {
+        Some((
+            Reply::Status {
+                engine: Some(engine),
+                ..
+            },
+            _,
+        )) => (Some(engine.state), false),
+        Some((Reply::Executor { executor }, _)) => {
+            (Some(executor.state), executor.stopped_by_owner)
+        }
+        Some((reply, _)) => return Err(client::unexpected(&reply).into()),
+        None => (None, false),
+    };
+    let ends = match state.as_deref() {
+        Some("stopping") => Some("engine-stopping"),
+        Some("draining") => Some(contracts::EXECUTOR_DRAINING),
+        _ => None,
+    };
+    if let Some(code) = ends {
+        let ends = Failure {
+            code: code.into(),
+            description: match by_owner {
+                // his word outlives the program, and one that is started after this end would take no work
+                true => "the executor ends once its sessions have ended, since the owner stopped it: `factory executor resume` takes that stop back and ends no session".into(),
+                false => format!(
+                    "the {program} ends once its sessions have ended: `factory engine interrupt` ends them at once, and `factory {program} start` starts it again after that"
+                ),
+            },
+            retry_safe: true,
+            problems: Vec::new(),
+        };
+        return Err(ends.into());
+    }
+    let told = match state {
+        Some(_) => format!("the {program} already runs"),
+        None => {
+            client::start(instance, program, request)?;
+            format!("started the {program}")
+        }
+    };
+    output::reply(Reply::Done, &told, json)?;
+    Ok(())
+}
+
+// Asks the engine or the executor to stop and, with `wait`, waits until its program has exited. An object of JSON is
+// written once, as the command returns. A second after a crash the service manager would start the program again, so it
+// is told of the stop wherever the program is gone, and of that of the engine at once: nothing takes it back, and a
+// second end signal changes nothing.
+// shortcut: an executor that crashes as it drains, after a stop without `wait`, is started again and takes no work, as
+// the word of the owner holds. Its service is told at its end alone, since `factory executor resume` can take back a
+// drain and no end signal; tell it at once too when a resume can take back both.
+fn stop(
+    instance: &Instance,
+    program: &'static str,
+    wait: bool,
+    json: bool,
+) -> Result<(), RequestRefusal> {
+    let of_engine = program == "engine";
+    let request = match of_engine {
+        true => Request::StopEngine,
+        false => Request::StopExecutor,
+    };
+    let asked = match client::exchange_if_it_runs(instance, request.clone()) {
+        Err(failure) if failure.code == "protocol-incompatible" => {
+            if let Some(process) = client::process(instance, &request)? {
+                return stop_service(instance, program, process, wait, json);
+            }
+            None
+        }
+        asked => asked?,
+    };
+    let service = instance.service(program).map_err(client::local)?;
+    let starts_no_more = |state: &str| match service.is_installed() {
+        true => service.stop().map_err(|said| {
+            client::local(format!(
+                "the {program} {state}, but its service may start it again: {said}"
+            ))
+        }),
+        false => Ok(()),
+    };
+    let Some((reply, connection)) = asked else {
+        if !of_engine {
+            // the next one takes no work either
+            contracts::keep_stop_intent(&instance.state().map_err(client::local)?)?;
+        }
+        starts_no_more("does not run")?;
+        if wait && service.is_installed() {
+            // one that still comes up answers nobody yet
+            until_stopped(program, &service, &Interrupt::block())?;
+        }
+        let told = format!("the {program} is not running");
+        output::reply(Reply::Done, &told, json)?;
+        return Ok(());
+    };
+    let Reply::Stopping { sessions } = reply else {
+        return Err(client::unexpected(&reply).into());
+    };
+    // The program has the stop, so from here on Ctrl-C ends the waiting alone. `systemctl` inherits the blocked signal, so
+    // the service gets the stop too.
+    // shortcut: Ctrl-C waits for the answer of the service manager, at most its limit of 30 s; end that wait too when a
+    // manager is met that takes so long
+    let interrupt = Interrupt::block();
+    if of_engine {
+        starts_no_more("stops once its sessions have ended")?;
+    }
+    if !(wait && json) {
+        let told = match (of_engine, sessions) {
+            (true, 1) => "the engine stops when 1 session has ended".into(),
+            (true, _) => format!("the engine stops when {sessions} sessions have ended"),
+            (false, 1) => "the executor drains: 1 session runs".into(),
+            (false, _) => format!("the executor drains: {sessions} sessions run"),
+        };
+        output::reply(Reply::Done, &told, json)?;
+    }
+    if wait {
+        until_closed(program, connection, &interrupt)?;
+        if !of_engine {
+            starts_no_more("does not run")?;
+        }
+        output::reply(Reply::Done, &format!("stopped the {program}"), json)?;
+    }
+    Ok(())
+}
+
+// The same for a program of another version, which takes no such request: its service ends it with the end signal.
+fn stop_service(
+    instance: &Instance,
+    program: &'static str,
+    process: i32,
+    wait: bool,
+    json: bool,
+) -> Result<(), RequestRefusal> {
+    let service = instance.service(program).map_err(client::local)?;
+    if !service.runs_as(process).map_err(client::local)? {
+        return Err(Failure {
+            code: "protocol-incompatible".into(),
+            description: format!(
+                "the {program} that runs is of another version, and its service {} did not start it: `kill {process}` stops it in its ordinary way",
+                instance.unit(program)
+            ),
+            retry_safe: true,
+            problems: Vec::new(),
+        }
+        .into());
+    }
+    let (told, runs_on) = match program {
+        "engine" => ("the engine stops when its sessions have ended", ""),
+        _ => {
+            // the signal leaves no word of the owner, and the engine would start the next one
+            contracts::keep_stop_intent(&instance.state().map_err(client::local)?)?;
+            (
+                "the executor drains: it stops when its sessions have ended",
+                "the stop of the owner holds, but the executor runs on: ",
+            )
+        }
+    };
+    let failed = |said| client::local(format!("{runs_on}{said}"));
+    service.stop().map_err(failed)?;
+    let interrupt = Interrupt::block();
+    if !(wait && json) {
+        output::reply(Reply::Done, told, json)?;
+    }
+    if wait {
+        until_stopped(program, &service, &interrupt)?;
+        output::reply(Reply::Done, &format!("stopped the {program}"), json)?;
+    }
+    Ok(())
+}
+
+// waits until a service that has its stop has ended
+fn until_stopped(program: &str, service: &Service, interrupt: &Interrupt) -> Result<(), Failure> {
+    let given_up = || interrupt.came_within(Duration::ZERO);
+    match service.stop_and_wait(given_up).map_err(client::local)? {
+        true => Ok(()),
+        false => Err(stopped_waiting(program)),
+    }
+}
+
+fn stopped_waiting(program: &str) -> Failure {
+    Failure {
+        code: "wait-interrupted".into(),
+        description: format!(
+            "stopped waiting; the command was accepted and the {program} stops once its sessions have ended"
+        ),
+        retry_safe: false,
+        problems: Vec::new(),
+    }
+}
+
+// Ends every session of the engine at once. Each session whose end is not confirmed fails the command.
+fn interrupt(instance: &Instance, json: bool) -> Result<(), RequestRefusal> {
+    let asked = client::exchange_if_it_runs(instance, Request::InterruptSessions)?;
+    let (reply, none) = match asked {
+        Some((reply, _)) => (reply, "no session runs"),
+        None => {
+            let sessions = Vec::new();
+            (Reply::Interrupted { sessions }, "the engine is not running")
+        }
+    };
+    let Reply::Interrupted { sessions } = &reply else {
+        return Err(client::unexpected(&reply).into());
+    };
+    let unconfirmed = sessions.iter().filter(|session| !session.ended);
+    let problems: Vec<_> = unconfirmed
+        .map(|session| FieldProblem {
+            code: "end-unconfirmed".into(),
+            field: None,
+            description: output::interrupted(session),
+        })
+        .collect();
+    // an object of JSON is written once, and the failure is the one that counts
+    if problems.is_empty() || !json {
+        output::reply(reply, none, json)?;
+    }
+    let of = match problems.len() {
+        0 => return Ok(()),
+        1 => "1 session".into(),
+        several => format!("{several} sessions"),
+    };
+    let unconfirmed = Failure {
+        code: "end-unconfirmed".into(),
+        description: format!("the end of {of} could not be confirmed"),
+        // the steps may have started fresh meanwhile, and one more interrupt would end those sessions too
+        retry_safe: false,
+        problems,
+    };
+    Err(unconfirmed.into())
+}
+
+// A program leaves the connection of a stop to its end, so this waits for that very program. An executor that is resumed
+// before its end refuses the stop on it, and whatever else comes there is no end of the program either.
+fn until_closed(
+    program: &str,
+    mut connection: BufReader<UnixStream>,
+    interrupt: &Interrupt,
+) -> Result<(), RequestRefusal> {
+    let heard = interrupt.until_heard(&mut connection);
+    if !heard.map_err(|error| client::local(format!("cannot wait for the {program}: {error}")))? {
+        return Err(stopped_waiting(program).into());
+    }
+    match receive_message(&CLIENT, &mut connection) {
+        Err(ChannelError::Closed | ChannelError::Io(_)) => Ok(()),
+        Err(error) => Err(client::lost(&error, false, None)),
+        Ok(Response::Refused(failure)) => Err(failure),
+        Ok(Response::Ok(reply)) => Err(client::unexpected(&reply).into()),
+    }
+}
+
+// What a program tells of itself. One that does not run and one of a version that this program cannot talk to tell
+// nothing, and it is their state and that version.
+type Told = Result<Reply, (&'static str, Option<String>)>;
+
+fn told(instance: &Instance, request: Request) -> Result<Told, RequestRefusal> {
+    match client::exchange_if_it_runs(instance, request.clone()) {
+        Ok(Some((reply, _))) => Ok(Ok(reply)),
+        Ok(None) => Ok(Err(("stopped", None))),
+        Err(failure) if failure.code == "protocol-incompatible" => {
+            let version = client::other_version(instance, &request).ok_or(failure)?;
+            Ok(Err(("running", Some(version))))
+        }
+        Err(failure) => Err(failure),
+    }
+}
+
+// the reply `status` with all that the engine knows
+fn engine(instance: &Instance) -> Result<Reply, RequestRefusal> {
+    match told(instance, Request::ShowEngine)? {
+        Ok(status @ Reply::Status { .. }) => Ok(status),
+        Ok(reply) => Err(client::unexpected(&reply).into()),
+        Err((state, version)) => Ok(without_the_engine(Some(EngineView {
+            state: state.into(),
+            version,
+        }))),
+    }
+}
+
+// the same where no engine told anything
+fn without_the_engine(engine: Option<EngineView>) -> Reply {
+    Reply::Status {
+        engine,
+        executor: None,
+        suspended: None,
+        store_bytes: None,
+        last_backup: None,
+        findings: None,
+    }
+}
+
+fn executor(instance: &Instance) -> Result<ExecutorView, RequestRefusal> {
+    match told(instance, Request::ShowExecutor)? {
+        Ok(Reply::Executor { executor }) => Ok(executor),
+        Ok(reply) => Err(client::unexpected(&reply).into()),
+        Err((state, version)) => Ok(ExecutorView {
+            state: state.into(),
+            // one that does not run runs none, and of one of another version nobody knows
+            sessions: version.is_none().then(Vec::new),
+            version,
+            stopped_by_owner: contracts::stopped_by_owner(
+                &instance.state().map_err(client::local)?,
+            ),
+        }),
     }
 }
 
@@ -827,30 +1432,44 @@ fn export(directory: &str, path: &str, content: &[u8]) -> Result<(), Failure> {
         .map_err(|error| client::local(format!("{}: {error}", target.display())))
 }
 
-fn wait(work: &str, ending: bool, interrupt: &Interrupt, json: bool) -> Result<ExitCode, Failure> {
+fn wait(
+    instance: &Instance,
+    work: &str,
+    ending: bool,
+    interrupt: &Interrupt,
+    identity: Option<&str>,
+    json: bool,
+) -> Result<ExitCode, RequestRefusal> {
     loop {
-        let reply = client::send(Request::ShowWork {
+        let shown = Request::ShowWork {
             work: work.to_string(),
-        })
-        .map_err(|failure| lost(work, failure))?;
-        let Reply::Work(view) = &reply else {
-            return Err(client::unexpected(&reply));
         };
-        if let Some(status) = exit_status(&view.status, ending) {
-            output::reply(&reply, "", json)?;
+        // a stop of the engine is the word of the owner, and this command does not undo it
+        let looked = client::look(instance, shown, interrupt);
+        let Some(reply) = looked.map_err(|refusal| lost(work, &refusal))? else {
+            break;
+        };
+        let Reply::Work { status, .. } = &reply else {
+            return Err(client::unexpected(&reply).into());
+        };
+        if let Some(status) = exit_status(status, ending) {
+            // the text has told the identity with the sentence of the command
+            output::reply_to(identity.filter(|_| json), reply, "", json)?;
             return Ok(ExitCode::from(status));
         }
         if interrupt.came_within(Duration::from_millis(20)) {
-            return Err(Failure {
-                code: "wait-interrupted".into(),
-                description: format!(
-                    "stopped waiting; the command was accepted and {work} goes on: see factory work show {work}"
-                ),
-                retry_safe: false,
-                problems: Vec::new(),
-            });
+            break;
         }
     }
+    let interrupted = Failure {
+        code: "wait-interrupted".into(),
+        description: format!(
+            "stopped waiting; the command was accepted and {work} goes on: see factory work show {work}"
+        ),
+        retry_safe: false,
+        problems: Vec::new(),
+    };
+    Err(interrupted.into())
 }
 
 fn exit_status(status: &StatusView, ending: bool) -> Option<u8> {
@@ -863,25 +1482,22 @@ fn exit_status(status: &StatusView, ending: bool) -> Option<u8> {
         | StatusView::WaitingConsent { .. }
         | StatusView::WaitingProposal { .. } => 10,
         StatusView::Stopped { .. } => 11,
-        StatusView::WaitingForExecutor { .. } | StatusView::WaitingForHarness { .. } => 12,
+        StatusView::WaitingForExecutor { .. }
+        | StatusView::WaitingForHarness { .. }
+        | StatusView::Suspended { .. } => 12,
         StatusView::Ended { cleaned: false, .. } if ending => return None,
         StatusView::Ended { outcome, .. } if outcome == "cancelled" && !ending => 13,
         StatusView::Ended { .. } => 0,
     })
 }
 
-fn lost(work: &str, failure: Failure) -> Failure {
-    if !matches!(
-        failure.code.as_str(),
-        "engine-unreachable" | "connection-lost"
-    ) {
-        return failure;
-    }
+// the failure of a look at the work, for whatever cause: the command itself was accepted
+fn lost(work: &str, refusal: &RequestRefusal) -> Failure {
     Failure {
         code: "wait-lost".into(),
         description: format!(
             "lost the engine while waiting ({}); the command was accepted: see factory work show {work}",
-            failure.description
+            refusal.description
         ),
         retry_safe: false,
         problems: Vec::new(),

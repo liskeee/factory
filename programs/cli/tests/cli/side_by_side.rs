@@ -265,7 +265,7 @@ fn ending_a_work_stops_its_session_alone_and_cleans_up_beside_the_session_of_ano
     assert!(ended.contains("status: ended by the owner\n"), "{ended}");
     let shown = factory.ok(&["--json", "work", "show", "w1"]);
     assert!(
-        shown.contains(r#""status":{"state":"ended","outcome":"cancelled","cleaned":true}"#),
+        shown.contains(r#""status":{"cleaned":true,"outcome":"cancelled","state":"ended"}"#),
         "end --wait returns once the cleanup is recorded: {shown}"
     );
     assert!(
@@ -338,14 +338,17 @@ fn every_work_that_is_ready_as_the_engine_starts_runs_its_step_with_no_command_o
     let options = factory_engine::Options {
         instance: "main".into(),
         workspace: factory.path("data/again"),
+        works: factory.path("state/factory/works"),
+        configuration: factory.path("config/factory"),
         channel: factory.path("run/again/engine.sock"),
     };
-    factory_engine::start(options, again.clone()).unwrap();
+    let engine = factory_engine::start(options, again.clone()).unwrap();
     again.of("w1").wait_running("Build");
     again.of("w2").wait_running("Build");
-    // no thread of the scenario runs on
-    stand_in.release();
+    // it writes in the root of the scenario no more
     again.release();
+    engine.stop();
+    engine.wait().unwrap();
 }
 
 #[test]
@@ -587,12 +590,14 @@ fn a_cleanup_whose_thread_dies_is_recorded_as_one_that_did_not_finish() {
     factory.exits(10, &filing("quick", "Add price alerts.", true));
 
     factory.note("The owner ends the work, and the thread of its cleanup dies.");
-    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
-    assert!(
-        ended.contains(
-            "status: ended by the owner\ncleanup left: the cleanup did not finish: the stand-in died at the cleanup of w1\n"
-        ),
-        "{ended}"
-    );
+    factory.exits(0, &["work", "end", "--wait", "w1"]);
+    let left = "cleanup left: the cleanup did not finish: the stand-in died at the cleanup of w1\n";
+    show_until(&factory, &format!("status: ended by the owner\n{left}"));
+    // nobody knows whether the executor removed the files, so it was asked for them once more
+    let recorded = factory.changes();
+    let cleanups = recorded
+        .lines()
+        .filter(|line| line.contains("work-cleaned-up"));
+    assert_eq!(cleanups.count(), 2, "{recorded}");
     assert_eq!(stand_in.faults(), NO_FAULTS);
 }

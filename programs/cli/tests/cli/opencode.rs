@@ -26,7 +26,7 @@ fn harness() -> Option<Harness> {
 
 fn start(name: &str) -> Option<Factory> {
     let harness = harness()?;
-    let factory = Factory::start_processes(name)?;
+    let factory = throwaway::start(name)?;
     let location = harness.release.display().to_string();
     factory.ok(&["harness", "program", HARNESS, &location]);
     prepare(&factory, "OpenCode");
@@ -97,7 +97,7 @@ fn a_reminder_reaches_a_running_session_after_its_turn_ends() {
         "once",
         "Spawn one subagent and ask it to list the files of the repository tiny; wait for its answer. \
          Write the names it reports to steps/files.md. Then end your turn without writing the result file \
-         and wait, because the factory sends you one more message.",
+         and wait until the factory sends you a message that says that the result file is missing.",
     );
     let (engine, executor) = logs(&factory);
     assert!(

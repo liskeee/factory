@@ -95,6 +95,26 @@ impl std::fmt::Display for HostingError {
     }
 }
 
+// What a repository on the hosting holds under the names of the branches of works.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Published {
+    // each branch with the commit at its tip
+    pub branches: Vec<(String, String)>,
+    pub pull_requests: Vec<PublishedPullRequest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedPullRequest {
+    pub branch: String,
+    pub number: u64,
+    pub url: String,
+    // the time it was opened, as `2026-12-01T10:15:00Z`
+    pub opened: String,
+}
+
+// why the cleanup of a work that had ended in a restored backup leaves the hosting as it is
+const NOT_AGAIN: &str = "the backup that was restored does not say whether this cleanup ran, and it runs no second time";
+
 pub trait Hosting {
     fn find_pull_request(
         &self,
@@ -123,8 +143,8 @@ pub trait Hosting {
         number: u64,
         commit: &str,
     ) -> Result<(), HostingError>;
-    // the commit at the tip of the base branch
-    fn base_commit(&self, repository: &HostedRepository) -> Result<String, HostingError>;
+    // the commit at the tip of the branch of this name
+    fn tip(&self, repository: &HostedRepository, branch: &str) -> Result<String, HostingError>;
     // a log of a red check that fails for a while fails the read, but the `last` read leaves a sentence in its place
     fn checks(
         &self,
@@ -145,7 +165,7 @@ pub trait Hosting {
 pub trait Publisher {
     fn push(
         &mut self,
-        work: &str,
+        request: &StepRequest,
         repository: &HostedRepository,
         commit: &str,
     ) -> Result<Result<(), HostingError>, String>;
@@ -171,6 +191,24 @@ impl Budget {
     pub fn spend(&self, resets_at: u64) {
         self.opens_at
             .fetch_max(resets_at.saturating_add(1), Ordering::SeqCst);
+    }
+
+    // The answer of the hosting, which is asked for nothing while the budget is spent.
+    // shortcut: a call of several requests looks at the budget before the first one alone, so one on its way as another
+    // work finds it spent goes on until the hosting refuses it too; look before each one once a limit lets some pass
+    pub fn answered<T>(
+        &self,
+        now: &dyn Fn() -> u64,
+        call: impl FnOnce() -> Result<T, HostingError>,
+    ) -> Result<T, HostingError> {
+        if let Some(resets_at) = self.spent(now()) {
+            return Err(HostingError::Spent { resets_at });
+        }
+        let answer = call();
+        if let Err(HostingError::Spent { resets_at }) = answer {
+            self.spend(resets_at);
+        }
+        answer
     }
 }
 
@@ -239,6 +277,7 @@ impl<H: Hosting, P: Publisher> Operations<'_, H, P> {
         work: &str,
         repositories: &[StepRepository],
         cancelled: bool,
+        before_restore: bool,
     ) -> Vec<String> {
         let mut left = Vec::new();
         for repository in repositories {
@@ -253,7 +292,12 @@ impl<H: Hosting, P: Publisher> Operations<'_, H, P> {
                     hosted.branch, hosted.name
                 )
             };
-            let pull = match self.answered(|hosting| own(hosting, &target)) {
+            let found = match before_restore {
+                // what stands there now may be what the owner made since
+                true => Err(HostingError::Refused(NOT_AGAIN.into())),
+                false => self.answered(|hosting| own(hosting, &target)),
+            };
+            let pull = match found {
                 Ok(pull) => pull,
                 Err(error) => {
                     // one may be open that no step recorded, and a step that ended before its push left no branch
@@ -322,22 +366,12 @@ impl<H: Hosting, P: Publisher> Operations<'_, H, P> {
         }))
     }
 
-    // The answer of the hosting, which is asked for nothing while the budget is spent. A failure is the caller's, who
-    // ends the turn with `failed`.
-    // shortcut: a call of several requests looks at the budget before the first one alone, so one on its way as another
-    // work finds it spent goes on until the hosting refuses it too; look before each one once a limit lets some pass
+    // A failure is the caller's, who ends the turn with `failed`.
     fn answered<T>(
         &self,
         call: impl FnOnce(&H) -> Result<T, HostingError>,
     ) -> Result<T, HostingError> {
-        if let Some(resets_at) = self.budget.spent((self.now)()) {
-            return Err(HostingError::Spent { resets_at });
-        }
-        let answer = call(self.hosting);
-        if let Err(HostingError::Spent { resets_at }) = answer {
-            self.budget.spend(resets_at);
-        }
-        answer
+        self.budget.answered(self.now, || call(self.hosting))
     }
 
     fn refused(&self, hosted: &HostedRepository, refusal: &str) -> StepEnd {
@@ -444,7 +478,19 @@ impl<H: Hosting, P: Publisher> Operations<'_, H, P> {
                     return Ok(closed(hosted));
                 }
                 existing => {
-                    let pushed = self.publisher.push(&request.work, hosted, &target.commit)?;
+                    let pushed = match self.publisher.push(request, hosted, &target.commit)? {
+                        // refused too by a machine that lost the commit, also where the branch holds it already
+                        Err(HostingError::Refused(refusal)) => {
+                            match self.answered(|hosting| hosting.tip(hosted, &hosted.branch)) {
+                                Ok(tip) if tip == target.commit => Ok(()),
+                                Ok(_) | Err(HostingError::Refused(_)) => {
+                                    Err(HostingError::Refused(refusal))
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                        pushed => pushed,
+                    };
                     if let Err(error) = pushed {
                         return Ok(self.failed(hosted, &error));
                     }
@@ -833,7 +879,7 @@ impl<H: Hosting, P: Publisher> Operations<'_, H, P> {
         hosted: &HostedRepository,
         pull: &PullRequest,
     ) -> Result<(FileEntry, Conflict), HostingError> {
-        let commit = self.answered(|hosting| hosting.base_commit(hosted))?;
+        let commit = self.answered(|hosting| hosting.tip(hosted, &hosted.base))?;
         let report = FileEntry {
             path: format!("conflicts/{}.md", hosted.name),
             content: format!(
@@ -995,6 +1041,8 @@ mod tests {
         earlier: Vec<PullRequest>,
         merges: RefCell<Vec<(String, String)>>,
         merge_answers: RefCell<VecDeque<Result<(), HostingError>>>,
+        // the commit at the tip of the branch of the work, where that is there before any push
+        tip: Option<String>,
         // the hosting acted although its answer says otherwise
         answer_lost: bool,
         // the request that fails for a while, the one that is refused and the one that meets the spent budget, counted
@@ -1150,9 +1198,13 @@ mod tests {
             answer
         }
 
-        fn base_commit(&self, _: &HostedRepository) -> Result<String, HostingError> {
+        fn tip(&self, repository: &HostedRepository, name: &str) -> Result<String, HostingError> {
             self.reached()?;
-            Ok(BASE.into())
+            let tip = match name == repository.base {
+                true => Some(BASE.into()),
+                false => self.tip.clone(),
+            };
+            tip.ok_or_else(|| HostingError::Refused("404 at the branch".into()))
         }
 
         fn delete_branch(&self, repository: &HostedRepository) -> Result<(), HostingError> {
@@ -1185,7 +1237,7 @@ mod tests {
     impl Publisher for FakePublisher {
         fn push(
             &mut self,
-            _: &str,
+            _: &StepRequest,
             repository: &HostedRepository,
             commit: &str,
         ) -> Result<Result<(), HostingError>, String> {
@@ -1214,6 +1266,7 @@ mod tests {
     fn request(operation: Operation, description: Option<&str>) -> StepRequest {
         StepRequest {
             work: "w1".into(),
+            filed_at: 1,
             project: "shop".into(),
             harness: "harness".into(),
             configuration: None,
@@ -1224,6 +1277,7 @@ mod tests {
             visit: 2,
             start: Start::First,
             start_reason: StartReason::Round,
+            sessions: Vec::new(),
             waited: Duration::ZERO,
             reason: None,
             answered: Vec::new(),
@@ -1826,6 +1880,40 @@ mod tests {
         assert!(refusal(&end).contains("protected branch"), "{end:?}");
         assert!(hosting.opened.borrow().is_empty());
         assert!(hosting.told.borrow().is_empty(), "the state names it");
+    }
+
+    #[test]
+    fn a_refused_push_stops_no_work_whose_branch_holds_the_commit_already() {
+        let refused_push = || FakePublisher {
+            answers: VecDeque::from([Err(HostingError::Refused("lost".into()))]),
+            ..FakePublisher::default()
+        };
+        let step = request(Operation::OpenPullRequest, Some("Title\n"));
+        for (existing, opened) in [(Some(open(COMMIT)), 0), (None, 1)] {
+            let hosting = FakeHosting {
+                existing: RefCell::new(existing),
+                tip: Some(COMMIT.into()),
+                ..FakeHosting::default()
+            };
+            let end = run(&hosting, &mut refused_push(), 0, &step);
+            assert_eq!(verdict(&end), &PASSED);
+            assert_eq!(hosting.opened.borrow().len(), opened);
+        }
+        // a branch that is not there, and one at another commit
+        for tip in [None, Some(BASE.into())] {
+            let hosting = FakeHosting {
+                tip,
+                ..FakeHosting::default()
+            };
+            let end = run(&hosting, &mut refused_push(), 0, &step);
+            assert_eq!(refusal(&end), "lost (repository api)");
+            assert!(hosting.opened.borrow().is_empty());
+        }
+        let hosting = FakeHosting {
+            fails_at: Some(2),
+            ..FakeHosting::default()
+        };
+        cut(&hosting, &mut refused_push(), &step, "502 at 2");
     }
 
     #[test]
@@ -3265,7 +3353,7 @@ mod tests {
             branch: BRANCH,
             log: &|_, _| {},
         }
-        .clean_up(&request.work, &request.repositories, cancelled)
+        .clean_up(&request.work, &request.repositories, cancelled, false)
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
@@ -148,9 +149,13 @@ fn a_session_reads_and_writes_only_its_grants() {
     fs::write(root.path("input/brief.md"), "input\n").unwrap();
     fs::write(root.path("host-secret"), "a host secret\n").unwrap();
     let host_home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+    // as a program of the factory that serves the machine, whose user the session runs as
+    let _served = contracts::bind_private(&root.path("channels/engine.sock")).unwrap();
     let script = format!(
         r#"test -e {secret} && echo host-file-visible || echo host-file-hidden
 test -e {host_home} && echo host-home-visible || echo host-home-hidden
+test -e {channels} && echo channels-visible || echo channels-hidden
+find / \( -path /proc -o -path /usr \) -prune -o -print 2>/dev/null | while read -r place; do [ -S "$place" ] && echo "socket $place"; done
 cat /factory/input/brief.md
 printf changed > /factory/input/brief.md 2>/dev/null && echo input-written || echo input-refused
 cat /factory/handed
@@ -159,7 +164,8 @@ for directory in /factory/work /home/session /tmp; do printf session > $director
 printf x > /usr/probe 2>/dev/null && echo system-written || echo system-refused
 printf x > /probe 2>/dev/null && echo root-written || echo root-refused
 ls /"#,
-        secret = root.path("host-secret").display()
+        secret = root.path("host-secret").display(),
+        channels = root.path("channels").display()
     );
     let mut execution = session(&root, &script);
     execution.files = vec![("from memory\n".into(), "/factory/handed".into())];
@@ -169,6 +175,7 @@ ls /"#,
     for line in [
         "host-file-hidden",
         "host-home-hidden",
+        "channels-hidden",
         "input\n",
         "input-refused",
         "from memory\n",
@@ -181,6 +188,11 @@ ls /"#,
     ] {
         assert!(output.contains(line), "{line} in {output}");
     }
+    let sockets: Vec<_> = output
+        .lines()
+        .filter(|line| line.starts_with("socket "))
+        .collect();
+    assert_eq!(sockets, ["socket /factory/run/mediator.sock"], "{output}");
     assert_eq!(read(&root.path("input/brief.md")), "input\n");
     assert_eq!(read(&root.path("work/probe")), "session");
     assert_eq!(read(&root.path("home/probe")), "session");
@@ -338,7 +350,12 @@ ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -o
         output.contains("direct -> exit 7") || output.contains("direct -> exit 6"),
         "{output}"
     );
-    assert!(output.contains("https git -> "), "{output}");
+    // GitHub turns the anonymous Git of a busy address away at times, and that answer crossed the mediator too
+    let answers = ["https git -> ", "The requested URL returned error: "];
+    assert!(
+        answers.iter().any(|answer| output.contains(answer)),
+        "{output}"
+    );
     assert!(output.contains("Permission denied (publickey)"), "{output}");
     let log = root.mediator_log();
     for target in ["registry.npmjs.org:443", "github.com:443", "github.com:22"] {
@@ -562,6 +579,19 @@ fn a_mediator_that_is_not_ready_starts_no_session_and_says_so_by_its_type() {
     assert_eq!(sandbox::not_ready(&error), Some(Role::Mediator), "{error}");
     assert!(sandbox::not_ready(&std::io::Error::other(error.to_string())).is_none());
     assert!(!root.path("work/ran").exists());
+}
+
+#[test]
+fn a_session_runs_where_the_socket_of_its_mediator_has_a_path_that_is_not_utf_8() {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(root) = root("mediator-not-utf-8") else {
+        return;
+    };
+    let mut execution = session(&root, "true");
+    let runtime = root.0.join(OsStr::from_bytes(b"run-\xe9"));
+    execution.mediation.as_mut().unwrap().runtime = runtime;
+    let (ended, output) = run("mediator-not-utf-8", &root, &execution);
+    assert_eq!(ended.exit, Exit::Code(0), "{output}");
 }
 
 #[test]

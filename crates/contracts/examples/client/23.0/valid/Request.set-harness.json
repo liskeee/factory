@@ -1,0 +1,1 @@
+{"command": "set-harness", "project": "bookshop", "harness": "codex", "checking_harness": "claude-code"}

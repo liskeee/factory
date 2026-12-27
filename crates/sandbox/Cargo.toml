@@ -1,8 +1,11 @@
 [package]
-name = "sandbox"
+name = "factory-sandbox"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[lib]
+name = "sandbox"
 
 [dependencies]
 libc.workspace = true

@@ -1,0 +1,1 @@
+{"command": "file-work", "project": "bookshop", "flow": "build", "harness": "codex", "earlier": "w1", "repositories": [{"name": "api", "writable": true, "base": "hotfix"}, {"name": "web", "writable": false}], "request": "Add price alerts."}

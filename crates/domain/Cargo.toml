@@ -1,8 +1,11 @@
 [package]
-name = "domain"
+name = "factory-domain"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[lib]
+name = "domain"
 
 [dependencies]
 serde.workspace = true

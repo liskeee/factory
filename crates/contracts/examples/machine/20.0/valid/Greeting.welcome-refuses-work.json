@@ -1,0 +1,1 @@
+{"welcome": {"component": "factory-executor", "version": "0.3.0", "requires": ">=0.3.0 <1.0.0", "protocol": {"major": 20, "minor": 0}, "capabilities": ["one"], "refuses_work": "executor-stopped"}}

@@ -177,7 +177,8 @@ fn machine_login() -> String {
 fn start(scenario: &str, limit: &str, base: Option<&str>) -> Option<Run25> {
     let sandbox = Sandbox::from_env(scenario)?;
     let factory = Factory::start_instance(
-        &format!("hosting-{scenario}"),
+        // short for the same reason as the name of the instance, also where the root stands in /var/tmp
+        &format!("gh-{scenario}"),
         Some(&sandbox.instance),
         &[("GH_CONFIG_DIR", machine_login())],
         &[
@@ -284,6 +285,15 @@ git commit --quiet --message 'add a greeting'
 {PASSED}"#,
         if fail { "touch FAIL" } else { "" }
     )
+}
+
+#[test]
+fn a_helper_that_the_git_of_a_scenario_asks_finds_the_login_of_this_machine() {
+    let factory = Factory::without_programs("gh-login");
+    // where `gh` looks for it, in the words of a helper of Git
+    let place = r#"alias.place=!echo "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}""#;
+    let found = factory.git(".", &["-c", place, "place"]);
+    assert_eq!(found.trim_end(), machine_login());
 }
 
 #[test]

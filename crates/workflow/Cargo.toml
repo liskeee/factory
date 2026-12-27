@@ -1,8 +1,11 @@
 [package]
-name = "workflow"
+name = "factory-workflow"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+
+[lib]
+name = "workflow"
 
 [dependencies]
 domain.workspace = true

@@ -82,8 +82,13 @@ impl StandInSession {
 
 impl HarnessSession for StandInSession {
     fn observe(&mut self) -> io::Result<Observation> {
+        let mut heard = Instant::now();
         loop {
-            match self.lines.recv_timeout(self.silence) {
+            let line = self.lines.recv_timeout(POLL);
+            if line.is_ok() {
+                heard = Instant::now();
+            }
+            match line {
                 Ok(Ok(line)) if line.trim_end() == TURN_ENDED => {
                     return Ok(Observation::TurnEnded);
                 }
@@ -101,8 +106,18 @@ impl HarnessSession for StandInSession {
                     }
                 }
                 Ok(Err(error)) => return Err(error),
-                Err(RecvTimeoutError::Timeout) => return Ok(Observation::Silent),
-                Err(RecvTimeoutError::Disconnected) => return Ok(ended(self.isolated.wait()?)),
+                Err(RecvTimeoutError::Timeout) if heard.elapsed() > self.silence => {
+                    return Ok(Observation::Silent);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => match self.isolated.try_wait()? {
+                    Some(end) => return Ok(ended(end)),
+                    // it closed its output and still runs
+                    None => thread::sleep(POLL),
+                },
+            }
+            if self.isolated.stop_asked() {
+                return Ok(Observation::StopAsked);
             }
         }
     }

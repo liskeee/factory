@@ -251,7 +251,7 @@ fn a_work_at_an_operation_says_that_it_waits_for_the_spent_request_budget_and_un
     let shown = factory.ok(&["--json", "work", "show", "w1"]);
     assert!(
         shown.contains(
-            r#""status":{"state":"waiting-for-budget","step":"open-pull-request","resets_at":4102444800}"#
+            r#""status":{"resets_at":4102444800,"state":"waiting-for-budget","step":"open-pull-request"}"#
         ),
         "{shown}"
     );

@@ -4,7 +4,10 @@ use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use workflow::{Checks, HostedRepository, Hosting, HostingError, PullRequest, PullState};
+use workflow::{
+    Checks, HostedRepository, Hosting, HostingError, Published, PublishedPullRequest, PullRequest,
+    PullState,
+};
 
 const API: &str = "https://api.github.com";
 const LOG_LINES: usize = 80;
@@ -91,6 +94,51 @@ impl GitHub {
             });
         }
         judged(method, path, answer, now())
+    }
+
+    // Every branch of the repository below its `branch`, as `factory/main/w1` is below `factory/main`, and each pull
+    // request that was opened from one at the time `since`, written as `2026-12-01T10:15:00Z`, or later.
+    pub fn published(
+        &self,
+        repository: &HostedRepository,
+        since: &str,
+    ) -> Result<Published, HostingError> {
+        let Checked { slug, branch, .. } = checked(repository)?;
+        let below = format!("{}/", repository.branch);
+        let list = format!("/repos/{slug}/git/matching-refs/heads/{branch}?");
+        let branches = self.listed(&list, |_| true)?;
+        // the newest first, so the list ends at the first one that is older
+        let list = format!("/repos/{slug}/pulls?state=all&sort=created&direction=desc&");
+        let pulls = self.listed(&list, |last| opened(last) >= since)?;
+        Ok(Published {
+            branches: branches_of(&branches, &below),
+            pull_requests: pulls_of(&pulls, &below, since),
+        })
+    }
+
+    // the entries of a list, page by page while the hosting names a next one and the last entry is `wanted`
+    fn listed(
+        &self,
+        path: &str,
+        wanted: impl Fn(&Value) -> bool,
+    ) -> Result<Vec<Value>, HostingError> {
+        let mut entries = Vec::new();
+        for page in 1.. {
+            let path = format!("{path}per_page=100&page={page}");
+            let answer = self.call("GET", &path, None)?;
+            let Value::Array(listed) = answer.json()? else {
+                let told = "the hosting answered no list".into();
+                return Err(HostingError::Transient(told));
+            };
+            entries.extend(listed);
+            let next = answer
+                .header("link")
+                .is_some_and(|link| link.contains("rel=\"next\""));
+            if !next || !entries.last().is_some_and(&wanted) {
+                break;
+            }
+        }
+        Ok(entries)
     }
 
     fn log_of(&self, slug: &str, job: u64, last: bool) -> Result<String, HostingError> {
@@ -185,12 +233,12 @@ impl Hosting for GitHub {
         .map(|_| ())
     }
 
-    fn base_commit(&self, repository: &HostedRepository) -> Result<String, HostingError> {
-        let base = HostedRepository {
-            branch: repository.base.clone(),
+    fn tip(&self, repository: &HostedRepository, branch: &str) -> Result<String, HostingError> {
+        let named = HostedRepository {
+            branch: branch.into(),
             ..repository.clone()
         };
-        let Checked { slug, branch, .. } = checked(&base)?;
+        let Checked { slug, branch, .. } = checked(&named)?;
         let answer = self.call(
             "GET",
             &format!("/repos/{slug}/git/ref/heads/{branch}"),
@@ -296,6 +344,37 @@ impl Hosting for GitHub {
         let path = format!("/repos/{slug}/git/refs/heads/{branch}");
         deleted(self.call("DELETE", &path, None))
     }
+}
+
+fn opened(pull: &Value) -> &str {
+    pull["created_at"].as_str().unwrap_or_default()
+}
+
+// The hosting lists every name that begins as the one asked for, that of another instance too.
+fn branches_of(references: &[Value], below: &str) -> Vec<(String, String)> {
+    let branch = |reference: &Value| {
+        let name = reference["ref"].as_str()?.strip_prefix("refs/heads/")?;
+        let commit = reference["object"]["sha"].as_str()?;
+        let below = name.starts_with(below);
+        below.then(|| (name.into(), commit.into()))
+    };
+    references.iter().filter_map(branch).collect()
+}
+
+fn pulls_of(pulls: &[Value], below: &str, since: &str) -> Vec<PublishedPullRequest> {
+    let pull = |pull: &Value| {
+        let branch = pull["head"]["ref"].as_str()?;
+        // anyone may open one from a branch of this name in a copy of the repository
+        let own = pull["head"]["repo"]["full_name"] == pull["base"]["repo"]["full_name"];
+        let wanted = own && branch.starts_with(below) && opened(pull) >= since;
+        wanted.then(|| PublishedPullRequest {
+            branch: branch.into(),
+            number: pull["number"].as_u64().unwrap_or_default(),
+            url: pull["html_url"].as_str().unwrap_or_default().into(),
+            opened: opened(pull).into(),
+        })
+    };
+    pulls.iter().filter_map(pull).collect()
 }
 
 // A branch that is gone already is deleted. The hosting answers 422 for a branch it protects too.
@@ -533,18 +612,7 @@ fn checked(repository: &HostedRepository) -> Result<Checked, HostingError> {
         .filter(|(owner, name)| part(owner) && part(name))
         .ok_or_else(|| refused("address"))?;
     let branch = &repository.branch;
-    let ref_name = !branch.is_empty()
-        && !branch.starts_with(['/', '-', '.'])
-        && !branch.ends_with(['/', '.'])
-        && !branch.ends_with(".lock")
-        && !branch.contains("..")
-        && !branch.contains("//")
-        && !branch.contains("@{")
-        && branch.split('/').all(|segment| !segment.starts_with('.'))
-        && branch
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_./".contains(&byte));
-    if !ref_name {
+    if !workflow::branch_name(branch) {
         return Err(refused("branch"));
     }
     Ok(Checked {
@@ -954,6 +1022,46 @@ mod tests {
     }
 
     #[test]
+    fn what_works_published_is_told_from_the_branches_of_others_and_from_what_is_older() {
+        let reference = |name: &str| json!({"ref": name, "object": {"sha": "3f2a"}});
+        let listed = [
+            reference("refs/heads/factory/main/w6"),
+            reference("refs/heads/factory/main-2/w7"),
+            reference("refs/heads/factory/main"),
+            json!({"ref": "refs/heads/factory/main/w8"}),
+        ];
+        assert_eq!(
+            branches_of(&listed, "factory/main/"),
+            [("factory/main/w6".to_string(), "3f2a".to_string())]
+        );
+
+        let since = "2026-12-01T10:15:00Z";
+        let pull = |number: u64, branch: &str, from: Value, opened: &str| {
+            json!({"number": number, "html_url": format!("https://hosting/{number}"),
+                "created_at": opened, "head": {"ref": branch, "repo": from},
+                "base": {"ref": "main", "repo": {"full_name": "owner/api"}}})
+        };
+        let own = || json!({"full_name": "owner/api"});
+        let of_a_copy = json!({"full_name": "other/api"});
+        let listed = [
+            pull(9, "factory/main/w9", of_a_copy, "2026-12-01T10:15:02Z"),
+            // of a copy that is gone
+            pull(8, "factory/main/w8", Value::Null, "2026-12-01T10:15:02Z"),
+            pull(7, "factory/other/w1", own(), "2026-12-01T10:15:01Z"),
+            pull(6, "factory/main/w6", own(), since),
+            pull(5, "factory/main/w5", own(), "2026-12-01T10:14:59Z"),
+            json!({"number": 4}),
+        ];
+        let found = PublishedPullRequest {
+            branch: "factory/main/w6".into(),
+            number: 6,
+            url: "https://hosting/6".into(),
+            opened: since.into(),
+        };
+        assert_eq!(pulls_of(&listed, "factory/main/", since), [found]);
+    }
+
+    #[test]
     fn a_merged_closed_and_conflicting_pull_request_read_as_such() {
         let merged = json!({"number": 1, "state": "closed", "merged": true, "head": {"sha": "a"}});
         let closed = json!({"number": 1, "state": "closed", "merged": false, "head": {"sha": "a"}});
@@ -1008,20 +1116,13 @@ mod tests {
         assert_eq!(plain.slug, "owner/api.rs");
         assert_eq!(plain.branch, "factory/run-1-w1");
         assert_eq!(encoded("owner:factory/w1"), "owner%3Afactory%2Fw1");
+        let odd = checked(&hosted("owner/api", "fix#12/a&state=x%2e+ż")).unwrap();
+        assert_eq!(odd.branch, "fix%2312/a%26state%3Dx%252e%2B%C5%BC");
         for slug in ["owner", "owner/api/x", "../api", "owner/a?b", "owner/a b"] {
             assert!(checked(&hosted(slug, "factory/w1")).is_err(), "{slug}");
         }
         for branch in [
-            "",
-            "-x",
-            "a..b",
-            "a//b",
-            "a/.b",
-            "a.lock",
-            "a@{1",
-            "a?b",
-            "a&state=x",
-            "a b",
+            "", "-x", "a..b", "a//b", "a/.b", "a.lock", "a@{1", "a?b", "a b",
         ] {
             assert!(checked(&hosted("owner/api", branch)).is_err(), "{branch}");
         }

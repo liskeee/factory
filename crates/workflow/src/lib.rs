@@ -2,19 +2,21 @@ mod operations;
 
 pub use operations::{
     Budget, Checks, HostedRepository, Hosting, HostingError, Operations, PULL_REQUESTS_FILE,
-    Publisher, PullRequest, PullState, Remembered, Waiting,
+    Published, PublishedPullRequest, Publisher, PullRequest, PullState, Remembered, Waiting,
 };
 
+use std::cell::RefCell;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sessions::AcpConfiguration;
 
 use domain::{
-    CLASSES, Cause, ClassEntry, Command, Conflict, Entry, Event, FACTORY_PART, Flow, Operation,
-    Project, ProjectData, ProjectRepository, REQUEST_FILE, RecordedCommit, RecordedPullRequest,
-    STEPS_PART, StartReason, State, Status, Step, StepKind, StopReason, Usage, Verdict, Work,
-    WorkRepository,
+    CLASSES, Cause, ClassEntry, Cleanup, Command, CommandFailure, CommandProblem, Conflict, Entry,
+    Event, FACTORY_PART, Flow, OUTCOME_UNKNOWN, Operation, Project, ProjectData, ProjectRepository,
+    REQUEST_FILE, Receipt, RecordedCommit, RecordedPullRequest, STEPS_PART, StartReason, State,
+    Status, Step, StepKind, StopReason, Usage, Verdict, Work, WorkRepository,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +67,8 @@ pub enum Start {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StepRequest {
     pub work: String,
+    // it tells the work from one that another store gave the same number
+    pub filed_at: u64,
     pub project: String,
     pub harness: String,
     // the text of the configuration of a harness the owner added
@@ -77,6 +81,9 @@ pub struct StepRequest {
     pub visit: u32,
     pub start: Start,
     pub start_reason: StartReason,
+    // the time of each start of a session of the work, in order; in the request that `started` gives back the last one
+    // is that of this start
+    pub sessions: Vec<u64>,
     // how long the work has waited at the step since the event in the store that set it there
     pub waited: Duration,
     pub reason: Option<String>,
@@ -142,14 +149,27 @@ pub trait Machine: Send + Sync {
         started: &mut dyn FnMut(&[RecordedCommit]) -> Result<StepRequest, String>,
     ) -> Result<StepEnd, String>;
 
-    // the built-in cleanup of a work that ended, either way; gives what stayed and why
+    // the built-in cleanup of a work that ended, either way; gives what stayed and why; that of a work which had ended
+    // `before_restore` asks the hosting for nothing
     fn end_work(
         &self,
         _work: &str,
+        _filed_at: u64,
         _repositories: &[StepRepository],
         _cancelled: bool,
-    ) -> Vec<String> {
-        Vec::new()
+        _before_restore: bool,
+    ) -> Cleanup {
+        Cleanup::default()
+    }
+
+    // the part of a cleanup that the executor did not do, once more, or why it did not again
+    fn remove_files(&self, _work: &str, _filed_at: u64) -> Result<(), String> {
+        Ok(())
+    }
+
+    // The engine sets this as it is asked to stop. From then on the machine starts no program and waits for none.
+    fn stopping(&self) -> Arc<AtomicBool> {
+        Arc::default()
     }
 
     // stops the running session of a work the owner ended, from another thread; that step then returns once the session
@@ -166,19 +186,49 @@ pub trait Machine: Send + Sync {
         Arc::default()
     }
 
-    fn unfinished_files(&self) -> UnfinishedFiles {
-        Arc::new(|_, _| Err("this machine keeps no files of an unfinished step".into()))
+    // how long to wait between two tries of a request to the hosting that failed for a while
+    fn interval(&self) -> Duration {
+        Duration::from_secs(30)
     }
+
+    fn unfinished_files(&self) -> UnfinishedFiles {
+        Arc::new(|_, _, _, _| Err("this machine keeps no files of an unfinished step".into()))
+    }
+
+    // what the machine holds of each work, also of one that the store does not know
+    fn held_works(&self) -> Result<Vec<HeldWork>, String> {
+        Ok(Vec::new())
+    }
+
+    // The branches of works in the repository at this address on the hosting, and the pull requests that were opened from
+    // such a branch at this time, written as `2026-12-01T10:15:00Z`, or later.
+    fn published(&self, _address: &str, _since: &str) -> Result<Published, HostingError> {
+        Ok(Published::default())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldWork {
+    pub work: String,
+    // the time of the filing whose files these are and that of the last start of a session there, where they are told
+    pub filed_at: Option<u64>,
+    pub started: Option<u64>,
 }
 
 pub type Stopper = Arc<dyn Fn(&str) + Send + Sync>;
 // the last running total of tokens of the running session of a work, as the machine last heard it
 pub type RunningTotal = Arc<dyn Fn(&str) -> Option<u64> + Send + Sync>;
 
-// the files of steps an unfinished step of a work left on the machine, and the content of the one
-// named, if it is there; the outer error is a machine that cannot be reached
+// the files of steps an unfinished step of a work, filed at this time, left on the machine, where the last session there
+// is one of these starts, and the content of the one named, if it is there; the outer error is a machine that cannot be
+// reached
 pub type UnfinishedFiles = Arc<
-    dyn Fn(&str, Option<&str>) -> Result<Result<(Vec<String>, Option<Vec<u8>>), String>, String>
+    dyn Fn(
+            &str,
+            u64,
+            &[u64],
+            Option<&str>,
+        ) -> Result<Result<(Vec<String>, Option<Vec<u8>>), String>, String>
         + Send
         + Sync,
 >;
@@ -202,6 +252,7 @@ pub trait Store {
 pub struct Problem {
     pub code: &'static str,
     pub field: Option<&'static str>,
+    // what it repeats of a request stands in backticks or quotation marks: a receipt leaves out what these hold
     pub description: String,
 }
 
@@ -303,13 +354,20 @@ const ATTACHMENT_LIMIT: usize = 20_000_000;
 
 pub struct Factory<S> {
     store: S,
+    // the receipt of the command that is carried out now: the record of its change takes it along
+    pub receipt: RefCell<Option<Receipt>>,
 }
 
 impl<S: Store> Factory<S> {
     pub fn new(store: S) -> Factory<S> {
-        Factory { store }
+        Factory {
+            store,
+            receipt: RefCell::default(),
+        }
     }
 
+    // shortcut: every request reads the whole log and folds it, to which each command adds a receipt of 300 bytes; at
+    // 10 MB, about 30 000 commands, this takes 40 ms, so keep the folded state in memory once a log grows to that
     pub fn state(&self) -> Result<State, Refusal> {
         let records = self.store.records()?;
         Ok(State::fold(
@@ -451,6 +509,18 @@ impl<S: Store> Factory<S> {
             harness: harness.to_string(),
         };
         self.record(&[], &[event], &format!("resume harness {harness}"))
+    }
+
+    // Suspends factory work, or resumes it. What holds already is not recorded again.
+    pub fn suspend(&self, suspended: bool) -> Result<(), Refusal> {
+        if self.state()?.suspended == suspended {
+            return Ok(());
+        }
+        let (event, message) = match suspended {
+            true => (Event::FactorySuspended, "suspend factory work"),
+            false => (Event::FactoryResumed, "resume factory work"),
+        };
+        self.record(&[], &[event], message)
     }
 
     // The session limit of a harness in place of that of its configuration; `None` returns it to that one.
@@ -608,9 +678,7 @@ impl<S: Store> Factory<S> {
             project: project.map(str::to_string),
             skill: skill.to_string(),
         };
-        self.store
-            .record(&written, &removed, &[event], &format!("add skill {skill}"))?;
-        Ok(())
+        self.record_files(&written, &removed, &[event], &format!("add skill {skill}"))
     }
 
     pub fn set_instructions(
@@ -773,15 +841,18 @@ impl<S: Store> Factory<S> {
                     continue;
                 }
                 match project.repository(&choice.name) {
-                    Some(repository) => repositories.push(WorkRepository {
-                        name: choice.name.clone(),
-                        writable: choice.writable,
-                        address: repository.address.clone(),
-                        base: choice
-                            .base
-                            .clone()
-                            .unwrap_or_else(|| repository.base.clone()),
-                    }),
+                    Some(repository) => {
+                        let base = choice.base.as_ref().unwrap_or(&repository.base);
+                        if let Some(fault) = base_fault(base) {
+                            problem("base-invalid", "repositories", fault);
+                        }
+                        repositories.push(WorkRepository {
+                            name: choice.name.clone(),
+                            writable: choice.writable,
+                            address: repository.address.clone(),
+                            base: base.clone(),
+                        });
+                    }
                     None => problem(
                         "unknown-repository",
                         "repositories",
@@ -847,11 +918,7 @@ impl<S: Store> Factory<S> {
             // an answer at a proposal to change the flow declines it
             Status::WaitingProposal { proposal, .. } => format!("Proposal: {proposal}"),
             _ => {
-                return Err(Refusal::one(
-                    "no-question",
-                    "work",
-                    format!("work `{work_id}` waits for no answer"),
-                ));
+                return Err(stale(work, "no-question", "work", "waits for no answer"));
             }
         };
         if text.trim().is_empty() {
@@ -887,17 +954,18 @@ impl<S: Store> Factory<S> {
 
     pub fn retry(&self, work_id: &str, rounds: Option<u32>) -> Result<(), Refusal> {
         let state = self.state()?;
-        let reason = stop_that_takes(known_work(&state, work_id)?, Command::Retry, "no-retry")?;
-        if rounds.is_some() && reason != StopReason::RoundLimit {
-            return Err(Refusal::one(
-                "rounds-without-limit",
-                "rounds",
-                format!("work `{work_id}` is not stopped at its round limit"),
-            ));
+        let work = known_work(&state, work_id)?;
+        let limited = stop_that_takes(work, Command::Retry, "no-retry")? == StopReason::RoundLimit;
+        if rounds.is_some() && !limited {
+            let is = "is not stopped at its round limit";
+            return Err(stale(work, "rounds-without-limit", "rounds", is));
         }
+        // counted from the rounds used, which can lie above the limit of a flow the owner changed to
+        let limit = limited.then(|| work.rounds_used.saturating_add(rounds.unwrap_or(1)));
         let event = Event::WorkRetried {
             work: work_id.to_string(),
             rounds,
+            limit,
         };
         self.record(&[], &[event], &format!("retry {work_id}"))
     }
@@ -989,12 +1057,24 @@ impl<S: Store> Factory<S> {
         )
     }
 
-    pub fn record_cleanup(&self, work_id: &str, left: Vec<String>) -> Result<(), Refusal> {
+    pub fn record_cleanup(&self, work_id: &str, cleanup: Cleanup) -> Result<(), Refusal> {
         let event = Event::WorkCleanedUp {
             work: work_id.to_string(),
-            left,
+            left: cleanup.left,
+            files_stayed: cleanup.files_stayed,
         };
         self.record(&[], &[event], &format!("{work_id} cleaned up"))
+    }
+
+    // the executor removed the files that stayed there when the work was cleaned up
+    pub fn record_files_removed(&self, work_id: &str) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let cleanup = known_work(&state, work_id)?.cleanup.clone();
+        let cleanup = Cleanup {
+            files_stayed: None,
+            ..cleanup.unwrap_or_default()
+        };
+        self.record_cleanup(work_id, cleanup)
     }
 
     pub fn end(&self, work_id: &str) -> Result<(), Refusal> {
@@ -1012,10 +1092,11 @@ impl<S: Store> Factory<S> {
         let state = self.state()?;
         let work = known_work(&state, work_id)?;
         let Some(stood) = work.status.step().filter(|_| work.status.waits_for_owner()) else {
-            return Err(Refusal::one(
+            return Err(stale(
+                work,
                 "not-waiting",
                 "work",
-                format!("work `{work_id}` does not wait for the owner"),
+                "does not wait for the owner",
             ));
         };
         let Some(defined) = state.flow(&work.project, flow) else {
@@ -1107,11 +1188,7 @@ impl<S: Store> Factory<S> {
         let state = self.state()?;
         let work = known_work(&state, work_id)?;
         let Status::WaitingConsent { step } = work.status else {
-            return Err(Refusal::one(
-                "no-consent",
-                "work",
-                format!("work `{work_id}` waits for no consent"),
-            ));
+            return Err(stale(work, "no-consent", "work", "waits for no consent"));
         };
         let remark = remark.filter(|text| !text.trim().is_empty());
         if remark.is_none() && (!passed || !attached.is_empty()) {
@@ -1297,6 +1374,7 @@ impl<S: Store> Factory<S> {
         };
         Ok(StepRequest {
             work: work.id.clone(),
+            filed_at: work.filed_at,
             project: work.project.clone(),
             harness: harness.into(),
             configuration: state.harnesses.get(harness).cloned(),
@@ -1307,6 +1385,7 @@ impl<S: Store> Factory<S> {
             visit: work.visit(step),
             start,
             start_reason: work.start_reason(step),
+            sessions: work.sessions.clone(),
             waited: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1456,7 +1535,16 @@ impl<S: Store> Factory<S> {
         let state = self.state()?;
         let work = known_work(&state, &request.work)?;
         let step = running_step(work, request)?;
+        let prepared = &request.configuration;
         let request = self.request(&state, work, step)?;
+        // the owner suspended factory work while this one was prepared
+        if state.suspended {
+            return Err(Refusal::Problems(vec![Problem {
+                code: "factory-suspended",
+                field: None,
+                description: "factory work is suspended".into(),
+            }]));
+        }
         // another session met the dead login or the limit while this one was prepared
         if state.held.contains_key(&request.harness) || state.limit(&request.harness, now).is_some()
         {
@@ -1464,6 +1552,14 @@ impl<S: Store> Factory<S> {
                 "harness-limited",
                 "harness",
                 format!("the harness `{}` is held or in its limit", request.harness),
+            ));
+        }
+        // the owner replaced the configuration meanwhile, and the tools that the new one names may be missing
+        if request.configuration != *prepared {
+            return Err(Refusal::one(
+                "harness-replaced",
+                "harness",
+                format!("the harness `{}` was configured anew", request.harness),
             ));
         }
         let event = Event::SessionStarted {
@@ -1482,7 +1578,12 @@ impl<S: Store> Factory<S> {
             request.work, request.step, request.visit
         );
         self.record(&[], &[event], &message)?;
-        Ok(request)
+        // the record gave this start its time
+        let sessions = known_work(&self.state()?, &request.work)?.sessions.clone();
+        Ok(StepRequest {
+            sessions,
+            ..request
+        })
     }
 
     pub fn record_unfinished(
@@ -1563,11 +1664,49 @@ impl<S: Store> Factory<S> {
         self.record(&[], &[event], &message)
     }
 
+    // Records that the store is the backup `file`, restored at `at`, and stops each step it holds as in progress: every
+    // one that a work is at or ready for, since the log does not tell whether it ran after the backup. A session that
+    // started by itself would also take away what a newer one left.
+    pub fn record_restore(&self, at: u64, file: &str, last_work: u64) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let mut events = vec![Event::Restored {
+            at,
+            file: file.into(),
+            last_work,
+        }];
+        events.extend(state.works.iter().filter_map(|work| {
+            let Status::Ready { step } = work.status else {
+                return None;
+            };
+            let (work, session) = (work.id.clone(), work.session.is_some());
+            Some(if session {
+                Event::StepUnfinished {
+                    work,
+                    step,
+                    reason: "the backup was made during the session".into(),
+                    known: true,
+                    usage: None,
+                    stop: Some(StopReason::Restored),
+                    cause: None,
+                    lost: true,
+                }
+            } else {
+                Event::StepStopped {
+                    work,
+                    step,
+                    reason: StopReason::Restored,
+                }
+            })
+        }));
+        self.record(&[], &events, "the store was restored from a backup")
+    }
+
     // At its start the engine ends each session whose start has no end: the engine stopped during it. That of a work
-    // the owner ended stays without one.
+    // the owner ended stays without one. Of a backup whose receipt says that it is still made nobody knows the end: the
+    // file is complete before its record is made, and no record holds its path.
     pub fn close_lost_sessions(&self) -> Result<(), Refusal> {
         let state = self.state()?;
-        let lost: Vec<Event> = state
+        let mut lost: Vec<Event> = state
             .works
             .iter()
             .filter(|work| work.session.is_some())
@@ -1584,10 +1723,33 @@ impl<S: Store> Factory<S> {
                 })
             })
             .collect();
+        let executing = state
+            .receipts
+            .values()
+            .filter(|(_, receipt)| receipt.executing);
+        lost.extend(executing.map(|(_, receipt)| {
+            let code = String::from(OUTCOME_UNKNOWN);
+            let description = String::from(
+                "the engine did not record how the backup ended: a file that stands at its path may be complete or cut short, and a directory of the same name with the ending .partial is what the making left",
+            );
+            Event::CommandEnded {
+                identity: receipt.identity.clone(),
+                failure: Some(CommandFailure {
+                    code: code.clone(),
+                    description: description.clone(),
+                    retry_safe: false,
+                    problems: vec![CommandProblem {
+                        code,
+                        field: None,
+                        description,
+                    }],
+                }),
+            }
+        }));
         if lost.is_empty() {
             return Ok(());
         }
-        self.record(&[], &lost, "sessions lost with the engine did not finish")
+        self.record(&[], &lost, "what the last engine left open is closed")
     }
 
     // An answer or a remark of the owner in its text, and the path of each file attached to it.
@@ -1643,7 +1805,60 @@ impl<S: Store> Factory<S> {
         events: &[Event],
         message: &str,
     ) -> Result<(), Refusal> {
-        Ok(self.store.record(files, &[], events, message)?)
+        self.record_files(files, &[], events, message)
+    }
+
+    fn record_files(
+        &self,
+        files: &[(String, Vec<u8>)],
+        removed: &[String],
+        events: &[Event],
+        message: &str,
+    ) -> Result<(), Refusal> {
+        let mut events = events.to_vec();
+        if let Some(mut receipt) = self.receipt.take() {
+            // the work or the harness that the command brought is known only here
+            for event in &events {
+                if let Event::WorkFiled { work: made, .. }
+                | Event::HarnessAdded { harness: made, .. } = event
+                {
+                    receipt.target = Some(made.clone());
+                }
+            }
+            events.insert(0, Event::CommandReceived(receipt));
+        }
+        Ok(self.store.record(files, removed, &events, message)?)
+    }
+
+    // Records the receipt of a command that was refused, found nothing to change or goes on beside other records.
+    pub fn record_receipt(&self, receipt: Receipt) -> Result<(), Refusal> {
+        let became = match receipt.failure {
+            Some(_) => "refused",
+            None if receipt.executing => "began",
+            None => "changed nothing",
+        };
+        let message = format!("{} {became}", receipt.command);
+        self.record(&[], &[Event::CommandReceived(receipt)], &message)
+    }
+
+    // Records what became of the backup that the command with this identity asked for: the time up to which it holds the
+    // store, or why there is none.
+    pub fn record_backup(
+        &self,
+        identity: &str,
+        made: Result<String, CommandFailure>,
+    ) -> Result<(), Refusal> {
+        let ended = |failure| Event::CommandEnded {
+            identity: identity.into(),
+            failure,
+        };
+        match made {
+            Ok(at) => {
+                let events = [ended(None), Event::BackupMade { at }];
+                self.record(&[], &events, "a backup was made")
+            }
+            Err(failure) => self.record(&[], &[ended(Some(failure))], "a backup failed"),
+        }
     }
 }
 
@@ -1715,11 +1930,7 @@ fn stop_that_takes(
     code: &'static str,
 ) -> Result<StopReason, Refusal> {
     let Status::Stopped { step, reason } = &work.status else {
-        return Err(Refusal::one(
-            code,
-            "work",
-            format!("work `{}` is not stopped", work.id),
-        ));
+        return Err(stale(work, code, "work", "is not stopped"));
     };
     if !reason.takes().contains(&command) {
         let takes: Vec<&str> = reason.takes().iter().map(|taken| taken.id()).collect();
@@ -1775,8 +1986,8 @@ fn attachment_problems(attached: &[FileEntry]) -> Vec<Problem> {
     };
     for (at, file) in attached.iter().enumerate() {
         let name = &file.path;
-        // Git keeps no file named `.git`
-        if !component(name) || name == ".git" {
+        // Git keeps no file named `.git`, in any case of its letters
+        if !component(name) || name.eq_ignore_ascii_case(".git") {
             problem(
                 "attachment-invalid",
                 format!("`{}` is no name of an attachment", name.escape_debug()),
@@ -1798,6 +2009,25 @@ fn attachment_problems(attached: &[FileEntry]) -> Vec<Problem> {
         }
     }
     problems
+}
+
+// The refusal of a command for which the work is in another state, which it tells: the work may have moved on since its
+// owner saw it.
+// shortcut: a command names no visit that it is meant for, so an answer to one question is taken by the next one where
+// the work moved in between; take the visit from the client once an owner answers the wrong one
+fn stale(work: &Work, code: &'static str, field: &'static str, is: &str) -> Refusal {
+    let now = match work.status {
+        // whether it runs there or waits, and for what, is not known here
+        Status::Ready { step } => {
+            format!("at {} {}", work.flow.steps[step].name, work.visit(step))
+        }
+        _ => work.precondition(),
+    };
+    Refusal::one(
+        code,
+        field,
+        format!("work `{}` {is}; it is now {now}", work.id),
+    )
 }
 
 fn already_ended(work: &str) -> Refusal {
@@ -1896,7 +2126,7 @@ fn unknown_skills(state: &State, project: &str, flow: &Flow) -> Vec<Problem> {
                     code: "unknown-skill",
                     field: Some("flow"),
                     description: format!(
-                        "step `{}` names the skill `{skill}`, which project `{project}` does not know",
+                        "step `{}` names the skill `{skill}`, which project `{project}` does not know: add it with `factory skill add <directory>`",
                         step.name
                     ),
                 });
@@ -1927,6 +2157,27 @@ fn count(work: &Work, wanted: impl Fn(&Entry) -> bool) -> usize {
 // one plain path component with no control character
 fn component(word: &str) -> bool {
     !["", ".", ".."].contains(&word) && !word.contains('/') && !word.contains(char::is_control)
+}
+
+// Whether Git takes the name for a branch, by the rules of `git check-ref-format --branch`, as the executor asks again
+// before the name reaches its Git.
+pub fn branch_name(name: &str) -> bool {
+    let part = |part: &str| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock");
+    name.split('/').all(part)
+        && !name.starts_with('-')
+        && !name.ends_with('.')
+        && name != "HEAD"
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.contains(|letter: char| letter.is_control() || " ~^:?*[\\".contains(letter))
+}
+
+// The fault of a base that no repository can have, which would come back at every preparation of a work.
+fn base_fault(base: &str) -> Option<String> {
+    (!branch_name(base)).then(|| {
+        let shown = base.escape_debug();
+        format!("the base `{shown}` is no name that Git takes for a branch")
+    })
 }
 
 // Every fault of the data of a project at once, as the engine refuses them.
@@ -1989,6 +2240,9 @@ fn project_problems(data: &ProjectData) -> Vec<Problem> {
                     repository.address
                 ),
             );
+        }
+        if let Some(fault) = base_fault(&repository.base) {
+            problem("base-invalid", "repositories", fault);
         }
     }
     for word in &data.forbidden {
@@ -2211,11 +2465,15 @@ mod tests {
 
     // the state after these events, each a record of the same second
     fn state(events: &[Event]) -> State {
+        let bookshop = Event::ProjectSet(ProjectData {
+            project: "bookshop".into(),
+            ..ProjectData::default()
+        });
         let solo = Event::HarnessAdded {
             harness: "solo".into(),
             text: SOLO.into(),
         };
-        let records = [&solo].into_iter().chain(events).enumerate();
+        let records = [&bookshop, &solo].into_iter().chain(events).enumerate();
         State::fold(records.map(|(record, event)| (record as u64, 0, event)))
     }
 
@@ -2251,6 +2509,31 @@ mod tests {
             state.works.iter().map(waits).collect(),
             next.map(|(work, _)| work.id.as_str()),
         )
+    }
+
+    #[test]
+    fn a_branch_has_a_name_that_git_takes() {
+        // as `git check-ref-format --branch` says of each
+        for name in [
+            "main",
+            "release/1.0+build",
+            "fix#12",
+            "release@2",
+            "główna",
+            "@",
+            "a./-b",
+            "refs/heads/HEAD",
+            "a\"'`$(b);{c}|<d>&%2e!,=]",
+        ] {
+            assert!(branch_name(name), "{name:?}");
+        }
+        for name in [
+            "", "HEAD", "-f", "/a", "a/", "a//b", "a/.b", "a..b", "a.", "a.lock", "a.lock/b",
+            "a@{1}", "a b", "main ", "a\tb", "a\u{7f}b", "a~1", "a^", "a:b", "a?", "a*", "a[",
+            "a\\b",
+        ] {
+            assert!(!branch_name(name), "{name:?}");
+        }
     }
 
     #[test]
@@ -2531,6 +2814,7 @@ operation merge back=Build
                 "retry" => vec![Event::WorkRetried {
                     work: work(),
                     rounds: None,
+                    limit: None,
                 }],
                 _ => vec![Event::WorkSentBack {
                     work: work(),

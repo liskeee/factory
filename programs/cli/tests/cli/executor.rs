@@ -22,7 +22,7 @@ operation wait-for-checks back=Build
 
 const REQUEST: &str = "Readers get an email when a book they follow drops in price.";
 
-const PASSED: &str = r#"printf '{"verdict":"passed"}' > "$result""#;
+pub const PASSED: &str = r#"printf '{"verdict":"passed"}' > "$result""#;
 
 // the mirror of github:owner/<name> with no remote, which the executor takes as it is
 pub fn origin(factory: &Factory, name: &str, file: &str) {
@@ -43,7 +43,7 @@ fn scene(factory: &Factory, session: u32, script: &str) {
 }
 
 // a scene of the sessions of one work, which the stand-in harness counts apart from those of every other work
-fn scene_of(factory: &Factory, work: &str, session: u32, script: &str) {
+pub fn scene_of(factory: &Factory, work: &str, session: u32, script: &str) {
     fs::create_dir_all(factory.path(&format!("scenes/{work}"))).unwrap();
     factory.write(&format!("scenes/{work}/{session}.sh"), script);
 }
@@ -75,7 +75,7 @@ fn scene_file(factory: &Factory, name: &str) -> String {
     read(&factory.path(&format!("scenes/{name}")))
 }
 
-fn set_up(factory: &Factory) {
+pub fn set_up(factory: &Factory) {
     origin(factory, "api", "alert.rs");
     origin(factory, "web", "index.html");
     factory.write("build.flow", BUILD_FLOW);
@@ -293,7 +293,7 @@ printf '{"verdict":"passed"}' > "$result"
         "\nNote of this step: Keep the plan to one page.\n",
         "Skill: writing-plans",
         "inputs/instructions/api.md",
-        "Repository api (write): ",
+        "Repository api (write, only commits on the branch factory/main/w1 pass): ",
         "Repository web (read-only): ",
         "only committed work passes",
         "If you cannot do what the step asks, do not pass it: end with a question to the owner and say what stopped you.",
@@ -341,6 +341,10 @@ fn a_scenario_and_its_programs_work_in_no_repository_that_the_environment_names(
     factory.git("named", &["remote", "add", "origin", remote]);
     factory.write("named/staged.md", "base\n");
     factory.git("named", &["add", "--all"]);
+    // the two files of a person that Git reads beside its configuration: a Git that reads either adds no file
+    fs::create_dir_all(factory.path("person/git")).unwrap();
+    factory.write("person/git/ignore", "*\n");
+    factory.write("person/git/attributes", "* working-tree-encoding=UTF-16\n");
     // the child runs one scenario under what Git exports to a hook and to `rebase --exec`, and what a shell for
     // dotfiles holds
     let name = "executor::the_build_flow_walks_on_the_executor_and_drops_what_the_review_changed";
@@ -355,6 +359,7 @@ fn a_scenario_and_its_programs_work_in_no_repository_that_the_environment_names(
             named.join(".git/objects"),
         )
         .env("GIT_COMMON_DIR", named.join(".git"))
+        .env("XDG_CONFIG_HOME", factory.path("person"))
         .env_remove("FACTORY_TRANSCRIPT")
         .output()
         .unwrap();
@@ -676,7 +681,7 @@ fn a_directory_a_session_left_at_the_path_of_its_result_does_not_hold_the_next_s
 
 #[test]
 fn a_directory_a_session_left_with_no_write_permission_holds_no_later_session_and_no_cleanup() {
-    let Some(factory) = Factory::start_processes("executor-read-only-directory") else {
+    let Some(factory) = Factory::start_processes("executor-read-only-dir") else {
         return;
     };
     set_up(&factory);
@@ -857,7 +862,7 @@ fn a_work_goes_on_from_its_recorded_commit_where_its_clone_is_broken_and_its_bas
     let log = read(&factory.path("factory-executor.log"));
     for told in [
         "w1 Note visit 1: the clone of api gets a new repository: it held none",
-        "w1 Note visit 2: the clone of api is made anew: git checkout ",
+        "w1 Note visit 2: the clone of api is made anew: git clean ",
     ] {
         assert!(log.contains(told), "{told} in {log}");
     }
@@ -1894,7 +1899,7 @@ printf '{"verdict":"passed"}' > "$result"
         &factory,
         2,
         r#"printf 'ready\n' > "$scenes/2.ready"
-sleep 30
+read -r -t 30 _
 exit 4
 "#,
     );
@@ -1934,7 +1939,7 @@ exit 4
     );
 
     factory.note(
-        "The engine is killed while the fresh Plan session runs, and starts again; the executor ends that session at once, so the next start does not wait out its 30 seconds.",
+        "The engine is killed while the fresh Plan session runs, and starts again; the executor asks that session to end, so the next start does not wait out its 30 seconds.",
     );
     factory.kill("factory-engine");
     // the engine stays down for a while, which is no time of the session
@@ -1967,6 +1972,63 @@ exit 4
     assert_eq!(scene_file(&factory, "sessions").trim(), "3");
 }
 
+#[test]
+fn a_session_gets_fifty_files_and_its_skills_each_with_its_content_and_still_ends_with_its_engine()
+{
+    let Some(mut factory) = Factory::start_processes("executor-fifty-files") else {
+        return;
+    };
+    set_up(&factory);
+    let flow = "flow many\nrounds 3\nsession Write class=fast\nsession Check class=fast skill=fix skills=review\n";
+    factory.write("many.flow", flow);
+    factory.ok(&["flow", "add", "many.flow"]);
+    factory.add_skills(&["fix", "review"]);
+    // contents of one length, which nothing but the order of their lines pairs with their files
+    let write =
+        r#"for i in $(seq 10 59); do printf 'content of %s' "$i" > "$folder/steps/$i.md"; done"#;
+    scene(&factory, 1, &format!("{write}\n{PASSED}"));
+    let check = r##"for i in $(seq 10 59); do [ "$(cat "$folder/steps/$i.md")" = "content of $i" ]; done
+for skill in fix review; do [ "$(cat "/factory/skills/$skill/SKILL.md")" = "# $skill" ]; done
+grep -q 'Read fifty files' "$folder/factory/request.md"
+"##;
+    scene(&factory, 2, &format!("{check}{HELD}"));
+    scene(&factory, 3, &format!("{check}{PASSED}"));
+
+    factory.note("The first step leaves fifty files, and the session of the next one finds each of them and both skills.");
+    factory.ok(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "many",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "Read fifty files.",
+    ]);
+    wait_for_file(&factory, "2.ready");
+
+    factory.note("The engine is killed during that session, which ends, and the step starts fresh with the same files.");
+    factory.kill("factory-engine");
+    factory.start_again("factory-engine");
+    let show = show_work_until(&factory, "w1", "Check visit 1: passed");
+    assert!(
+        show.contains(
+            "Check visit 1: a session did not finish: the engine stopped during the session; "
+        ),
+        "{show}"
+    );
+    assert_eq!(scene_file(&factory, "sessions").trim(), "3");
+    // a session that lives on goes on now
+    factory.write("scenes/go", "");
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        !factory.path("scenes/2.after").exists(),
+        "the session outlived its engine"
+    );
+}
+
 // An executor whose `git` runs a scene of the test first: `scenes/prepare-<n>.sh` as the executor prepares the n-th
 // start of a session and `scenes/order-<n>.sh` as it takes its order. It reads the commit identity of the machine at
 // both, and a start that failed is followed at once by the next, which leaves the test no time to act in between.
@@ -1992,7 +2054,7 @@ exec /usr/bin/git "$@"
     Some(factory)
 }
 
-// the scene of an order that the executor refuses before it touches a file of the work
+// the scene of an order that the executor refuses before it writes a file for the session
 const REFUSED: &str = "exit 1\n";
 const REFUSAL: &str = "a session did not finish: this machine has no commit identity; session ";
 
@@ -2005,7 +2067,7 @@ fn a_fresh_start_after_a_first_order_the_executor_refused_is_prepared_like_a_fir
     factory.write("scenes/order-1.sh", REFUSED);
     factory.write(
         "scenes/prepare-2.sh",
-        "[ -e state/factory/works/w1 ] || touch scenes/nothing-held\n",
+        "[ \"$(ls state/factory/works/w1)\" != filed ] || touch scenes/nothing-held\n",
     );
     scene(
         &factory,
@@ -2021,7 +2083,7 @@ printf '{"verdict":"passed"}' > "$result"
     scene(&factory, 2, PASSED);
     scene(&factory, 3, PASSED);
 
-    factory.note("The executor refuses the first order of the work before it holds a file of it, and the step starts fresh, with nothing left to it.");
+    factory.note("The executor refuses the first order of the work before it holds a file for its session, and the step starts fresh, with nothing left to it.");
     let run = file_build_work(&factory, REQUEST);
     assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
     let show = run.stdout;
@@ -2205,6 +2267,9 @@ fn a_session_gets_its_toolchains_and_kept_cache_and_commits_only_as_the_machine(
     let Some(factory) = Factory::start_processes("executor-toolchains") else {
         return;
     };
+    // Git takes the address so and writes it into a commit without the brackets
+    let identity = "[user]\n\tname = owner\n\temail = <owner@localhost>\n";
+    factory.write("gitconfig", identity);
     set_up(&factory);
     factory.ok(&["project", "toolchains", "bookshop", "fake@1.0"]);
     // an installed toolchain, so that mise is not asked
@@ -2329,7 +2394,7 @@ fn the_machine_stops_a_work_for_its_identity_a_host_tool_and_a_toolchain_until_t
     let run = factory.run(&["work", "retry", "w1", "--wait"]);
     stopped(
         run,
-        "the install of fake@1.0 failed: cannot run mise: No such file or directory (os error 2)",
+        "the install of fake@1.0 failed: bwrap: execvp mise: No such file or directory",
     );
 
     factory.note("mise is on the machine now, and the version cannot be downloaded.");
@@ -2703,6 +2768,22 @@ printf '{"verdict":"question","questions":[{"question":"Which alert?"}]}' > "$re
     assert!(log.contains(line), "{log}");
 }
 
+// a `curl` that plays the hosting: the pull request on the commit of the session and its one check, in the states that
+// the test leaves them in
+pub const ONE_PULL_REQUEST: &str = r#"request=$(cat)
+case $request in *PATCH*)
+[ -e scenes/gone ] && printf 'HTTP/1.1 422 Refused\r\n\r\n{"message":"the branch was deleted"}' && exit
+echo open > scenes/pull ;;
+esac
+case $request in
+*pulls\?*) found='[{"number":7}]' ;;
+*pulls/7*) found='{"number":7,"state":"'$(cat scenes/pull)'","mergeable":true,"head":{"sha":"'$(cat scenes/commit)'"}}' ;;
+*check-runs*) found='{"total_count":1,"check_runs":[{"id":1,"status":"'$(cat scenes/check)'","conclusion":"success"}]}' ;;
+*/status*) found='{"statuses":[]}' ;;
+esac
+echo "$request" >> asked
+printf 'HTTP/1.1 200 OK\r\n\r\n%s' "$found""#;
+
 #[test]
 fn a_wait_for_checks_stops_at_each_close_of_its_pull_request_and_ends_between_two_polls() {
     let root = std::env::temp_dir().join(format!("factory-executor-polls-{}", std::process::id()));
@@ -2719,24 +2800,7 @@ fn a_wait_for_checks_stops_at_each_close_of_its_pull_request_and_ends_between_tw
         return;
     };
     program(&factory, "gh", "[ ! -e scenes/logged-out ] && echo token");
-    // the pull request on the commit of the session and its one check, in the states that the test leaves them in
-    program(
-        &factory,
-        "curl",
-        r#"request=$(cat)
-case $request in *PATCH*)
-[ -e scenes/gone ] && printf 'HTTP/1.1 422 Refused\r\n\r\n{"message":"the branch was deleted"}' && exit
-echo open > scenes/pull ;;
-esac
-case $request in
-*pulls\?*) found='[{"number":7}]' ;;
-*pulls/7*) found='{"number":7,"state":"'$(cat scenes/pull)'","mergeable":true,"head":{"sha":"'$(cat scenes/commit)'"}}' ;;
-*check-runs*) found='{"total_count":1,"check_runs":[{"id":1,"status":"'$(cat scenes/check)'","conclusion":"success"}]}' ;;
-*/status*) found='{"statuses":[]}' ;;
-esac
-echo "$request" >> asked
-printf 'HTTP/1.1 200 OK\r\n\r\n%s' "$found""#,
-    );
+    program(&factory, "curl", ONE_PULL_REQUEST);
     set_up(&factory);
     factory.write(
         "checked.flow",
@@ -2812,6 +2876,65 @@ printf 'HTTP/1.1 200 OK\r\n\r\n%s' "$found""#,
     assert!(ended.contains("status: ended by the owner\n"), "{ended}");
     let took = asked_at.elapsed();
     assert!(took < Duration::from_secs(20), "the end took {took:?}");
+}
+
+#[test]
+fn an_operation_that_began_and_a_cleanup_go_on_while_factory_work_is_suspended() {
+    let root =
+        std::env::temp_dir().join(format!("factory-executor-suspended-{}", std::process::id()));
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let Some(factory) = Factory::start_processes_with(
+        "executor-suspended",
+        &[],
+        &[("PATH", path), ("FACTORY_POLL_SECONDS", "1".into())],
+    ) else {
+        return;
+    };
+    program(&factory, "gh", "echo token");
+    program(&factory, "curl", ONE_PULL_REQUEST);
+    set_up(&factory);
+    factory.write(
+        "checked.flow",
+        "flow checked\nrounds 1\nsession Build class=standard\noperation wait-for-checks back=Build\nsession Polish class=standard\n",
+    );
+    factory.ok(&["flow", "add", "checked.flow"]);
+    let commit = "git rev-parse HEAD > \"$scenes/commit\"\n";
+    scene(&factory, 1, &format!("{COMMITTED}{commit}"));
+    factory.write("scenes/pull", "open\n");
+    factory.write("scenes/check", "in_progress\n");
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "checked"];
+    filing.extend(["--harness", "stand-in", "--repository", "api"]);
+    filing.push("Fix the alert.");
+    factory.ok(&filing);
+    let polls = || {
+        fs::read_to_string(factory.path("asked")).map_or(0, |a| a.matches("/check-runs?").count())
+    };
+    let polled = |times: usize| {
+        let polled = (0..1500).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            polls() >= times
+        });
+        assert!(polled, "{} polls and not {times}", polls());
+    };
+    polled(1);
+
+    factory
+        .note("The owner suspends factory work between two polls of the checks, and they go on.");
+    assert_eq!(
+        factory.ok(&["suspend"]),
+        "suspended factory work: 0 sessions finish their steps\n"
+    );
+    polled(polls() + 2);
+    let show = factory.ok(&["work", "show", "w1"]);
+    assert!(show.contains("status: running wait-for-checks\n"), "{show}");
+    factory.write("scenes/check", "completed\n");
+    let suspended = "status: suspended at Polish: factory work is suspended\n";
+    let show = show_until(&factory, suspended);
+    assert!(show.contains("  wait-for-checks visit 1: passed"), "{show}");
+
+    factory.note("He ends the work, and its cleanup runs all the same.");
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    assert!(ended.contains("status: ended by the owner\n"), "{ended}");
 }
 
 #[test]
@@ -2978,7 +3101,7 @@ printf 'HTTP/1.1 200 OK\r\n\r\n%s' "$found""#,
     let shown = factory.ok(&["--json", "work", "show", "w1"]);
     let reset: u64 = scene_file(&factory, "reset").trim().parse().unwrap();
     let status = format!(
-        r#""status":{{"state":"waiting-for-budget","step":"wait-for-checks","resets_at":{reset}}}"#
+        r#""status":{{"resets_at":{reset},"state":"waiting-for-budget","step":"wait-for-checks"}}"#
     );
     assert!(shown.contains(&status), "{shown}");
 
@@ -3224,7 +3347,7 @@ fn ending_a_work_stops_its_running_session_and_removes_its_files_on_the_executor
         1,
         r#"echo tokens 1500 >&3
 printf 'ready\n' > "$scenes/1.ready"
-for i in $(seq 300); do [ -e "$scenes/1.go" ] && break; sleep 0.1; done
+for i in $(seq 300); do [ -e "$scenes/1.go" ] && break; read -r -t 0.1 _ || [ $? -gt 128 ] || exit 0; done
 printf 'after\n' > "$scenes/1.after"
 printf '{"verdict":"passed"}' > "$result"
 "#,
@@ -3282,12 +3405,15 @@ printf '{"verdict":"passed"}' > "$result"
     );
 }
 
+// in the loop of a scene: waits a moment, and ends the session once its input closes, as a harness that is asked to end
+pub const LISTENS: &str = "read -r -t 0.05 _ || [ $? -gt 128 ] || exit 0";
 const WORKS: [&str; 2] = ["w1", "w2"];
 const AT_CONSENT: &str = "status: waiting for the owner's consent at Approve";
 
-// a session that runs until the test lets every such session go; one that lived on past its end would then tell
+// a session that runs until the test lets every such session go, or until its input closes; one that lived on past its
+// end would then tell
 const HELD: &str = r#"touch "$scenes/$session.ready"
-for i in $(seq 600); do [ -e "$STAND_IN_SCENES/go" ] && break; sleep 0.05; done
+for i in $(seq 600); do [ -e "$STAND_IN_SCENES/go" ] && break; read -r -t 0.05 _ || [ $? -gt 128 ] || exit 0; done
 touch "$scenes/$session.after"
 printf '{"verdict":"passed"}' > "$result"
 "#;
@@ -3334,6 +3460,7 @@ for i in $(seq 600); do [ -e "$STAND_IN_SCENES/{other}/marked" ] && break; sleep
     find / \( -path /proc -o -path /usr -o -path "$STAND_IN_SCENES" \) -prune -o -name 'mark-of-*' -print | sort || true
     cat /proc/[0-9]*/cmdline | tr '\0' '\n' | grep -o 'of the work w[0-9]\+' | sort -u
     if ls '{}'; then echo 'the files of the other work are here'; fi
+    find / \( -path /proc -o -path /usr \) -prune -o -print | while read -r place; do [ -S "$place" ] && echo "socket $place"; done || true
 }} > "$folder/steps/seen.md"
 echo tokens {tokens} >&3
 "#,
@@ -3352,7 +3479,7 @@ echo tokens {tokens} >&3
     show_work_until(&factory, "w2", " s, 900 tokens so far\n");
     wait_for_both(&factory, "1.ready");
 
-    factory.note("Both sessions go on and hand over; neither found a mark, a process or a file of the other.");
+    factory.note("Both sessions go on and hand over; neither found a mark, a process or a file of the other, nor a socket of the factory but that of its own network.");
     factory.write("scenes/go", "");
     for work in WORKS {
         show_work_until(&factory, work, AT_CONSENT);
@@ -3365,6 +3492,7 @@ echo tokens {tokens} >&3
 /home/session/mark-of-{work}
 /tmp/mark-of-{work}
 of the work {work}
+socket /factory/run/mediator.sock
 "
             )
         );
@@ -3455,6 +3583,80 @@ touch scenes/installed"#,
     }
     let ran = read(&factory.path("ran"));
     assert_eq!(ran.matches("mise install --yes fake@1.0\n").count(), 1);
+}
+
+#[test]
+fn an_install_ends_with_its_engine_or_executor_and_the_half_version_it_leaves_is_never_taken_for_a_whole_one()
+ {
+    let root = std::env::temp_dir().join(format!(
+        "factory-executor-lost-install-{}",
+        std::process::id()
+    ));
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let Some(mut factory) =
+        Factory::start_processes_with("executor-lost-install", &[("PATH", path)], &[])
+    else {
+        return;
+    };
+    set_up(&factory);
+    // The first two installs make the directory of the version and then wait for a child, which has a process group of
+    // its own and tells nothing, as what the real mise starts. Both processes name this program in their arguments.
+    program(
+        &factory,
+        "mise",
+        r#"mkdir -p "$MISE_DATA_DIR/installs/fake/1.0/bin"
+if mkdir scenes/first 2> /dev/null || mkdir scenes/second 2> /dev/null; then
+    touch "$MISE_DATA_DIR/installs/fake/1.0/half"
+    setsid sh -c 'touch scenes/installing; sleep 60; :' "$0" > /dev/null 2>&1 &
+    wait
+fi
+touch "$MISE_DATA_DIR/installs/fake/1.0/whole""#,
+    );
+    let mise = factory.path("bin/mise").display().to_string();
+    let install_is_gone = || {
+        (0..500).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            !fs::read_dir("/proc").unwrap().flatten().any(|process| {
+                let command = fs::read(process.path().join("cmdline")).unwrap_or_default();
+                String::from_utf8_lossy(&command).contains(&mise)
+            })
+        })
+    };
+    factory.ok(&["project", "toolchains", "bookshop", "fake@1.0"]);
+    scene(
+        &factory,
+        1,
+        &format!("ls /factory/toolchains/fake > \"$scenes/version\"\n{PASSED}\n"),
+    );
+
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    factory.note("The executor is killed while it installs a toolchain for a work.");
+    begin_asking_work(&factory);
+    wait_for_file(&factory, "installing");
+    factory.kill("factory-executor");
+    assert!(install_is_gone(), "the install outlives its executor");
+
+    factory.note(
+        "The next executor has the version installed again, and the engine is killed meanwhile.",
+    );
+    fs::remove_file(factory.path("scenes/installing")).unwrap();
+    factory.start_again("factory-executor");
+    wait_for_file(&factory, "installing");
+    factory.kill("factory-engine");
+    assert!(install_is_gone(), "the install outlives its engine");
+    let over = (0..500).any(|_| {
+        thread::sleep(Duration::from_millis(20));
+        read(&factory.path("factory-executor.log")).contains("a connection of the engine failed")
+    });
+    assert!(over, "the preparation goes on");
+
+    factory.note("The next engine has the version installed once more, and the work walks on.");
+    factory.start_again("factory-engine");
+    show_until(&factory, AT_CONSENT);
+    assert_eq!(scene_file(&factory, "version"), "bin\nwhole\n");
+    let ran = read(&factory.path("ran"));
+    assert_eq!(ran.matches("mise install --yes fake@1.0\n").count(), 3);
 }
 
 // Each work started its step fresh once, for the reason, and passed; the session before the fresh start is gone.
@@ -3608,14 +3810,13 @@ end"#;
 }
 
 pub fn hold_session(factory: &Factory, work: &str) -> bool {
-    hold_execution(factory, &format!("state/factory/works/{work}/folder"))
+    hold_execution(&factory.path(&format!("state/factory/works/{work}/folder")))
 }
 
 // Keeps the end of the execution that is granted the path from being confirmed: it traces the first process of its
 // namespace, as bubblewrap started it, and a traced process stays there after its end until the thread that traces it
 // ends too.
-pub fn hold_execution(factory: &Factory, granted: &str) -> bool {
-    let granted = factory.path(granted);
+pub fn hold_execution(granted: &Path) -> bool {
     let own = fs::read_link("/proc/self/ns/pid").unwrap();
     let init = (0..500).find_map(|_| {
         thread::sleep(Duration::from_millis(10));
@@ -3670,13 +3871,42 @@ fn an_end_that_cannot_be_confirmed_ends_the_executor_and_the_sessions_of_the_oth
     assert_eq!(factory.kill("factory-executor"), Some(10));
 }
 
-const COMMITTED: &str = r#"cd "$(repository api)"
+pub const COMMITTED: &str = r#"cd "$(repository api)"
 printf 'fn alert() {}\n' > alert.rs
 git commit --quiet --all --message 'fix the alert'
 mkdir -p "$folder/steps/pull-request"
 printf 'Fix the alert\n' > "$folder/steps/pull-request/api.md"
 printf '{"verdict":"passed"}' > "$result"
 "#;
+
+#[test]
+fn a_session_whose_recorded_commit_is_nowhere_ends_its_step_with_a_sentence_that_says_so() {
+    let Some(mut factory) = Factory::start_processes("executor-lost-commit") else {
+        return;
+    };
+    set_up(&factory);
+    let flow = "flow quick\nrounds 1\nsession Build class=standard\nconsent Approve back=Build\n";
+    factory.write("quick.flow", flow);
+    factory.ok(&["flow", "add", "quick.flow"]);
+    scene(&factory, 1, COMMITTED);
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "quick", "--wait"];
+    filing.extend(["--harness", "stand-in", "--repository", "api", "Fix it."]);
+    let shown = factory.exits(10, &filing);
+    let commit = shown.split_once("recorded commit: api ").unwrap().1;
+    let commit = commit.lines().next().unwrap();
+
+    factory.note("The machine is a new one: it has a mirror of the hosting, and what w1 handed over and never pushed is gone.");
+    factory.kill("factory-executor");
+    fs::remove_dir_all(factory.path("state/factory/works/w1")).unwrap();
+    factory.start_again("factory-executor");
+    let again = ["consent", "w1", "fail", "--remark", "Again.", "--wait"];
+    let shown = factory.exits(11, &again);
+    let told = format!(
+        "fresh starts: repository api: the recorded commit {commit} is lost: neither the hosting nor this machine has it, so it was never pushed or its branch is gone"
+    );
+    let stop = shown.lines().find(|line| line.starts_with("status: "));
+    assert!(stop.unwrap().contains(&told), "{shown}");
+}
 
 fn file_fix_work(factory: &Factory, request: &str) -> Run {
     factory.run(&[

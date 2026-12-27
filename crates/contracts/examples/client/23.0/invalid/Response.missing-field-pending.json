@@ -1,0 +1,1 @@
+{"ok": {"reply": "pending", "decisions": [{"project": "bookshop", "work": "w7", "description": "consent at Approve", "commands": ["factory consent w7 pass|fail [--remark <remark>]"]}]}}

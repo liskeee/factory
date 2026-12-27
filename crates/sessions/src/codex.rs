@@ -240,6 +240,7 @@ impl CodexSession {
             if let Some(response) = self.server.responses.remove(&id) {
                 return Ok(response);
             }
+            self.lines.still_starts()?;
             if Instant::now() > deadline {
                 return Err(io::Error::other(format!(
                     "Codex did not answer {label} in time"
@@ -345,6 +346,9 @@ impl HarnessSession for CodexSession {
                     continue;
                 }
                 return Ok(ended(end));
+            }
+            if self.lines.isolated.stop_asked() {
+                return Ok(Observation::StopAsked);
             }
             if self.lines.quiet() > self.silence {
                 return Ok(Observation::Silent);

@@ -27,8 +27,12 @@ pub struct FirstMessage<'a> {
     pub skill: Option<&'a str>,
     pub skill_delivery: SkillDelivery,
     pub repositories: &'a [SessionRepository],
+    // the one of the work, on which alone a commit is handed over
+    pub branch: &'a str,
     pub result_file: &'a Path,
     pub interrupted: Option<&'a str>,
+    // whether what the session before left is still there
+    pub kept: bool,
     pub reason: Option<&'a str>,
     pub answered: &'a [String],
 }
@@ -40,9 +44,11 @@ impl FirstMessage<'_> {
             self.step, self.work, self.visit
         );
         if let Some(reason) = self.interrupted {
-            text.push_str(&format!(
-                "This step was interrupted: {reason}. The files under steps/ in the work folder and the repositories are as the interrupted session left them.\n"
-            ));
+            text.push_str(&format!("This step was interrupted: {reason}."));
+            text.push_str(match self.kept {
+                true => " The files under steps/ in the work folder and the repositories are as the interrupted session left them.\n",
+                false => "\n",
+            });
         }
         if let Some(reason) = self.reason {
             text.push_str(&format!(
@@ -56,7 +62,7 @@ impl FirstMessage<'_> {
                 text.push_str(&format!("{}\n", answered.trim_end()));
             }
             // a fresh start says above which session left them
-            if self.interrupted.is_none() {
+            if self.interrupted.is_none() && self.kept {
                 text.push_str("The work folder and the repositories are as the session that asked left them, with its unfinished work.\n");
             }
         }
@@ -82,10 +88,9 @@ impl FirstMessage<'_> {
             )),
         }
         for repository in self.repositories {
-            let access = if repository.writable {
-                "write"
-            } else {
-                "read-only"
+            let access = match repository.writable {
+                true => format!("write, only commits on the branch {} pass", self.branch),
+                false => "read-only".into(),
             };
             text.push_str(&format!(
                 "Repository {} ({access}): {}\n",
@@ -116,11 +121,14 @@ mod tests {
 
     #[test]
     fn names_the_work_folder_the_result_file_and_the_interruption() {
-        let repositories = [SessionRepository {
-            name: "api".into(),
-            writable: true,
-            path: PathBuf::from("/state/works/w1/repositories/api"),
-        }];
+        let repositories = [("api", true), ("web", false)].map(|(name, writable)| {
+            let path = Path::new("/state/works/w1/repositories").join(name);
+            SessionRepository {
+                name: name.into(),
+                writable,
+                path,
+            }
+        });
         let inputs = [
             (
                 PathBuf::from("/state/works/w1/inputs/standing-answers.md"),
@@ -146,8 +154,10 @@ mod tests {
             skill: Some("executing-plans"),
             skill_delivery: SkillDelivery::At(PathBuf::from("/factory/skills")),
             repositories: &repositories,
+            branch: "factory/main/w1",
             result_file: Path::new("/state/works/w1/result.json"),
             interrupted: Some("the session exited with status 3"),
+            kept: true,
             reason: Some(
                 "The owner did not pass the consent step Approve and remarked:\nNo emoji.\n",
             ),
@@ -166,8 +176,7 @@ mod tests {
             "A question to the owner ends this session and a fresh session gets the answer, so ask and do nothing more",
             "\nIf you cannot do what the step asks, do not pass it: end with a question to the owner and say what stopped you.\n",
             "Read the skill at /factory/skills/executing-plans/SKILL.md before you start",
-            "Repository api (write): /state/works/w1/repositories/api",
-            "In a repository only committed work passes to the next step;",
+            "\nRepository api (write, only commits on the branch factory/main/w1 pass): /state/works/w1/repositories/api\nRepository web (read-only): /state/works/w1/repositories/web\nIn a repository only committed work passes to the next step;",
             "Result file: /state/works/w1/result.json",
             r#"Write the result file last, as one JSON object: {"verdict":"passed"}, {"verdict":"passed","report":"steps/<file>"}, {"verdict":"not-passed","report":"steps/<file>"}, {"verdict":"question","questions":[{"question":"<question>","recommendation":"<answer you recommend>"}]} or {"verdict":"flow-proposal","report":"steps/<file>"}."#,
         ] {
@@ -182,5 +191,14 @@ mod tests {
             message.contains(&format!("Answer: hi\n{as_asked}")),
             "{message}"
         );
+
+        start.kept = false;
+        assert!(!start.text().contains(as_asked));
+        start.interrupted = Some("the session exited with status 3");
+        let message = start.text();
+        let interrupted =
+            "This step was interrupted: the session exited with status 3.\nWhy this run";
+        assert!(message.contains(interrupted), "{message}");
+        assert!(!message.contains(as_asked), "{message}");
     }
 }

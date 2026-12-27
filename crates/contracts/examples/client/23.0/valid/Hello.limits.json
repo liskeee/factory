@@ -1,0 +1,1 @@
+{"component": "factory", "version": "0.3.0", "requires": ">=0.3.0 <1.0.0", "protocol": {"major": 4294967295, "min": 0, "max": 4294967295}, "capabilities": ["one", "another"]}

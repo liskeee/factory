@@ -53,6 +53,8 @@ pub enum Observation {
     Silent,
     // the harness refused the login the session began with, and the machine holds another by now
     LoginReplaced,
+    // somebody asked the `Killer` of the session for its end
+    StopAsked,
 }
 
 // The silence limit of part 2: fixed, set by no flow; a harness struct carries it only so a test can shorten it.
@@ -61,6 +63,8 @@ pub const SILENCE: Duration = Duration::from_secs(30 * 60);
 pub const PROGRESS: Duration = Duration::from_secs(10);
 // The limit of part 12 for one answer of the start of a Codex or ACP harness, carried in the same way.
 pub const HANDSHAKE: Duration = Duration::from_secs(60);
+// How long an ACP harness writes no line, once its last subagent has ended, before it is prompted; carried in the same way.
+pub const REST: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limit {

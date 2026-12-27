@@ -1,21 +1,24 @@
 // The locations of the harness programs the owner names on this machine, kept in
-// `<state>/harness-programs/<harness>`, and the control channel, which names and shows them and asks for the readiness
-// check.
+// `<state>/harness-programs/<harness>`, and the control channel, which names them, asks for the readiness check and
+// stops, shows and resumes the executor.
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, BufReader, Read};
+use std::io::{self, Read};
+use std::net::Shutdown;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::session::{CLAUDE_CODE, CODEX, STAND_IN};
+use crate::drain::Drain;
+use crate::session::{self, CLAUDE_CODE, CODEX, Failed, STAND_IN};
 use crate::{Options, locks, readiness};
 use contracts::{
-    Failure, FieldProblem, Hello, MachineGreeting, ProtocolRange, Reply, Request, Response,
-    read_message, write_message,
+    CLIENT, Failure, FieldProblem, Reply, Request, Response, harness_program, harness_program_file,
+    receive_request, write_message,
 };
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
@@ -66,10 +69,6 @@ fn refused(code: &str, field: Option<&str>, description: &str) -> Failure {
             description: description.into(),
         }],
     }
-}
-
-fn file(state: &Path, harness: &str) -> PathBuf {
-    state.join("harness-programs").join(harness)
 }
 
 // Whether the directory holds the program also for an execution, which has the directory at another place and beside it
@@ -166,31 +165,21 @@ pub fn name(options: &Options, harness: &str, path: &str) -> Result<(), Failure>
             &contracts::escaped(&missing),
         )
     })?;
-    let target = file(&options.state, harness);
+    let target = harness_program_file(&options.state, harness);
     // two commands at once would write one draft
     let _location = locks::lock(&target);
-    let written = |error: io::Error| Failure {
-        code: "state-unwritable".into(),
-        description: format!("{}: {error}", target.display()),
-        retry_safe: false,
-        problems: Vec::new(),
-    };
+    let written = |error: io::Error| contracts::state_unwritable(&target, &error);
     fs::create_dir_all(target.with_file_name("")).map_err(written)?;
     let draft = target.with_extension("new");
     fs::write(&draft, format!("{path}\n")).map_err(written)?;
     fs::rename(&draft, &target).map_err(written)
 }
 
-pub fn named(state: &Path, harness: &str) -> Option<String> {
-    let text = fs::read_to_string(file(state, harness)).ok()?;
-    Some(text.strip_suffix('\n').unwrap_or(&text).to_string())
-}
-
 // The program of a session, resolved at every start so that a harness that updates itself
 // behind a link is found at its new place.
 pub fn located(options: &Options, harness: &str, program: Option<&str>) -> Result<PathBuf, String> {
     let names = names(harness).map_err(|failure| failure.description)?;
-    let location = named(&options.state, harness).ok_or_else(|| {
+    let location = harness_program(&options.state, harness).ok_or_else(|| {
         format!(
             "no location of the program of {harness} is named on this machine: name it with `factory harness program {harness} <path>`"
         )
@@ -214,10 +203,10 @@ pub fn checked(options: &Options) -> Vec<(String, (&'static str, String))> {
     let found = |harness: String| {
         // a draft that was left there has the name of no harness
         let names = names(&harness).ok()?;
-        let location = named(&options.state, &harness)?;
+        let location = harness_program(&options.state, &harness)?;
         let told = match (holds(options, Path::new(&location), &names, None), &names) {
             (Err(fault), _) => ("failed", fault),
-            // shortcut: the directory alone is verified, with no version, as the configuration that names the program
+            // shortcut: the directory alone is verified, with no login and no version, as the configuration that names the program
             // and the versions rests in the store of the engine; have the CLI hand it over once a location without its
             // program is met
             (Ok(_), Names::Added) => (
@@ -226,22 +215,30 @@ pub fn checked(options: &Options) -> Vec<(String, (&'static str, String))> {
                     "the directory {location} exists, and its program is tested when a session starts"
                 ),
             ),
-            (Ok(program), _) => match version(&harness, &names, program) {
-                // an end that cannot be confirmed is only told here too
-                Err(error) if sandbox::unresolved(&error).is_some() => {
-                    ("ok", format!("version unknown: {error}"))
-                }
-                Err(_) | Ok(None) => ("ok", "version unknown".into()),
-                Ok(Some(installed)) => sessions::built_in()
-                    .iter()
-                    .find(|built_in| built_in.name == harness)
-                    .and_then(|built_in| built_in.another_version(&installed))
-                    .map_or(("ok", installed), |warning| ("warning", warning)),
+            (Ok(program), _) => match session::harness(options, &harness, None) {
+                // a session would be told the same, and would not start
+                Err(Failed::Cut(fault, _) | Failed::Other(fault)) => ("failed", fault),
+                _ => versioned(&harness, &names, program),
             },
         };
         Some((harness, told))
     };
     harnesses.into_iter().filter_map(found).collect()
+}
+
+fn versioned(harness: &str, names: &Names, program: PathBuf) -> (&'static str, String) {
+    match version(harness, names, program) {
+        // an end that cannot be confirmed is only told here too
+        Err(error) if sandbox::unresolved(&error).is_some() => {
+            ("ok", format!("version unknown: {error}"))
+        }
+        Err(_) | Ok(None) => ("ok", "version unknown".into()),
+        Ok(Some(installed)) => sessions::built_in()
+            .iter()
+            .find(|built_in| built_in.name == harness)
+            .and_then(|built_in| built_in.another_version(&installed))
+            .map_or(("ok", installed), |warning| ("warning", warning)),
+    }
 }
 
 // What a harness answers to `--version`, in an isolated execution of its own with an empty home, no login and no
@@ -256,8 +253,8 @@ fn version(harness: &str, names: &Names, location: PathBuf) -> io::Result<Option
         _ => inside.clone(),
     };
     let limit = Duration::from_secs(10);
-    // An executor that dies as it launches an execution can leave it running, so this one also ends by itself, a second
-    // after the executor would have ended it.
+    // An executor that was started by hand and dies as it launches an execution can leave it running, so this one also
+    // ends by itself, a second after the executor would have ended it.
     let own_limit = (limit.as_secs() + 1).to_string();
     let mut asked = sandbox::start_piped(&Execution {
         program: "/usr/bin/timeout".into(),
@@ -292,57 +289,59 @@ fn version(harness: &str, names: &Names, location: PathBuf) -> io::Result<Option
     Ok(version.map(str::to_string))
 }
 
-pub fn serve(options: &Options, stream: UnixStream) -> io::Result<()> {
-    contracts::verify_peer(&stream)?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut writer = stream;
-    let invalid = |error: contracts::ChannelError| io::Error::other(error.to_string());
-    let hello: Hello = read_message(&mut reader).map_err(invalid)?;
-    let Some(protocol) = ProtocolRange::supported().select(&hello.protocol) else {
-        let refusal = Failure {
-            code: "protocol-incompatible".into(),
-            description: format!(
-                "the control channel of factory-executor {} speaks protocol {}..{}, {} {} asked for {}..{}",
-                crate::VERSION,
-                contracts::PROTOCOL_MIN,
-                contracts::PROTOCOL_MAX,
-                hello.component,
-                hello.version,
-                hello.protocol.min,
-                hello.protocol.max
-            ),
-            retry_safe: true,
-            problems: Vec::new(),
-        };
-        return write_message(&mut writer, &MachineGreeting::Refused(refusal));
+pub fn serve(options: &Options, drain: &Drain, stream: UnixStream) -> io::Result<()> {
+    let own = CLIENT.hello(crate::COMPONENT, crate::VERSION);
+    let opened = contracts::greet(stream, "factory", &CLIENT, &own)?;
+    let Some((mut reader, writer)) = opened else {
+        return Ok(());
     };
-    write_message(
-        &mut writer,
-        &MachineGreeting::Welcome {
-            executor_version: crate::VERSION.into(),
-            protocol,
+    let request = receive_request(&mut reader).map(|sent| sent.request);
+    // the end of the executor waits for the answer
+    let in_hand = drain.take();
+    let stop = matches!(request, Ok(Request::StopExecutor));
+    let connection = Arc::new(writer);
+    let done = |done: Result<(), Failure>| match done {
+        Ok(()) => Response::Ok(Reply::Done),
+        Err(failure) => Response::Refused(failure.into()),
+    };
+    let response = match request {
+        Ok(Request::NameHarnessProgram { harness, path }) => done(name(options, &harness, &path)),
+        Ok(Request::CheckReadiness) => Response::Ok(readiness::check(options, readiness::ANSWER)),
+        Ok(Request::StopExecutor) => match drain.stop(&connection) {
+            Ok(sessions) => Response::Ok(Reply::Stopping { sessions }),
+            Err(failure) => Response::Refused(failure.into()),
         },
-    )?;
-    let response = match read_message::<Request>(&mut reader).map_err(invalid)? {
-        Request::NameHarnessProgram { harness, path } => match name(options, &harness, &path) {
-            Ok(()) => Response::Ok(Reply::Done),
-            Err(failure) => Response::Refused(failure),
-        },
-        Request::ShowHarnessProgram { harness } => Response::Ok(Reply::HarnessProgram {
-            program: named(&options.state, &harness),
+        Ok(Request::ShowExecutor) => Response::Ok(Reply::Executor {
+            executor: drain.view(),
         }),
-        Request::CheckReadiness => Response::Ok(readiness::check(options, readiness::ANSWER)),
-        _ => Response::Refused(refused(
+        Ok(Request::ResumeExecutor) => done(drain.resume()),
+        Err(failure) => {
+            // the sender may still write, and would then not read a refusal that the socket cannot hold
+            let _ = connection.shutdown(Shutdown::Read);
+            Response::Refused(failure.into())
+        }
+        Ok(_) => Response::Refused(refused(
             "wrong-channel",
             None,
-            "the control channel of the executor takes only the location of a harness program and the readiness check",
-        )),
+            "the control channel of the executor takes only the location of a harness program, the readiness check, and the stop, the state and the resume of the executor",
+        ).into()),
     };
-    write_message(&mut writer, &response)
+    let written = write_message(&mut &*connection, &response);
+    drop(in_hand);
+    if stop {
+        // the connection of a stop tells its client of the end of this program, so it stays until one of the two goes
+        let _ = io::copy(&mut reader, &mut io::sink());
+        drain.forget(&connection);
+    }
+    written
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufReader, Write};
+
+    use contracts::{Greeting, receive_message};
+
     use super::*;
 
     // an executor of a user whose home is `home/owner` of the directory, which also holds a `release`
@@ -533,19 +532,47 @@ mod tests {
     #[test]
     fn a_client_of_another_protocol_may_ask_again_as_on_the_other_channels() {
         let (mut client, stream) = UnixStream::pair().unwrap();
-        let hello = Hello {
-            component: "factory".into(),
-            version: "9.0.0".into(),
-            protocol: ProtocolRange { min: 900, max: 900 },
-        };
+        let mut hello = CLIENT.hello("factory", crate::VERSION);
+        hello.protocol.major = 900;
         write_message(&mut client, &hello).unwrap();
-        serve(&crate::tests::options("control-protocol"), stream).unwrap();
-        let answer = read_message::<MachineGreeting>(&mut BufReader::new(client)).unwrap();
-        let MachineGreeting::Refused(failure) = answer else {
+        let options = crate::tests::options("control-protocol");
+        serve(&options, &Drain::new(&options.state), stream).unwrap();
+        let answer = receive_message(&CLIENT, &mut BufReader::new(client)).unwrap();
+        let Greeting::Refused(refusal) = answer else {
             panic!("{answer:?}");
         };
-        assert_eq!(failure.code, "protocol-incompatible");
-        assert!(failure.retry_safe && failure.problems.is_empty());
+        assert_eq!(refusal.code, "protocol-incompatible");
+        assert!(refusal.retry_safe && refusal.problems.is_empty());
+    }
+
+    #[test]
+    fn a_client_whose_request_cannot_be_read_gets_all_its_faults() {
+        let (mut client, stream) = UnixStream::pair().unwrap();
+        write_message(&mut client, &CLIENT.hello("factory", crate::VERSION)).unwrap();
+        let request =
+            r#"{"request":{"command":"name-harness-program","path":"/opt/codex","force":true}}"#;
+        writeln!(client, "{request}").unwrap();
+        let options = crate::tests::options("control-request");
+        serve(&options, &Drain::new(&options.state), stream).unwrap();
+        let mut reader = BufReader::new(client);
+        let _: Greeting = receive_message(&CLIENT, &mut reader).unwrap();
+        let answer = receive_message(&CLIENT, &mut reader).unwrap();
+        let Response::Refused(failure) = answer else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(failure.code, "invalid-request");
+        let problems = failure.problems.iter();
+        let mut places: Vec<_> = problems
+            .map(|problem| (problem.code.as_str(), problem.field.as_deref()))
+            .collect();
+        places.sort();
+        assert_eq!(
+            places,
+            [
+                ("missing-field", Some("request/harness")),
+                ("unknown-field", Some("request/force"))
+            ]
+        );
     }
 
     #[test]
@@ -562,7 +589,7 @@ mod tests {
                 });
             }
         });
-        let left = named(&options.state, "kilo").unwrap();
+        let left = harness_program(&options.state, "kilo").unwrap();
         assert!(locations.contains(&PathBuf::from(&left)), "{left}");
         fs::remove_dir_all(root).unwrap();
     }
@@ -617,6 +644,10 @@ mod tests {
         fs::write(root.join("state/harness-programs/kilo.new"), "/opt").unwrap();
         fs::write(root.join("state/harness-programs/claude-code.new"), "/opt").unwrap();
         fs::remove_file(release.join("codex")).unwrap();
+        for harness in [sessions::opencode(), sessions::antigravity()] {
+            let home = options.owner_home.as_ref().unwrap();
+            fs::create_dir_all(home.join(&harness.login[0])).unwrap();
+        }
         // no file of the release can be started
         let version = || ("ok", "version unknown".to_string());
         let shown = release.display();

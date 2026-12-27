@@ -2,28 +2,21 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::OpenOptions;
 use std::os::unix::ffi::OsStrExt;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use crate::support::{Factory, file, passed, question};
 
-// the CLI where no engine listens: a command it takes fails with status 1 and changes nothing
-fn without_engine() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_factory"));
-    command.env(
-        "XDG_RUNTIME_DIR",
-        std::env::temp_dir().join("factory-no-engine"),
-    );
-    command
-}
-
 #[test]
 fn a_bare_invocation_prints_help_without_an_engine() {
-    let output = without_engine().output().unwrap();
+    let factory = Factory::without_programs("help");
+    let output = factory.command(&[]).output().unwrap();
     assert!(output.status.success());
     // the text of part 10 without the lines and the words that stages 3 and 4 bring
     let help = "factory - the native Software Factory
 
 Entry points:
+  factory install --from <directory>        set up this machine from a local build
+  factory status                            the engine, the executor, the store and the last backup
   factory check                             the readiness of this machine
   factory pending                           decisions waiting for the owner
 
@@ -41,6 +34,13 @@ Entry points:
   factory work remark <work> <text>         send a remark to a work
   factory work retry|back|pass|end <work>   answer a stop, or end a work
   factory work flow|harness <work> ...
+
+  factory engine start|stop|status|interrupt|autostart
+  factory executor start|stop|status|resume|autostart
+  factory suspend | factory resume
+  factory backup <path> | factory restore <file>
+  factory update <component>... --from <directory>
+  factory receipt show|list                 commands sent and their outcome
 
 Every command takes --json. The commands that move a work take --wait.
 ";
@@ -64,10 +64,11 @@ fn named(help: &str) -> BTreeMap<&str, Vec<&str>> {
 
 #[test]
 fn the_cli_knows_each_command_its_help_names_and_a_group_names_the_same_actions() {
-    let help = String::from_utf8(without_engine().output().unwrap().stdout).unwrap();
+    let factory = Factory::without_programs("help-names");
+    let help = String::from_utf8(factory.command(&[]).output().unwrap().stdout).unwrap();
     // the line of a usage error, which the help follows
     let usage = |words: &[&str]| {
-        let written = without_engine().args(words).output().unwrap().stderr;
+        let written = factory.command(words).output().unwrap().stderr;
         let written = String::from_utf8(written).unwrap();
         let line = written.strip_suffix(&format!("\n\n{help}"));
         line.unwrap_or_else(|| panic!("{words:?}: {written}"))
@@ -98,12 +99,8 @@ fn the_cli_knows_each_command_its_help_names_and_a_group_names_the_same_actions(
 
 #[test]
 fn an_absent_engine_is_one_json_failure() {
-    let output = without_engine()
-        .args(["--json", "pending"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let factory = Factory::without_programs("engine-absent");
+    let stdout = factory.exits(1, &["--json", "pending"]);
     assert_eq!(stdout.lines().count(), 1);
     assert!(
         stdout.contains(r#""code":"engine-unreachable""#),
@@ -113,18 +110,16 @@ fn an_absent_engine_is_one_json_failure() {
 
 #[test]
 fn a_usage_error_with_json_is_one_failure_on_standard_output() {
+    let root = Factory::without_programs("usage-json");
     let factory = |arguments: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_factory"))
-            .args(arguments)
-            .output()
-            .unwrap();
+        let output = root.command(arguments).output().unwrap();
         assert_eq!(output.status.code(), Some(2));
         [output.stdout, output.stderr].map(|text| String::from_utf8(text).unwrap())
     };
     let [stdout, stderr] = factory(&["work", "shout", "--json"]);
     assert_eq!(
         stdout,
-        "{\"refused\":{\"code\":\"usage\",\"description\":\"unknown action `work shout`\",\"retry_safe\":false,\"problems\":[]}}\n"
+        "{\"refused\":{\"code\":\"usage\",\"description\":\"unknown action `work shout`\",\"identity\":null,\"problems\":[],\"retry_safe\":false,\"state\":null}}\n"
     );
     assert_eq!(stderr, "");
     let [stdout, stderr] = factory(&["work", "shout"]);
@@ -148,9 +143,10 @@ fn a_usage_error_with_json_is_one_failure_on_standard_output() {
 
 #[test]
 fn an_argument_that_is_not_utf_8_is_a_usage_error() {
+    let factory = Factory::without_programs("usage-not-utf-8");
     let run = |last: &[&str]| {
-        let output = without_engine()
-            .args(["work", "remark", "w1", "See the file.", "--attach"])
+        let output = factory
+            .command(&["work", "remark", "w1", "See the file.", "--attach"])
             .arg(OsStr::from_bytes(b"raport-\xb3.txt"))
             .args(last)
             .output()
@@ -168,13 +164,23 @@ fn an_argument_that_is_not_utf_8_is_a_usage_error() {
     let [stdout, stderr] = run(&["--json"]);
     assert_eq!(
         stdout,
-        "{\"refused\":{\"code\":\"usage\",\"description\":\"the argument `raport-\u{fffd}.txt` is not UTF-8\",\"retry_safe\":false,\"problems\":[]}}\n"
+        "{\"refused\":{\"code\":\"usage\",\"description\":\"the argument `raport-\u{fffd}.txt` is not UTF-8\",\"identity\":null,\"problems\":[],\"retry_safe\":false,\"state\":null}}\n"
     );
     assert_eq!(stderr, "");
 }
 
 #[test]
+fn a_path_that_cannot_be_made_absolute_is_a_failure_with_its_cause_and_no_usage_error() {
+    let factory = Factory::without_programs("commands-no-path");
+    for words in [&["harness", "program", "codex", ""][..], &["backup", ""]] {
+        let told = "``: cannot make an empty path absolute";
+        crate::on_demand::assert_refused(&factory, words, "client-failed", told);
+    }
+}
+
+#[test]
 fn an_option_a_command_does_not_take_and_a_flag_given_twice_are_usage_errors() {
+    let factory = Factory::without_programs("usage-options");
     for (line, surplus) in [
         (
             &["flow", "default", "fix", "--project", "bookshop"][..],
@@ -220,7 +226,7 @@ fn an_option_a_command_does_not_take_and_a_flag_given_twice_are_usage_errors() {
         (&["check", "--wait"], "--wait"),
         (&["check", "codex"], "codex"),
     ] {
-        let output = without_engine().args(line).output().unwrap();
+        let output = factory.command(line).output().unwrap();
         let written = [output.stdout, output.stderr].concat();
         let written = String::from_utf8_lossy(&written);
         // status 1 is a command that was taken and found no engine
@@ -317,9 +323,10 @@ fn a_failed_write_to_standard_output_fails_the_command_and_a_reader_that_is_gone
 
 #[test]
 fn a_failed_write_to_standard_error_leaves_the_command_its_status() {
+    let factory = Factory::without_programs("standard-error");
     for (line, status) in [(&["work", "shout"][..], 2), (&["pending"], 1)] {
         let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
-        let output = without_engine().args(line).stderr(full).output().unwrap();
+        let output = factory.command(line).stderr(full).output().unwrap();
         assert_eq!(output.status.code(), Some(status), "{line:?}");
     }
 }
@@ -380,7 +387,7 @@ fn the_works_are_listed_in_the_order_of_filing_and_the_ended_ones_only_with_all(
     let json = factory.ok(&["work", "list", "--project", "client", "--json"]);
     assert_eq!(
         json,
-        "{\"ok\":{\"reply\":\"works\",\"works\":[{\"work\":\"w3\",\"project\":\"client\",\"flow\":\"one\",\"harness\":\"stand-in\",\"parent\":null,\"status\":{\"state\":\"waiting-answer\",\"step\":\"Build\",\"questions\":[{\"question\":\"Which?\",\"recommendation\":\"this one\"}]}}]}}\n"
+        "{\"ok\":{\"reply\":\"works\",\"works\":[{\"flow\":\"one\",\"harness\":\"stand-in\",\"parent\":null,\"project\":\"client\",\"status\":{\"questions\":[{\"question\":\"Which?\",\"recommendation\":\"this one\"}],\"state\":\"waiting-answer\",\"step\":\"Build\"},\"work\":\"w3\"}]}}\n"
     );
     for line in [
         &["work", "list", "--project", "clinet"][..],
@@ -403,7 +410,7 @@ fn the_works_are_listed_in_the_order_of_filing_and_the_ended_ones_only_with_all(
 
     assert_eq!(
         factory.ok(&["work", "read", "w1", "steps/plan.md", "--json"]),
-        "{\"ok\":{\"reply\":\"content\",\"content\":\"cGxhbgo=\"}}\n"
+        "{\"ok\":{\"content\":\"cGxhbgo=\",\"reply\":\"content\"}}\n"
     );
     let exported: serde_json::Value =
         serde_json::from_str(&factory.ok(&["work", "export", "w1", "out", "--json"])).unwrap();
@@ -524,7 +531,7 @@ fn a_flow_that_requires_what_its_harness_lacks_is_refused_at_a_filing_and_at_a_c
   flow: project `bookshop` forbids `merge`, which flow `required` holds (operation-forbidden)
 ";
     let others = format!(
-        "{forbidden}  flow: step `Publish` names the skill `draft`, which project `bookshop` does not know (unknown-skill)\n"
+        "{forbidden}  flow: step `Publish` names the skill `draft`, which project `bookshop` does not know: add it with `factory skill add <directory>` (unknown-skill)\n"
     );
     let lacks = "  flow: step `Build` requires `live-question`, which the harness `stand-in` lacks (capability-missing)
   flow: step `Build` requires `token-usage`, which the harness `stand-in` lacks (capability-missing)

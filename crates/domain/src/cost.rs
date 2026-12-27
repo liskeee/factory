@@ -298,12 +298,13 @@ mod tests {
     }
 
     fn fold(records: &[(u64, Event)]) -> State {
-        State::fold(
-            records
-                .iter()
-                .enumerate()
-                .map(|(i, (at, event))| (i as u64, *at, event)),
-        )
+        let project = Event::ProjectSet(ProjectData {
+            project: "shop".into(),
+            ..ProjectData::default()
+        });
+        let records = records.iter().enumerate();
+        let records = records.map(|(i, (at, event))| (i as u64, *at, event));
+        State::fold([(0, 0, &project)].into_iter().chain(records))
     }
 
     #[test]

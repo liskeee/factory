@@ -27,6 +27,15 @@ pub struct ClassEntry {
     pub effort: Option<String>,
 }
 
+// How an ACP harness tells of its subagents: the capability, in `_meta` of those of the client, that asks for it, and
+// the notification that brings the state of one, in the form of OpenCode 2.4.1.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubagentNews {
+    pub capability: String,
+    pub notification: String,
+}
+
 // A harness that speaks ACP, as one JSON text of the form of part 9.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,6 +72,9 @@ pub struct AcpConfiguration {
     // the names, in `data.errorName` of a failed prompt, of the errors that say the limit of the harness is spent
     #[serde(default)]
     pub limit_errors: Vec<String>,
+    // none: the end of a turn counts whether subagents run or not
+    #[serde(default)]
+    pub subagents: Option<SubagentNews>,
     #[serde(default)]
     pub token_usage: bool,
     pub versions: Vec<String>,
@@ -96,6 +108,8 @@ impl AcpConfiguration {
         struct Objects {
             #[serde(rename = "models")]
             _models: Option<BTreeMap<String, Map<String, Value>>>,
+            #[serde(rename = "subagents")]
+            _subagents: Option<Map<String, Value>>,
             #[serde(flatten)]
             _fields: Map<String, Value>,
         }
@@ -189,6 +203,14 @@ impl AcpConfiguration {
             fault(
                 "limit_errors",
                 "an error that says the limit is spent has an empty name".into(),
+            );
+        }
+        if let Some(news) = &self.subagents
+            && (news.capability.is_empty() || news.notification.is_empty())
+        {
+            fault(
+                "subagents",
+                "the news of the subagents has an empty name".into(),
             );
         }
         if self.session_limit == 0 {
@@ -394,6 +416,25 @@ mod tests {
         assert_eq!(configuration.capabilities(), [Capability::Remark]);
     }
 
+    // Neither the fold nor the store reads the text of a configuration: one in the log that this parser refuses would
+    // leave its harness out without a word.
+    #[test]
+    fn the_configuration_in_the_log_of_a_store_of_format_1_is_read() {
+        let log = include_str!("../../workspace/tests/format_1/events.jsonl");
+        let records = log.lines().map(|line| serde_json::from_str(line).unwrap());
+        let events = records.flat_map(|record: Value| record["events"].as_array().unwrap().clone());
+        let texts = events.filter(|event| event["event"] == "harness-added");
+        let read: Vec<_> = texts
+            .map(|event| AcpConfiguration::read(event["text"].as_str().unwrap()).unwrap())
+            .collect();
+        assert_eq!(read.len(), 1);
+        // it leaves no field out
+        let told = format!("{:#?}", read[0]);
+        let empty = [": None", ": []", ": {}", ": false"].map(|value| told.matches(value).count());
+        // the efforts of the two classes that set none
+        assert_eq!(empty, [2, 0, 0, 0], "{told}");
+    }
+
     #[test]
     fn an_unknown_field_or_a_missing_one_is_the_sentence_of_the_reader() {
         let unknown = faults(&with(r#""capabilities": []"#));
@@ -473,6 +514,40 @@ mod tests {
                 "an error that says the limit is spent has an empty name".to_string()
             )]
         );
+    }
+
+    #[test]
+    fn the_news_of_the_subagents_has_two_names_and_declares_no_capability() {
+        let subagents = |text: &str| with(&format!(r#""subagents": {text}"#));
+        let plain = AcpConfiguration::read(ADDED).unwrap();
+        assert_eq!(plain.subagents, None);
+        let named = subagents(r#"{"capability": "kilo/news", "notification": "kilo/child"}"#);
+        let named = AcpConfiguration::read(&named).unwrap();
+        assert_eq!(named.capabilities(), plain.capabilities());
+        let news = named.subagents.unwrap();
+        assert_eq!(
+            (news.capability.as_str(), news.notification.as_str()),
+            ("kilo/news", "kilo/child")
+        );
+        for empty in [
+            r#"{"capability": "", "notification": "kilo/child"}"#,
+            r#"{"capability": "kilo/news", "notification": ""}"#,
+        ] {
+            assert_eq!(
+                faults(&subagents(empty)),
+                [(
+                    "subagents",
+                    "the news of the subagents has an empty name".to_string()
+                )]
+            );
+        }
+        for other in [
+            r#"["kilo/news", "kilo/child"]"#,
+            r#"{"capability": "kilo/news"}"#,
+            r#"{"capability": "kilo/news", "notification": "kilo/child", "depth": 1}"#,
+        ] {
+            assert_eq!(faults(&subagents(other))[0].0, "text", "{other}");
+        }
     }
 
     #[test]

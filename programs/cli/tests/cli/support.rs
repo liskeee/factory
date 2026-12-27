@@ -1,16 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, Once, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use contracts::{Greeting, Hello, ProtocolRange, Request, Response};
-use domain::{Asked, StepKind, Usage, Verdict};
+use contracts::{CLIENT, Request, Response, SentRequest};
+use domain::{Asked, Cleanup, Event, State, StepKind, Usage, Verdict};
+use serde_json::Value;
 use workflow::{
     Budget, FileEntry, Machine, RunningTotal, StepEnd, StepOutcome, StepRepository, StepRequest,
     Stopper,
@@ -282,7 +284,14 @@ impl Machine for StandIn {
         }
     }
 
-    fn end_work(&self, work: &str, _: &[StepRepository], cancelled: bool) -> Vec<String> {
+    fn end_work(
+        &self,
+        work: &str,
+        _: u64,
+        _: &[StepRepository],
+        cancelled: bool,
+        _: bool,
+    ) -> Cleanup {
         if self.running.lock().unwrap().contains(work) {
             self.fault(format!(
                 "the engine cleaned {work} up while a step of it ran"
@@ -300,7 +309,10 @@ impl Machine for StandIn {
         if self.dies_at_cleanup.load(Ordering::SeqCst) {
             panic!("the stand-in died at the cleanup of {work}");
         }
-        self.left.lock().unwrap().clone()
+        Cleanup {
+            left: self.left.lock().unwrap().clone(),
+            files_stayed: None,
+        }
     }
 
     fn running_total(&self) -> RunningTotal {
@@ -434,6 +446,28 @@ impl Waiting {
         &self.printed
     }
 
+    // Returns once a command that prints nothing takes Ctrl-C as the end of its waiting, for which it blocks SIGINT.
+    pub fn takes_ctrl_c(&self) {
+        let timeout = self.child.id();
+        let blocks = || {
+            let children = format!("/proc/{timeout}/task/{timeout}/children");
+            let command = fs::read_to_string(children).ok()?;
+            let status = fs::read_to_string(format!("/proc/{}/status", command.trim())).ok()?;
+            let status = status.strip_prefix("Name:\tfactory\n")?;
+            let mask = status
+                .lines()
+                .find_map(|line| line.strip_prefix("SigBlk:\t"))?;
+            Some(u64::from_str_radix(mask, 16).unwrap() & (1 << (libc::SIGINT - 1)) != 0)
+        };
+        for _ in 0..500 {
+            if blocks() == Some(true) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the command never waited");
+    }
+
     pub fn interrupt(&self) {
         let pid = self.child.id().to_string();
         let sent = Command::new("kill").args(["-INT", &pid]).status().unwrap();
@@ -465,14 +499,20 @@ pub struct Factory {
     pub stand_in: StandIn,
     transcript: Option<PathBuf>,
     processes: Vec<Process>,
+    // the engine of `start`, which runs in the test process
+    engine: Option<factory_engine::Engine>,
     // the instance the programs and the CLI run as, `None` for the default one
     pub instance: Option<String>,
+    // the CLI that the commands of the scenario run
+    pub cli: PathBuf,
+    // where the local channels are, and the service manager of the user where the scenario needs the real one
+    pub runtime: PathBuf,
 }
 
 // a program the test runs, with what it takes to start it again
 struct Process {
     name: String,
-    variables: Vec<(String, PathBuf)>,
+    variables: Vec<(String, String)>,
     channel: String,
     child: Child,
 }
@@ -483,16 +523,49 @@ impl Drop for Factory {
             let _ = process.child.kill();
             let _ = process.child.wait();
         }
+        // the engine of a scenario with services calls `systemctl` up to its end
+        let expects_calls = self.path("services").exists();
+        if expects_calls {
+            self.end_services();
+        }
         // a failed scenario keeps its root with the logs of its programs
         if thread::panicking() {
             return;
         }
-        // The engine of `start` runs on in the test process and may record as the scenario ends, as it does the
-        // cleanup of a work that walked its flow. So does the Git of an engine that was killed above. What they
-        // write while the root is removed stays, and once the root is gone they write nothing: the root is removed
-        // until it stays away.
-        // shortcut: a record that is longer on its way than one pause leaves its files; stop the engine first
-        // once an engine can be stopped
+        if let Some(engine) = &self.engine {
+            // what the scenario still holds ends first, since the stop waits for it
+            self.stand_in.held.lock().unwrap().clear();
+            self.stand_in.hold_cleanups(false);
+            engine.stop();
+            let (says, heard) = mpsc::channel();
+            let engine = engine.clone();
+            thread::spawn(move || says.send(engine.wait()));
+            let ended = heard.recv_timeout(Duration::from_secs(30));
+            ended.expect("the engine of the scenario runs on").unwrap();
+        }
+        // a scenario that expects calls takes the file away once it has read them
+        let calls = fs::read_to_string(self.root.join("systemctl.log")).unwrap_or_default();
+        assert!(
+            calls.is_empty() || expects_calls,
+            "the scenario called systemctl:\n{calls}"
+        );
+        // an engine starts on no log with an event that does not apply, so one that recorded such an event would shut
+        // the owner out of his store
+        let store = self.path(&format!("data/{}/workspace", self.directory()));
+        let log = host_git(&store)
+            .args(["cat-file", "blob", "HEAD:events.jsonl"])
+            .output();
+        if let Some(log) = log.ok().filter(|log| log.status.success()) {
+            let mut events: Vec<Event> = Vec::new();
+            for record in serde_json::Deserializer::from_slice(&log.stdout).into_iter::<Value>() {
+                let recorded = record.unwrap()["events"].take();
+                events.extend(serde_json::from_value::<Vec<Event>>(recorded).unwrap());
+            }
+            let state = State::fold(events.iter().map(|event| (0, 0, event)));
+            assert_eq!(state.fault, None, "no engine would start on the store");
+        }
+        // The Git of an engine that was killed above may still write a record. What it writes while the root is removed
+        // stays, and once the root is gone it writes nothing: the root is removed until it stays away.
         for _ in 0..100 {
             let _ = fs::remove_dir_all(&self.root);
             thread::sleep(Duration::from_millis(20));
@@ -503,7 +576,7 @@ impl Drop for Factory {
     }
 }
 
-fn program(name: &str) -> PathBuf {
+pub fn program(name: &str) -> PathBuf {
     static BUILT: Once = Once::new();
     BUILT.call_once(|| {
         let status = Command::new(env!("CARGO"))
@@ -523,9 +596,17 @@ fn program(name: &str) -> PathBuf {
     Path::new(env!("CARGO_BIN_EXE_factory")).with_file_name(name)
 }
 
-fn wait_for(channel: &Path, log: &Path) {
+// the socket that stands at the path, if any
+fn socket_at(channel: &Path) -> Option<u64> {
+    Some(fs::metadata(channel).ok()?.ino())
+}
+
+// The socket of a program that was killed stays until the new one puts its own in the place, and a child that the killed
+// one was just starting may still take a connection there. So the new one listens once another socket than `before`
+// takes one.
+fn wait_for(channel: &Path, before: Option<u64>, log: &Path) {
     for _ in 0..500 {
-        if channel.exists() {
+        if socket_at(channel) != before && UnixStream::connect(channel).is_ok() {
             return;
         }
         thread::sleep(Duration::from_millis(10));
@@ -540,22 +621,20 @@ fn wait_for(channel: &Path, log: &Path) {
 }
 
 impl Factory {
+    // This engine runs in the test process and has the home, the PATH and the bus of the person who runs the tests. It
+    // calls no `systemctl`: that is for the machine of an engine to do, and here the stand-in is the machine.
     pub fn start(name: &str) -> Factory {
-        let root = fresh_root(name);
-        let stand_in = StandIn::default();
+        let mut factory = Factory::without_programs(name);
         let options = factory_engine::Options {
             instance: "main".into(),
-            workspace: root.join("data/factory/workspace"),
-            channel: root.join("run/factory/engine.sock"),
+            workspace: factory.path("data/factory/workspace"),
+            works: factory.path("state/factory/works"),
+            configuration: factory.path("config/factory"),
+            channel: factory.path("run/factory/engine.sock"),
         };
-        factory_engine::start(options, stand_in.clone()).unwrap();
-        Factory {
-            root,
-            stand_in,
-            transcript: transcript(name),
-            processes: Vec::new(),
-            instance: None,
-        }
+        let engine = factory_engine::start(options, factory.stand_in.clone()).unwrap();
+        factory.engine = Some(engine);
+        factory
     }
 
     pub fn start_processes(name: &str) -> Option<Factory> {
@@ -576,63 +655,80 @@ impl Factory {
         executor: &[(&str, String)],
         engine: &[(&str, String)],
     ) -> Option<Factory> {
-        if !Path::new("/usr/bin/bwrap").is_file() {
-            eprintln!("skipped: sessions run only under bubblewrap, and /usr/bin/bwrap is missing");
-            return None;
-        }
-        let root = fresh_root(name);
-        fs::create_dir_all(root.join("scenes")).unwrap();
-        let mut factory = Factory {
-            root,
-            stand_in: StandIn::default(),
-            transcript: transcript(name),
-            processes: Vec::new(),
-            instance: instance.map(str::to_string),
-        };
+        let mut factory = Factory::for_sessions(name)?;
+        factory.instance = instance.map(str::to_string);
         let directory = factory.directory();
         factory.note("The test starts factory-executor with the stand-in harness, then factory-engine, as processes.");
         factory.spawn(
             "factory-executor",
-            &[
-                ("XDG_STATE_HOME", "state"),
-                ("XDG_DATA_HOME", "data"),
-                ("STAND_IN_SCENES", "scenes"),
-            ],
             executor,
             &format!("run/{directory}/executor.sock"),
         );
         factory.spawn(
             "factory-engine",
-            &[("XDG_DATA_HOME", "data")],
             engine,
             &format!("run/{directory}/engine.sock"),
         );
         Some(factory)
     }
 
-    fn spawn(
-        &mut self,
-        name: &str,
-        directories: &[(&str, &str)],
-        settings: &[(&str, String)],
-        channel: &str,
-    ) {
-        let variables: Vec<(String, PathBuf)> = directories
+    // the same as `without_programs` for a scenario whose sessions run
+    pub fn for_sessions(name: &str) -> Option<Factory> {
+        if !Path::new("/usr/bin/bwrap").is_file() {
+            eprintln!("skipped: sessions run only under bubblewrap, and /usr/bin/bwrap is missing");
+            return None;
+        }
+        let factory = Factory::without_programs(name);
+        fs::create_dir_all(factory.path("scenes")).unwrap();
+        Some(factory)
+    }
+
+    // a root in which no program of the factory runs
+    pub fn without_programs(name: &str) -> Factory {
+        let root = fresh_root(name);
+        Factory {
+            cli: env!("CARGO_BIN_EXE_factory").into(),
+            runtime: root.join("run"),
+            root,
+            stand_in: StandIn::default(),
+            transcript: transcript(name),
+            processes: Vec::new(),
+            engine: None,
+            instance: None,
+        }
+    }
+
+    // starts the program and gives its process id once it listens
+    pub fn spawn(&mut self, name: &str, settings: &[(&str, String)], channel: &str) -> u32 {
+        let variables: Vec<(String, String)> = settings
             .iter()
-            .map(|(variable, directory)| (variable.to_string(), self.root.join(directory)))
-            .chain(
-                settings
-                    .iter()
-                    .map(|(variable, value)| (variable.to_string(), PathBuf::from(value))),
-            )
+            .map(|(variable, value)| (variable.to_string(), value.clone()))
             .collect();
         let child = self.launch(&[], name, &variables, channel);
+        let pid = child.id();
         self.processes.push(Process {
             name: name.into(),
             variables,
             channel: channel.into(),
             child,
         });
+        pid
+    }
+
+    // starts a program of the installation in the scenario and does not wait for it, as it is to end by itself
+    pub fn spawn_installed(&mut self, name: &str) -> u32 {
+        let mut command = Command::new(self.path(&format!("data/factory/components/{name}")));
+        self.apart(&mut command);
+        let log = fs::File::create(self.path(&format!("{name}.log"))).unwrap();
+        let child = command.stdin(Stdio::null()).stderr(log).spawn().unwrap();
+        let pid = child.id();
+        self.processes.push(Process {
+            name: name.into(),
+            variables: Vec::new(),
+            channel: String::new(),
+            child,
+        });
+        pid
     }
 
     // kills the program at once, as a crash would; a program that ended before gives the status it ended with
@@ -640,6 +736,58 @@ impl Factory {
         let process = self.process(name);
         process.child.kill().unwrap();
         process.child.wait().unwrap().code()
+    }
+
+    // sends the program SIGTERM, as the service manager does at a stop
+    pub fn terminate(&mut self, name: &str) {
+        let pid = self.process(name).child.id() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    }
+
+    // the time the program has had a processor, in ticks of 10 ms
+    pub fn processor_time(&mut self, name: &str) -> u64 {
+        let stat = format!("/proc/{}/stat", self.process(name).child.id());
+        let stat = fs::read_to_string(stat).unwrap();
+        // the fields after the name, which may hold a space: the times are the 14th and the 15th of the line
+        let fields = stat.rsplit_once(')').unwrap().1.split_whitespace();
+        let times = fields.skip(11).take(2);
+        times.map(|time| time.parse::<u64>().unwrap()).sum()
+    }
+
+    // how many files the program has open
+    pub fn open_files(&mut self, name: &str) -> usize {
+        let files = format!("/proc/{}/fd", self.process(name).child.id());
+        fs::read_dir(files).unwrap().count()
+    }
+
+    // waits until the program has ended by itself and gives the status it ended with
+    pub fn ended(&mut self, name: &str) -> Option<i32> {
+        let child = &mut self.process(name).child;
+        for _ in 0..500 {
+            if let Some(ended) = child.try_wait().unwrap() {
+                return ended.code();
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("{name} runs on");
+    }
+
+    // the program stands still, as one that hangs, until `thaw`; gives its process id
+    pub fn freeze(&mut self, name: &str) -> libc::pid_t {
+        let pid = self.process(name).child.id() as libc::pid_t;
+        let mut status = 0;
+        // the system tells of the stop once every thread of the program stands
+        unsafe {
+            assert_eq!(libc::kill(pid, libc::SIGSTOP), 0);
+            assert_eq!(libc::waitpid(pid, &mut status, libc::WUNTRACED), pid);
+        }
+        assert!(libc::WIFSTOPPED(status), "{name} ended before: {status}");
+        pid
+    }
+
+    pub fn thaw(&mut self, name: &str) {
+        let pid = self.process(name).child.id() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
     }
 
     pub fn start_again(&mut self, name: &str) {
@@ -650,7 +798,6 @@ impl Factory {
     pub fn start_again_behind(&mut self, name: &str, front: &[&str]) {
         let process = self.process(name);
         let (variables, channel) = (process.variables.clone(), process.channel.clone());
-        let _ = fs::remove_file(self.root.join(&channel));
         let child = self.launch(front, name, &variables, &channel);
         self.process(name).child = child;
     }
@@ -685,37 +832,130 @@ impl Factory {
             .unwrap()
     }
 
+    // Gives the scenario the service of the engine or of the executor, which runs the built program with these variables
+    // too once `systemctl` starts it.
+    pub fn serve(&self, name: &str, variables: &[(&str, &str)]) {
+        self.serve_program(name, &program(name), variables);
+    }
+
+    // the same with the program that stands at the place
+    pub fn serve_program(&self, name: &str, place: &Path, variables: &[(&str, &str)]) {
+        let mut command = Command::new(place);
+        self.on_machine(&mut command);
+        command.envs(variables.iter().copied());
+        let mut script = String::new();
+        for (variable, value) in command.get_envs() {
+            let variable = variable.to_str().unwrap();
+            script += &match value {
+                Some(value) => format!("export {variable}={}\n", quoted(value.to_str().unwrap())),
+                None => format!("unset {variable}\n"),
+            };
+        }
+        let program = command.get_program().to_str().unwrap();
+        script += &format!("exec {} 2>> {name}.log\n", quoted(program));
+        self.serve_with(name, &script);
+    }
+
+    // the same service with a script of the scenario, which a shell reads
+    pub fn serve_with(&self, name: &str, script: &str) {
+        let unit = self.unit(name);
+        fs::create_dir_all(self.path("services")).unwrap();
+        let root = quoted(self.root.to_str().unwrap());
+        let script = format!("cd {root}\n{script}");
+        self.write(&format!("services/{unit}"), &script);
+        self.write_unit(name);
+    }
+
+    // the unit alone, which is all that the factory itself looks at, and which starts nothing
+    pub fn write_unit(&self, name: &str) {
+        let units = "home/.config/systemd/user";
+        fs::create_dir_all(self.path(units)).unwrap();
+        self.write(&format!("{units}/{}", self.unit(name)), "");
+    }
+
+    pub fn unit(&self, name: &str) -> String {
+        let program = name.strip_prefix("factory").unwrap();
+        format!("{}{program}.service", self.directory())
+    }
+
+    // the process of the service, if it runs
+    pub fn served(&self, name: &str) -> Option<libc::pid_t> {
+        self.service_process(&format!("{}.pid", self.unit(name)))
+    }
+
+    // Every service runs in the root, so a process with the same id that stands elsewhere is another one.
+    fn service_process(&self, file: &str) -> Option<libc::pid_t> {
+        let pid = fs::read_to_string(self.path(&format!("services/{file}"))).ok()?;
+        let runs = fs::read_link(format!("/proc/{}/cwd", pid.trim())).ok()? == self.root;
+        runs.then(|| pid.trim().parse().unwrap())
+    }
+
+    // waits until the service has ended by itself, or by a signal of the scenario
+    pub fn service_ended(&self, name: &str) {
+        for _ in 0..500 {
+            if self.served(name).is_none() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the service of {name} runs on");
+    }
+
+    // ends the service as a crash would, after which the stand-in starts it at the next call alone
+    pub fn kill_service(&self, name: &str) {
+        let pid = self.served(name).unwrap();
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        self.service_ended(name);
+    }
+
+    // how often the stand-in for `systemctl` has started the program
+    pub fn starts(&self, name: &str) -> usize {
+        let started = fs::read_to_string(self.path("services.log")).unwrap_or_default();
+        started
+            .lines()
+            .filter(|unit| *unit == self.unit(name))
+            .count()
+    }
+
+    // Ends what the stand-in for `systemctl` started, by the process ids it wrote down, and lets it start nothing more:
+    // an engine that is ended here may just have called it.
+    fn end_services(&self) {
+        let lock = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path("systemctl.lock"));
+        let lock = lock.unwrap();
+        lock.lock().unwrap();
+        for entry in fs::read_dir(self.path("services")).unwrap() {
+            let file = entry.unwrap().file_name().into_string().unwrap();
+            if !file.ends_with(".pid") {
+                continue;
+            }
+            for _ in 0..500 {
+                let Some(pid) = self.service_process(&file) else {
+                    break;
+                };
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        fs::remove_dir_all(self.path("services")).unwrap();
+    }
+
     fn launch(
         &self,
         front: &[&str],
         name: &str,
-        variables: &[(String, PathBuf)],
+        variables: &[(String, String)],
         channel: &str,
     ) -> Child {
         let log = self.root.join(format!("{name}.log"));
-        // the Git identity of the machine, which the commits of a session carry
-        let identity = self.root.join("gitconfig");
-        fs::write(
-            &identity,
-            "[user]\n\tname = owner\n\temail = owner@localhost\n",
-        )
-        .unwrap();
         let program = program(name);
         let mut words = front.iter().map(Path::new).chain([program.as_path()]);
         let mut command = Command::new(words.next().unwrap());
+        self.on_machine(&mut command);
         command
             .args(words)
-            .current_dir(&self.root)
-            .env("GIT_CONFIG_GLOBAL", identity)
-            .env("XDG_RUNTIME_DIR", self.root.join("run"))
-            .env(
-                "FACTORY_STAND_IN_HARNESS",
-                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stand-in-harness"),
-            )
-            // no login of `gh` unless a scenario names the machine's own: no scenario reaches the hosting by chance
-            .env("GH_CONFIG_DIR", self.root.join("gh"))
-            .env_remove("GH_TOKEN")
-            .env_remove("GITHUB_TOKEN")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(
@@ -726,14 +966,39 @@ impl Factory {
                     .unwrap(),
             )
             .envs(variables.iter().map(|(variable, value)| (variable, value)));
-        self.as_instance(&mut command);
+        let channel = self.root.join(channel);
+        let before = socket_at(&channel);
         let child = command.spawn().unwrap();
-        wait_for(&self.root.join(channel), &log);
+        wait_for(&channel, before, &log);
         child
+    }
+
+    // what the engine and the executor of a scenario find on their machine
+    pub fn on_machine(&self, command: &mut Command) {
+        // the Git identity of the machine, which the commits of a session carry
+        let identity = self.root.join("gitconfig");
+        fs::write(
+            &identity,
+            "[user]\n\tname = owner\n\temail = owner@localhost\n",
+        )
+        .unwrap();
+        self.apart(command);
+        command
+            .env("GIT_CONFIG_GLOBAL", identity)
+            .env(
+                "FACTORY_STAND_IN_HARNESS",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stand-in-harness"),
+            )
+            .env("FACTORY_STAND_IN_SCENES", self.root.join("scenes"));
     }
 
     pub fn git(&self, directory: &str, arguments: &[&str]) -> String {
         let output = host_git(&self.root.join(directory))
+            // Git reads these two files of the person who runs the tests whatever the variables below say. An
+            // XDG_CONFIG_HOME of the scenario would keep them out too, and with them the login of `gh`, which Git asks
+            // for it in a scenario of the hosting.
+            .args(["-c", "core.excludesFile=/dev/null"])
+            .args(["-c", "core.attributesFile=/dev/null"])
             .args(arguments)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -785,7 +1050,30 @@ impl Factory {
         }
     }
 
-    fn as_instance(&self, command: &mut Command) {
+    // Whatever a scenario starts as a process has a home and the directories of an installation in the root, no bus of
+    // the person who runs the tests, and the stand-in for `systemctl` first on its PATH, so it reaches nothing that
+    // person has installed. A scenario with a PATH of its own begins it with `bin` too.
+    pub fn apart(&self, command: &mut Command) {
+        for (variable, directory) in [
+            ("HOME", "home"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_STATE_HOME", "state"),
+            ("XDG_CONFIG_HOME", "config"),
+        ] {
+            command.env(variable, self.root.join(directory));
+        }
+        command.env("XDG_RUNTIME_DIR", &self.runtime);
+        let machine = std::env::var("PATH").unwrap();
+        command
+            .current_dir(&self.root)
+            .env("PATH", format!("{}:{machine}", self.path("bin").display()))
+            // no login of `gh` unless a scenario names the machine's own: no scenario reaches the hosting by chance
+            .env("GH_CONFIG_DIR", self.path("gh"))
+            // else it sends its telemetry, and writes into the state directory after the scenario has removed it
+            .env("GH_TELEMETRY", "0")
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS");
         match &self.instance {
             Some(instance) => command.env("FACTORY_INSTANCE", instance),
             None => command.env_remove("FACTORY_INSTANCE"),
@@ -801,12 +1089,16 @@ impl Factory {
             "1800"
         };
         let mut command = Command::new("timeout");
+        self.apart(&mut command);
+        command.arg(seconds).arg(&self.cli).args(arguments);
         command
-            .args([seconds, env!("CARGO_BIN_EXE_factory")])
-            .args(arguments)
-            .current_dir(&self.root)
-            .env("XDG_RUNTIME_DIR", self.root.join("run"));
-        self.as_instance(&mut command);
+    }
+
+    // a program of the factory that is to end by itself: one that runs on is ended after 10 s, with the status 124
+    pub fn program(&self, name: &str) -> Command {
+        let mut command = Command::new("timeout");
+        self.apart(&mut command);
+        command.arg("10").arg(program(name));
         command
     }
 
@@ -821,20 +1113,30 @@ impl Factory {
         run
     }
 
+    // the recorded events, each on a line, without the receipts that every command leaves
+    pub fn changes(&self) -> String {
+        let log = read(&self.path("data/factory/workspace/events.jsonl"));
+        let records = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap());
+        let events = records.flat_map(|record| record["events"].as_array().unwrap().clone());
+        let changes = events.filter(|event| event["event"] != "command-received");
+        changes.map(|event| format!("{event}\n")).collect()
+    }
+
     // the answer of the engine to a request that no command of the CLI sends
     pub fn exchange(&self, request: Request) -> Response {
-        let stream = UnixStream::connect(self.path("run/factory/engine.sock")).unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut writer = stream;
-        let hello = Hello {
-            component: "test".into(),
-            version: "0".into(),
-            protocol: ProtocolRange::supported(),
-        };
-        contracts::write_message(&mut writer, &hello).unwrap();
-        let _: Greeting = contracts::read_message(&mut reader).unwrap();
-        contracts::write_message(&mut writer, &request).unwrap();
-        contracts::read_message(&mut reader).unwrap()
+        self.send(SentRequest::new(request).unwrap())
+    }
+
+    // the same with the identity and the time that the test gave it
+    pub fn send(&self, sent: SentRequest) -> Response {
+        let own = CLIENT.hello("factory", env!("CARGO_PKG_VERSION"));
+        let channel = self.path("run/factory/engine.sock");
+        let opened = contracts::connect(&channel, "engine", &CLIENT, &own);
+        let (mut reader, mut writer) = opened.unwrap();
+        contracts::send_message(&mut writer, sent).unwrap();
+        contracts::receive_message(&CLIENT, &mut reader).unwrap()
     }
 
     // a command that goes on in the background while the test runs others
@@ -912,7 +1214,9 @@ fn fresh_root(name: &str) -> PathBuf {
     assert!(first, "two scenarios are named {name}");
     let root = std::env::temp_dir().join(format!("factory-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(root.join("bin")).unwrap();
+    let systemctl = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stand-in-systemctl");
+    symlink(systemctl, root.join("bin/systemctl")).unwrap();
     root
 }
 
@@ -941,4 +1245,15 @@ fn quoted(argument: &str) -> String {
 
 pub fn read(path: &Path) -> String {
     fs::read_to_string(path).unwrap()
+}
+
+// Whether a command that moves a work printed its identity in its second line: gives it with the output without that line.
+pub fn identified(stdout: &str) -> (String, String) {
+    let told = stdout.split_once('\n').and_then(|(sentence, rest)| {
+        let (identity, rest) = rest.strip_prefix("command ")?.split_once('\n')?;
+        let digits = |digit: char| matches!(digit, '0'..='9' | 'a'..='f');
+        let whole = identity.len() == 32 && identity.chars().all(digits);
+        whole.then(|| (identity.to_string(), format!("{sentence}\n{rest}")))
+    });
+    told.unwrap_or_else(|| panic!("no identity in the second line: {stdout}"))
 }

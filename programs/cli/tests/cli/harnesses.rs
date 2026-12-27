@@ -522,7 +522,7 @@ fn a_class_set_on_a_harness_with_no_class_table_is_the_only_one_with_a_model() {
 fn a_class_with_no_model_or_with_a_word_the_harness_cannot_take_is_refused() {
     let factory = Factory::start("harness-class-refused");
     set_up(&factory);
-    let recorded = || read(&factory.path("data/factory/workspace/events.jsonl"));
+    let recorded = || factory.changes();
     let before = recorded();
     let wanted = "expected a model or --default";
     for (words, usage) in [
@@ -659,15 +659,14 @@ const FAKE: &str = r#"{"name": "fake", "title": "Fake", "program": "agent",
 const FAKE_AGENT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../executor/tests/fake-acp");
 const FAKE_CODEX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../executor/tests/fake-codex");
 
-// the executor of the scenario runs with its own home, which holds the login of the fake agent, and takes a program of
-// `bin` before that of the machine
+// the home of the scenario holds the login of the fake agent
 fn start_with_fake_agent(name: &str) -> Option<Factory> {
-    // in the root the factory makes for the scenario, so it goes with it
-    let root = std::env::temp_dir().join(format!("factory-{name}-{}", std::process::id()));
-    let home = root.join("home").display().to_string();
-    let machine = std::env::var("PATH").unwrap();
-    let path = format!("{}:{machine}", root.join("bin").display());
-    let factory = Factory::start_processes_with(name, &[("HOME", home), ("PATH", path)], &[])?;
+    start_with_fake_agent_on(name, &[])
+}
+
+// the same with settings of the executor
+fn start_with_fake_agent_on(name: &str, executor: &[(&str, String)]) -> Option<Factory> {
+    let factory = Factory::start_processes_with(name, executor, &[])?;
     // the executor reads its home only when a session starts
     std::fs::create_dir_all(factory.path("home/login")).unwrap();
     std::fs::create_dir_all(factory.path("home/data")).unwrap();
@@ -679,7 +678,7 @@ fn start_with_fake_agent(name: &str) -> Option<Factory> {
 
 #[test]
 fn the_owner_names_the_program_of_a_harness_on_this_machine_and_an_added_harness_runs() {
-    let Some(factory) = start_with_fake_agent("harness-program") else {
+    let Some(mut factory) = start_with_fake_agent("harness-program") else {
         return;
     };
     factory.write("kilo.json", KILO);
@@ -689,7 +688,7 @@ fn the_owner_names_the_program_of_a_harness_on_this_machine_and_an_added_harness
     // the executor refuses it in the form of the engine
     let of_the_engine = factory.exits(1, &["harness", "show", "Kilo", "--json"]);
     assert!(
-        of_the_engine.contains(r#""problems":[{"code":"unknown-harness","field":"harness","#),
+        of_the_engine.contains(r#""problems":[{"code":"unknown-harness","#),
         "{of_the_engine}"
     );
     assert_eq!(
@@ -734,6 +733,8 @@ fn the_owner_names_the_program_of_a_harness_on_this_machine_and_an_added_harness
         read(&factory.path("state/factory/harness-programs/codex")),
         format!("{release}\n")
     );
+    factory.note("The views of a harness show the location also while no executor runs.");
+    factory.kill("factory-executor");
     let show = factory.ok(&["harness", "show", "codex"]);
     assert!(
         show.contains(&format!("state: ready\nprogram: {release}\n")),
@@ -755,6 +756,7 @@ fn the_owner_names_the_program_of_a_harness_on_this_machine_and_an_added_harness
     };
     assert_eq!(listed("codex"), release.as_str());
     assert_eq!(listed("opencode"), Value::Null);
+    factory.start_again("factory-executor");
 
     factory.note("The owner adds the fake ACP agent, names the directory that holds it, and a work runs on it.");
     factory.write("fake.json", FAKE);
@@ -969,13 +971,16 @@ fn log_in_to_codex(factory: &Factory) {
     std::os::unix::fs::symlink("../login/auth.json", link).unwrap();
 }
 
-// a work whose session waits for the answer of its harness to the start; the harness refuses it once `go` is there
+// A work whose session waits for the answer of its harness to the start. The harness refuses it once `go` is there, and
+// ends by itself a second after its input closed.
 fn start_with_a_held_start(name: &str, harness: &str) -> Option<Factory> {
     let factory = start_with_script(
         name,
         harness,
-        r#"for i in $(seq 600); do [ -e go ] && break; sleep 0.05; done
-echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"no"}}'"#,
+        r#"(for i in $(seq 600); do [ -e go ] && break; sleep 0.05; done
+echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"no"}}') &
+while read -r _; do :; done
+sleep 1"#,
     )?;
     factory.ok(&[
         "work",
@@ -1011,6 +1016,28 @@ fn a_work_ends_at_once_while_its_harness_has_not_answered_its_start() {
         // the harness would answer after 30 s, and the executor waits 60 s for an answer
         let took = ending.elapsed();
         assert!(took < Duration::from_secs(20), "{harness} took {took:?}");
+    }
+}
+
+#[test]
+fn an_interrupt_asks_a_harness_that_has_not_answered_its_start_to_end() {
+    for harness in ["fake", "codex"] {
+        let Some(factory) = start_with_a_held_start("held-interrupt", harness) else {
+            return;
+        };
+        let begun = Instant::now();
+        assert_eq!(
+            factory.ok(&["engine", "interrupt"]),
+            "ended the session of w1 at Write\n"
+        );
+        // the executor would wait 60 s for the answer, and a harness that is not asked is gone at once
+        let took = begun.elapsed();
+        let asked = Duration::from_secs(1)..Duration::from_secs(10);
+        assert!(asked.contains(&took), "{harness} took {took:?}");
+        show_until(
+            &factory,
+            "a session did not finish: the owner interrupted the session; session fast, first, ",
+        );
     }
 }
 
@@ -1409,6 +1436,8 @@ fn a_harness_that_refuses_its_login_on_a_prompt_is_held_and_its_session_gets_no_
     }
     assert_eq!(waiting.matches("did not finish").count(), 1, "{waiting}");
     assert_eq!(requests_of(&factory, "w1", "session/prompt").len(), 1);
+    let start = &requests_of(&factory, "w1", "initialize")[0];
+    assert_eq!(start["clientCapabilities"]["_meta"], Value::Null);
     let harness = factory.ok(&["harness", "show", "fake"]);
     assert!(
         harness.contains("versions: run against 0.4.2, installed 0.4.2\n"),
@@ -1416,6 +1445,51 @@ fn a_harness_that_refuses_its_login_on_a_prompt_is_held_and_its_session_gets_no_
     );
     let held = format!("harness fake: held: {reason}\n    factory harness resume fake\n");
     assert_eq!(factory.ok(&["pending"]), held);
+}
+
+#[test]
+fn a_session_that_waits_for_its_subagents_is_reminded_only_once_they_have_ended() {
+    let Some(factory) = start_with_fake_agent("harness-subagents") else {
+        return;
+    };
+    let news = r#""subagents": {"capability": "opencode/child-session-updates", "notification": "opencode/session/child_update"}, "versions""#;
+    factory.write("fake.json", &FAKE.replace("\"versions\"", news));
+    factory.ok(&["harness", "add", "fake.json"]);
+    factory.ok(&["harness", "program", "fake", FAKE_AGENT]);
+    let reminded = |work: &str| {
+        let reminder = format!("{work} Write visit 1: reminded of the result file");
+        read(&factory.path("factory-executor.log"))
+            .matches(&reminder)
+            .count()
+    };
+    // the work folder, which holds what the agent was asked, goes with the end of a work, so the consent keeps it
+    factory.write(
+        "approved.flow",
+        "flow approved\nrounds 1\nsession Write class=fast\nconsent Approve back=Write\n",
+    );
+    factory.ok(&["flow", "add", "approved.flow"]);
+    let mut request = filing("fake");
+    request[4] = "approved";
+
+    factory.note("The session ends two turns while a subagent runs and writes its result after the last one: nobody reminds it.");
+    request[10] = "Start a subagent and wait for it.";
+    let show = factory.exits(10, &request);
+    assert!(show.contains("Write visit 1: passed"), "{show}");
+    assert_eq!(reminded("w1"), 0);
+    assert_eq!(requests_of(&factory, "w1", "session/prompt").len(), 3);
+
+    factory.note("The session ends its turn with every subagent ended and no result file: it is reminded as before.");
+    request[10] = "Start a subagent and forget the result file.";
+    let show = factory.exits(10, &request);
+    assert!(show.contains("Write visit 1: passed"), "{show}");
+    assert_eq!(reminded("w2"), 1);
+    let prompts = requests_of(&factory, "w2", "session/prompt");
+    assert_eq!(prompts.len(), 4);
+    let last = prompts[3]["prompt"][0]["text"].as_str().unwrap();
+    assert!(
+        last.starts_with("Your turn ended and the result file is missing."),
+        "{last}"
+    );
 }
 
 #[test]
@@ -1703,6 +1777,45 @@ fn an_added_harness_gets_its_tools_installed_and_on_path() {
             .path("state/factory/toolchains/installs/node/22.23.5/bin/node")
             .exists()
     );
+}
+
+#[test]
+fn a_tool_of_a_harness_that_cannot_be_installed_stops_the_work_before_its_session() {
+    let root = std::env::temp_dir().join(format!(
+        "factory-harness-tool-missing-{}",
+        std::process::id()
+    ));
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let Some(factory) = start_with_fake_agent_on("harness-tool-missing", &[("PATH", path)]) else {
+        return;
+    };
+    // an install that fails may leave the directory of the version behind
+    program(
+        &factory,
+        "mise",
+        r#"mkdir -p "$MISE_DATA_DIR/installs/lens/9.9/bin"
+[ -e scenes/mended ] || { echo 'mise ERROR no lens 9.9' >&2; exit 1; }"#,
+    );
+    let tools = FAKE.replace("\"login\"", "\"tools\": [\"lens@9.9\"], \"login\"");
+    factory.write("fake.json", &tools);
+    factory.ok(&["harness", "add", "fake.json"]);
+    factory.ok(&["harness", "program", "fake", FAKE_AGENT]);
+
+    factory.note("mise cannot install the tool that the harness needs, so no session starts.");
+    let refused = "status: stopped at Write: the install of lens@9.9 failed: mise ERROR no lens 9.9\ntakes: retry, end\n";
+    let stopped = factory.exits(11, &filing("fake"));
+    assert!(stopped.contains(refused), "{stopped}");
+    let stopped = factory.exits(11, &["work", "retry", "w1", "--wait"]);
+    assert!(stopped.contains(refused), "{stopped}");
+    assert!(!stopped.contains("did not finish"), "{stopped}");
+    assert!(!factory.path("state/factory/works/w1/session").exists());
+
+    factory.note("The tool can be installed now, and the work walks on in its first session.");
+    factory.write("scenes/mended", "");
+    let asked = factory.exits(10, &["work", "retry", "w1", "--wait"]);
+    assert!(asked.contains("hello.txt or hi.txt?"), "{asked}");
+    let ran = read(&factory.path("ran"));
+    assert_eq!(ran.matches("mise install --yes lens@9.9\n").count(), 3);
 }
 
 #[test]
