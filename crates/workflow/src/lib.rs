@@ -5,6 +5,7 @@ pub use operations::{
     Publisher, PullRequest, PullState, Remembered, Waiting,
 };
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,9 +13,9 @@ use sessions::AcpConfiguration;
 
 use domain::{
     CLASSES, Cause, ClassEntry, Command, Conflict, Entry, Event, FACTORY_PART, Flow, Operation,
-    Project, ProjectData, ProjectRepository, REQUEST_FILE, RecordedCommit, RecordedPullRequest,
-    STEPS_PART, StartReason, State, Status, Step, StepKind, StopReason, Usage, Verdict, Work,
-    WorkRepository,
+    Project, ProjectData, ProjectRepository, REQUEST_FILE, Receipt, RecordedCommit,
+    RecordedPullRequest, STEPS_PART, StartReason, State, Status, Step, StepKind, StopReason, Usage,
+    Verdict, Work, WorkRepository,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,6 +212,7 @@ pub trait Store {
 pub struct Problem {
     pub code: &'static str,
     pub field: Option<&'static str>,
+    // what it repeats of a request stands in backticks or quotation marks: a receipt leaves out what these hold
     pub description: String,
 }
 
@@ -312,13 +314,20 @@ const ATTACHMENT_LIMIT: usize = 20_000_000;
 
 pub struct Factory<S> {
     store: S,
+    // the receipt of the command that is carried out now: the record of its change takes it along
+    pub receipt: RefCell<Option<Receipt>>,
 }
 
 impl<S: Store> Factory<S> {
     pub fn new(store: S) -> Factory<S> {
-        Factory { store }
+        Factory {
+            store,
+            receipt: RefCell::default(),
+        }
     }
 
+    // shortcut: every request reads the whole log and folds it, to which each command adds a receipt of 300 bytes; at
+    // 10 MB, about 30 000 commands, this takes 40 ms, so keep the folded state in memory once a log grows to that
     pub fn state(&self) -> Result<State, Refusal> {
         let records = self.store.records()?;
         Ok(State::fold(
@@ -617,9 +626,7 @@ impl<S: Store> Factory<S> {
             project: project.map(str::to_string),
             skill: skill.to_string(),
         };
-        self.store
-            .record(&written, &removed, &[event], &format!("add skill {skill}"))?;
-        Ok(())
+        self.record_files(&written, &removed, &[event], &format!("add skill {skill}"))
     }
 
     pub fn set_instructions(
@@ -1708,7 +1715,39 @@ impl<S: Store> Factory<S> {
         events: &[Event],
         message: &str,
     ) -> Result<(), Refusal> {
-        Ok(self.store.record(files, &[], events, message)?)
+        self.record_files(files, &[], events, message)
+    }
+
+    fn record_files(
+        &self,
+        files: &[(String, Vec<u8>)],
+        removed: &[String],
+        events: &[Event],
+        message: &str,
+    ) -> Result<(), Refusal> {
+        let mut events = events.to_vec();
+        if let Some(mut receipt) = self.receipt.take() {
+            // the work or the harness that the command brought is known only here
+            for event in &events {
+                if let Event::WorkFiled { work: made, .. }
+                | Event::HarnessAdded { harness: made, .. } = event
+                {
+                    receipt.target = Some(made.clone());
+                }
+            }
+            events.insert(0, Event::CommandReceived(receipt));
+        }
+        Ok(self.store.record(files, removed, &events, message)?)
+    }
+
+    // Records the receipt of a command that was refused or found nothing to change.
+    pub fn record_receipt(&self, receipt: Receipt) -> Result<(), Refusal> {
+        let became = match receipt.failure {
+            Some(_) => "refused",
+            None => "changed nothing",
+        };
+        let message = format!("{} {became}", receipt.command);
+        self.record(&[], &[Event::CommandReceived(receipt)], &message)
     }
 }
 

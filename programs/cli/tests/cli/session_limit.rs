@@ -7,7 +7,7 @@ use workflow::StepEnd;
 use crate::executor::{
     PASSED, hold_execution, origin, scene_of, show_until, show_work_until, wait_for_file,
 };
-use crate::support::{Factory, passed, question, read};
+use crate::support::{Factory, passed, question};
 
 // a harness of the owner that runs one session at a time
 pub const SOLO: &str = r#"{"name": "solo", "title": "Solo", "program": "solo", "login": [],
@@ -524,10 +524,6 @@ fn a_session_limit_the_owner_sets_holds_at_once_for_the_works_that_wait() {
     assert!(stand_in.faults().is_empty());
 }
 
-fn events(factory: &Factory) -> String {
-    read(&factory.path("data/factory/workspace/events.jsonl"))
-}
-
 #[test]
 fn a_session_limit_the_owner_set_stays_in_the_store_until_the_owner_withdraws_it() {
     let factory = Factory::start("session-limit-store");
@@ -539,12 +535,12 @@ fn a_session_limit_the_owner_set_stays_in_the_store_until_the_owner_withdraws_it
             "{show}"
         );
     };
-    // the event log after the command, to which the same command adds nothing
+    // the recorded changes after the command, to which the same command adds none
     let twice = |word: &str, said: &str, limit: &str| {
         let [first, second] = [(); 2].map(|()| {
             assert_eq!(factory.ok(&["harness", "limit", "solo", word]), said);
             shows(limit);
-            events(&factory)
+            factory.changes()
         });
         assert_eq!(first, second);
         first
@@ -574,7 +570,7 @@ fn a_session_limit_the_owner_set_stays_in_the_store_until_the_owner_withdraws_it
 fn a_session_limit_that_is_no_whole_number_from_1_or_of_no_harness_is_refused() {
     let factory = Factory::start("session-limit-refused");
     set_up(&factory);
-    let recorded = events(&factory);
+    let recorded = factory.changes();
     let whole = "the session limit is a whole number from 1";
     for (words, usage) in [
         (&["0"][..], whole),
@@ -593,5 +589,5 @@ fn a_session_limit_that_is_no_whole_number_from_1_or_of_no_harness_is_refused() 
         let refused = "factory: refused (unknown-harness): no harness `kilo`\n";
         assert!(run.stderr.starts_with(refused), "{}", run.stderr);
     }
-    assert_eq!(events(&factory), recorded);
+    assert_eq!(factory.changes(), recorded);
 }

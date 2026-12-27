@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::event::{
-    Asked, ClassEntry, Conflict, Event, ProjectData, ProjectRepository, RecordedCommit,
+    Asked, ClassEntry, Conflict, Event, ProjectData, ProjectRepository, Receipt, RecordedCommit,
     RecordedPullRequest, Usage, Verdict, WorkRepository,
 };
 use crate::flow::{Flow, LIBRARY, Operation, StepKind};
@@ -478,6 +478,20 @@ impl Work {
         self.flow.steps[step].name.clone()
     }
 
+    // What a command on the work rests on, in one line: the state, the step and its visit, as in
+    // `waiting-consent Approve 2`, or `ended`. It follows from the store alone, since the receipt keeps it for good.
+    pub fn precondition(&self) -> String {
+        let (state, step) = match self.status {
+            Status::Ready { step } => ("running", step),
+            Status::WaitingAnswer { step, .. } => ("waiting-answer", step),
+            Status::WaitingConsent { step } => ("waiting-consent", step),
+            Status::WaitingProposal { step, .. } => ("waiting-proposal", step),
+            Status::Stopped { step, .. } => ("stopped", step),
+            Status::Ended { .. } => return "ended".into(),
+        };
+        format!("{state} {} {}", self.name(step), self.visit(step))
+    }
+
     pub fn files(&self) -> BTreeMap<String, Origin> {
         let mut files = BTreeMap::from([(REQUEST_FILE.to_string(), Origin::Filing)]);
         for entry in &self.history {
@@ -697,6 +711,8 @@ pub struct State {
     // each skill with its level: `None` for the owner's library, or the project
     pub skills: BTreeSet<(Option<String>, String)>,
     pub standing_answers: Vec<StandingAnswer>,
+    // the highest number that a standing answer has or had
+    last_standing_answer: u32,
     // the configurations the owner added, each by its name, as the text was added
     pub harnesses: BTreeMap<String, String>,
     // the session limits the owner set in place of those of the configurations, each by the name of its harness
@@ -715,6 +731,8 @@ pub struct State {
     // the time and the file of the last restore, and the number of its record
     pub restored: Option<(u64, String)>,
     restore_record: u64,
+    // the receipt of each command by its identity, with the time of its record
+    pub receipts: BTreeMap<String, (u64, Receipt)>,
     // the first event that does not apply, by the number of its record; no engine starts on a log with one
     pub fault: Option<(u64, String)>,
     // the number and the time of the record being folded
@@ -769,12 +787,7 @@ impl State {
     }
 
     pub fn next_standing_answer_id(&self) -> u32 {
-        self.standing_answers
-            .iter()
-            .map(|answer| answer.id)
-            .max()
-            .unwrap_or(0)
-            + 1
+        self.last_standing_answer + 1
     }
 
     pub fn standing_answers_for(&self, project: &str) -> Vec<&StandingAnswer> {
@@ -850,6 +863,10 @@ impl State {
                 self.restored = Some((at, file));
                 self.restore_record = self.record;
                 self.last_work = self.last_work.max(last_work);
+            }
+            Event::CommandReceived(receipt) => {
+                let identity = receipt.identity.clone();
+                self.receipts.insert(identity, (self.at, receipt));
             }
             Event::ProjectSet(data) => {
                 let mut forbidden = Vec::new();
@@ -933,6 +950,7 @@ impl State {
                 }
             }
             Event::StandingAnswerAdded { id, project, text } => {
+                self.last_standing_answer = self.last_standing_answer.max(id);
                 self.standing_answers
                     .push(StandingAnswer { id, project, text });
             }
@@ -1245,7 +1263,7 @@ mod tests {
     use std::sync::LazyLock;
 
     use super::*;
-    use crate::event::LimitWindow;
+    use crate::event::{CommandFailure, LimitWindow};
 
     const FLOW: &str = "flow build\nrounds 2\nsession Build class=standard\nsession Review class=strong back=Build\nconsent Approve back=Build\n";
     const PASSED: Verdict = Verdict::Passed { report: None };
@@ -1442,6 +1460,79 @@ mod tests {
         assert_eq!(work.rounds_used, 2);
         assert_eq!(commands(&work), [(Command::Back, "Review", "to Build")]);
         assert_eq!(work.files()["factory/remarks/1.md"], Origin::Remark);
+    }
+
+    #[test]
+    fn each_command_has_the_receipt_with_the_time_of_its_record_and_moves_nothing_of_its_work() {
+        let received = |identity: &str, failure: Option<CommandFailure>| Receipt {
+            identity: identity.into(),
+            authority: "owner".into(),
+            command: "remark".into(),
+            target: Some("w1".into()),
+            precondition: "running Build 1".into(),
+            digest: "00".into(),
+            failure,
+        };
+        let completed = received("a", None);
+        let failed = received(
+            "b",
+            Some(CommandFailure {
+                code: "empty-text".into(),
+                description: "a remark needs a text".into(),
+                retry_safe: false,
+                problems: Vec::new(),
+            }),
+        );
+        let filed = &filed()[0];
+        let [one, two] = [&completed, &failed].map(|kept| Event::CommandReceived(kept.clone()));
+        let state = folded([(1, 10, filed), (2, 20, &one), (3, 30, &two)]);
+        assert_eq!(state.fault, None);
+        let kept = [("a", 20, completed), ("b", 30, failed)];
+        let kept = kept.map(|(identity, at, receipt)| (identity.to_string(), (at, receipt)));
+        assert_eq!(state.receipts, BTreeMap::from(kept));
+        assert_eq!(state.works, folded([(1, 10, filed)]).works);
+    }
+
+    #[test]
+    fn a_work_stands_at_its_state_with_the_step_and_its_visit() {
+        let question = Verdict::Question {
+            questions: vec![Asked {
+                question: "Which color?".into(),
+                recommendation: None,
+            }],
+        };
+        let proposal = Verdict::FlowProposal {
+            report: "steps/report.md".into(),
+        };
+        let after = |events: &[Event]| fold(&[&filed(), events].concat()).precondition();
+        let approve = [ended(0, PASSED), ended(1, not_passed()), ended(0, PASSED)];
+        assert_eq!(after(&[]), "running Build 1");
+        assert_eq!(after(&approve[..2]), "running Build 2");
+        assert_eq!(after(&[ended(0, question)]), "waiting-answer Build 1");
+        assert_eq!(after(&[ended(0, proposal)]), "waiting-proposal Build 1");
+        let approve = [&approve[..], &[ended(1, PASSED)]].concat();
+        assert_eq!(after(&approve), "waiting-consent Approve 1");
+        assert_eq!(
+            fold(&reviews_not_passed(3)).precondition(),
+            "stopped Review 3"
+        );
+        assert_eq!(after(&[Event::WorkEnded { work: "w1".into() }]), "ended");
+    }
+
+    #[test]
+    fn a_removed_standing_answer_never_gives_its_number_again() {
+        let added = |id| Event::StandingAnswerAdded {
+            id,
+            project: None,
+            text: "Blue.".into(),
+        };
+        let events = [added(1), added(2), Event::StandingAnswerRemoved { id: 2 }];
+        let next = |events: &[Event]| {
+            State::fold(events.iter().map(|event| (1, 0, event))).next_standing_answer_id()
+        };
+        assert_eq!([next(&[]), next(&events[..2]), next(&events)], [1, 3, 3]);
+        let all = [&events[..], &[Event::StandingAnswerRemoved { id: 1 }]].concat();
+        assert_eq!(next(&all), 3);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use contracts::{
-    CLIENT, Failure, Instance, Reply, Request, Response, receive_message, send_message,
+    CLIENT, Failure, Instance, Reply, Request, Response, SentRequest, receive_message, send_message,
 };
 
 pub fn local(description: String) -> Failure {
@@ -50,6 +50,8 @@ pub fn exchange(
     let own = CLIENT.hello("factory", env!("CARGO_PKG_VERSION"));
     let (mut reader, mut writer) = contracts::connect(&channel, peer, &CLIENT, &own)?;
     let view = changes_nothing(&request);
+    let request = SentRequest::new(request)
+        .map_err(|error| local(format!("cannot make the identity of the command: {error}")))?;
     if let Err(error) = send_message(&mut writer, request) {
         return Err(unsent(&error, view, &mut reader, &writer));
     }
@@ -106,6 +108,7 @@ fn changes_nothing(request: &Request) -> bool {
             | Request::Pending { .. }
             | Request::ListHarnesses
             | Request::ShowHarness { .. }
+            | Request::ShowReceipt { .. }
             | Request::CheckReadiness
             | Request::ShowExecutor
     )

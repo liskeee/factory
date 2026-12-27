@@ -522,7 +522,7 @@ fn a_class_set_on_a_harness_with_no_class_table_is_the_only_one_with_a_model() {
 fn a_class_with_no_model_or_with_a_word_the_harness_cannot_take_is_refused() {
     let factory = Factory::start("harness-class-refused");
     set_up(&factory);
-    let recorded = || read(&factory.path("data/factory/workspace/events.jsonl"));
+    let recorded = || factory.changes();
     let before = recorded();
     let wanted = "expected a model or --default";
     for (words, usage) in [

@@ -9,12 +9,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use contracts::{
-    Bytes, CLIENT, Failure, FileView, Instance, Reply, Request, Response, receive_request,
-    send_message,
+    Bytes, CLIENT, Failure, FileView, Instance, Reply, Request, Response, SentRequest,
+    receive_request, send_message,
 };
 use workflow::{Factory, Machine, Problem, Refusal, UnfinishedFiles};
 
-use crate::core::{Core, Task, failure};
+use crate::core::{Core, Task, checksum, failure};
 use crate::executor::lock;
 use crate::restore;
 use crate::store::GitStore;
@@ -225,20 +225,29 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
     let Some((mut reader, mut writer)) = opened else {
         return Ok(());
     };
-    let request = receive_request(&mut reader);
+    let received = receive_request(&mut reader);
     lock(&shared.core).answering += 1;
+    let request = received.as_ref().map(|sent| &sent.request);
     let stop = matches!(request, Ok(Request::StopEngine));
-    let response = match request {
-        Ok(Request::UnfinishedFiles { work, path }) => {
-            match unfinished_files(shared, &work, path.as_deref()) {
-                Ok(reply) => Response::Ok(reply),
-                Err(failure) => Response::Refused(failure),
-            }
-        }
-        Ok(request) => {
-            // a waiting command asks for this view every 20 ms, and a view makes no work ready
-            let polled = matches!(request, Request::ShowWork { .. });
-            let response = lock(&shared.core).handle(request);
+    // a waiting command asks for this view every 20 ms, and a view makes no work ready
+    let polled = matches!(request, Ok(Request::ShowWork { .. }));
+    let response = match received {
+        Ok(SentRequest {
+            request: Request::UnfinishedFiles { work, path },
+            ..
+        }) => match unfinished_files(shared, &work, path.as_deref()) {
+            Ok(reply) => Response::Ok(reply),
+            Err(failure) => Response::Refused(failure),
+        },
+        Ok(mut sent) => {
+            let response = match sent.identity.take() {
+                Some(identity) => {
+                    // with the core free, since a command may bring large files
+                    let lines = checksum(&mut sent);
+                    lock(&shared.core).carry_out(&identity, &lines, sent.request)
+                }
+                None => lock(&shared.core).handle(sent.request),
+            };
             if !polled {
                 shared.work_arrived.notify_all();
             }

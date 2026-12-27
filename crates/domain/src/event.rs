@@ -112,6 +112,38 @@ pub fn numbered(questions: &[Asked]) -> String {
     }
 }
 
+// What became of one command that changes the store. It holds nothing of the texts and the files that the command sent,
+// and the sentences of its failure leave out what they quoted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub identity: String,
+    // who gave the command
+    pub authority: String,
+    pub command: String,
+    pub target: Option<String>,
+    // `Work::precondition` of the work of the command as it arrived, empty for a command on no work
+    pub precondition: String,
+    pub digest: String,
+    // why the command was refused; none where it was carried out
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<CommandFailure>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandFailure {
+    pub code: String,
+    pub description: String,
+    pub retry_safe: bool,
+    pub problems: Vec<CommandProblem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandProblem {
+    pub code: String,
+    pub field: Option<String>,
+    pub description: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
 pub enum Event {
@@ -296,4 +328,6 @@ pub enum Event {
         file: String,
         last_work: u64,
     },
+    // in the record of the change that the command made, or in one of its own where it changed nothing
+    CommandReceived(Receipt),
 }

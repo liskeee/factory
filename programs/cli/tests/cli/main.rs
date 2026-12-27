@@ -14,6 +14,7 @@ mod lifecycle;
 mod opencode;
 mod peers;
 mod projects;
+mod receipts;
 mod remarks;
 mod restored;
 mod session_limit;

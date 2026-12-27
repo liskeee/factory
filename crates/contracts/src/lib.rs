@@ -11,7 +11,7 @@ mod state;
 pub use channel::{
     ChannelError, bind_private, connect, connect_for_work, greet, greet_for_work, hosting_token,
     log, login_token, receive_message, receive_order, receive_request, send_message, unserved,
-    write_message,
+    write_lines, write_message,
 };
 pub use instance::Instance;
 pub use machine::*;

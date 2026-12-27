@@ -41,10 +41,12 @@ pub fn reply(reply: Reply, done: &str, as_json: bool) -> Result<(), Failure> {
 fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
     match reply {
         // the command that asked says what it did, what it waits for or where the files are, and it makes the state of
-        // the executor a reply `status`
-        Reply::Done | Reply::Stopping { .. } | Reply::Export { .. } | Reply::Executor { .. } => {
-            writeln!(out, "{done}")?;
-        }
+        // the executor a reply `status`; no command asks for a receipt, and none gets one, as each is sent once
+        Reply::Done
+        | Reply::Stopping { .. }
+        | Reply::Export { .. }
+        | Reply::Executor { .. }
+        | Reply::Receipt { .. } => writeln!(out, "{done}")?,
         Reply::FlowAdded { flow } => writeln!(out, "added flow {flow}")?,
         Reply::Flow { text, .. } => match text.ends_with('\n') {
             true => write!(out, "{text}")?,

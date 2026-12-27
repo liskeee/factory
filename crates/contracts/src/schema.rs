@@ -13,7 +13,8 @@ use serde_json::{Map, Value};
 
 use crate::{
     EndReport, FieldProblem, Greeting, Hello, Order, PrepareReport, ProtocolRange, PushReport,
-    Reply, Request, Response, SelectedVersion, SentFile, SessionReport, UnfinishedReport,
+    Reply, Request, Response, SelectedVersion, SentFile, SentRequest, SessionReport,
+    UnfinishedReport,
 };
 
 // The package versions that each program works with in its peers. The lowest one rises by hand, where an older peer no
@@ -23,6 +24,9 @@ const REQUIRES: &str = ">=0.3.0 <1.0.0";
 // The length up to which every fault of a line is told, and of a longer one the first alone: the validator gathers all
 // of them before it gives one, and a line of 3 MB with a million faults took 1 GB.
 pub(crate) const LISTED: usize = 100_000;
+
+// The schema of `SentRequest` with its request left open, which is held to its own kind apart from it.
+const ENVELOPE: &str = "Envelope";
 
 // how much of a name that a peer made up is told
 const NAME: usize = 100;
@@ -76,17 +80,17 @@ impl Message for Greeting {
     const DEFINITION: &'static str = "Greeting";
 }
 
-impl Message for Request {
-    const DEFINITION: &'static str = "Request";
+impl Message for SentRequest {
+    const DEFINITION: &'static str = "SentRequest";
 
     fn files(&mut self) -> Vec<(&'static str, &mut Vec<SentFile>)> {
-        match self {
-            Request::AddSkill { files, .. } => vec![("files", files)],
+        match &mut self.request {
+            Request::AddSkill { files, .. } => vec![("request/files", files)],
             Request::FileWork { attachments, .. }
             | Request::Answer { attachments, .. }
             | Request::Consent { attachments, .. }
             | Request::Remark { attachments, .. }
-            | Request::Back { attachments, .. } => vec![("attachments", attachments)],
+            | Request::Back { attachments, .. } => vec![("request/attachments", attachments)],
             _ => Vec::new(),
         }
     }
@@ -195,8 +199,15 @@ impl Contract {
 
     // The faults of a value against a definition. In a message of several kinds the kind is chosen first, by the shared
     // tag or by the one property it has, and only the validator of that kind runs. The one of the whole message tries
-    // every kind, copies the value for each and tells one fault for all of them.
+    // every kind, copies the value for each and tells one fault for all of them. So a request is taken out of its
+    // envelope first.
     fn faults(&self, definition: &str, value: &Value, all: bool) -> Vec<FieldProblem> {
+        let told = if all { usize::MAX } else { 1 };
+        if let (SentRequest::DEFINITION, Some(request)) = (definition, value.get("request")) {
+            let inner = within(Some("request"), self.faults("Request", request, all));
+            let envelope = self.validated(ENVELOPE, value, all);
+            return inner.into_iter().chain(envelope).take(told).collect();
+        }
         let Some(kinds) = self.document["definitions"][definition]["oneOf"].as_array() else {
             return self.validated(definition, value, all);
         };
@@ -225,7 +236,6 @@ impl Contract {
         let inner = within(Some(kind), self.faults(definition, inner, all));
         let fields = value.as_object().into_iter().flat_map(Map::keys);
         let others = fields.filter(|name| *name != kind);
-        let told = if all { usize::MAX } else { 1 };
         inner
             .into_iter()
             .chain(others.map(|name| unknown(None, name)))
@@ -285,6 +295,11 @@ impl Contract {
             .unwrap_or_else(PoisonError::into_inner);
         let made = validators.entry(schema.into()).or_insert_with(|| {
             let mut document = self.document.clone();
+            if schema == ENVELOPE {
+                let mut envelope = document["definitions"][SentRequest::DEFINITION].clone();
+                envelope["properties"]["request"] = true.into();
+                document["definitions"][ENVELOPE] = envelope;
+            }
             document["$ref"] = format!("#/definitions/{schema}").into();
             let validator = jsonschema::options()
                 .with_draft(Draft::Draft7)
@@ -544,7 +559,7 @@ mod tests {
     const MESSAGES: [(&str, bool); 13] = [
         ("Hello", true),
         ("Greeting", false),
-        ("Request", true),
+        ("SentRequest", true),
         ("Order", true),
         ("SentContent", true),
         ("Response", false),
@@ -575,7 +590,9 @@ mod tests {
         match definition {
             "Hello" => contract.read::<Hello>(line).map(written),
             "Greeting" => contract.read::<Greeting>(line).map(written),
-            "Request" => contract.read::<Request>(line).map(written),
+            "SentRequest" => contract.read::<SentRequest>(line).map(written),
+            // it stands inside the one before, and has an example of each of its kinds
+            "Request" => contract.read_as::<Request>("Request", line).map(written),
             "Response" => contract.read::<Response>(line).map(written),
             "Order" => contract.read::<Order>(line).map(written),
             "PrepareReport" => contract.read::<PrepareReport>(line).map(written),
@@ -583,7 +600,7 @@ mod tests {
             "PushReport" => contract.read::<PushReport>(line).map(written),
             "EndReport" => contract.read::<EndReport>(line).map(written),
             "UnfinishedReport" => contract.read::<UnfinishedReport>(line).map(written),
-            Request::CONTENT | Response::CONTENT | SessionReport::CONTENT => {
+            SentRequest::CONTENT | Response::CONTENT | SessionReport::CONTENT => {
                 let content = contract.read_as::<SentContent>(definition, line);
                 content.map(written)
             }
@@ -658,8 +675,14 @@ mod tests {
     #[test]
     fn a_request_is_held_to_the_kind_that_its_command_names_and_a_value_to_its_own_definition() {
         let faults = |request: Value| {
-            let faults = CLIENT.read::<Request>(request.to_string().as_bytes());
-            faults.unwrap_err()
+            let sent = json!({"request": request}).to_string();
+            let mut faults = CLIENT.read::<SentRequest>(sent.as_bytes()).unwrap_err();
+            for fault in &mut faults {
+                let place = fault.field.take().unwrap();
+                let inside = place.strip_prefix("request").unwrap();
+                fault.field = inside.strip_prefix('/').map(str::to_string);
+            }
+            faults
         };
         // every fault of its kind, and none that only another kind would have
         let wrong = faults(
@@ -880,9 +903,26 @@ mod tests {
         assert_eq!(faults.unwrap_err().len(), 1);
 
         let entry = json!({"effort": 1, "new": "x".repeat(LISTED)});
-        let long = json!({"command": "set-harness-class", "harness": "codex", "class": "fast", "entry": entry});
-        let faults = CLIENT.read::<Request>(long.to_string().as_bytes());
+        let request = json!({"command": "set-harness-class", "harness": "codex", "class": "fast", "entry": entry});
+        let long = json!({"request": request, "other": 1});
+        let contract = Contract {
+            document: CLIENT.document.clone(),
+            validators: Mutex::default(),
+            protocol: CLIENT.protocol.clone(),
+            ..*CLIENT
+        };
+        let faults = contract.read::<SentRequest>(long.to_string().as_bytes());
         assert_eq!(faults.unwrap_err().len(), 1);
+        // no validator ran that holds the other kinds, each of which would copy the request
+        let ran = contract.validators.into_inner().unwrap();
+        let ran: Vec<_> = ran.into_keys().collect();
+        let kinds = CLIENT.document["definitions"]["Request"]["oneOf"].as_array();
+        let named = |kind: &Value| kind["properties"]["command"]["const"] == "set-harness-class";
+        let at = kinds.unwrap().iter().position(named).unwrap();
+        assert_eq!(
+            ran,
+            ["ClassEntry", ENVELOPE, &format!("Request/oneOf/{at}")]
+        );
     }
 
     #[test]
@@ -1340,7 +1380,7 @@ mod tests {
             (
                 "Request/oneOf/1/additionalProperties",
                 json!(true),
-                "Request: not closed in Request",
+                "Request: not closed in SentRequest",
             ),
             (
                 "StatusView/oneOf/0/additionalProperties",
@@ -1649,9 +1689,18 @@ mod tests {
                 text,
             )
         }
+        // a request stands in its envelope
+        fn given_sent(contract: &Contract, line: &[u8]) -> (Vec<&'static str>, String) {
+            let sent = SentRequest {
+                identity: None,
+                sent_at: None,
+                request: contract.read_as("Request", line).unwrap(),
+            };
+            given::<SentRequest>(contract, &serde_json::to_vec(&sent).unwrap())
+        }
         type Given = fn(&Contract, &[u8]) -> (Vec<&'static str>, String);
         for (contract, message, given) in [
-            (&*CLIENT, "Request", given::<Request> as Given),
+            (&*CLIENT, "Request", given_sent as Given),
             (&*CLIENT, "Response", given::<Response>),
             (&*MACHINE, "Order", given::<Order>),
             (&*MACHINE, "PrepareReport", given::<PrepareReport>),
@@ -1662,6 +1711,7 @@ mod tests {
         ] {
             let document = &contract.document;
             let (name, place) = match message {
+                "Request" => (message, "request/"),
                 "Response" => ("Reply", "ok/"),
                 _ => (message, ""),
             };

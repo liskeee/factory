@@ -1,14 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use contracts::{
-    ClassView, ConsentView, ContextSpread, CostView, EntryView, FileView, FlowView, HarnessView,
-    HeldHarness, LimitWindowView, LimitsView, OutcomeView, PendingDecision, ProjectRepositoryView,
-    PullRequestView, Reply, ReportView, RepositoryCommit, RunningSessionView, SessionView, Spread,
-    StatusView, TokensSpread, UsageView, WorkLine, WorkRepositoryView, utc,
+    ClassView, ConsentView, ContextSpread, CostView, EntryView, Failure, FieldProblem, FileView,
+    FlowView, HarnessView, HeldHarness, LimitWindowView, LimitsView, OutcomeView, PendingDecision,
+    ProjectRepositoryView, PullRequestView, Reply, ReportView, RepositoryCommit,
+    RunningSessionView, SessionView, Spread, StatusView, TokensSpread, UsageView, WorkLine,
+    WorkRepositoryView, utc,
 };
 use domain::{
-    Asked, CLASSES, Command, Cost, Entry, Origin, Project, Session, StartReason, State, Status,
-    StepKind, StopReason, Verdict, Work,
+    Asked, CLASSES, Command, Cost, Entry, Origin, Project, Receipt, Session, StartReason, State,
+    Status, StepKind, StopReason, Verdict, Work,
 };
 use workflow::Wait;
 
@@ -111,6 +112,44 @@ pub fn status_view(
             outcome: if *by_owner { "cancelled" } else { "walked" }.into(),
             cleaned: work.cleanup.is_some(),
         },
+    }
+}
+
+pub fn receipt_view(at: u64, receipt: &Receipt) -> Reply {
+    let failure = receipt.failure.clone();
+    Reply::Receipt {
+        identity: receipt.identity.clone(),
+        authority: receipt.authority.clone(),
+        command: receipt.command.clone(),
+        target: receipt.target.clone(),
+        precondition: receipt.precondition.clone(),
+        digest: receipt.digest.clone(),
+        state: receipt_state(receipt).into(),
+        // what was carried out is not to be carried out again
+        retry_safe: failure.as_ref().is_some_and(|failure| failure.retry_safe),
+        accepted_at: utc(at),
+        failure: failure.map(|failure| Failure {
+            code: failure.code,
+            description: failure.description,
+            retry_safe: failure.retry_safe,
+            problems: failure
+                .problems
+                .into_iter()
+                .map(|problem| FieldProblem {
+                    code: problem.code,
+                    field: problem.field,
+                    description: problem.description,
+                })
+                .collect(),
+        }),
+    }
+}
+
+// The engine answers no other request while it carries a command out, so no client meets one that it has begun.
+pub fn receipt_state(receipt: &Receipt) -> &'static str {
+    match receipt.failure {
+        Some(_) => "failed",
+        None => "completed",
     }
 }
 
@@ -839,5 +878,22 @@ mod tests {
         );
 
         held("ClassName", CLASSES.map(String::from).to_vec());
+    }
+
+    #[test]
+    fn a_receipt_shows_the_time_of_its_command_and_not_that_of_the_lookup() {
+        let receipt = Receipt {
+            identity: "0".repeat(32),
+            authority: "owner".into(),
+            command: "file-work".into(),
+            target: Some("w1".into()),
+            precondition: String::new(),
+            digest: "0".repeat(64),
+            failure: None,
+        };
+        let Reply::Receipt { accepted_at, .. } = receipt_view(0, &receipt) else {
+            panic!("no receipt");
+        };
+        assert_eq!(accepted_at, "1970-01-01T00:00:00Z");
     }
 }

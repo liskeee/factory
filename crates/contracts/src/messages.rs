@@ -1,3 +1,7 @@
+use std::fs::File;
+use std::io::{self, Read};
+use std::time::SystemTime;
+
 use serde::{Deserialize, Serialize};
 
 pub use client::{
@@ -5,8 +9,8 @@ pub use client::{
     ExecutorView, FileView, FlowView, HarnessView, HeldHarness, Keep, LimitWindowView, LimitsView,
     OutcomeView, PendingDecision, ProjectRepositoryView, PullRequestView, ReadinessCheck, Reply,
     ReportView, RepositoryChoice, RepositorySetting, Request, Response, RunningSessionView,
-    SessionView, SkillView, Spread, StandingAnswerView, StatusView, TokensSpread, UsageView,
-    WorkLine, WorkRepositoryView,
+    SentRequest, SessionView, SkillView, Spread, StandingAnswerView, StatusView, TokensSpread,
+    UsageView, WorkLine, WorkRepositoryView,
 };
 
 // The types of the opening, a failure and a commit serve both contracts and come from the document of the other one. The
@@ -33,6 +37,7 @@ mod client {
             Hello = crate::Hello,
             ProtocolRange = crate::ProtocolRange,
             ReadinessOutcome = ::std::string::String,
+            ReceiptState = ::std::string::String,
             RepositoryCommit = crate::RepositoryCommit,
             SelectedVersion = crate::SelectedVersion,
             SentContent = crate::messages::SentContent,
@@ -45,6 +50,81 @@ mod client {
             WorkOutcome = ::std::string::String,
         },
     );
+}
+
+impl Request {
+    // Whether it is a command that changes the store: it alone has an identity, and the engine keeps its receipt.
+    pub fn changes_store(&self) -> bool {
+        match self {
+            Request::AddProject { .. }
+            | Request::SetRepository { .. }
+            | Request::SetForbidden { .. }
+            | Request::SetToolchains { .. }
+            | Request::SetHostTools { .. }
+            | Request::SetHarness { .. }
+            | Request::SetDefaultFlow { .. }
+            | Request::AddFlow { .. }
+            | Request::SetOwnerDefaultFlow { .. }
+            | Request::AddSkill { .. }
+            | Request::SetInstructions { .. }
+            | Request::AddStandingAnswer { .. }
+            | Request::RemoveStandingAnswer { .. }
+            | Request::FileWork { .. }
+            | Request::Answer { .. }
+            | Request::Consent { .. }
+            | Request::Remark { .. }
+            | Request::Retry { .. }
+            | Request::Back { .. }
+            | Request::Pass { .. }
+            | Request::End { .. }
+            | Request::ChangeFlow { .. }
+            | Request::ChangeHarness { .. }
+            | Request::AddHarness { .. }
+            | Request::ResumeHarness { .. }
+            | Request::SetHarnessLimit { .. }
+            | Request::SetHarnessClass { .. } => true,
+            Request::ShowProject { .. }
+            | Request::ShowFlow { .. }
+            | Request::ListSkills { .. }
+            | Request::ListStandingAnswers { .. }
+            | Request::ShowWork { .. }
+            | Request::ListWorks { .. }
+            | Request::ListFiles { .. }
+            | Request::ReadFile { .. }
+            | Request::UnfinishedFiles { .. }
+            | Request::ExportWork { .. }
+            | Request::Pending { .. }
+            | Request::ListFlows { .. }
+            | Request::ListHarnesses
+            | Request::ShowHarness { .. }
+            | Request::ShowReceipt { .. }
+            | Request::StopEngine
+            | Request::NameHarnessProgram { .. }
+            | Request::CheckReadiness
+            | Request::StopExecutor
+            | Request::ShowExecutor
+            | Request::ResumeExecutor => false,
+        }
+    }
+}
+
+impl SentRequest {
+    // a request of a client, with a new identity and the time where it is a command that changes the store
+    pub fn new(request: Request) -> io::Result<SentRequest> {
+        let (mut identity, mut sent_at) = (None, None);
+        if request.changes_store() {
+            let mut random = [0; 16];
+            File::open("/dev/urandom")?.read_exact(&mut random)?;
+            identity = Some(format!("{:032x}", u128::from_ne_bytes(random)));
+            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+            sent_at = Some(utc(now.map_err(io::Error::other)?.as_secs()));
+        }
+        Ok(SentRequest {
+            identity,
+            sent_at,
+            request,
+        })
+    }
 }
 
 // A file that a request, an order, a report or the reply `export` carries. The message holds its path and its length, and

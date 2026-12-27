@@ -330,8 +330,8 @@ fn a_stop_whose_engine_goes_away_before_its_reply_says_so_and_one_that_stays_has
             let (stream, _) = listener.accept().unwrap();
             let opened = contracts::greet(stream, "factory", &CLIENT, &own).unwrap();
             let (mut reader, writer) = opened.unwrap();
-            let request = contracts::receive_request(&mut reader).unwrap();
-            assert!(matches!(request, Request::StopEngine), "{request:?}");
+            let sent = contracts::receive_request(&mut reader).unwrap();
+            assert!(matches!(sent.request, Request::StopEngine), "{sent:?}");
             if goes {
                 // a program that another scenario starts in this moment may hold the closed listener a little longer
                 fs::remove_file(served).unwrap();

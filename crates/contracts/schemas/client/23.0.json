@@ -166,6 +166,23 @@
       "required": ["content"],
       "additionalProperties": false
     },
+    "SentRequest": {
+      "description": "A request as it crosses. A command that changes the store carries an identity and the time at which its client made it; every other request carries neither.",
+      "type": "object",
+      "properties": {
+        "identity": {
+          "description": "128 random bits as 32 lowercase hexadecimal digits",
+          "type": ["string", "null"]
+        },
+        "sent_at": {
+          "description": "text of RFC 3339 in UTC to the second",
+          "type": ["string", "null"]
+        },
+        "request": { "$ref": "#/definitions/Request" }
+      },
+      "required": ["request"],
+      "additionalProperties": false
+    },
     "Request": {
       "oneOf": [
         {
@@ -654,6 +671,20 @@
           "properties": { "command": { "type": "string", "const": "resume-executor" } },
           "required": ["command"],
           "additionalProperties": false
+        },
+        {
+          "description": "Looks the command with this identity up and executes nothing. A command that arrives after the engine did not know its identity is refused.",
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "show-receipt" },
+            "identity": { "type": "string" },
+            "sent_at": {
+              "description": "the time that the command carried, where the client knows it",
+              "type": ["string", "null"]
+            }
+          },
+          "required": ["command", "identity"],
+          "additionalProperties": false
         }
       ]
     },
@@ -1041,8 +1072,52 @@
             "checks": { "type": "array", "items": { "$ref": "#/definitions/ReadinessCheck" } }
           },
           "required": ["reply", "ready", "checks"]
+        },
+        {
+          "description": "the receipt of a command, to a lookup and to a second arrival of the command",
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "receipt" },
+            "identity": { "type": "string" },
+            "authority": { "description": "who gave the command", "type": "string" },
+            "command": { "description": "the name of the command in `Request`", "type": "string" },
+            "target": {
+              "description": "the work, or else the project, or else the harness that the command acts on",
+              "type": ["string", "null"]
+            },
+            "precondition": {
+              "description": "What a command on a work rested on, such as `waiting-consent Approve 2`: a state, the step and its visit. It is empty for any other command.",
+              "type": "string"
+            },
+            "digest": {
+              "description": "The SHA-256 checksum, as 64 lowercase hexadecimal digits. It runs over the request as JSON with sorted keys, no space and no absent field, then the line of the content of each of its files, each of these lines with its line feed, and then the precondition.",
+              "type": "string"
+            },
+            "state": { "$ref": "#/definitions/ReceiptState" },
+            "retry_safe": { "type": "boolean" },
+            "accepted_at": {
+              "description": "text of RFC 3339 in UTC to the second",
+              "type": "string"
+            },
+            "failure": { "oneOf": [{ "$ref": "#/definitions/Failure" }, { "type": "null" }] }
+          },
+          "required": [
+            "reply",
+            "identity",
+            "authority",
+            "command",
+            "precondition",
+            "digest",
+            "state",
+            "retry_safe",
+            "accepted_at"
+          ]
         }
       ]
+    },
+    "ReceiptState": {
+      "type": "string",
+      "enum": ["pending", "executing", "completed", "failed", "uncertain"]
     },
     "HarnessState": { "type": "string", "enum": ["ready", "held"] },
     "EngineState": { "type": "string", "enum": ["running", "stopping", "stopped"] },

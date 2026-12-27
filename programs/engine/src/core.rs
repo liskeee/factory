@@ -1,18 +1,22 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::io::{self, Write};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use contracts::{
-    Bytes, Failure, FieldProblem, Reply, Request, Response, SentFile, SkillView,
+    Bytes, Failure, FieldProblem, Reply, Request, Response, SentFile, SentRequest, SkillView,
     StandingAnswerView, StatusView,
 };
-use domain::{ClassEntry, ProjectData, ProjectRepository, State, Status, StepKind, Work};
+use domain::{
+    ClassEntry, CommandFailure, CommandProblem, ProjectData, ProjectRepository, Receipt, State,
+    Status, StepKind, Work,
+};
 use workflow::{
     Budget, ChosenRepository, Factory, FileEntry, Filing, Keep, Problem, ProjectChange, Refusal,
     RunningTotal, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper,
 };
+use workspace::Sha256;
 
 use crate::store::GitStore;
 use crate::views;
@@ -84,6 +88,10 @@ pub struct Core {
     stop_session: Stopper,
     running_total: RunningTotal,
     budget: Arc<Budget>,
+    // The identities that a lookup did not find. Its client was told that the command may be given again, so one that
+    // arrives with such an identity later is refused. An engine that ends takes with it every connection on which one
+    // may still come.
+    called_unknown: BTreeSet<String>,
 }
 
 impl Core {
@@ -115,6 +123,7 @@ impl Core {
             stop_session,
             running_total,
             budget,
+            called_unknown: BTreeSet::new(),
         })
     }
 
@@ -143,10 +152,78 @@ impl Core {
     }
 
     pub fn handle(&mut self, request: Request) -> Response {
-        match self.reply(request) {
-            Ok(reply) => Response::Ok(reply),
-            Err(refusal) => Response::Refused(failure(refusal)),
+        response(self.reply(request))
+    }
+
+    // Carries out a command that changes the store and keeps its receipt, or answers one that came before from its
+    // receipt. `lines` is the checksum of its lines.
+    pub fn carry_out(&mut self, identity: &str, lines: &Sha256, request: Request) -> Response {
+        response(self.receive(identity, lines, request))
+    }
+
+    fn receive(
+        &mut self,
+        identity: &str,
+        lines: &Sha256,
+        request: Request,
+    ) -> Result<Reply, Refusal> {
+        let state = self.factory.state()?;
+        if let Some((at, receipt)) = state.receipts.get(identity) {
+            // the work may have moved on since, so what counts is the state that the receipt names
+            if digest(lines, &receipt.precondition) == receipt.digest {
+                return Ok(views::receipt_view(*at, receipt));
+            }
+            let target = receipt.target.iter().map(|target| format!(" {target}"));
+            return Err(refused_identity(
+                "identity-reused",
+                format!(
+                    "`{identity}` is the identity of another command: {}{}, {} at {}; a changed command needs an identity of its own",
+                    receipt.command,
+                    target.collect::<String>(),
+                    views::receipt_state(receipt),
+                    contracts::utc(*at)
+                ),
+            ));
         }
+        if self.called_unknown.contains(identity) {
+            return Err(refused_identity(
+                "unknown-command",
+                format!(
+                    "the command `{identity}` arrived after a lookup did not find it, and is not carried out; give it again as a new command"
+                ),
+            ));
+        }
+        let named = serde_json::to_value(&request).expect("a request is JSON");
+        let name = |field: &str| named[field].as_str().map(str::to_string);
+        let work = name("work");
+        let known = work.as_ref().and_then(|work| state.work(work));
+        let precondition = known.map(Work::precondition).unwrap_or_default();
+        let receipt = Receipt {
+            identity: identity.into(),
+            authority: "owner".into(),
+            command: name("command").unwrap_or_default(),
+            target: work.or_else(|| name("project")).or_else(|| name("harness")),
+            digest: digest(lines, &precondition),
+            precondition,
+            failure: None,
+        };
+        // shortcut: a command that panics leaves its receipt there, and the next record takes it as one of a command that
+        // was carried out; none is known to panic, so take it out on the unwind too once one can
+        self.factory.receipt.replace(Some(receipt));
+        let answered = self.reply(request);
+        // it is here still where the command made no record
+        let receipt = self.factory.receipt.take();
+        let failure = match &answered {
+            Ok(_) => None,
+            // the command was not carried out, and the store takes no receipt of it either
+            Err(Refusal::Store(_)) => return answered,
+            Err(Refusal::Problems(problems)) => Some(kept(problems.clone())),
+        };
+        if let Some(receipt) = receipt {
+            let receipt = Receipt { failure, ..receipt };
+            self.factory.record_receipt(receipt)?;
+        }
+        answered
     }
 
     // The next task that can start now, with its work marked as in flight until `finish`, `cleaned` or `hand_back`.
@@ -836,6 +913,17 @@ impl Core {
                 factory.set_harness_class(&harness, &class, entry)?;
                 Reply::Done
             }
+            // shortcut: the engine does nothing with the time that a command or a lookup carries, until a restored store
+            // refuses the commands from before its restore
+            Request::ShowReceipt { identity, .. } => {
+                let state = factory.state()?;
+                let Some((at, receipt)) = state.receipts.get(&identity) else {
+                    let told = format!("the engine has no command `{identity}`");
+                    self.called_unknown.insert(identity);
+                    return Err(refused_identity("unknown-command", told));
+                };
+                views::receipt_view(*at, receipt)
+            }
             Request::StopEngine => {
                 self.stopping = true;
                 let sessions = self.sessions();
@@ -857,6 +945,71 @@ impl Core {
             }
         })
     }
+}
+
+fn response(answered: Result<Reply, Refusal>) -> Response {
+    match answered {
+        Ok(reply) => Response::Ok(reply),
+        Err(refusal) => Response::Refused(failure(refusal)),
+    }
+}
+
+// the checksum of the lines of a command
+pub fn checksum(sent: &mut SentRequest) -> Sha256 {
+    let mut lines = Sha256::default();
+    contracts::write_lines(&mut lines, sent).expect("a checksum takes every line of a request");
+    lines
+}
+
+// that of the lines and of what the command rests on
+fn digest(lines: &Sha256, precondition: &str) -> String {
+    let mut whole = lines.clone();
+    let written = whole.write_all(precondition.as_bytes());
+    written.expect("a checksum takes every byte");
+    whole.hex()
+}
+
+fn refused_identity(code: &'static str, description: String) -> Refusal {
+    Refusal::Problems(vec![Problem {
+        code,
+        field: Some("identity"),
+        description,
+    }])
+}
+
+// why a command was refused, as its receipt keeps it for good
+fn kept(mut problems: Vec<Problem>) -> CommandFailure {
+    for problem in &mut problems {
+        problem.description = unquoted(&problem.description);
+    }
+    let failure = failure(Refusal::Problems(problems));
+    let problems = failure.problems.into_iter();
+    CommandFailure {
+        code: failure.code,
+        description: failure.description,
+        retry_safe: failure.retry_safe,
+        problems: problems
+            .map(|problem| CommandProblem {
+                code: problem.code,
+                field: problem.field,
+                description: problem.description,
+            })
+            .collect(),
+    }
+}
+
+// The sentence of a refusal without what it quotes, which may be a secret that the owner typed. It goes from the first
+// mark to the last, since a quote may hold such marks too.
+fn unquoted(sentence: &str) -> String {
+    const MARKS: [char; 2] = ['`', '"'];
+    // the one refusal that repeats a word of its quote behind these words with no marks around it
+    const REPEATED: &str = "` names no harness capability";
+    let repeated = sentence.find(REPEATED);
+    let sentence = repeated.map_or(sentence, |at| &sentence[..at + REPEATED.len()]);
+    let (Some(first), Some(last)) = (sentence.find(MARKS), sentence.rfind(MARKS)) else {
+        return sentence.into();
+    };
+    format!("{}…{}", &sentence[..=first], &sentence[last..])
 }
 
 // in seconds since the Unix epoch
@@ -897,7 +1050,8 @@ pub fn failure(refusal: Refusal) -> Failure {
                 .map(|problem| problem.description.as_str())
                 .collect::<Vec<_>>()
                 .join("; "),
-            retry_safe: false,
+            // the engine never took such a command
+            retry_safe: matches!(&problems[..], [only] if only.code == "unknown-command"),
             problems: problems
                 .into_iter()
                 .map(|problem| FieldProblem {
@@ -956,6 +1110,8 @@ mod tests {
     use workflow::Start;
 
     use super::*;
+
+    const IDENTITY: &str = "9f2c4e0b7a6d4c1e8f3a5b2d7c9e0f1a";
 
     fn filing() -> Request {
         filing_on("stand-in")
@@ -1086,7 +1242,9 @@ mod tests {
     #[test]
     fn a_request_takes_the_numbers_that_a_flow_and_a_harness_take_themselves() {
         let request = |fields: &str| {
-            let line = format!("{{\"command\":{fields}}}\n");
+            let line = format!(
+                "{{\"identity\":\"{IDENTITY}\",\"sent_at\":\"2026-12-01T10:15:00Z\",\"request\":{{\"command\":{fields}}}}}\n"
+            );
             contracts::receive_request(&mut line.as_bytes()).is_ok()
         };
         for (number, right) in [
@@ -1107,6 +1265,121 @@ mod tests {
             let limit = format!(r#""set-harness-limit","harness":"kilo","limit":{number}"#);
             assert_eq!([rounds, limit].map(|fields| request(&fields)), [right; 2]);
         }
+    }
+
+    fn carry_out(core: &mut Core, identity: &str, request: Request) -> Response {
+        let (identity, sent_at) = (Some(identity.to_string()), None);
+        let mut sent = SentRequest {
+            identity,
+            sent_at,
+            request,
+        };
+        let lines = checksum(&mut sent);
+        core.carry_out(&sent.identity.unwrap(), &lines, sent.request)
+    }
+
+    fn code(response: Response) -> String {
+        match response {
+            Response::Refused(failure) => failure.code,
+            Response::Ok(reply) => panic!("{reply:?}"),
+        }
+    }
+
+    #[test]
+    fn the_digest_of_a_command_runs_over_its_request_the_contents_of_its_files_and_the_state() {
+        let (root, mut core) = core_with_w1("digest");
+        let digest = |core: &mut Core, identity: &str, contents: [&[u8]; 2]| {
+            let named = ["a", "b"].into_iter().zip(contents);
+            let request = Request::Remark {
+                work: "w1".into(),
+                text: "See these.".into(),
+                attachments: named
+                    .map(|(path, content)| SentFile::new(path.into(), content.to_vec()))
+                    .collect(),
+            };
+            carry_out(core, identity, request);
+            let (identity, sent_at) = (identity.to_string(), None);
+            match core.handle(Request::ShowReceipt { identity, sent_at }) {
+                Response::Ok(Reply::Receipt {
+                    precondition,
+                    digest,
+                    ..
+                }) => (precondition, digest),
+                other => panic!("{other:?}"),
+            }
+        };
+        // that of `sha256sum` over these lines and, with no line feed behind it, `running Build 1`
+        // {"attachments":[{"bytes":3,"path":"a"},{"bytes":3,"path":"b"}],"command":"remark","text":"See these.","work":"w1"}
+        // {"content":"b25l"}
+        // {"content":"dHdv"}
+        let sum = "2de36f10280edaec85089a9c24989cbd4591f14f28266b15b83cadab3ddd9a1b";
+        let [first, second, third, fourth] =
+            ["9", "8", "7", "6"].map(|digit| IDENTITY.replace('9', digit));
+        let stood = |state: &str, sum: &str| (state.to_string(), sum.to_string());
+        let running = "running Build 1";
+        let one = digest(&mut core, &first, [b"one", b"two"]);
+        assert_eq!(one, stood(running, sum));
+        let (state, lengths_alone) = digest(&mut core, &second, [b"one", b"six"]);
+        assert_eq!(state, running);
+        assert_ne!(lengths_alone, sum);
+        let again = digest(&mut core, &third, [b"one", b"two"]);
+        assert_eq!(again, stood(running, sum), "the identity is no part of it");
+        core.handle(Request::End { work: "w1".into() });
+        let (state, later) = digest(&mut core, &fourth, [b"one", b"two"]);
+        assert_eq!(state, "ended");
+        assert_ne!(later, sum);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_command_whose_record_the_store_refuses_has_no_receipt_and_may_arrive_again() {
+        let (root, mut core) = core_with_w1("receipt-refused");
+        let end = || Request::End { work: "w1".into() };
+        let pass = || Request::Pass { work: "w1".into() };
+        let receipts = |core: &Core| core.factory.state().unwrap().receipts.len();
+        refuse_records(&root, 2);
+        // a command that a rule refuses is no different: without its receipt the second copy would be a new command
+        for request in [end(), pass()] {
+            assert_eq!(
+                code(carry_out(&mut core, IDENTITY, request)),
+                "store-failed"
+            );
+            assert_eq!(receipts(&core), 0);
+        }
+        // nothing of them is left for the record of another change
+        core.handle(filing());
+        assert_eq!(receipts(&core), 0);
+        assert_eq!(
+            carry_out(&mut core, IDENTITY, end()),
+            Response::Ok(Reply::Done)
+        );
+        assert_eq!(receipts(&core), 1);
+        log_can_be_read(&root, false);
+        assert_eq!(code(carry_out(&mut core, IDENTITY, end())), "store-failed");
+        log_can_be_read(&root, true);
+        assert!(matches!(
+            carry_out(&mut core, IDENTITY, end()),
+            Response::Ok(Reply::Receipt { .. })
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_receipt_of_a_command_names_the_harness_that_it_added() {
+        let (root, mut core) = core_with_w1("receipt-harness");
+        let text = r#"{"name": "kilo", "title": "Kilo", "program": "kilo", "login": [], "session_limit": 1, "versions": ["1.0.0"]}"#;
+        let add = || Request::AddHarness { text: text.into() };
+        let added = carry_out(&mut core, IDENTITY, add());
+        assert!(
+            matches!(added, Response::Ok(Reply::HarnessAdded { .. })),
+            "{added:?}"
+        );
+        let Response::Ok(Reply::Receipt { target, .. }) = carry_out(&mut core, IDENTITY, add())
+        else {
+            panic!("no receipt");
+        };
+        assert_eq!(target.as_deref(), Some("kilo"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     // a time no test reaches, however slow its machine is

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, Once, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use contracts::{CLIENT, Request, Response};
+use contracts::{CLIENT, Request, Response, SentRequest};
 use domain::{Asked, Event, State, StepKind, Usage, Verdict};
 use serde_json::Value;
 use workflow::{
@@ -965,13 +965,29 @@ impl Factory {
         run
     }
 
+    // the recorded events, each on a line, without the receipts that every command leaves
+    pub fn changes(&self) -> String {
+        let log = read(&self.path("data/factory/workspace/events.jsonl"));
+        let records = log
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap());
+        let events = records.flat_map(|record| record["events"].as_array().unwrap().clone());
+        let changes = events.filter(|event| event["event"] != "command-received");
+        changes.map(|event| format!("{event}\n")).collect()
+    }
+
     // the answer of the engine to a request that no command of the CLI sends
     pub fn exchange(&self, request: Request) -> Response {
+        self.send(SentRequest::new(request).unwrap())
+    }
+
+    // the same with the identity and the time that the test gave it
+    pub fn send(&self, sent: SentRequest) -> Response {
         let own = CLIENT.hello("factory", env!("CARGO_PKG_VERSION"));
         let channel = self.path("run/factory/engine.sock");
         let opened = contracts::connect(&channel, "engine", &CLIENT, &own);
         let (mut reader, mut writer) = opened.unwrap();
-        contracts::send_message(&mut writer, request).unwrap();
+        contracts::send_message(&mut writer, sent).unwrap();
         contracts::receive_message(&CLIENT, &mut reader).unwrap()
     }
 

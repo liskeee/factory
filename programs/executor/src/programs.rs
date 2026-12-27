@@ -287,7 +287,7 @@ pub fn serve(options: &Options, drain: &Drain, stream: UnixStream) -> io::Result
     let Some((mut reader, writer)) = opened else {
         return Ok(());
     };
-    let request = receive_request(&mut reader);
+    let request = receive_request(&mut reader).map(|sent| sent.request);
     // the end of the executor waits for the answer
     let in_hand = drain.take();
     let stop = matches!(request, Ok(Request::StopExecutor));
@@ -541,7 +541,8 @@ mod tests {
     fn a_client_whose_request_cannot_be_read_gets_all_its_faults() {
         let (mut client, stream) = UnixStream::pair().unwrap();
         write_message(&mut client, &CLIENT.hello("factory", crate::VERSION)).unwrap();
-        let request = r#"{"command":"name-harness-program","path":"/opt/codex","force":true}"#;
+        let request =
+            r#"{"request":{"command":"name-harness-program","path":"/opt/codex","force":true}}"#;
         writeln!(client, "{request}").unwrap();
         let options = crate::tests::options("control-request");
         serve(&options, &Drain::new(&options.state), stream).unwrap();
@@ -560,8 +561,8 @@ mod tests {
         assert_eq!(
             places,
             [
-                ("missing-field", Some("harness")),
-                ("unknown-field", Some("force"))
+                ("missing-field", Some("request/harness")),
+                ("unknown-field", Some("request/force"))
             ]
         );
     }

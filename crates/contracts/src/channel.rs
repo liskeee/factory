@@ -18,7 +18,7 @@ use crate::messages::SentContent;
 use crate::schema::{Contract, LISTED, Message, fits, problem, shown};
 use crate::{
     CLIENT, ConnectionRefusal, Failure, FieldProblem, Greeting, Hello, MACHINE, Order, Request,
-    SelectedVersion, SpokenRange, Welcome, escaped, no_new_work,
+    SelectedVersion, SentRequest, SpokenRange, Welcome, escaped, no_new_work,
 };
 
 pub const MESSAGE_LIMIT: u64 = 1 << 30;
@@ -556,13 +556,93 @@ fn send_up_to(limit: u64, writer: &mut impl Write, mut message: impl Message) ->
     Ok(())
 }
 
+// Writes what the digest of a command runs over, before its precondition: the lines of the request as they cross, but
+// without what stands around it and with sorted keys.
+pub fn write_lines(writer: &mut impl Write, sent: &mut SentRequest) -> io::Result<()> {
+    write_message(writer, &serde_json::to_value(&sent.request)?)?;
+    let files = sent.files().into_iter().flat_map(|(_, files)| files);
+    for file in files {
+        let content = mem::take(&mut file.content);
+        let line = SentContent { content };
+        write_message(writer, &line)?;
+        file.content = line.content;
+    }
+    Ok(())
+}
+
 fn of_content(path: &str, told: &dyn fmt::Display) -> String {
     format!("the content of `{}`: {told}", shown(path))
 }
 
 // Receives a request with the contents of its files, or tells why it cannot be read, in the refusal for its sender.
-pub fn receive_request(reader: &mut impl BufRead) -> Result<Request, Failure> {
-    receive_message(&CLIENT, reader).map_err(|error| unread(&CLIENT, error))
+pub fn receive_request(reader: &mut impl BufRead) -> Result<SentRequest, Failure> {
+    let received = receive_message(&CLIENT, reader).and_then(|sent| {
+        let faults = misfits(&sent);
+        faults
+            .is_empty()
+            .then_some(sent)
+            .ok_or(ChannelError::Faults(faults))
+    });
+    received.map_err(|error| unread(&CLIENT, error))
+}
+
+// What is wrong with the identity and the time of a request that keeps to its document, which can neither ask for them
+// by the kind of the request nor tell their form.
+fn misfits(sent: &SentRequest) -> Vec<FieldProblem> {
+    let mut wrong = Vec::new();
+    let mut fault = |code, place: String, told: &str| {
+        wrong.push(problem(code, Some(place), told.into()));
+    };
+    let changes = sent.request.changes_store();
+    for (name, there) in [
+        ("identity", sent.identity.is_some()),
+        ("sent_at", sent.sent_at.is_some()),
+    ] {
+        match (changes, there) {
+            (true, false) => fault("missing-field", name.into(), "the field is required"),
+            (false, true) => {
+                let told = "only a command that changes the store has this field";
+                fault("unknown-field", name.into(), told);
+            }
+            _ => {}
+        }
+    }
+    let (at, identity, sent_at) = match &sent.request {
+        Request::ShowReceipt { identity, sent_at } => ("request/", Some(identity), sent_at),
+        _ => ("", sent.identity.as_ref(), &sent.sent_at),
+    };
+    if identity.is_some_and(|text| !is_identity(text)) {
+        let told = "the value is not 32 lowercase hexadecimal digits";
+        fault("invalid-value", format!("{at}identity"), told);
+    }
+    if sent_at.as_ref().is_some_and(|text| !is_time(text)) {
+        let told = "the value is no time in UTC such as 2026-12-01T10:15:00Z";
+        fault("invalid-value", format!("{at}sent_at"), told);
+    }
+    wrong
+}
+
+fn is_identity(text: &str) -> bool {
+    text.len() == 32
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+// whether a text has the form that `utc` writes, in which the earlier of two times is the lesser text
+fn is_time(text: &str) -> bool {
+    let form = b"0000-00-00T00:00:00Z";
+    let alike = |(is, of): (u8, &u8)| match of {
+        b'0' => is.is_ascii_digit(),
+        of => is == *of,
+    };
+    text.len() == form.len()
+        && text.bytes().zip(form).all(alike)
+        && ("01"..="12").contains(&&text[5..7])
+        && ("01"..="31").contains(&&text[8..10])
+        && text[11..13] < *"24"
+        && text[14..16] < *"60"
+        && text[17..19] < *"60"
 }
 
 // The same for an order, or none where the engine closed the connection without one. The refusal comes with the kind that
@@ -692,11 +772,14 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
     use std::sync::Mutex;
+    use std::time::SystemTime;
+
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::{
         Bytes, Reply, Response, RunSession, RunSessionOrder, SentFile, SessionReport, SessionStart,
-        SessionUsage,
+        SessionUsage, utc,
     };
 
     // One test at a time starts a program or takes a socket for unserved: a program that starts holds every open file
@@ -1033,26 +1116,34 @@ mod tests {
         }
     }
 
+    const IDENTITY: &str = "9f2c4e0b7a6d4c1e8f3a5b2d7c9e0f1a";
+    const SENT_AT: &str = "2026-12-01T10:15:00Z";
+
     // a request with the files of these names and contents
-    fn remark(files: &[(&str, &[u8])]) -> Request {
+    fn remark(files: &[(&str, &[u8])]) -> SentRequest {
         let files = files.iter();
-        Request::Remark {
+        let request = Request::Remark {
             work: "w1".into(),
             text: "See these.".into(),
             attachments: files
                 .map(|(path, content)| SentFile::new((*path).into(), content.to_vec()))
                 .collect(),
+        };
+        SentRequest {
+            identity: Some(IDENTITY.into()),
+            sent_at: Some(SENT_AT.into()),
+            request,
         }
     }
 
     // what is sent of a request, and how that ends
-    fn sent(limit: usize, request: Request) -> (String, io::Result<()>) {
+    fn sent(limit: usize, request: SentRequest) -> (String, io::Result<()>) {
         let mut lines = Vec::new();
         let ended = send_up_to(limit as u64, &mut lines, request);
         (String::from_utf8(lines).unwrap(), ended)
     }
 
-    fn received(limit: usize, lines: &str) -> Result<Request, ChannelError> {
+    fn received(limit: usize, lines: &str) -> Result<SentRequest, ChannelError> {
         receive_up_to(limit as u64, &CLIENT, &mut lines.as_bytes())
     }
 
@@ -1064,7 +1155,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                r#"{"command":"remark","attachments":[{"path":"a","bytes":3},{"path":"b","bytes":0},{"path":"a","bytes":3},{"path":"c","bytes":3}],"text":"See these.","work":"w1"}"#,
+                r#"{"identity":"9f2c4e0b7a6d4c1e8f3a5b2d7c9e0f1a","request":{"command":"remark","attachments":[{"path":"a","bytes":3},{"path":"b","bytes":0},{"path":"a","bytes":3},{"path":"c","bytes":3}],"text":"See these.","work":"w1"},"sent_at":"2026-12-01T10:15:00Z"}"#,
                 r#"{"content":"b25l"}"#,
                 r#"{"content":""}"#,
                 r#"{"content":"Cv8A"}"#,
@@ -1110,7 +1201,7 @@ mod tests {
         // a name is told escaped and cut
         let names = ["a".to_string(), format!("b\\u{{a}}{}", &long[..98])];
         let request = format!(
-            r#"{{"command":"remark","work":"w1","text":"","attachments":[{{"path":"a","bytes":3}},{{"path":"b\n{long}","bytes":18446744073709551615}}]}}"#
+            r#"{{"request":{{"command":"remark","work":"w1","text":"","attachments":[{{"path":"a","bytes":3}},{{"path":"b\n{long}","bytes":18446744073709551615}}]}}}}"#
         );
         let first = r#"{"content":"b25l"}"#;
         let closed = "the peer closed the channel";
@@ -1142,7 +1233,7 @@ mod tests {
                 let name = &names[at];
                 FieldProblem {
                     code: "invalid-value".into(),
-                    field: Some(format!("attachments/{at}")),
+                    field: Some(format!("request/attachments/{at}")),
                     description: format!("the content of `{name}`: {told}"),
                 }
             });
@@ -1185,7 +1276,7 @@ mod tests {
 
     #[test]
     fn a_request_that_cannot_be_read_is_refused_with_all_its_faults_and_may_be_sent_again() {
-        let mut line = &b"{\"command\":\"retry\",\"rounds\":0,\"force\":1}\n"[..];
+        let mut line = &b"{\"request\":{\"command\":\"retry\",\"rounds\":0,\"force\":1}}\n"[..];
         let failure = receive_request(&mut line).unwrap_err();
         assert_eq!(
             (failure.code.as_str(), failure.retry_safe),
@@ -1199,7 +1290,7 @@ mod tests {
             assert!(failure.description.contains(&fault.description));
         }
         // the end of the connection in the middle of a line
-        let line = r#"{"command":"end","work":"w1"}"#;
+        let line = r#"{"request":{"command":"end","work":"w1"}}"#;
         let error = received(1000, line).unwrap_err();
         assert!(matches!(error, ChannelError::Closed), "{error}");
         let error = received(line.len(), &format!("{line}\n")).unwrap_err();
@@ -1333,6 +1424,115 @@ mod tests {
         // no order at all, also where the engine ends in the middle of it
         for lines in ["", "{\"order\":\"end-work\",\"work\":\"w1\"}"] {
             assert_eq!(receive_order(&mut lines.as_bytes()), Ok(None));
+        }
+    }
+
+    #[test]
+    fn a_command_that_changes_the_store_alone_carries_an_identity_and_a_time_each_of_its_form() {
+        let refused = |sent: Value| {
+            let line = format!("{sent}\n");
+            let failure = receive_request(&mut line.as_bytes()).err()?;
+            assert_eq!(failure.code, "invalid-request");
+            let faults = failure.problems.into_iter();
+            let faults = faults.map(|fault| format!("{} {}", fault.code, fault.field.unwrap()));
+            Some(faults.collect::<Vec<_>>())
+        };
+        let end = json!({"command": "end", "work": "w1"});
+        let show = json!({"command": "show-work", "work": "w1"});
+        let stop = json!({"command": "stop-engine"});
+        let (identity, time) = (json!(IDENTITY), json!(SENT_AT));
+        for (sent, wrong) in [
+            (
+                json!({"identity": identity, "sent_at": time, "request": end}),
+                None,
+            ),
+            (
+                json!({"request": end}),
+                Some(vec!["missing-field identity", "missing-field sent_at"]),
+            ),
+            (
+                json!({"identity": identity, "sent_at": null, "request": end}),
+                Some(vec!["missing-field sent_at"]),
+            ),
+            (json!({"request": show}), None),
+            (
+                json!({"identity": null, "sent_at": null, "request": show}),
+                None,
+            ),
+            (
+                json!({"identity": identity, "request": show}),
+                Some(vec!["unknown-field identity"]),
+            ),
+            (
+                json!({"sent_at": time, "request": stop}),
+                Some(vec!["unknown-field sent_at"]),
+            ),
+        ] {
+            let wrong = wrong.map(|faults| faults.into_iter().map(str::to_string).collect());
+            assert_eq!(refused(sent.clone()), wrong, "{sent}");
+        }
+        // the time of a lookup may be left out, and both have the form of those of a command
+        let command = |identity: &str, sent_at: &str| json!({"identity": identity, "sent_at": sent_at, "request": end});
+        let lookup = |identity: &str, sent_at: Option<&str>| json!({"request": {"command": "show-receipt", "identity": identity, "sent_at": sent_at}});
+        assert_eq!(refused(lookup(IDENTITY, None)), None);
+        assert_eq!(refused(lookup(IDENTITY, Some(SENT_AT))), None);
+        for identity in [
+            "",
+            &IDENTITY[1..],
+            &format!("{IDENTITY}0"),
+            &IDENTITY.to_uppercase(),
+            &IDENTITY.replace('9', "g"),
+            &IDENTITY.replace("9f", "\u{e9}"),
+        ] {
+            let fault = |place: &str| Some(vec![format!("invalid-value {place}identity")]);
+            assert_eq!(refused(command(identity, SENT_AT)), fault(""), "{identity}");
+            assert_eq!(refused(lookup(identity, None)), fault("request/"));
+        }
+        for sent_at in [
+            "",
+            "2026-12-01T10:15:00",
+            "2026-12-01T10:15:00+00:00",
+            "2026-12-01T10:15:00.5Z",
+            "2026-12-01 10:15:00Z",
+            "2026-13-01T10:15:00Z",
+            "2026-12-00T10:15:00Z",
+            "2026-12-01T24:15:00Z",
+            "2026-12-01T10:60:00Z",
+            "2026-12-01T10:15:60Z",
+            "2026-12-01T10:15:\u{e9}Z",
+            "1796119200",
+        ] {
+            let fault = |place: &str| Some(vec![format!("invalid-value {place}sent_at")]);
+            assert_eq!(refused(command(IDENTITY, sent_at)), fault(""), "{sent_at}");
+            assert_eq!(refused(lookup(IDENTITY, Some(sent_at))), fault("request/"));
+        }
+    }
+
+    #[test]
+    fn a_client_gives_each_command_that_changes_the_store_an_identity_of_its_own() {
+        let new = |request: Request| SentRequest::new(request).unwrap();
+        let end = || new(Request::End { work: "w1".into() });
+        let now = || {
+            let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+            utc(now.unwrap().as_secs())
+        };
+        let before = now();
+        let [one, other] = [end(), end()];
+        assert_ne!(one.identity, other.identity);
+        let sent_at = one.sent_at.clone().unwrap();
+        assert!(before <= sent_at && sent_at <= now(), "{sent_at}");
+        // each of the 128 bits is set in some identities and clear in others
+        let (mut set, mut clear) = (0, 0);
+        for _ in 0..200 {
+            let identity = u128::from_str_radix(&end().identity.unwrap(), 16).unwrap();
+            set |= identity;
+            clear |= !identity;
+        }
+        assert_eq!([set, clear], [u128::MAX; 2]);
+        for sent in [one, other, new(Request::ListHarnesses)] {
+            let (lines, ended) = self::sent(1000, sent.clone());
+            ended.unwrap();
+            assert_eq!(receive_request(&mut lines.as_bytes()), Ok(sent));
         }
     }
 

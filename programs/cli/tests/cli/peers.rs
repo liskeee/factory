@@ -234,7 +234,7 @@ fn answer(factory: &Factory, socket: &str, line: &str) -> Value {
 }
 
 // all that a program answers on a connection to one of its sockets, on which nothing comes after this text
-fn answers(factory: &Factory, socket: &str, text: &str) -> Vec<Value> {
+pub fn answers(factory: &Factory, socket: &str, text: &str) -> Vec<Value> {
     let channel = factory.path(&format!("run/factory/{socket}.sock"));
     let mut stream = UnixStream::connect(channel).unwrap();
     let limit = Some(Duration::from_secs(10));
@@ -382,24 +382,32 @@ fn a_request_that_cannot_be_read_is_refused_with_all_its_faults_at_both_sockets_
         factory.note(&format!(
             "The socket {socket}: a request with three faults, one of no kind and lines that are none."
         ));
-        let three = r#"{"command":"name-harness-program","harness":5,"force":true}"#;
+        let three = r#"{"request":{"command":"name-harness-program","harness":5,"force":true}}"#;
         assert_eq!(
             refused(socket, &format!("{three}\n"))["problems"],
             json!([
                 problem(
                     "invalid-value",
-                    Some("harness"),
+                    Some("request/harness"),
                     r#"the value is not of type "string""#
                 ),
-                problem("missing-field", Some("path"), "the field is required"),
-                problem("unknown-field", Some("force"), "there is no such field"),
+                problem(
+                    "missing-field",
+                    Some("request/path"),
+                    "the field is required"
+                ),
+                problem(
+                    "unknown-field",
+                    Some("request/force"),
+                    "there is no such field"
+                ),
             ])
         );
         let kind = "it names no kind of this message";
         for (lines, fault) in [
             (
-                "{\"command\":\"delete-work\"}\n",
-                problem("invalid-value", Some("command"), kind),
+                "{\"request\":{\"command\":\"delete-work\"}}\n",
+                problem("invalid-value", Some("request/command"), kind),
             ),
             (
                 "no request\n",
@@ -409,13 +417,14 @@ fn a_request_that_cannot_be_read_is_refused_with_all_its_faults_at_both_sockets_
             let failure = refused(socket, lines);
             assert_eq!(failure["problems"], json!([fault]));
         }
-        let failure = refused(socket, "{\"command\":\"check-readiness\"}");
+        let failure = refused(socket, "{\"request\":{\"command\":\"check-readiness\"}}");
         assert_eq!(failure["description"], "the peer closed the channel");
         assert_eq!(failure["problems"], json!([]));
 
         factory.note("A refusal and a content that are both larger than what the socket holds.");
         let files = vec![json!({}); 1000];
         let request = json!({"command": "add-skill", "skill": "review", "files": files});
+        let request = json!({"request": request});
         let content = json!({"content": "A".repeat(4_000_000)});
         let failure = refused(socket, &format!("{request}\n{content}\n"));
         assert_eq!(failure["problems"].as_array().unwrap().len(), 2000);
@@ -426,6 +435,8 @@ fn a_request_that_cannot_be_read_is_refused_with_all_its_faults_at_both_sockets_
         let files = json!([{"path": "a.txt", "bytes": first}, {"path": "b.txt", "bytes": 2}]);
         let request = json!({"command": "file-work", "project": "bookshop", "flow": "quick",
             "harness": "stand-in", "repositories": [], "request": "Draw it.", "attachments": files});
+        let request = json!({"identity": "9f2c4e0b7a6d4c1e8f3a5b2d7c9e0f1a",
+            "sent_at": "2026-12-01T10:15:00Z", "request": request});
         format!("{request}\n{{\"content\":\"YQ==\"}}\n")
     };
     let second = "{\"content\":\"YmI=\"}\n";
@@ -441,7 +452,7 @@ fn a_request_that_cannot_be_read_is_refused_with_all_its_faults_at_both_sockets_
             "the content of `b.txt`: the peer closed the channel",
         ),
     ] {
-        let place = format!("attachments/{at}");
+        let place = format!("request/attachments/{at}");
         assert_eq!(
             refused("engine", &lines)["problems"],
             json!([problem("invalid-value", Some(&place), told)])

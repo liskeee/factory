@@ -1,3 +1,5 @@
+mod sha256;
+
 use std::cell::Cell;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
@@ -9,6 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use domain::{Event, State};
 use serde::{Deserialize, Serialize};
+
+pub use sha256::Sha256;
 
 const EVENTS_FILE: &str = "events.jsonl";
 const LOCK_FILE: &str = "factory.lock";
