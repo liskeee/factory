@@ -12,10 +12,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sessions::AcpConfiguration;
 
 use domain::{
-    CLASSES, Cause, ClassEntry, Command, Conflict, Entry, Event, FACTORY_PART, Flow, Operation,
-    Project, ProjectData, ProjectRepository, REQUEST_FILE, Receipt, RecordedCommit,
-    RecordedPullRequest, STEPS_PART, StartReason, State, Status, Step, StepKind, StopReason, Usage,
-    Verdict, Work, WorkRepository,
+    CLASSES, Cause, ClassEntry, Command, CommandFailure, CommandProblem, Conflict, Entry, Event,
+    FACTORY_PART, Flow, OUTCOME_UNKNOWN, Operation, Project, ProjectData, ProjectRepository,
+    REQUEST_FILE, Receipt, RecordedCommit, RecordedPullRequest, STEPS_PART, StartReason, State,
+    Status, Step, StepKind, StopReason, Usage, Verdict, Work, WorkRepository,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1662,10 +1662,11 @@ impl<S: Store> Factory<S> {
     }
 
     // At its start the engine ends each session whose start has no end: the engine stopped during it. That of a work
-    // the owner ended stays without one.
+    // the owner ended stays without one. Of a backup whose receipt says that it is still made nobody knows the end: the
+    // file is complete before its record is made, and no record holds its path.
     pub fn close_lost_sessions(&self) -> Result<(), Refusal> {
         let state = self.state()?;
-        let lost: Vec<Event> = state
+        let mut lost: Vec<Event> = state
             .works
             .iter()
             .filter(|work| work.session.is_some())
@@ -1682,10 +1683,33 @@ impl<S: Store> Factory<S> {
                 })
             })
             .collect();
+        let executing = state
+            .receipts
+            .values()
+            .filter(|(_, receipt)| receipt.executing);
+        lost.extend(executing.map(|(_, receipt)| {
+            let code = String::from(OUTCOME_UNKNOWN);
+            let description = String::from(
+                "the engine did not record how the backup ended: a file that stands at its path may be complete or cut short, and a directory of the same name with the ending .partial is what the making left",
+            );
+            Event::CommandEnded {
+                identity: receipt.identity.clone(),
+                failure: Some(CommandFailure {
+                    code: code.clone(),
+                    description: description.clone(),
+                    retry_safe: false,
+                    problems: vec![CommandProblem {
+                        code,
+                        field: None,
+                        description,
+                    }],
+                }),
+            }
+        }));
         if lost.is_empty() {
             return Ok(());
         }
-        self.record(&[], &lost, "sessions lost with the engine did not finish")
+        self.record(&[], &lost, "what the last engine left open is closed")
     }
 
     // An answer or a remark of the owner in its text, and the path of each file attached to it.
@@ -1766,14 +1790,35 @@ impl<S: Store> Factory<S> {
         Ok(self.store.record(files, removed, &events, message)?)
     }
 
-    // Records the receipt of a command that was refused or found nothing to change.
+    // Records the receipt of a command that was refused, found nothing to change or goes on beside other records.
     pub fn record_receipt(&self, receipt: Receipt) -> Result<(), Refusal> {
         let became = match receipt.failure {
             Some(_) => "refused",
+            None if receipt.executing => "began",
             None => "changed nothing",
         };
         let message = format!("{} {became}", receipt.command);
         self.record(&[], &[Event::CommandReceived(receipt)], &message)
+    }
+
+    // Records what became of the backup that the command with this identity asked for: the time up to which it holds the
+    // store, or why there is none.
+    pub fn record_backup(
+        &self,
+        identity: &str,
+        made: Result<String, CommandFailure>,
+    ) -> Result<(), Refusal> {
+        let ended = |failure| Event::CommandEnded {
+            identity: identity.into(),
+            failure,
+        };
+        match made {
+            Ok(at) => {
+                let events = [ended(None), Event::BackupMade { at }];
+                self.record(&[], &events, "a backup was made")
+            }
+            Err(failure) => self.record(&[], &[ended(Some(failure))], "a backup failed"),
+        }
     }
 }
 

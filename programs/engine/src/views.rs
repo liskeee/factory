@@ -149,10 +149,12 @@ pub fn receipt_view(at: u64, receipt: &Receipt) -> Reply {
     }
 }
 
-// The engine answers no other request while it carries a command out, so no client meets one that it has begun.
+// The engine answers no other request while it carries a command out, except beside a backup.
 pub fn receipt_state(receipt: &Receipt) -> &'static str {
-    match receipt.failure {
+    match &receipt.failure {
+        Some(failure) if failure.code == domain::OUTCOME_UNKNOWN => "uncertain",
         Some(_) => "failed",
+        None if receipt.executing => "executing",
         None => "completed",
     }
 }
@@ -893,6 +895,7 @@ mod tests {
             target: Some("w1".into()),
             precondition: String::new(),
             digest: "0".repeat(64),
+            executing: false,
             failure: None,
         };
         let Reply::Receipt { accepted_at, .. } = receipt_view(0, &receipt) else {

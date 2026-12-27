@@ -124,10 +124,17 @@ pub struct Receipt {
     // `Work::precondition` of the work of the command as it arrived, empty for a command on no work
     pub precondition: String,
     pub digest: String,
-    // why the command was refused; none where it was carried out
+    // Whether the command is still carried out, as a backup is that goes on beside other records. What became of it comes
+    // with `command-ended`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub executing: bool,
+    // why the command was refused or failed, or why its outcome is not known; none where it was carried out
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<CommandFailure>,
 }
+
+// the code of a command of which nobody knows whether it was carried out
+pub const OUTCOME_UNKNOWN: &str = "outcome-unknown";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandFailure {
@@ -333,4 +340,15 @@ pub enum Event {
     },
     // in the record of the change that the command made, or in one of its own where it changed nothing
     CommandReceived(Receipt),
+    // what became of a command whose receipt said that it is still carried out
+    CommandEnded {
+        identity: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<CommandFailure>,
+    },
+    // A backup is complete at its path. It does not hold this event.
+    BackupMade {
+        // the time up to which it holds the store, as its manifest writes it
+        at: String,
+    },
 }

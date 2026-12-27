@@ -735,10 +735,12 @@ pub struct State {
     restore_record: u64,
     // the receipt of each command by its identity, with the time of its record
     pub receipts: BTreeMap<String, (u64, Receipt)>,
+    // the time of the last backup, as its event writes it
+    pub last_backup: Option<String>,
     // the first event that does not apply, by the number of its record; no engine starts on a log with one
     pub fault: Option<(u64, String)>,
-    // the number and the time of the record being folded
-    record: u64,
+    // the number and the time of the record being folded, those of the last one once the fold is done
+    pub record: u64,
     at: u64,
 }
 
@@ -870,6 +872,14 @@ impl State {
                 let identity = receipt.identity.clone();
                 self.receipts.insert(identity, (self.at, receipt));
             }
+            Event::CommandEnded { identity, failure } => {
+                let receipt = self.receipts.get_mut(&identity).map(|(_, receipt)| receipt);
+                let receipt = receipt
+                    .filter(|receipt| receipt.executing)
+                    .ok_or_else(|| format!("no command `{identity}` is carried out"))?;
+                (receipt.executing, receipt.failure) = (false, failure);
+            }
+            Event::BackupMade { at } => self.last_backup = Some(at),
             Event::ProjectSet(data) => {
                 let mut forbidden = Vec::new();
                 for id in &data.forbidden {
@@ -1475,6 +1485,7 @@ mod tests {
             target: Some("w1".into()),
             precondition: "running Build 1".into(),
             digest: "00".into(),
+            executing: false,
             failure,
         };
         let completed = received("a", None);
@@ -1495,6 +1506,81 @@ mod tests {
         let kept = kept.map(|(identity, at, receipt)| (identity.to_string(), (at, receipt)));
         assert_eq!(state.receipts, BTreeMap::from(kept));
         assert_eq!(state.works, folded([(1, 10, filed)]).works);
+    }
+
+    #[test]
+    fn a_command_that_takes_its_time_ends_in_a_later_record_and_the_last_backup_keeps_its_time() {
+        let received = |identity: &str| Receipt {
+            identity: identity.into(),
+            authority: "owner".into(),
+            command: "backup".into(),
+            target: None,
+            precondition: String::new(),
+            digest: "00".into(),
+            executing: true,
+            failure: None,
+        };
+        let ended = |identity: &str, failure| Event::CommandEnded {
+            identity: identity.into(),
+            failure,
+        };
+        let failure = CommandFailure {
+            code: "backup-failed".into(),
+            description: "no space".into(),
+            retry_safe: true,
+            problems: Vec::new(),
+        };
+        let [first, second] = ["a", "b"].map(|identity| Event::CommandReceived(received(identity)));
+        let events = [
+            (1, 10, first),
+            (2, 20, second),
+            (3, 30, ended("a", None)),
+            (
+                3,
+                30,
+                Event::BackupMade {
+                    at: "2026-12-01T10:15:00Z".into(),
+                },
+            ),
+            (4, 40, ended("b", Some(failure.clone()))),
+        ];
+        let after = |count: usize| {
+            folded(
+                events[..count]
+                    .iter()
+                    .map(|(record, at, event)| (*record, *at, event)),
+            )
+        };
+        let begun = after(2);
+        assert_eq!(begun.receipts["a"], (10, received("a")));
+        assert_eq!((begun.record, begun.last_backup), (2, None));
+
+        let state = after(5);
+        assert_eq!(state.fault, None);
+        let completed = Receipt {
+            executing: false,
+            ..received("a")
+        };
+        // each keeps the time at which it was received
+        assert_eq!(state.receipts["a"], (10, completed));
+        let failed = Receipt {
+            executing: false,
+            failure: Some(failure),
+            ..received("b")
+        };
+        assert_eq!(state.receipts["b"], (20, failed));
+        assert_eq!(state.last_backup.as_deref(), Some("2026-12-01T10:15:00Z"));
+
+        // one that is over, or that never came, ends no more
+        for identity in ["a", "c"] {
+            let again = ended(identity, None);
+            let events = events
+                .iter()
+                .map(|(record, at, event)| (*record, *at, event));
+            let (record, fault) = folded(events.chain([(5, 50, &again)])).fault.unwrap();
+            assert_eq!(record, 5);
+            assert_eq!(fault, format!("no command `{identity}` is carried out"));
+        }
     }
 
     #[test]

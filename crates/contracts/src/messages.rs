@@ -84,7 +84,8 @@ impl Request {
             | Request::SetHarnessLimit { .. }
             | Request::SetHarnessClass { .. }
             | Request::Suspend
-            | Request::Resume => true,
+            | Request::Resume
+            | Request::Backup { .. } => true,
             Request::ShowProject { .. }
             | Request::ShowFlow { .. }
             | Request::ListSkills { .. }

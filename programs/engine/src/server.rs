@@ -3,7 +3,7 @@ use std::io;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,8 +13,9 @@ use contracts::{
     receive_request, send_message,
 };
 use workflow::{Factory, Machine, Problem, Refusal, UnfinishedFiles};
+use workspace::{Backup, Fault, Sha256};
 
-use crate::core::{Core, Task, checksum, failure};
+use crate::core::{Core, Task, checksum, failure, now};
 use crate::executor::lock;
 use crate::restore;
 use crate::store::GitStore;
@@ -30,6 +31,8 @@ pub struct Options {
     pub workspace: PathBuf,
     // where the executor of this machine keeps the files of each work
     pub works: PathBuf,
+    // what a backup holds beside the store
+    pub configuration: PathBuf,
     pub channel: PathBuf,
 }
 
@@ -39,14 +42,15 @@ impl Options {
             instance: instance.name().into(),
             workspace: instance.store()?,
             works: instance.state()?.join("works"),
+            configuration: instance.configuration()?,
             channel: instance.channel_path()?,
         })
     }
 }
 
 struct Shared {
+    options: Options,
     core: Mutex<Core>,
-    workspace: PathBuf,
     work_arrived: Condvar,
     answered: Condvar,
     // how the engine ended: at a stop, or with a thread that died
@@ -90,21 +94,21 @@ pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<En
         restore::take_over(marker, &head, &options, &factory)?;
     }
     let core = Core::new(
-        options.instance,
+        options.instance.clone(),
         factory,
         machine.stopper(),
         machine.running_total(),
         machine.budget(),
     )?;
+    let listener = contracts::bind_private(&options.channel)?;
     let shared = Arc::new(Shared {
+        options,
         core: Mutex::new(core),
-        workspace: options.workspace,
         work_arrived: Condvar::new(),
         answered: Condvar::new(),
         over: OnceLock::new(),
         unfinished_files: machine.unfinished_files(),
     });
-    let listener = contracts::bind_private(&options.channel)?;
     depend_on(&shared, "starts the steps", |shared| {
         dispatch(shared, &Arc::new(machine));
     })?;
@@ -247,7 +251,10 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
                 Some(identity) => {
                     // with the core free, since a command may bring large files
                     let lines = checksum(&mut sent);
-                    lock(&shared.core).carry_out(&identity, &lines, sent.request)
+                    match sent.request {
+                        Request::Backup { path } => back_up(shared, &identity, &lines, path),
+                        request => lock(&shared.core).carry_out(&identity, &lines, request),
+                    }
                 }
                 None => lock(&shared.core).handle(sent.request),
             };
@@ -256,7 +263,7 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
             }
             // with the core free too, since the store may have many files
             if let Response::Ok(Reply::Status { store_bytes, .. }) = &mut response {
-                match workspace::size(&shared.workspace) {
+                match workspace::size(&shared.options.workspace) {
                     Ok(bytes) => *store_bytes = Some(bytes),
                     Err(error) => {
                         response = Response::Refused(failure(Refusal::Store(error.to_string())));
@@ -279,6 +286,55 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
         let _ = io::copy(&mut reader, &mut io::sink());
     }
     written
+}
+
+// Makes a backup with the core free, since a large store takes minutes. It holds the store up to the last record before
+// that of its command, so a store that is restored from it has no command that never ends.
+fn back_up(shared: &Shared, identity: &str, lines: &Sha256, path: String) -> Response {
+    let options = &shared.options;
+    let mut core = lock(&shared.core);
+    let record = match core.last_record() {
+        Ok(record) => record,
+        Err(refusal) => return Response::Refused(failure(refusal)),
+    };
+    let at = contracts::utc(now());
+    let request = Request::Backup { path: path.clone() };
+    let taken = core.carry_out(identity, lines, request);
+    // refused, or answered with the receipt of the same command
+    if taken != Response::Ok(Reply::Done) {
+        return taken;
+    }
+    core.backups += 1;
+    drop(core);
+    let backup = Backup {
+        path: Path::new(&path),
+        store: &options.workspace,
+        record,
+        made: &at,
+        instance: &options.instance,
+        configuration: &options.configuration,
+    };
+    let made = catch_unwind(AssertUnwindSafe(|| backup.make())).unwrap_or_else(|death| {
+        let died = format!("its thread died: {}", said(death));
+        Err(Fault::Failed(died))
+    });
+    let made = made.map_err(|fault| {
+        let (code, description) = match fault {
+            Fault::Taken(told) => ("path-exists", told),
+            Fault::Misplaced(told) => ("path-invalid", told),
+            Fault::Failed(error) => {
+                let error = contracts::escaped(&error);
+                let told = format!("no backup was made at `{path}`: {error}");
+                ("backup-failed", told)
+            }
+        };
+        Problem {
+            code,
+            field: Some("path"),
+            description,
+        }
+    });
+    lock(&shared.core).end_backup(identity, path, at, made)
 }
 
 // The executor is asked with the core free, so one that does not answer holds no other command.
@@ -345,6 +401,7 @@ mod tests {
             instance: "main".into(),
             workspace: root.join("workspace"),
             works: root.join("works"),
+            configuration: root.join("config"),
             channel: root.join("run/engine.sock"),
         };
         let channel = root.join("run/executor.sock");

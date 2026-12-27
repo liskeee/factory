@@ -10,8 +10,8 @@ use crate::executor::show_until;
 use crate::peers::answers;
 use crate::support::{Factory, passed, question, read};
 
-const ONE: &str = "9f2c4e0b7a6d4c1e8f3a5b2d7c9e0f1a";
-const OTHER: &str = "00000000000000000000000000000001";
+pub const ONE: &str = "9f2c4e0b7a6d4c1e8f3a5b2d7c9e0f1a";
+pub const OTHER: &str = "00000000000000000000000000000001";
 
 fn set_up(factory: &Factory) {
     factory.write(
@@ -63,7 +63,7 @@ fn answer(text: &str) -> Request {
 }
 
 // a command under an identity that the test chose
-fn under(identity: &str, request: Request) -> SentRequest {
+pub fn under(identity: &str, request: Request) -> SentRequest {
     SentRequest {
         identity: Some(identity.into()),
         sent_at: Some("2026-12-01T10:15:00Z".into()),
@@ -71,7 +71,7 @@ fn under(identity: &str, request: Request) -> SentRequest {
     }
 }
 
-fn look_up(factory: &Factory, identity: &str) -> Response {
+pub fn look_up(factory: &Factory, identity: &str) -> Response {
     factory.exchange(Request::ShowReceipt {
         identity: identity.into(),
         sent_at: None,
@@ -79,7 +79,7 @@ fn look_up(factory: &Factory, identity: &str) -> Response {
 }
 
 // the receipt that a reply holds, without the digest and the time, which it gives beside it
-fn receipt(response: Response) -> (Value, String, String) {
+pub fn receipt(response: Response) -> (Value, String, String) {
     let mut shown = response.with_nulls();
     let mut receipt = shown["ok"].take();
     assert_eq!(receipt["reply"], "receipt", "{response:?}");
@@ -90,14 +90,14 @@ fn receipt(response: Response) -> (Value, String, String) {
     (receipt, digest, time)
 }
 
-fn refusal(response: Response) -> Failure {
+pub fn refusal(response: Response) -> Failure {
     match response {
         Response::Refused(failure) => failure,
         Response::Ok(reply) => panic!("{reply:?}"),
     }
 }
 
-fn log(factory: &Factory) -> String {
+pub fn log(factory: &Factory) -> String {
     read(&factory.path("data/factory/workspace/events.jsonl"))
 }
 
@@ -111,7 +111,7 @@ fn recorded_at(factory: &Factory, identity: &str) -> u64 {
 }
 
 // the kinds of the events in the last record
-fn last_events(factory: &Factory) -> Vec<String> {
+pub fn last_events(factory: &Factory) -> Vec<String> {
     let record: Value = serde_json::from_str(log(factory).lines().last().unwrap()).unwrap();
     let events = record["events"].as_array().unwrap().iter();
     events
@@ -400,7 +400,7 @@ fn a_command_whose_identity_the_engine_called_unknown_is_refused_when_it_arrives
 #[test]
 fn each_command_that_changes_the_store_needs_an_identity_and_a_time_and_no_other_request_takes_one()
 {
-    const CHANGES: [&str; 29] = [
+    const CHANGES: [&str; 30] = [
         "add-flow",
         "add-harness",
         "add-project",
@@ -408,6 +408,7 @@ fn each_command_that_changes_the_store_needs_an_identity_and_a_time_and_no_other
         "add-standing-answer",
         "answer",
         "back",
+        "backup",
         "change-flow",
         "change-harness",
         "consent",

@@ -147,6 +147,7 @@ dependencies = [
  "factory-engine",
  "factory-sessions",
  "factory-workflow",
+ "factory-workspace",
  "libc",
  "serde_json",
 ]

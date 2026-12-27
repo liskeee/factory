@@ -614,6 +614,7 @@ impl Factory {
             instance: "main".into(),
             workspace: factory.path("data/factory/workspace"),
             works: factory.path("state/factory/works"),
+            configuration: factory.path("config/factory"),
             channel: factory.path("run/factory/engine.sock"),
         };
         let engine = factory_engine::start(options, factory.stand_in.clone()).unwrap();

@@ -15,11 +15,11 @@ use crate::instances::ended;
 use crate::session_limit::{filing, set_up};
 use crate::support::{Factory, read};
 
-const ENGINE: &str = "factory-engine";
+pub const ENGINE: &str = "factory-engine";
 const EXECUTOR: &str = "factory-executor";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PASSED: &str = r#"printf '{"verdict":"passed"}' > "$result""#;
-const STOPS: &str = "the engine stops when 1 session has ended\n";
+pub const STOPS: &str = "the engine stops when 1 session has ended\n";
 const ABSENT: &str = "the engine is not running\n";
 const AT_APPROVE: &str = "status: waiting for the owner's consent at Approve\n";
 const DRAINS: &str = "the executor drains: 1 session runs\n";
@@ -28,7 +28,7 @@ const RESUMED: &str = "resumed the executor\n";
 const OWNER_STOPPED: &str = "status: waiting for an executor at Build: the owner stopped the executor of this machine: let it take work again with `factory executor resume`\n";
 
 // a factory with the project and the flows of `set_up` and a repository that a session can work in
-fn started(name: &str) -> Option<Factory> {
+pub fn started(name: &str) -> Option<Factory> {
     let factory = Factory::start_processes(name)?;
     origin(&factory, "api", "alert.rs");
     set_up(&factory);
@@ -36,7 +36,7 @@ fn started(name: &str) -> Option<Factory> {
 }
 
 // files the work, whose session then runs until `let_go`
-fn file_held(factory: &Factory, work: &str) {
+pub fn file_held(factory: &Factory, work: &str) {
     file_held_in(factory, "quick", work);
 }
 
@@ -48,7 +48,7 @@ fn file_held_in(factory: &Factory, flow: &str, work: &str) {
     wait_for_file(factory, &format!("{work}/runs"));
 }
 
-fn let_go(factory: &Factory, work: &str) {
+pub fn let_go(factory: &Factory, work: &str) {
     factory.write(&format!("scenes/{work}/go"), "");
 }
 
@@ -59,7 +59,7 @@ fn sessions(factory: &Factory, work: &str) -> u32 {
 }
 
 // the work walked its Build in one session, however often the engine stopped meanwhile
-fn assert_built_at_once(factory: &Factory, work: &str) {
+pub fn assert_built_at_once(factory: &Factory, work: &str) {
     let show = show_work_until(factory, work, AT_APPROVE);
     assert!(
         show.contains("  Build visit 1: passed") && !show.contains("did not finish"),

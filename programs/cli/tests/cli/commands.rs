@@ -38,6 +38,7 @@ Entry points:
   factory engine stop|status|autostart
   factory executor stop|status|resume|autostart
   factory suspend | factory resume
+  factory backup <path>
   factory update <component>... --from <directory>
 
 Every command takes --json. The commands that move a work take --wait.

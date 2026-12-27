@@ -47,6 +47,7 @@ fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
         | Reply::Export { .. }
         | Reply::Executor { .. }
         | Reply::Receipt { .. } => writeln!(out, "{done}")?,
+        Reply::Backup { path, bytes } => writeln!(out, "backed up to {path} ({bytes} bytes)")?,
         Reply::FlowAdded { flow } => writeln!(out, "added flow {flow}")?,
         Reply::Flow { text, .. } => match text.ends_with('\n') {
             true => write!(out, "{text}")?,

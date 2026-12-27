@@ -46,6 +46,7 @@ Entry points:
   factory engine stop|status|autostart
   factory executor stop|status|resume|autostart
   factory suspend | factory resume
+  factory backup <path>
   factory update <component>... --from <directory>
 
 Every command takes --json. The commands that move a work take --wait.
@@ -413,6 +414,17 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
             of_engine: true,
             of_executor: true,
         },
+        "backup" => {
+            let word = arguments.word("a path")?;
+            // the engine has another working directory
+            let path = std::path::absolute(&word).map_err(|error| error.to_string());
+            let path = path.and_then(|path| {
+                let path = path.into_os_string().into_string();
+                path.map_err(|_| "its directory has a name that is not UTF-8".to_string())
+            });
+            let path = path.map_err(|error| client::local(format!("`{word}`: {error}")))?;
+            send(Request::Backup { path }, String::new())
+        }
         "check" => send(Request::CheckReadiness, String::new()),
         "suspend" => Plan::Suspend,
         "resume" => send(Request::Resume, "resumed factory work".into()),

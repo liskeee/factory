@@ -89,6 +89,8 @@ pub struct Core {
     pub stopping: bool,
     // the clients whose request the server took and whose answer it has not sent yet
     pub answering: u32,
+    // the backups that are being made, which the end of an engine that stops waits for
+    pub backups: u32,
     stop_session: Stopper,
     running_total: RunningTotal,
     budget: Arc<Budget>,
@@ -125,6 +127,7 @@ impl Core {
             begun: BTreeSet::new(),
             stopping: false,
             answering: 0,
+            backups: 0,
             stop_session,
             running_total,
             budget,
@@ -211,6 +214,7 @@ impl Core {
             target: work.or_else(|| name("project")).or_else(|| name("harness")),
             digest: digest(lines, &precondition),
             precondition,
+            executing: false,
             failure: None,
         };
         // shortcut: a command that panics leaves its receipt there, and the next record takes it as one of a command that
@@ -230,6 +234,36 @@ impl Core {
             self.factory.record_receipt(receipt)?;
         }
         answered
+    }
+
+    // the number of the last record
+    pub fn last_record(&self) -> Result<u64, Refusal> {
+        Ok(self.factory.state()?.record)
+    }
+
+    // Records what became of a backup that was made up to the time `at`, or why there is none, and answers its command.
+    // shortcut: where the store refuses this record, the receipt says `executing` until the engine starts again; keep the
+    // outcome for a later record, as that of a session is, once an owner meets it
+    pub fn end_backup(
+        &mut self,
+        identity: &str,
+        path: String,
+        at: String,
+        made: Result<u64, Problem>,
+    ) -> Response {
+        self.backups -= 1;
+        let became = made.as_ref().map(|_| at);
+        let became = became.map_err(|problem| kept(vec![problem.clone()]));
+        let recorded = self.factory.record_backup(identity, became);
+        response(match (made, recorded) {
+            (Ok(bytes), Ok(())) => Ok(Reply::Backup { path, bytes }),
+            (Err(problem), _) => Err(problem.into()),
+            // the file is whole and stays
+            (Ok(_), Err(Refusal::Store(error))) => Err(Refusal::Store(format!(
+                "the backup at `{path}` is complete, but the store did not record it: {error}"
+            ))),
+            (Ok(_), Err(refusal)) => Err(refusal),
+        })
     }
 
     // The next task that can start now, with its work marked as in flight until `finish`, `cleaned` or `hand_back`.
@@ -336,10 +370,11 @@ impl Core {
         self.later.values().copied().chain(self.look_again).min()
     }
 
-    // Whether an engine that stops has nothing left to wait for. An operation that waits for its next turn and a cleanup
-    // that did not start are for the next engine.
+    // Whether an engine that stops has nothing left to wait for, a backup that it took included. An operation that waits
+    // for its next turn and a cleanup that did not start are for the next engine.
     pub fn has_ended(&self) -> bool {
-        self.stopping && self.in_flight.is_empty() && self.unrecorded.is_empty()
+        let idle = self.in_flight.is_empty() && self.unrecorded.is_empty() && self.backups == 0;
+        self.stopping && idle
     }
 
     // The sessions that a stop of this engine waits for and that a suspension lets end: those whose start has no end in
@@ -967,17 +1002,34 @@ impl Core {
                 Reply::Done
             }
             // the server adds the size of the store
-            Request::ShowEngine => Reply::Status {
-                engine: Some(EngineView {
-                    state: if self.stopping { "stopping" } else { "running" }.into(),
-                    version: Some(crate::VERSION.into()),
-                }),
-                executor: None,
-                suspended: Some(factory.state()?.suspended),
-                store_bytes: None,
-                last_backup: None,
-                findings: Some(Vec::new()),
-            },
+            Request::ShowEngine => {
+                let state = factory.state()?;
+                Reply::Status {
+                    engine: Some(EngineView {
+                        state: if self.stopping { "stopping" } else { "running" }.into(),
+                        version: Some(crate::VERSION.into()),
+                    }),
+                    executor: None,
+                    suspended: Some(state.suspended),
+                    store_bytes: None,
+                    last_backup: state.last_backup,
+                    findings: Some(Vec::new()),
+                }
+            }
+            // The server makes the file once this record stands, with the core free, and `end_backup` ends the command.
+            Request::Backup { .. } => {
+                if self.stopping {
+                    return Err(Refusal::Problems(vec![Problem {
+                        code: "engine-stopping",
+                        field: None,
+                        description: "the engine stops and begins no backup".into(),
+                    }]));
+                }
+                if let Some(receipt) = factory.receipt.borrow_mut().as_mut() {
+                    receipt.executing = true;
+                }
+                Reply::Done
+            }
             Request::StopEngine => {
                 self.stopping = true;
                 Reply::Stopping {
@@ -1103,8 +1155,11 @@ pub fn failure(refusal: Refusal) -> Failure {
                 .map(|problem| problem.description.as_str())
                 .collect::<Vec<_>>()
                 .join("; "),
-            // the engine never took such a command
-            retry_safe: matches!(&problems[..], [only] if only.code == "unknown-command"),
+            // the engine never took such a command, or it left nothing of it
+            retry_safe: matches!(
+                &problems[..],
+                [only] if ["unknown-command", "engine-stopping", "backup-failed"].contains(&only.code)
+            ),
             problems: problems
                 .into_iter()
                 .map(|problem| FieldProblem {
@@ -1414,6 +1469,43 @@ mod tests {
             carry_out(&mut core, IDENTITY, end()),
             Response::Ok(Reply::Receipt { .. })
         ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_backup_holds_the_end_of_the_engine_and_one_that_is_not_recorded_is_uncertain_at_the_next_start()
+     {
+        let (root, mut core) = core_with_w1("backup-refused");
+        let path = || String::from("/copies/a.tar");
+        let command = Request::Backup { path: path() };
+        let begun = carry_out(&mut core, IDENTITY, command);
+        assert_eq!(begun, Response::Ok(Reply::Done));
+        core.backups = 1;
+        stop(&mut core);
+        assert!(!core.has_ended(), "the engine ends within a backup");
+
+        refuse_records(&root, 1);
+        let at = "2026-12-01T10:15:00Z".into();
+        let failure = match core.end_backup(IDENTITY, path(), at, Ok(10_240)) {
+            Response::Refused(failure) => failure,
+            Response::Ok(reply) => panic!("{reply:?}"),
+        };
+        assert_eq!(
+            (failure.code.as_str(), failure.retry_safe),
+            ("store-failed", false)
+        );
+        let told = "the backup at `/copies/a.tar` is complete, but the store did not record it: ";
+        assert!(failure.description.starts_with(told), "{failure:?}");
+        assert!(core.has_ended());
+        let state = core.factory.state().unwrap();
+        assert!(state.receipts[IDENTITY].1.executing);
+
+        drop(core);
+        let state = started(&root).unwrap().factory.state().unwrap();
+        let receipt = &state.receipts[IDENTITY].1;
+        assert!(!receipt.executing);
+        assert_eq!(views::receipt_state(receipt), "uncertain");
+        assert_eq!(state.last_backup, None);
         fs::remove_dir_all(root).unwrap();
     }
 

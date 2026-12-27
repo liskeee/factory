@@ -1,3 +1,4 @@
+mod backup;
 mod sha256;
 
 use std::cell::Cell;
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use domain::{Event, State};
 use serde::{Deserialize, Serialize};
 
+pub use backup::{Backup, Fault, read as read_backup};
 pub use sha256::Sha256;
 
 const EVENTS_FILE: &str = "events.jsonl";

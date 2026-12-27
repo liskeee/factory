@@ -630,6 +630,16 @@
           "additionalProperties": false
         },
         {
+          "description": "Asks the engine to make a backup as one file at this absolute path. The reply comes once the file is complete and recorded. The receipt of the command says `executing` until then.",
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "backup" },
+            "path": { "type": "string" }
+          },
+          "required": ["command", "path"],
+          "additionalProperties": false
+        },
+        {
           "description": "Asks the engine to stop in its ordinary way. The connection stays open after the reply `stopping` until the program has exited, so a client that reads on learns of the end.",
           "type": "object",
           "properties": { "command": { "type": "string", "const": "stop-engine" } },
@@ -1092,6 +1102,21 @@
             "checks": { "type": "array", "items": { "$ref": "#/definitions/ReadinessCheck" } }
           },
           "required": ["reply", "ready", "checks"]
+        },
+        {
+          "description": "the backup is complete at its path and recorded",
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "backup" },
+            "path": { "type": "string" },
+            "bytes": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            }
+          },
+          "required": ["reply", "path", "bytes"]
         },
         {
           "description": "the receipt of a command, to a lookup and to a second arrival of the command",
