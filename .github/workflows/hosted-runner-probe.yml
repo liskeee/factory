@@ -12,36 +12,6 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - run: uname -srm
-      # the tests of the services need a user manager that starts a unit again, a sandbox within a unit and the journal
-      - name: A service of the user
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq bubblewrap
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          sudo loginctl enable-linger "$USER"
-          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-          for attempt in $(seq 50); do
-            systemctl --user show-environment > /dev/null 2>&1 && break
-            sleep 0.2
-          done
-          systemctl --version | head -n 1
-          mkdir -p ~/.config/systemd/user
-          cat > ~/.config/systemd/user/probe.service <<'UNIT'
-          [Service]
-          ExecStart=/bin/sh -c 'bwrap --unshare-all --ro-bind / / --dev /dev --proc /proc echo "a sandbox ran"; exec sleep 300'
-          KillMode=mixed
-          Restart=on-failure
-          RestartSec=1
-          UNIT
-          systemctl --user daemon-reload
-          systemctl --user start probe.service
-          sleep 1
-          kill -KILL "$(systemctl --user show --property MainPID --value probe.service)"
-          sleep 3
-          systemctl --user show --property ActiveState,NRestarts,ControlGroup probe.service
-          systemctl --user stop probe.service
-          systemctl --user show --property ActiveState,Result probe.service
-          journalctl --user --unit probe.service --no-pager | tail -n 12
   linux-arm64:
     runs-on: ubuntu-24.04-arm
     steps:

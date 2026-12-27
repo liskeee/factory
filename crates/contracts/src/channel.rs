@@ -192,6 +192,14 @@ fn bind_within(limit: Duration, channel: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
+// The process that serves the channel, if one does, whatever version its program has.
+pub fn serving_process(channel: &Path) -> io::Result<Option<i32>> {
+    match reach(channel, GREETING_LIMIT) {
+        Err(error) if UNSERVED.contains(&error.kind()) => Ok(None),
+        served => Ok(Some(verify_peer(&served?)?.as_raw_pid())),
+    }
+}
+
 // Whether no program serves the channel. One that hangs does.
 pub fn unserved(channel: &Path) -> bool {
     reach(channel, GREETING_LIMIT).is_err_and(|error| UNSERVED.contains(&error.kind()))

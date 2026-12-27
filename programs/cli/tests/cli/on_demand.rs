@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,8 +30,13 @@ const LEFT: &str =
     "cleanup left: the files of the work stayed on the executor, which is asked again: ";
 
 // the call that starts the service of the program
-fn start_of(program: &str) -> String {
+pub fn start_of(program: &str) -> String {
     format!("--user start --no-block {program}.service\n")
+}
+
+// the call that ends the service of the `engine` or of the `executor`, or gives up the start that is due
+pub fn stop_of(program: &str) -> String {
+    format!("--user stop --no-block factory-{program}.service\n")
 }
 
 fn asks_failed(program: &str) -> String {
@@ -51,7 +56,7 @@ fn not_installed(program: &str) -> String {
 }
 
 // waits until the call stands in the log of the stand-in this many times, and gives the log
-fn called_until(factory: &Factory, call: &str, times: usize) -> String {
+pub fn called_until(factory: &Factory, call: &str, times: usize) -> String {
     let asked = Instant::now();
     loop {
         let called = fs::read_to_string(factory.path("systemctl.log")).unwrap_or_default();
@@ -74,7 +79,7 @@ fn put(factory: &Factory, program: &str, state: &str) -> PathBuf {
 }
 
 // asserts that the command is refused with these words alone
-fn assert_refused(factory: &Factory, words: &[&str], code: &str, told: &str) {
+pub fn assert_refused(factory: &Factory, words: &[&str], code: &str, told: &str) {
     let run = factory.run(words);
     let refused = format!("factory: refused ({code}): {told}\n");
     assert_eq!((run.status, run.stderr.as_str()), (1, refused.as_str()));
@@ -83,12 +88,7 @@ fn assert_refused(factory: &Factory, words: &[&str], code: &str, told: &str) {
 
 // a factory whose programs have services, and run once something starts those; its project and flows are those of `set_up`
 fn installed(name: &str) -> Option<Factory> {
-    if !Path::new("/usr/bin/bwrap").is_file() {
-        eprintln!("skipped: sessions run only under bubblewrap, and /usr/bin/bwrap is missing");
-        return None;
-    }
-    let factory = Factory::without_programs(name);
-    fs::create_dir_all(factory.path("scenes")).unwrap();
+    let factory = Factory::for_sessions(name)?;
     factory.serve(ENGINE, &[]);
     factory.serve(EXECUTOR, &[]);
     origin(&factory, "api", "alert.rs");
@@ -124,13 +124,16 @@ fn a_command_that_needs_the_engine_starts_its_service_once_and_every_other_start
     assert_eq!(factory.starts(ENGINE), 2);
 
     factory.note("These commands need no engine, and leave it where it is.");
+    calls(&factory);
+    // a program that is gone may have crashed, after which the service manager would start it again
     factory.ok(&["engine", "stop", "--wait"]);
     factory.service_ended(ENGINE);
-    calls(&factory);
+    assert_eq!(calls(&factory), stop_of("engine"));
+    factory.ok(&["engine", "stop"]);
+    assert_eq!(calls(&factory), stop_of("engine"));
     for words in [
         &["status"][..],
         &["engine", "status"],
-        &["engine", "stop"],
         &INTERRUPT,
         &["executor", "status"],
         &["executor", "stop"],
@@ -246,6 +249,8 @@ fn an_engine_that_cannot_come_up_is_told_within_seconds_and_in_words() {
     refused(&cannot(
         "`systemctl --user start --no-block factory-engine.service` ended with exit status: 1 and said: Failed to connect to bus: no medium",
     ));
+    let told = "the engine does not run, but its service may start it again: `systemctl --user stop --no-block factory-engine.service` ended with exit status: 1 and said: Failed to connect to bus: no medium";
+    assert_refused(&factory, &["engine", "stop"], "client-failed", told);
     let mut lost = Command::new(env!("CARGO_BIN_EXE_factory"));
     factory.apart(&mut lost);
     let lost = lost.arg("pending").env("PATH", factory.path("nowhere"));
@@ -540,7 +545,7 @@ fn an_executor_that_the_owner_stopped_or_that_failed_is_not_started_and_the_work
     assert_eq!(factory.ok(&["executor", "stop"]), NO_EXECUTOR);
     let show = factory.exits(12, &filing("quick", "stand-in", true));
     assert!(show.contains(OWNER_STOPPED), "{show}");
-    assert_eq!(calls(&factory), "");
+    assert_eq!(calls(&factory), stop_of("executor"));
 
     factory.note("The word of the owner has ended, and the service has failed with the status 10.");
     let failure = format!("services/{}.failed", factory.unit(EXECUTOR));
@@ -599,6 +604,12 @@ fn an_executor_that_never_comes_up_is_started_every_30_seconds_and_holds_no_stop
     soon(asked);
     factory.service_ended(ENGINE);
     assert_eq!(calls(&factory).matches(&start).count(), 2);
+
+    factory.note("The owner stops the executor too, which answers nobody yet.");
+    assert!(factory.served(EXECUTOR).is_some());
+    let stop = ["executor", "stop", "--wait"];
+    assert_eq!(factory.ok(&stop), NO_EXECUTOR);
+    assert!(factory.served(EXECUTOR).is_none());
 }
 
 #[test]

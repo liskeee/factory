@@ -9,8 +9,15 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+use contracts::CLIENT;
 use serde_json::{Value, json};
 
+use crate::executor::{PASSED, origin, scene_of, show_work_until};
+use crate::lifecycle::{
+    AT_APPROVE, DRAINS, ENGINE, EXECUTOR, RESUMED, STOPS, file_held, intent, let_go,
+};
+use crate::on_demand::stop_of;
+use crate::session_limit::{filing, set_up};
 use crate::support::{Factory, program, read};
 
 const PROGRAMS: [&str; 3] = ["factory", "factory-engine", "factory-executor"];
@@ -29,6 +36,33 @@ fn build(factory: &Factory, directory: &str, word: &str) {
     for program in PROGRAMS {
         let content = format!("#!/bin/sh\n# {program}, {word}\n");
         factory.write(&format!("{directory}/{program}"), &content);
+    }
+}
+
+// A version that this one does not work with, nor it with this one. It takes the place of this version in the file of a
+// program, so it is as long.
+pub const OTHER: &str = "0.0.1";
+
+// a directory of a build with the real programs, without the greater part of them that only a debugger reads; with
+// `other` they are of that version, and work with each other
+pub fn real_build(factory: &Factory, directory: &str, other: bool) {
+    fs::create_dir_all(factory.path(directory)).unwrap();
+    let own = CLIENT.hello("factory", env!("CARGO_PKG_VERSION"));
+    let lowest = own.requires.trim_start_matches(">=").split(' ').next();
+    for name in PROGRAMS {
+        let place = factory.path(&format!("{directory}/{name}"));
+        let mut strip = Command::new("strip");
+        let strip = strip.arg("-o").arg(&place).arg(program(name));
+        assert!(strip.status().unwrap().success());
+        for version in [own.version.as_str(), lowest.unwrap()] {
+            if other {
+                assert_eq!(version.len(), OTHER.len());
+                let mut sed = Command::new("sed");
+                let words = format!("s/{}/{OTHER}/g", version.replace('.', r"\."));
+                let sed = sed.env("LC_ALL", "C").arg("-i").arg(words).arg(&place);
+                assert!(sed.status().unwrap().success());
+            }
+        }
     }
 }
 
@@ -511,6 +545,7 @@ fn no_program_is_replaced_while_it_runs_and_the_cli_at_any_time() {
 
     factory.note("The owner stops the engine, as the refusal told him.");
     factory.ok(&["engine", "stop", "--wait"]);
+    assert_eq!(calls(&factory), stop_of("engine"));
     assert_eq!(
         factory.ok(&from(&["update", "engine"])),
         "updated engine from build\n"
@@ -521,7 +556,75 @@ fn no_program_is_replaced_while_it_runs_and_the_cli_at_any_time() {
     factory.ok(&from(&["update", "cli"]));
     factory.thaw("factory-executor");
     factory.ok(&["executor", "stop", "--wait"]);
+    assert_eq!(calls(&factory), stop_of("executor"));
     install(&factory, "build");
+}
+
+#[test]
+fn an_update_of_a_factory_that_works_loses_no_work_and_uses_no_fresh_start() {
+    let Some(mut factory) = Factory::for_sessions("install-round") else {
+        return;
+    };
+    let installed = factory.path(LINK);
+    for (directory, other) in [("old", true), ("new", false)] {
+        real_build(&factory, directory, other);
+    }
+    factory.cli = factory.path("old/factory");
+    install(&factory, "old");
+    for name in [ENGINE, EXECUTOR] {
+        let place = factory.path(&format!("{COMPONENTS}/{name}"));
+        factory.serve_program(name, &place, &[]);
+    }
+    factory.cli = installed.clone();
+    origin(&factory, "api", "alert.rs");
+    set_up(&factory);
+    factory.note("One work waits for a consent, and the session of another one runs.");
+    scene_of(&factory, "w1", 1, PASSED);
+    factory.exits(10, &filing("quick", "stand-in", true));
+    file_held(&factory, "w2");
+    let runs = |factory: &Factory, version: &str, sessions: &str| {
+        let status = factory.ok(&["status"]);
+        let [engine, executor] =
+            ["engine", "executor"].map(|program| format!("{program}: running, version {version}"));
+        let both = format!("{engine}\n{executor}{sessions}\n");
+        assert!(status.starts_with(&both), "{status}");
+    };
+    runs(&factory, OTHER, ", 1 session");
+
+    factory.note("The owner stops both programs for an update, and both wait for the session.");
+    let mut engine = factory.begin(&["engine", "stop", "--wait"]);
+    assert_eq!(engine.accepted(), STOPS);
+    let mut executor = factory.begin(&["executor", "stop", "--wait"]);
+    assert_eq!(executor.accepted(), DRAINS);
+    let_go(&factory, "w2");
+    for (waits, stopped) in [
+        (engine, format!("{STOPS}stopped the engine\n")),
+        (executor, format!("{DRAINS}stopped the executor\n")),
+    ] {
+        let run = waits.finish(&factory);
+        assert_eq!((run.status, run.stdout), (0, stopped), "{}", run.stderr);
+    }
+    calls(&factory);
+    factory.cli = factory.path("new/factory");
+    install(&factory, "new");
+    assert!(intent(&factory));
+
+    factory.note("The word that stopped the executor ends with a word of the owner alone.");
+    factory.cli = installed;
+    assert_eq!(factory.ok(&["executor", "resume"]), RESUMED);
+    assert!(!intent(&factory));
+    assert_eq!(factory.ok(&["engine", "start"]), "started the engine\n");
+    runs(&factory, env!("CARGO_PKG_VERSION"), "");
+    for work in ["w1", "w2"] {
+        let show = show_work_until(&factory, work, AT_APPROVE);
+        assert!(!show.contains("did not finish"), "{show}");
+        let ended = factory.ok(&["consent", work, "pass", "--wait"]);
+        assert!(ended.contains("status: ended\n"), "{ended}");
+        assert_eq!(
+            read(&factory.path(&format!("scenes/{work}/sessions"))),
+            "1\n"
+        );
+    }
 }
 
 #[test]

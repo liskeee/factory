@@ -253,8 +253,8 @@ fn version(harness: &str, names: &Names, location: PathBuf) -> io::Result<Option
         _ => inside.clone(),
     };
     let limit = Duration::from_secs(10);
-    // An executor that dies as it launches an execution can leave it running, so this one also ends by itself, a second
-    // after the executor would have ended it.
+    // An executor that was started by hand and dies as it launches an execution can leave it running, so this one also
+    // ends by itself, a second after the executor would have ended it.
     let own_limit = (limit.as_secs() + 1).to_string();
     let mut asked = sandbox::start_piped(&Execution {
         program: "/usr/bin/timeout".into(),

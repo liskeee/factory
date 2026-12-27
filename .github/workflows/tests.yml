@@ -30,4 +30,16 @@ jobs:
           rustup default 1.100.0
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # the scenarios of the services install instances of their own under it
+      - name: The service manager of the user
+        run: |
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          for attempt in $(seq 50); do
+            systemctl --user show-environment > /dev/null 2>&1 && break
+            sleep 0.2
+          done
+          systemctl --user show-environment > /dev/null
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          echo "FACTORY_SERVICES=1" >> "$GITHUB_ENV"
       - run: cargo test --workspace --locked

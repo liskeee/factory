@@ -31,7 +31,7 @@ echo "2026.11.4 linux-x64 (2026-11-12)""#;
 }
 
 // the logins that a session on each harness looks for, that of Codex behind a link in a directory of its own
-fn log_in(factory: &Factory, harnesses: &[&str]) {
+pub fn log_in(factory: &Factory, harnesses: &[&str]) {
     let configured = [sessions::opencode(), sessions::antigravity()];
     for harness in harnesses {
         let login = match *harness {

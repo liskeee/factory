@@ -70,7 +70,17 @@ pub fn look(instance: &Instance, request: Request) -> Result<Reply, RequestRefus
 
 fn connect(instance: &Instance, request: &Request) -> Result<Connection, Failure> {
     let (peer, channel) = peer(instance, request)?;
-    contracts::connect(&channel, peer, &CLIENT, &own())
+    let connected = contracts::connect(&channel, peer, &CLIENT, &own());
+    connected.map_err(|failure| match failure.code.as_str() {
+        "protocol-incompatible" => Failure {
+            description: format!(
+                "{}; `factory {peer} stop --wait` stops it in another version too",
+                failure.description
+            ),
+            ..failure
+        },
+        _ => failure,
+    })
 }
 
 fn connect_on_demand(instance: &Instance, request: &Request) -> Result<Connection, Failure> {
@@ -190,6 +200,13 @@ pub fn exchange_if_it_runs(
 pub fn other_version(instance: &Instance, request: &Request) -> Option<String> {
     let (peer, channel) = peer(instance, request).ok()?;
     contracts::peer_version(&channel, peer, &CLIENT, &own())
+}
+
+// the process of the program that takes the request, if one still runs
+pub fn process(instance: &Instance, request: &Request) -> Result<Option<i32>, Failure> {
+    let (_, channel) = peer(instance, request)?;
+    contracts::serving_process(&channel)
+        .map_err(|error| local(format!("{}: {error}", channel.display())))
 }
 
 // Whether a request is a view, which may be sent again whatever became of it.

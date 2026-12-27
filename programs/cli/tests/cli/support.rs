@@ -503,6 +503,10 @@ pub struct Factory {
     engine: Option<factory_engine::Engine>,
     // the instance the programs and the CLI run as, `None` for the default one
     pub instance: Option<String>,
+    // the CLI that the commands of the scenario run
+    pub cli: PathBuf,
+    // where the local channels are, and the service manager of the user where the scenario needs the real one
+    pub runtime: PathBuf,
 }
 
 // a program the test runs, with what it takes to start it again
@@ -651,13 +655,8 @@ impl Factory {
         executor: &[(&str, String)],
         engine: &[(&str, String)],
     ) -> Option<Factory> {
-        if !Path::new("/usr/bin/bwrap").is_file() {
-            eprintln!("skipped: sessions run only under bubblewrap, and /usr/bin/bwrap is missing");
-            return None;
-        }
-        let mut factory = Factory::without_programs(name);
+        let mut factory = Factory::for_sessions(name)?;
         factory.instance = instance.map(str::to_string);
-        fs::create_dir_all(factory.path("scenes")).unwrap();
         let directory = factory.directory();
         factory.note("The test starts factory-executor with the stand-in harness, then factory-engine, as processes.");
         factory.spawn(
@@ -673,10 +672,24 @@ impl Factory {
         Some(factory)
     }
 
+    // the same as `without_programs` for a scenario whose sessions run
+    pub fn for_sessions(name: &str) -> Option<Factory> {
+        if !Path::new("/usr/bin/bwrap").is_file() {
+            eprintln!("skipped: sessions run only under bubblewrap, and /usr/bin/bwrap is missing");
+            return None;
+        }
+        let factory = Factory::without_programs(name);
+        fs::create_dir_all(factory.path("scenes")).unwrap();
+        Some(factory)
+    }
+
     // a root in which no program of the factory runs
     pub fn without_programs(name: &str) -> Factory {
+        let root = fresh_root(name);
         Factory {
-            root: fresh_root(name),
+            cli: env!("CARGO_BIN_EXE_factory").into(),
+            runtime: root.join("run"),
+            root,
             stand_in: StandIn::default(),
             transcript: transcript(name),
             processes: Vec::new(),
@@ -822,7 +835,12 @@ impl Factory {
     // Gives the scenario the service of the engine or of the executor, which runs the built program with these variables
     // too once `systemctl` starts it.
     pub fn serve(&self, name: &str, variables: &[(&str, &str)]) {
-        let mut command = Command::new(program(name));
+        self.serve_program(name, &program(name), variables);
+    }
+
+    // the same with the program that stands at the place
+    pub fn serve_program(&self, name: &str, place: &Path, variables: &[(&str, &str)]) {
+        let mut command = Command::new(place);
         self.on_machine(&mut command);
         command.envs(variables.iter().copied());
         let mut script = String::new();
@@ -956,7 +974,7 @@ impl Factory {
     }
 
     // what the engine and the executor of a scenario find on their machine
-    fn on_machine(&self, command: &mut Command) {
+    pub fn on_machine(&self, command: &mut Command) {
         // the Git identity of the machine, which the commits of a session carry
         let identity = self.root.join("gitconfig");
         fs::write(
@@ -1041,10 +1059,10 @@ impl Factory {
             ("XDG_DATA_HOME", "data"),
             ("XDG_STATE_HOME", "state"),
             ("XDG_CONFIG_HOME", "config"),
-            ("XDG_RUNTIME_DIR", "run"),
         ] {
             command.env(variable, self.root.join(directory));
         }
+        command.env("XDG_RUNTIME_DIR", &self.runtime);
         let machine = std::env::var("PATH").unwrap();
         command
             .current_dir(&self.root)
@@ -1070,9 +1088,7 @@ impl Factory {
         };
         let mut command = Command::new("timeout");
         self.apart(&mut command);
-        command
-            .args([seconds, env!("CARGO_BIN_EXE_factory")])
-            .args(arguments);
+        command.arg(seconds).arg(&self.cli).args(arguments);
         command
     }
 

@@ -1,8 +1,9 @@
 // The user services of this machine, which `systemctl` alone reaches.
 
 use std::io;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,9 +21,13 @@ const ASK: Duration = Duration::from_secs(1);
 
 // Calls the `systemctl` of the `PATH` for the services of the user, and gives its own words where it fails.
 pub fn systemctl(arguments: &[&str]) -> Result<(), String> {
-    let output = called(arguments)?;
+    succeeded(arguments, called(arguments)?).map(|_| ())
+}
+
+// What the call wrote, or its own words where it failed.
+fn succeeded(arguments: &[&str], output: Output) -> Result<Vec<u8>, String> {
     if output.status.success() {
-        return Ok(());
+        return Ok(output.stdout);
     }
     Err(format!(
         "{} ended with {} and said: {}",
@@ -42,9 +47,13 @@ fn called(arguments: &[&str]) -> Result<Output, String> {
     output_within(LIMIT, systemctl.arg("--user").args(arguments)).map_err(|error| {
         match error.kind() {
             io::ErrorKind::TimedOut => format!("{} gave {error}", call(arguments)),
-            _ => format!("`systemctl` cannot be started: {error}"),
+            _ => not_started(&error),
         }
     })
+}
+
+fn not_started(error: &io::Error) -> String {
+    format!("`systemctl` cannot be started: {error}")
 }
 
 pub fn not_installed(component: &str) -> Failure {
@@ -142,6 +151,42 @@ impl Service {
             }
             thread::sleep(TRY);
         }
+    }
+
+    // Whether the service manager started this process as the program of the service.
+    pub fn runs_as(&self, process: i32) -> Result<bool, String> {
+        let arguments = ["show", "--property", "MainPID", "--value", &self.unit()];
+        let shown = succeeded(&arguments, called(&arguments)?)?;
+        // 0 where no process of the service runs
+        Ok(shown.trim_ascii() == process.to_string().as_bytes())
+    }
+
+    // Has the service manager end the service with the end signal, which every version of its program takes as an
+    // ordinary stop, and start it no more where it was about to.
+    pub fn stop(&self) -> Result<(), String> {
+        systemctl(&["stop", "--no-block", &self.unit()])
+    }
+
+    // The same, and gives true once the service has ended, however long its program waits for its sessions. Gives false
+    // once the wait is `given_up`, and the stop goes on.
+    pub fn stop_and_wait(&self, given_up: impl Fn() -> bool) -> Result<bool, String> {
+        let arguments = ["stop", &self.unit()];
+        let mut systemctl = Command::new("systemctl");
+        systemctl.arg("--user").args(arguments);
+        systemctl.stdin(Stdio::null()).stdout(Stdio::null());
+        // in a group of its own, since Ctrl-C ends the waiting here and is no failure of the call
+        let started = systemctl.stderr(Stdio::piped()).process_group(0).spawn();
+        let mut waits = started.map_err(|error| not_started(&error))?;
+        let lost = |error: io::Error| format!("{} was lost: {error}", call(&arguments));
+        while waits.try_wait().map_err(lost)?.is_none() {
+            if given_up() {
+                let _ = waits.kill();
+                let _ = waits.wait();
+                return Ok(false);
+            }
+            thread::sleep(TRY);
+        }
+        succeeded(&arguments, waits.wait_with_output().map_err(lost)?).map(|_| true)
     }
 
     fn unit(&self) -> String {

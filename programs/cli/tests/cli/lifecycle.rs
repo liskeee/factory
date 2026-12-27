@@ -13,7 +13,9 @@ use serde_json::{Value, json};
 use crate::executor::{
     LISTENS, hold_session, origin, program, scene_of, show_work_until, wait_for_file,
 };
+use crate::install::{OTHER, calls, real_build};
 use crate::instances::ended;
+use crate::on_demand::{assert_refused, called_until, start_of, stop_of};
 use crate::session_limit::{filing, set_up};
 use crate::support::{Factory, identified, read};
 
@@ -868,6 +870,205 @@ fn a_program_of_another_version_is_told_with_that_version_and_nothing_else() {
     );
     let failed = factory.exits(1, &["pending", "--json"]);
     assert!(failed.contains("protocol-incompatible"), "{failed}");
+
+    factory.note("Nobody started them as services, so only a signal of the owner stops them.");
+    contracts::end_stop_intent(&factory.path("state/factory")).unwrap();
+    for program in ["engine", "executor"] {
+        let told = format!(
+            "the {program} that runs is of another version, and its service factory-{program}.service did not start it: `kill {}` stops it in its ordinary way",
+            std::process::id()
+        );
+        assert_refused(&factory, &[program, "stop"], "protocol-incompatible", &told);
+        assert_eq!(calls(&factory), asks_process(program));
+    }
+    assert!(!intent(&factory));
+
+    factory.note("They are services, and the service manager fails at the stop.");
+    let script = format!(
+        "[ \"$2\" = show ] && echo {} && exit\necho no medium >&2\nexit 1",
+        std::process::id()
+    );
+    program(&factory, "systemctl", &script);
+    let fails = |call: &str| {
+        format!("`systemctl --user stop {call}` ended with exit status: 1 and said: no medium")
+    };
+    let told = format!(
+        "the stop of the owner holds, but the executor runs on: {}",
+        fails("--no-block factory-executor.service")
+    );
+    assert_refused(&factory, &["executor", "stop"], "client-failed", &told);
+    assert!(intent(&factory));
+    // and says before that of no stop that nobody has
+    let told = fails("--no-block factory-engine.service");
+    let stop = ["engine", "stop", "--wait"];
+    assert_refused(&factory, &stop, "client-failed", &told);
+}
+
+// the call that asks for the process of the service
+fn asks_process(program: &str) -> String {
+    format!("--user show --property MainPID --value factory-{program}.service\n")
+}
+
+#[test]
+fn a_program_of_another_version_is_stopped_through_its_service_as_every_other_command_says() {
+    let Some(mut factory) = Factory::for_sessions("stop-versions") else {
+        return;
+    };
+    real_build(&factory, "other", true);
+    for name in [ENGINE, EXECUTOR] {
+        let place = factory.path(&format!("other/{name}"));
+        factory.serve_program(name, &place, &[]);
+    }
+    let other = factory.path("other/factory");
+    let own = std::mem::replace(&mut factory.cli, other);
+    origin(&factory, "api", "alert.rs");
+    set_up(&factory);
+    file_held(&factory, "w1");
+    factory.cli = own;
+    calls(&factory);
+
+    factory.note("The owner updated the CLI alone, and it does not work with either program.");
+    let requires = CLIENT.hello("factory", VERSION).requires;
+    for (command, program) in [("pending", "engine"), ("check", "executor")] {
+        let told = format!(
+            "factory {VERSION} works with factory-{program} {requires} and not with {OTHER}; `factory {program} stop --wait` stops it in another version too"
+        );
+        assert_refused(&factory, &[command], "protocol-incompatible", &told);
+    }
+    assert_eq!(calls(&factory), "");
+
+    factory
+        .note("Its service ends each program in its ordinary way, so both wait for the session.");
+    let ends = |program: &str| format!("--user stop factory-{program}.service\n");
+    let not_waited = |program: &str| asks_process(program) + &stop_of(program);
+    let engine_stops = "the engine stops when its sessions have ended\n";
+    let executor_drains = "the executor drains: it stops when its sessions have ended\n";
+    assert_eq!(factory.ok(&["engine", "stop"]), engine_stops);
+    assert_eq!(calls(&factory), not_waited("engine"));
+    assert!(!intent(&factory));
+    assert_eq!(factory.ok(&["executor", "stop"]), executor_drains);
+    assert_eq!(calls(&factory), not_waited("executor"));
+    // without it the engine would start the next one
+    assert!(intent(&factory));
+
+    let mut waits = factory.begin(&["engine", "stop", "--wait"]);
+    assert_eq!(waits.accepted(), engine_stops);
+    // the service manager has the stop before the command says so and takes Ctrl-C
+    let called = calls(&factory);
+    assert!(called.starts_with(&not_waited("engine")), "{called}");
+    waits.interrupt();
+    let run = waits.finish(&factory);
+    let interrupted = "factory: refused (wait-interrupted): stopped waiting; the command was accepted and the engine stops once its sessions have ended\n";
+    assert_eq!((run.status, run.stderr.as_str()), (130, interrupted));
+    assert_eq!(run.stdout, engine_stops);
+    calls(&factory);
+
+    let engine = factory.begin(&["engine", "stop", "--wait"]);
+    let executor = factory.begin(&["executor", "stop", "--wait", "--json"]);
+    for program in ["engine", "executor"] {
+        called_until(&factory, &ends(program), 1);
+    }
+    thread::sleep(Duration::from_millis(300));
+    for name in [ENGINE, EXECUTOR] {
+        assert!(factory.served(name).is_some(), "{name} left its session");
+    }
+    let_go(&factory, "w1");
+    let run = engine.finish(&factory);
+    let stopped = format!("{engine_stops}stopped the engine\n");
+    assert_eq!((run.status, run.stdout), (0, stopped), "{}", run.stderr);
+    assert!(factory.served(ENGINE).is_none());
+    let run = executor.finish(&factory);
+    assert_eq!(
+        (run.status, parsed(&run.stdout)),
+        (0, done()),
+        "{}",
+        run.stderr
+    );
+    assert!(factory.served(EXECUTOR).is_none());
+
+    factory
+        .note("The next engine has the end of the session, and leaves the executor to the owner.");
+    factory.serve(ENGINE, &[]);
+    factory.serve(EXECUTOR, &[]);
+    assert_built_at_once(&factory, "w1");
+    scene_of(&factory, "w2", 1, PASSED);
+    let show = factory.exits(12, &filing("quick", "stand-in", true));
+    assert!(show.contains(OWNER_STOPPED), "{show}");
+    let called = calls(&factory);
+    assert!(!called.contains(&start_of(EXECUTOR)), "{called}");
+    assert_eq!(factory.ok(&["executor", "resume"]), RESUMED);
+    show_work_until(&factory, "w2", AT_APPROVE);
+}
+
+#[test]
+fn two_instances_run_beside_each_other_and_one_works_on_while_the_other_is_stopped() {
+    let Some(mut factory) = Factory::for_sessions("instances-two") else {
+        return;
+    };
+    let instances = [(None, "main"), (Some("dev".to_string()), "dev")];
+    for (instance, name) in &instances {
+        factory.instance = instance.clone();
+        let scenes = factory.path(&format!("scenes/{name}"));
+        let scenes = [("FACTORY_STAND_IN_SCENES", scenes.to_str().unwrap())];
+        factory.serve(ENGINE, &[]);
+        factory.serve(EXECUTOR, &scenes);
+        origin(&factory, "api", "alert.rs");
+        set_up(&factory);
+        scene_of(&factory, &format!("{name}/w1"), 1, &held());
+        let filed = factory.ok(&filing("quick", "stand-in", false));
+        assert_eq!(identified(&filed).1, "filed w1\n");
+        wait_for_file(&factory, &format!("{name}/w1/runs"));
+    }
+
+    factory.note(
+        "Each has its own w1, its own store and state, its own sockets and its own services.",
+    );
+    let mut processes = Vec::new();
+    for (instance, name) in &instances {
+        factory.instance = instance.clone();
+        let own = factory.directory();
+        for place in [
+            format!("data/{own}/workspace/.git"),
+            format!("state/{own}/works/w1"),
+            format!("run/{own}/engine.sock"),
+            format!("run/{own}/executor.sock"),
+            format!("run/{own}/executor-control.sock"),
+        ] {
+            assert!(factory.path(&place).exists(), "{place}");
+        }
+        let clone = format!("state/{own}/works/w1/repositories/api");
+        let branch = factory.git(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        assert_eq!(branch, format!("factory/{name}/w1\n"));
+        for name in [ENGINE, EXECUTOR] {
+            assert_eq!(factory.starts(name), 1);
+            processes.extend(factory.served(name));
+        }
+    }
+    processes.sort();
+    processes.dedup();
+    assert_eq!(processes.len(), 4);
+
+    factory.note("The owner stops the default instance, and the other one works on.");
+    factory.instance = None;
+    let_go(&factory, "main/w1");
+    show_work_until(&factory, "w1", AT_APPROVE);
+    for program in ["engine", "executor"] {
+        factory.ok(&[program, "stop", "--wait"]);
+    }
+    assert!(intent(&factory));
+    assert_eq!(
+        factory.ok(&["status"]),
+        "engine: stopped\nexecutor: stopped, stopped by the owner\n"
+    );
+    factory.instance = Some("dev".into());
+    assert!(!factory.path("state/factory-dev/stopped").exists());
+    assert_eq!(
+        executor_status(&factory),
+        running("running, 1 session") + "session w1 Build, <n> s\n"
+    );
+    let_go(&factory, "dev/w1");
+    let show = show_work_until(&factory, "w1", AT_APPROVE);
+    assert!(!show.contains("did not finish"), "{show}");
 }
 
 #[test]

@@ -17,7 +17,7 @@ use std::time::Duration;
 use contracts::{
     CLIENT, ChannelError, ClassEntry, EngineView, ExecutorView, Failure, FieldProblem, Instance,
     Keep, Reply, RepositoryChoice, RepositorySetting, Request, RequestRefusal, Response, SentFile,
-    StatusView, receive_message,
+    Service, StatusView, receive_message,
 };
 
 use arguments::Arguments;
@@ -1152,17 +1152,46 @@ fn start(instance: &Instance, program: &'static str, json: bool) -> Result<(), R
 }
 
 // Asks the engine or the executor to stop and, with `wait`, waits until its program has exited. An object of JSON is
-// written once, as the command returns.
-fn stop(instance: &Instance, program: &str, wait: bool, json: bool) -> Result<(), RequestRefusal> {
+// written once, as the command returns. A second after a crash the service manager would start the program again, so it
+// is told of the stop wherever the program is gone.
+fn stop(
+    instance: &Instance,
+    program: &'static str,
+    wait: bool,
+    json: bool,
+) -> Result<(), RequestRefusal> {
     let of_engine = program == "engine";
     let request = match of_engine {
         true => Request::StopEngine,
         false => Request::StopExecutor,
     };
-    let Some((reply, connection)) = client::exchange_if_it_runs(instance, request)? else {
+    let asked = match client::exchange_if_it_runs(instance, request.clone()) {
+        Err(failure) if failure.code == "protocol-incompatible" => {
+            if let Some(process) = client::process(instance, &request)? {
+                return stop_service(instance, program, process, wait, json);
+            }
+            None
+        }
+        asked => asked?,
+    };
+    let service = instance.service(program).map_err(client::local)?;
+    let starts_no_more = || match service.is_installed() {
+        true => service.stop().map_err(|said| {
+            client::local(format!(
+                "the {program} does not run, but its service may start it again: {said}"
+            ))
+        }),
+        false => Ok(()),
+    };
+    let Some((reply, connection)) = asked else {
         if !of_engine {
             // the next one takes no work either
             contracts::keep_stop_intent(&instance.state().map_err(client::local)?)?;
+        }
+        starts_no_more()?;
+        if wait && service.is_installed() {
+            // one that still comes up answers nobody yet
+            until_stopped(program, &service, &Interrupt::block())?;
         }
         let told = format!("the {program} is not running");
         output::reply(Reply::Done, &told, json)?;
@@ -1183,9 +1212,75 @@ fn stop(instance: &Instance, program: &str, wait: bool, json: bool) -> Result<()
     }
     if wait {
         until_closed(program, connection, &interrupt)?;
+        starts_no_more()?;
         output::reply(Reply::Done, &format!("stopped the {program}"), json)?;
     }
     Ok(())
+}
+
+// The same for a program of another version, which takes no such request: its service ends it with the end signal.
+fn stop_service(
+    instance: &Instance,
+    program: &'static str,
+    process: i32,
+    wait: bool,
+    json: bool,
+) -> Result<(), RequestRefusal> {
+    let service = instance.service(program).map_err(client::local)?;
+    if !service.runs_as(process).map_err(client::local)? {
+        return Err(Failure {
+            code: "protocol-incompatible".into(),
+            description: format!(
+                "the {program} that runs is of another version, and its service {} did not start it: `kill {process}` stops it in its ordinary way",
+                instance.unit(program)
+            ),
+            retry_safe: true,
+            problems: Vec::new(),
+        }
+        .into());
+    }
+    let (told, runs_on) = match program {
+        "engine" => ("the engine stops when its sessions have ended", ""),
+        _ => {
+            // the signal leaves no word of the owner, and the engine would start the next one
+            contracts::keep_stop_intent(&instance.state().map_err(client::local)?)?;
+            (
+                "the executor drains: it stops when its sessions have ended",
+                "the stop of the owner holds, but the executor runs on: ",
+            )
+        }
+    };
+    let failed = |said| client::local(format!("{runs_on}{said}"));
+    service.stop().map_err(failed)?;
+    let interrupt = Interrupt::block();
+    if !(wait && json) {
+        output::reply(Reply::Done, told, json)?;
+    }
+    if wait {
+        until_stopped(program, &service, &interrupt)?;
+        output::reply(Reply::Done, &format!("stopped the {program}"), json)?;
+    }
+    Ok(())
+}
+
+// waits until a service that has its stop has ended
+fn until_stopped(program: &str, service: &Service, interrupt: &Interrupt) -> Result<(), Failure> {
+    let given_up = || interrupt.came_within(Duration::ZERO);
+    match service.stop_and_wait(given_up).map_err(client::local)? {
+        true => Ok(()),
+        false => Err(stopped_waiting(program)),
+    }
+}
+
+fn stopped_waiting(program: &str) -> Failure {
+    Failure {
+        code: "wait-interrupted".into(),
+        description: format!(
+            "stopped waiting; the command was accepted and the {program} stops once its sessions have ended"
+        ),
+        retry_safe: false,
+        problems: Vec::new(),
+    }
 }
 
 // Ends every session of the engine at once. Each session whose end is not confirmed fails the command.
@@ -1246,15 +1341,7 @@ fn until_closed(
         )
     {
         if interrupt.came_within(Duration::ZERO) {
-            return Err(Failure {
-                code: "wait-interrupted".into(),
-                description: format!(
-                    "stopped waiting; the command was accepted and the {program} stops once its sessions have ended"
-                ),
-                retry_safe: false,
-                problems: Vec::new(),
-            }
-            .into());
+            return Err(stopped_waiting(program).into());
         }
     }
     match receive_message(&CLIENT, &mut connection) {

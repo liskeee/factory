@@ -535,8 +535,11 @@ fn arguments(
     };
     arguments.extend(["--chdir".into(), directory.as_os_str().to_os_string()]);
     arguments.push("--".into());
-    // shortcut: only this entry sees an executor that ends during a launch. An execution without a mediator then runs
-    // on to its own end, with no network and no login; give it a watch too once one is seen to do harm.
+    // An executor that ends during a launch leaves an idle child of bubblewrap for good, or an execution without a
+    // mediator that runs on to its own end, with no network and no login: only this entry sees the end of the executor.
+    // The unit of the installed one ends both with its control group (`KillMode=mixed`).
+    // shortcut: an executor that was started by hand leaves them, have the entry of every execution wait for a living
+    // executor once one is seen to do harm.
     if execution.mediation.is_some() {
         arguments.extend([ROLES_PROGRAM, "--role", "session-entry"].map(OsString::from));
     }

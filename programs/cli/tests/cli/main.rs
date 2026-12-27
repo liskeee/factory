@@ -19,6 +19,7 @@ mod projects;
 mod receipts;
 mod remarks;
 mod restored;
+mod services;
 mod session_limit;
 mod side_by_side;
 mod store;

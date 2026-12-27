@@ -7,7 +7,8 @@
 # active while the process in `services/<unit>.pid` lives, and failed while `services/<unit>.failed` holds something: a
 # program that ends with a status of its own but 0 fails at once, with no restart, and gets no start before
 # `reset-failed`, as after too many starts. A scenario puts any other state into `services/<unit>.state`,
-# which holds until the program is started.
+# which holds until the program is started. A stop sends the end signal to the process and, without `--no-block`, waits for
+# its end.
 root=${0%/bin/systemctl}
 echo "$*" >> "$root/systemctl.log"
 if [ -e "$root/systemctl.says" ]; then
@@ -17,17 +18,24 @@ if [ -e "$root/systemctl.says" ]; then
 fi
 for unit; do :; done
 [ "$unit" = daemon-reload ] && exit
+service=$root/services/$unit
+pid=
+[ -e "$service.pid" ] && read -r pid < "$service.pid"
+[ -n "$pid" ] && kill -0 "$pid" 2> /dev/null || pid=
+if [ "$2" = show ]; then
+    # the process of a service alone, 0 where none runs or no such unit is there
+    [ "$*" = "--user show --property MainPID --value $unit" ] || exit 1
+    echo "${pid:-0}"
+    exit
+fi
 if ! [ -e "$root/home/.config/systemd/user/$unit" ]; then
     echo "Unit $unit not found." >&2
     exit 5
 fi
-service=$root/services/$unit
 case "$2" in
 is-failed)
     state=inactive
-    pid=
-    [ -e "$service.pid" ] && read -r pid < "$service.pid"
-    [ -n "$pid" ] && kill -0 "$pid" 2> /dev/null && state=active
+    [ -n "$pid" ] && state=active
     [ -s "$service.failed" ] && state=failed
     [ -e "$service.state" ] && read -r state < "$service.state"
     echo "$state"
@@ -41,6 +49,14 @@ reset-failed)
     fi
     echo "Failed to reset failed state of unit $unit: Unit $unit not loaded." >&2
     exit 1
+    ;;
+stop)
+    # a process with the same id that stands elsewhere is no service of the scenario
+    [ -n "$pid" ] && [ "$(/usr/bin/readlink "/proc/$pid/cwd")" = "$root" ] || exit 0
+    kill -TERM "$pid"
+    [ "$3" = --no-block ] && exit
+    while kill -0 "$pid" 2> /dev/null; do /usr/bin/sleep 0.02; done
+    exit
     ;;
 start) ;;
 *) exit 0 ;;
