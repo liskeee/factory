@@ -505,7 +505,8 @@ fn no_program_is_replaced_while_it_runs_and_the_cli_at_any_time() {
     assert_eq!(
         serde_json::from_str::<Value>(&refused).unwrap(),
         json!({"refused": {"code": "refused", "description": format!("{ENGINE_RUNS}; {EXECUTOR_RUNS}"),
-            "retry_safe": false, "problems": [problem(both[0]), problem(both[1])]}})
+            "retry_safe": false, "problems": [problem(both[0]), problem(both[1])],
+            "identity": null, "state": null}})
     );
 
     factory.note("The owner stops the engine, as the refusal told him.");

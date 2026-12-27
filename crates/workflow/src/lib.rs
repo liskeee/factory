@@ -880,11 +880,7 @@ impl<S: Store> Factory<S> {
             // an answer at a proposal to change the flow declines it
             Status::WaitingProposal { proposal, .. } => format!("Proposal: {proposal}"),
             _ => {
-                return Err(Refusal::one(
-                    "no-question",
-                    "work",
-                    format!("work `{work_id}` waits for no answer"),
-                ));
+                return Err(stale(work, "no-question", "work", "waits for no answer"));
             }
         };
         if text.trim().is_empty() {
@@ -923,11 +919,8 @@ impl<S: Store> Factory<S> {
         let work = known_work(&state, work_id)?;
         let limited = stop_that_takes(work, Command::Retry, "no-retry")? == StopReason::RoundLimit;
         if rounds.is_some() && !limited {
-            return Err(Refusal::one(
-                "rounds-without-limit",
-                "rounds",
-                format!("work `{work_id}` is not stopped at its round limit"),
-            ));
+            let is = "is not stopped at its round limit";
+            return Err(stale(work, "rounds-without-limit", "rounds", is));
         }
         // counted from the rounds used, which can lie above the limit of a flow the owner changed to
         let limit = limited.then(|| work.rounds_used.saturating_add(rounds.unwrap_or(1)));
@@ -1049,10 +1042,11 @@ impl<S: Store> Factory<S> {
         let state = self.state()?;
         let work = known_work(&state, work_id)?;
         let Some(stood) = work.status.step().filter(|_| work.status.waits_for_owner()) else {
-            return Err(Refusal::one(
+            return Err(stale(
+                work,
                 "not-waiting",
                 "work",
-                format!("work `{work_id}` does not wait for the owner"),
+                "does not wait for the owner",
             ));
         };
         let Some(defined) = state.flow(&work.project, flow) else {
@@ -1144,11 +1138,7 @@ impl<S: Store> Factory<S> {
         let state = self.state()?;
         let work = known_work(&state, work_id)?;
         let Status::WaitingConsent { step } = work.status else {
-            return Err(Refusal::one(
-                "no-consent",
-                "work",
-                format!("work `{work_id}` waits for no consent"),
-            ));
+            return Err(stale(work, "no-consent", "work", "waits for no consent"));
         };
         let remark = remark.filter(|text| !text.trim().is_empty());
         if remark.is_none() && (!passed || !attached.is_empty()) {
@@ -1890,11 +1880,7 @@ fn stop_that_takes(
     code: &'static str,
 ) -> Result<StopReason, Refusal> {
     let Status::Stopped { step, reason } = &work.status else {
-        return Err(Refusal::one(
-            code,
-            "work",
-            format!("work `{}` is not stopped", work.id),
-        ));
+        return Err(stale(work, code, "work", "is not stopped"));
     };
     if !reason.takes().contains(&command) {
         let takes: Vec<&str> = reason.takes().iter().map(|taken| taken.id()).collect();
@@ -1973,6 +1959,25 @@ fn attachment_problems(attached: &[FileEntry]) -> Vec<Problem> {
         }
     }
     problems
+}
+
+// The refusal of a command for which the work is in another state, which it tells: the work may have moved on since its
+// owner saw it.
+// shortcut: a command names no visit that it is meant for, so an answer to one question is taken by the next one where
+// the work moved in between; take the visit from the client once an owner answers the wrong one
+fn stale(work: &Work, code: &'static str, field: &'static str, is: &str) -> Refusal {
+    let now = match work.status {
+        // whether it runs there or waits, and for what, is not known here
+        Status::Ready { step } => {
+            format!("at {} {}", work.flow.steps[step].name, work.visit(step))
+        }
+        _ => work.precondition(),
+    };
+    Refusal::one(
+        code,
+        field,
+        format!("work `{}` {is}; it is now {now}", work.id),
+    )
 }
 
 fn already_ended(work: &str) -> Refusal {

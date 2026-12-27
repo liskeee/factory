@@ -8,9 +8,10 @@ pub use client::{
     Asked, ClassEntry, ClassView, ConsentView, ContextSpread, CostView, EngineView, EntryView,
     ExecutorSession, ExecutorView, FileView, FlowView, HarnessView, HeldHarness, Keep,
     LimitWindowView, LimitsView, OutcomeView, PendingDecision, ProjectRepositoryView,
-    PullRequestView, ReadinessCheck, Reply, ReportView, RepositoryChoice, RepositorySetting,
-    Request, Response, RunningSessionView, SentRequest, SessionView, SkillView, Spread,
-    StandingAnswerView, StatusView, TokensSpread, UsageView, WorkLine, WorkRepositoryView,
+    PullRequestView, ReadinessCheck, ReceiptView, Reply, ReportView, RepositoryChoice,
+    RepositorySetting, Request, RequestRefusal, Response, RunningSessionView, SentRequest,
+    SessionView, SkillView, Spread, StandingAnswerView, StatusView, TokensSpread, UsageView,
+    WorkLine, WorkRepositoryView,
 };
 
 // The types of the opening, a failure and a commit serve both contracts and come from the document of the other one. The
@@ -108,6 +109,32 @@ impl Request {
             | Request::StopExecutor
             | Request::ShowExecutor
             | Request::ResumeExecutor => false,
+        }
+    }
+
+    // its text in this field, or `None` where it has no such field
+    pub fn text(&self, field: &str) -> Option<String> {
+        let request = serde_json::to_value(self).expect("a request is JSON");
+        request[field].as_str().map(str::to_string)
+    }
+
+    // What the receipt of a command says that it acts on: the work, else the project, else the harness.
+    pub fn target(&self) -> Option<String> {
+        ["work", "project", "harness"]
+            .into_iter()
+            .find_map(|field| self.text(field))
+    }
+}
+
+// the failure of a request that tells nothing of a receipt
+impl From<crate::Failure> for RequestRefusal {
+    fn from(failure: crate::Failure) -> RequestRefusal {
+        RequestRefusal {
+            code: failure.code,
+            description: failure.description,
+            retry_safe: failure.retry_safe,
+            problems: failure.problems,
+            state: None,
         }
     }
 }

@@ -7,7 +7,7 @@ use workflow::{Start, StepEnd};
 
 use crate::executor::{show_until, show_work_until};
 use crate::session_limit::{SOLO, filing, set_up, set_up_checking};
-use crate::support::{Factory, StandIn, file, not_passed, passed, proposal, question};
+use crate::support::{Factory, StandIn, file, identified, not_passed, passed, proposal, question};
 
 const SPENT: &str = "the usage limit is reached";
 const NO_LOGIN: &str = "its login does not work on this machine: log in with the harness itself";
@@ -223,6 +223,7 @@ fn a_harness_with_no_working_login_starts_no_session_and_nothing_else_waits_for_
     running.wait_running("Build");
     let waits = held("stand-in", "Build");
     let show = factory.exits(12, &filing("quick", "stand-in", true));
+    let (_, show) = identified(&show);
     assert!(show.starts_with("filed w2\nwork w2 "), "{show}");
     for wanted in [
         format!("status: {waits}rounds used: 0 of 1\n"),

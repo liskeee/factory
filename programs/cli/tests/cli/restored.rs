@@ -9,7 +9,7 @@ use crate::executor::{
 };
 use crate::session_limit;
 use crate::store::{ENGINE_CHANNEL, STORE, at_next, signal};
-use crate::support::{Factory, read};
+use crate::support::{Factory, identified, read};
 
 const COPY: &str = "data/copy";
 const MARKER: &str = "data/factory/restored";
@@ -244,7 +244,7 @@ fn no_new_work_gets_a_number_that_the_machine_or_the_marker_knows_from_before_th
     factory.spawn("factory-engine", &[], ENGINE_CHANNEL);
     session_limit::set_up(&factory);
     let filing = session_limit::filing("quick", "stand-in", false);
-    assert_eq!(factory.ok(&filing), "filed w1\n");
+    assert_eq!(identified(&factory.ok(&filing)).1, "filed w1\n");
     let checked = session_limit::filing("checked", "stand-in", true);
     let shown = factory.exits(11, &checked);
     let stopped = "status: stopped at wait-for-checks: the checks gave no result: no repository of the work has a recorded commit, so no pull request has checks\n";
@@ -259,7 +259,7 @@ fn no_new_work_gets_a_number_that_the_machine_or_the_marker_knows_from_before_th
     factory.kill("factory-engine");
     restore(&factory, r#"{"at":1798365300,"file":"/backups/1.tar"}"#);
     factory.start_again("factory-engine");
-    assert_eq!(factory.ok(&filing), "filed w10\n");
+    assert_eq!(identified(&factory.ok(&filing)).1, "filed w10\n");
     // a step that waited for the owner in the backup keeps its own stop
     let shown = factory.ok(&["work", "show", "w2"]);
     assert!(shown.contains(stopped), "{shown}");
@@ -268,7 +268,7 @@ fn no_new_work_gets_a_number_that_the_machine_or_the_marker_knows_from_before_th
     fs::remove_dir_all(factory.path(works)).unwrap();
     factory.kill("factory-engine");
     factory.start_again("factory-engine");
-    assert_eq!(factory.ok(&filing), "filed w11\n");
+    assert_eq!(identified(&factory.ok(&filing)).1, "filed w11\n");
 
     factory.note("The marker of a later restore names the highest number of the store it replaced. The executor holds the files of a lower one.");
     fs::create_dir_all(factory.path(&format!("{works}/w12"))).unwrap();
@@ -279,7 +279,7 @@ fn no_new_work_gets_a_number_that_the_machine_or_the_marker_knows_from_before_th
         r#"{"at":1798365400,"file":"/backups/2.tar","last_work":20}"#,
     );
     factory.start_again("factory-engine");
-    assert_eq!(factory.ok(&filing), "filed w21\n");
+    assert_eq!(identified(&factory.ok(&filing)).1, "filed w21\n");
     assert_eq!(restores(&factory).len(), 2);
 }
 
@@ -304,7 +304,7 @@ fn an_engine_killed_before_it_removed_the_marker_records_the_restore_once() {
     factory.start_again("factory-engine");
     assert!(!factory.path(MARKER).exists());
     assert_eq!(restores(&factory).len(), 1);
-    assert_eq!(factory.ok(&filing), "filed w2\n");
+    assert_eq!(identified(&factory.ok(&filing)).1, "filed w2\n");
 }
 
 #[test]
@@ -598,7 +598,7 @@ echo draft > draft.rs
     factory.ok(&host_tools("no-such-tool"));
     let mut begun = filing.clone();
     begun.retain(|argument| *argument != "--wait");
-    assert_eq!(factory.ok(&begun), "filed w1\n");
+    assert_eq!(identified(&factory.ok(&begun)).1, "filed w1\n");
     show_work_until(
         &factory,
         "w1",

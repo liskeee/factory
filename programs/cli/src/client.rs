@@ -7,9 +7,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use contracts::{
-    CLIENT, Failure, Hello, Instance, Reply, Request, Response, SentRequest, receive_message,
-    send_message,
+    CLIENT, Failure, Hello, Instance, Reply, Request, RequestRefusal, Response, SentRequest,
+    receive_message, send_message,
 };
+
+use crate::receipts;
 
 pub fn local(description: String) -> Failure {
     Failure {
@@ -42,37 +44,57 @@ fn own() -> Hello {
     CLIENT.hello("factory", env!("CARGO_PKG_VERSION"))
 }
 
-pub fn send(instance: &Instance, request: Request) -> Result<Reply, Failure> {
-    exchange(instance, request).map(|(reply, _)| reply)
+pub fn send(instance: &Instance, request: Request) -> Result<Reply, RequestRefusal> {
+    exchange(instance, request, &mut None).map(|(reply, _)| reply)
 }
 
-// The same with the connection, on which nothing comes after the reply but its end.
+// The same with the connection, on which nothing comes after the reply but its end. `identity` becomes that of a command
+// that changes the store as the command leaves this program.
 pub fn exchange(
     instance: &Instance,
     request: Request,
-) -> Result<(Reply, BufReader<UnixStream>), Failure> {
+    identity: &mut Option<String>,
+) -> Result<(Reply, BufReader<UnixStream>), RequestRefusal> {
     let (peer, channel) = peer(instance, &request)?;
     let (mut reader, mut writer) = contracts::connect(&channel, peer, &CLIENT, &own())?;
     let view = changes_nothing(&request);
-    let request = SentRequest::new(request)
+    let sent = SentRequest::new(request)
         .map_err(|error| local(format!("cannot make the identity of the command: {error}")))?;
-    if let Err(error) = send_message(&mut writer, request) {
-        return Err(unsent(&error, view, &mut reader, &writer));
+    let kept = match &sent.identity {
+        Some(identity) => {
+            let file = receipts::keep(instance, identity, &sent)?;
+            Some((identity.clone(), file))
+        }
+        None => None,
+    };
+    identity.clone_from(&sent.identity);
+    let answer = match send_message(&mut writer, sent) {
+        Ok(()) => receive_message(&CLIENT, &mut reader)
+            .map_err(|error| lost(&error, view, identity.as_deref())),
+        Err(error) => unsent(&error, view, identity, &mut reader, &writer),
+    };
+    let answer = answer.and_then(|answer| match answer {
+        Response::Ok(reply) => Ok(reply),
+        Response::Refused(refusal) => Err(refusal),
+    });
+    let uncertain = |refusal: &RequestRefusal| refusal.state.as_deref() == Some("uncertain");
+    // its file is held until here
+    if let Some((identity, _file)) = kept
+        && !answer.as_ref().is_err_and(uncertain)
+    {
+        receipts::forget(instance, &identity);
     }
-    match receive_message(&CLIENT, &mut reader).map_err(|error| lost(&error, view))? {
-        Response::Ok(reply) => Ok((reply, reader)),
-        Response::Refused(failure) => Err(failure),
-    }
+    answer.map(|reply| (reply, reader))
 }
 
 // The same, or `None` where the program does not run.
 pub fn exchange_if_it_runs(
     instance: &Instance,
     request: Request,
-) -> Result<Option<(Reply, BufReader<UnixStream>)>, Failure> {
+) -> Result<Option<(Reply, BufReader<UnixStream>)>, RequestRefusal> {
     let (_, channel) = peer(instance, &request)?;
     let start = Instant::now();
-    let failure = match exchange(instance, request) {
+    let failure = match exchange(instance, request, &mut None) {
         Err(failure)
             if matches!(
                 failure.code.as_str(),
@@ -126,36 +148,58 @@ fn changes_nothing(request: &Request) -> bool {
 }
 
 // the answer to a request did not come, or it breaks the document
-pub fn lost(error: &dyn Display, view: bool) -> Failure {
-    let description = match view {
-        true => error.to_string(),
-        false => format!("{error}; the command may or may not have been applied"),
+pub fn lost(error: &dyn Display, view: bool, identity: Option<&str>) -> RequestRefusal {
+    let description = match identity {
+        _ if view => error.to_string(),
+        None => format!("{error}; the command may or may not have been applied"),
+        Some(identity) => format!(
+            "{error}; the command {identity} may or may not have been applied: see factory receipt show {identity}"
+        ),
     };
-    Failure {
+    let failure = Failure {
         code: "connection-lost".into(),
         description,
         retry_safe: view,
         problems: Vec::new(),
+    };
+    RequestRefusal {
+        state: identity.map(|_| "uncertain".into()),
+        ..failure.into()
     }
 }
 
-// Why a request did not go out whole.
+// Why a request did not go out whole. No peer carries out one of which it has a part.
 fn unsent(
     error: &io::Error,
     view: bool,
+    identity: &mut Option<String>,
     reader: &mut BufReader<UnixStream>,
     writer: &UnixStream,
-) -> Failure {
-    if error.kind() == ErrorKind::FileTooLarge {
-        return local(error.to_string());
-    }
-    // A peer that refuses the request does not take the rest of it, and its answer may be here. One that still waits
-    // for the rest reads the end and answers too.
-    let _ = writer.shutdown(Shutdown::Write);
-    match receive_message(&CLIENT, reader) {
-        Ok(Response::Refused(failure)) => failure,
-        _ => lost(error, view),
-    }
+) -> Result<Response, RequestRefusal> {
+    let failure = if error.kind() == ErrorKind::FileTooLarge {
+        local(error.to_string())
+    } else {
+        // A peer that refuses the request does not take the rest of it, and its answer may be here. One that still
+        // waits for the rest reads the end and answers too.
+        let _ = writer.shutdown(Shutdown::Write);
+        if let Ok(answer @ Response::Refused(_)) = receive_message(&CLIENT, reader) {
+            return Ok(answer);
+        }
+        if view {
+            // `wait-lost` quotes it beside a command that was carried out
+            return Err(lost(error, view, None));
+        }
+        Failure {
+            code: "connection-lost".into(),
+            description: format!(
+                "{error}; the request did not go out whole, so nothing was carried out"
+            ),
+            retry_safe: true,
+            problems: Vec::new(),
+        }
+    };
+    *identity = None;
+    Err(failure.into())
 }
 
 #[cfg(test)]
@@ -198,27 +242,44 @@ mod tests {
 
     #[test]
     fn a_line_past_the_limit_is_told_by_the_client_itself_and_any_other_failure_by_the_peer() {
-        let refusal = Failure {
-            code: "invalid-request".into(),
-            ..local("the refusal of the peer".into())
-        };
+        let refusal: RequestRefusal = local("the refusal of the peer".into()).into();
         let error = |kind| io::Error::new(kind, "the line");
-        let broken = error(ErrorKind::BrokenPipe);
-        for (kind, answer, view, told) in [
+        let broken = Failure {
+            code: "connection-lost".into(),
+            description: "the line; the request did not go out whole, so nothing was carried out"
+                .into(),
+            retry_safe: true,
+            problems: Vec::new(),
+        };
+        for (kind, answer, view, told, stays) in [
             (
                 ErrorKind::FileTooLarge,
                 Some(&refusal),
                 false,
-                local("the line".into()),
+                Err(local("the line".into()).into()),
+                false,
             ),
             (
                 ErrorKind::BrokenPipe,
                 Some(&refusal),
                 false,
-                refusal.clone(),
+                Ok(Response::Refused(refusal.clone())),
+                true,
             ),
-            (ErrorKind::BrokenPipe, None, false, lost(&broken, false)),
-            (ErrorKind::BrokenPipe, None, true, lost(&broken, true)),
+            (
+                ErrorKind::BrokenPipe,
+                None,
+                false,
+                Err(broken.into()),
+                false,
+            ),
+            (
+                ErrorKind::BrokenPipe,
+                None,
+                true,
+                Err(lost(&"the line", true, None)),
+                false,
+            ),
         ] {
             let (writer, mut peer) = UnixStream::pair().unwrap();
             if let Some(answer) = answer {
@@ -226,7 +287,10 @@ mod tests {
             }
             drop(peer);
             let mut reader = BufReader::new(writer.try_clone().unwrap());
-            assert_eq!(unsent(&error(kind), view, &mut reader, &writer), told);
+            let mut identity = (!view).then(|| "9f2c".to_string());
+            let answer = unsent(&error(kind), view, &mut identity, &mut reader, &writer);
+            assert_eq!(answer, told);
+            assert_eq!(identity.is_some(), stays);
         }
     }
 }

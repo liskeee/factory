@@ -213,9 +213,13 @@ fn a_backup_holds_the_store_up_to_one_record_and_the_configuration_while_works_w
     let file = factory.path("copies/second.tar");
     let bytes = fs::metadata(&file).unwrap().len();
     let printed: Value = serde_json::from_str(&printed).unwrap();
+    let after = log(&factory);
+    let received = after.strip_prefix(&before).unwrap().lines().next().unwrap();
+    let received: Value = serde_json::from_str(received).unwrap();
     assert_eq!(
         printed,
-        json!({"ok": {"reply": "backup", "path": file, "bytes": bytes}})
+        json!({"ok": {"reply": "backup", "path": file, "bytes": bytes,
+            "identity": received["events"][0]["identity"]}})
     );
     let (_, files) = opened(&file);
     assert_eq!(names(&files), ["workspace.bundle"]);
@@ -302,14 +306,15 @@ fn a_backup_that_cannot_be_made_is_refused_and_leaves_nothing() {
     let long = "f".repeat(101);
     factory.write(&format!("config/factory/{long}"), "");
     let printed = factory.exits(1, &["backup", "copies/copy.tar", "--json"]);
-    let printed: Value = serde_json::from_str(&printed).unwrap();
+    let mut printed: Value = serde_json::from_str(&printed).unwrap();
+    assert!(printed["refused"]["identity"].take().is_string());
     let path = factory.path("copies/copy.tar").display().to_string();
     let told = format!(
         "no backup was made at `{path}`: the archive cannot hold `configuration/{long}` with 0 bytes: the name or the length is past its form"
     );
     let problem = json!({"code": "backup-failed", "field": "path", "description": told});
     let failure = json!({"code": "backup-failed", "description": told, "retry_safe": true,
-        "problems": [problem]});
+        "problems": [problem], "identity": null, "state": "failed"});
     assert_eq!(printed, json!({"refused": failure}));
     assert!(!factory.path("copies/copy.tar").exists());
     assert!(!factory.path("copies/copy.tar.partial").exists());

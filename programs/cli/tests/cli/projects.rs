@@ -1,5 +1,5 @@
 use crate::harnesses::KILO;
-use crate::support::{Factory, passed};
+use crate::support::{Factory, identified, passed};
 
 fn refused(factory: &Factory, arguments: &[&str], code: &str) {
     let run = factory.run(arguments);
@@ -151,10 +151,8 @@ default flow: quick
         .then("Build", built.clone())
         .then("Build", built);
     // the work takes the default flow and the active harness of the project
-    assert_eq!(
-        factory.ok(&["work", "file", "bookshop", "A request."]),
-        "filed w1\n"
-    );
+    let filed = factory.ok(&["work", "file", "bookshop", "A request."]);
+    assert_eq!(identified(&filed).1, "filed w1\n");
     let shown = factory.ok(&["work", "show", "w1"]);
     assert!(shown.contains("flow quick"), "{shown}");
     assert!(shown.contains("stand-in"), "{shown}");
@@ -162,19 +160,17 @@ default flow: quick
     let listed = factory.ok(&["--json", "flow", "list", "--project", "bookshop"]);
     assert!(listed.contains(r#""harness":"stand-in""#), "{listed}");
     // a base the filing names replaces the project's default for that work alone
-    assert_eq!(
-        factory.ok(&[
-            "work",
-            "file",
-            "bookshop",
-            "--repository",
-            "api=hotfix",
-            "--read-only",
-            "web",
-            "A hotfix.",
-        ]),
-        "filed w2\n"
-    );
+    let filed = factory.ok(&[
+        "work",
+        "file",
+        "bookshop",
+        "--repository",
+        "api=hotfix",
+        "--read-only",
+        "web",
+        "A hotfix.",
+    ]);
+    assert_eq!(identified(&filed).1, "filed w2\n");
     let w2 = factory.stand_in.of("w2");
     w2.wait_running("Build");
     let repositories = w2.last_seen("Build").repositories;

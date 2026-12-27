@@ -73,7 +73,7 @@ fn no_program_starts_under_a_name_that_no_instance_can_have() {
         assert_eq!(
             failure,
             serde_json::json!({"refused": {"code": "client-failed", "description": reason,
-                "retry_safe": false, "problems": []}})
+                "retry_safe": false, "problems": [], "identity": null, "state": null}})
         );
     }
 }

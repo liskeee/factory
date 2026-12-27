@@ -763,11 +763,26 @@
         },
         {
           "type": "object",
-          "properties": { "refused": { "$ref": "#/definitions/Failure" } },
+          "properties": { "refused": { "$ref": "#/definitions/RequestRefusal" } },
           "required": ["refused"],
           "additionalProperties": false
         }
       ]
+    },
+    "RequestRefusal": {
+      "description": "the failure of a request, with what became of a command that changes the store",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string" },
+        "description": { "type": "string" },
+        "retry_safe": { "type": "boolean" },
+        "problems": { "type": "array", "items": { "$ref": "#/definitions/FieldProblem" } },
+        "state": {
+          "description": "The state of the receipt of the command, `uncertain` where the store may have it or not. It is absent where the command left no receipt, and for every other request.",
+          "oneOf": [{ "$ref": "#/definitions/ReceiptState" }, { "type": "null" }]
+        }
+      },
+      "required": ["code", "description", "retry_safe", "problems"]
     },
     "Reply": {
       "oneOf": [
@@ -1157,8 +1172,41 @@
             "retry_safe",
             "accepted_at"
           ]
+        },
+        {
+          "description": "The commands of a client that have no reply. The command line program makes this object from its own files and the lookup of each command, and the engine sends none.",
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "receipts" },
+            "receipts": { "type": "array", "items": { "$ref": "#/definitions/ReceiptView" } }
+          },
+          "required": ["reply", "receipts"]
         }
       ]
+    },
+    "ReceiptView": {
+      "description": "A command with the fields of its receipt as in the reply `receipt`. A command that the engine never accepted has no `state`, and of the others it has what its client kept.",
+      "type": "object",
+      "properties": {
+        "identity": { "type": "string" },
+        "sent_at": {
+          "description": "the time at which its client made it, text of RFC 3339 in UTC to the second",
+          "type": ["string", "null"]
+        },
+        "authority": { "type": ["string", "null"] },
+        "command": { "type": ["string", "null"] },
+        "target": { "type": ["string", "null"] },
+        "precondition": { "type": ["string", "null"] },
+        "digest": { "type": ["string", "null"] },
+        "state": { "oneOf": [{ "$ref": "#/definitions/ReceiptState" }, { "type": "null" }] },
+        "retry_safe": { "type": "boolean" },
+        "accepted_at": {
+          "description": "text of RFC 3339 in UTC to the second",
+          "type": ["string", "null"]
+        },
+        "failure": { "oneOf": [{ "$ref": "#/definitions/Failure" }, { "type": "null" }] }
+      },
+      "required": ["identity", "retry_safe"]
     },
     "ReceiptState": {
       "type": "string",

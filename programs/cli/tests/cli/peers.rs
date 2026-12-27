@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::executor::{origin, show_until};
 use crate::instances::{ended, refusal};
+use crate::receipts::kept;
 use crate::session_limit::{filing, set_up};
 use crate::support::Factory;
 
@@ -43,7 +44,7 @@ fn an_engine_that_hangs_is_told_by_its_process_and_keeps_its_socket_from_another
     let asked = Instant::now();
     let stop = factory.begin(&["engine", "stop", "--json"]);
     let told = json!({"code": "engine-unreachable", "description": hangs("engine", &channel, engine),
-        "retry_safe": true, "problems": []});
+        "retry_safe": true, "problems": [], "identity": null, "state": null});
     assert_eq!(refused(&factory, "pending"), told);
     // it is there, so a stop does not say that it is not running
     let stop = stop.finish(&factory);
@@ -182,7 +183,8 @@ fn no_program_uses_a_channel_directory_that_is_open_to_other_users_nor_changes_i
     for command in ["pending", "check"] {
         assert_eq!(
             refused(&factory, command),
-            json!({"code": "foreign-peer", "description": reason, "retry_safe": false, "problems": []})
+            json!({"code": "foreign-peer", "description": reason, "retry_safe": false,
+                "problems": [], "identity": null, "state": null})
         );
     }
 
@@ -505,20 +507,23 @@ fn a_command_tells_why_it_was_refused_also_where_its_files_were_still_on_their_w
         })
     };
     factory.note("The engine refuses the first line while 27 MB are on their way.");
-    let refusal = told(Some(Response::Refused(Failure {
+    let failure = Failure {
         code: "invalid-request".into(),
         description: "one fault".into(),
         retry_safe: true,
         problems: Vec::new(),
-    })));
+    };
+    let refusal = told(Some(Response::Refused(failure.into())));
     assert_eq!(refusal, "factory: refused (invalid-request): one fault\n");
-    factory.note("It goes with no word.");
+    assert_eq!(kept(&factory), [""; 0]);
+    factory.note("It goes with no word, and without the rest it carried nothing out.");
     let lost = told(None);
     assert!(
         lost.starts_with("factory: refused (connection-lost): the content of `large.bin`: ")
-            && lost.ends_with("; the command may or may not have been applied\n"),
+            && lost.ends_with("; the request did not go out whole, so nothing was carried out\n"),
         "{lost}"
     );
+    assert_eq!(kept(&factory), [""; 0]);
 }
 
 #[test]
@@ -553,7 +558,7 @@ fn a_reply_that_breaks_the_document_is_a_lost_connection_and_a_view_may_be_asked
     };
     let lost = |description: &str, retry_safe: bool| {
         json!({"code": "connection-lost", "description": description, "retry_safe": retry_safe,
-            "problems": []})
+            "problems": [], "identity": null, "state": null})
     };
     let status = json!({"state": "stopped", "step": "Build", "stop": "tired", "commands": []});
     let line = json!({"work": "w1", "project": "bookshop", "flow": "one", "harness": "stand-in",
@@ -581,19 +586,24 @@ fn a_reply_that_breaks_the_document_is_a_lost_connection_and_a_view_may_be_asked
         lost("the peer closed the channel", true)
     );
     factory.note("Of a command that changes something nobody knows whether it was applied.");
-    let either = "the command may or may not have been applied";
     let kind = "invalid message: `ok/reply`: it names no kind of this message";
     let unknown = "{\"ok\":{\"reply\":\"ended\"}}\n";
-    assert_eq!(
-        told(engine, &["work", "end", "w1"], unknown),
-        lost(&format!("{kind}; {either}"), false)
+    let mut failure = told(engine, &["work", "end", "w1"], unknown);
+    let identity = failure["identity"].take();
+    let identity = identity.as_str().unwrap();
+    let either_way = format!(
+        "{kind}; the command {identity} may or may not have been applied: see factory receipt show {identity}"
     );
+    let mut told_of_it = lost(&either_way, false);
+    told_of_it["state"] = json!("uncertain");
+    assert_eq!(failure, told_of_it);
 
     factory.note("A second answer to a stop that waits is no end of the executor.");
     let stopping = json!({"ok": {"reply": "stopping", "sessions": 1}});
     let resumed = json!({"refused": {"code": "executor-resumed", "description": "it goes on",
         "retry_safe": true}});
     let missing = "invalid message: `refused/problems`: the field is required";
+    let either = "the command may or may not have been applied";
     assert_eq!(
         told(
             executor,

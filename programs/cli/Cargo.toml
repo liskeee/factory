@@ -7,9 +7,9 @@ publish.workspace = true
 [dependencies]
 contracts.workspace = true
 libc.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 factory-engine.workspace = true
 workflow.workspace = true
 workspace.workspace = true

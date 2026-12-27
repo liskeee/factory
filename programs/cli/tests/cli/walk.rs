@@ -7,7 +7,7 @@ use workflow::{StepEnd, StepOutcome};
 use crate::executor::{origin, show_work_until};
 use crate::harnesses::KILO;
 use crate::support::{
-    Factory, file, holds, not_passed, passed, proposal, question, questions, read, used,
+    Factory, file, holds, identified, not_passed, passed, proposal, question, questions, read, used,
 };
 
 const SPECIFICATION_FLOW: &str = "flow specification
@@ -685,7 +685,7 @@ fn a_stop_refuses_the_commands_it_does_not_take_and_the_owner_ends_a_work_in_any
     assert!(no_pass.contains("takes retry, back, end"), "{no_pass}");
     refused(
         &["work", "retry", "w1", "--rounds", "2"],
-        "rounds-without-limit",
+        "(rounds-without-limit): work `w1` is not stopped at its round limit; it is now stopped Plan 1\n",
     );
     refused(
         &["work", "back", "w1", "--to", "Deploy", "--remark", "Go."],
@@ -710,7 +710,8 @@ fn a_stop_refuses_the_commands_it_does_not_take_and_the_owner_ends_a_work_in_any
             "This step did not pass and the owner runs it again; its report is steps/plan.md in the work folder."
         )
     );
-    assert_eq!(factory.ok(&["work", "end", "w1"]), "ended w1\n");
+    let ended = factory.ok(&["work", "end", "w1"]);
+    assert_eq!(identified(&ended).1, "ended w1\n");
     let show = factory.ok(&["work", "show", "w1"]);
     assert!(show.contains("status: ended by the owner\n"), "{show}");
     assert!(show.contains("  owner: end at Plan\n"), "{show}");

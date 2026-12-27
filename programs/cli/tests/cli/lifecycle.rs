@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::executor::{hold_session, origin, program, scene_of, show_work_until, wait_for_file};
 use crate::instances::ended;
 use crate::session_limit::{filing, set_up};
-use crate::support::{Factory, read};
+use crate::support::{Factory, identified, read};
 
 pub const ENGINE: &str = "factory-engine";
 const EXECUTOR: &str = "factory-executor";
@@ -44,7 +44,7 @@ fn file_held_in(factory: &Factory, flow: &str, work: &str) {
     let held = "touch \"$scenes/runs\"\nwhile [ ! -e \"$scenes/go\" ]; do sleep 0.05; done\n";
     scene_of(factory, work, 1, &format!("{held}{PASSED}"));
     let filed = factory.ok(&filing(flow, "stand-in", false));
-    assert_eq!(filed, format!("filed {work}\n"));
+    assert_eq!(identified(&filed).1, format!("filed {work}\n"));
     wait_for_file(factory, &format!("{work}/runs"));
 }
 
@@ -159,8 +159,9 @@ fn an_engine_that_stops_waits_for_its_session_starts_no_step_and_takes_every_com
     factory.note("The owner stops the engine while the session of w2 runs, and it starts nothing that he makes ready then.");
     assert_eq!(factory.ok(&["engine", "stop"]), STOPS);
     let filed = factory.ok(&filing("quick", "stand-in", false));
-    assert_eq!(filed, "filed w3\n");
-    assert_eq!(factory.ok(&["answer", "w1", "push"]), "answered w1\n");
+    assert_eq!(identified(&filed).1, "filed w3\n");
+    let answered = factory.ok(&["answer", "w1", "push"]);
+    assert_eq!(identified(&answered).1, "answered w1\n");
     let show = factory.ok(&["work", "show", "w2"]);
     assert!(show.contains("status: running Build\n"), "{show}");
 
@@ -285,7 +286,7 @@ fn a_command_that_waits_for_the_stop_returns_with_the_end_of_the_engine_and_ctrl
     let run = given_up_in_json.finish(&factory);
     assert_eq!((run.status, run.stderr.as_str()), (130, ""));
     let failure = json!({"code": "wait-interrupted", "description": told, "retry_safe": false,
-        "problems": []});
+        "problems": [], "identity": null, "state": null});
     assert_eq!(parsed(&run.stdout), json!({"refused": failure}));
     assert_eq!(
         parsed(&factory.ok(&["engine", "stop", "--json"])),
@@ -456,7 +457,7 @@ fn the_stop_of_the_owner_outlives_a_killed_executor_and_a_resume_during_a_drain_
     assert_eq!((run.status, run.stdout.as_str()), (1, DRAINS));
     let run = waits_in_json.finish(&factory);
     let failure = json!({"code": "executor-resumed", "description": told, "retry_safe": true,
-        "problems": []});
+        "problems": [], "identity": null, "state": null});
     assert_eq!(
         (run.status, parsed(&run.stdout)),
         (1, json!({"refused": failure}))
@@ -719,7 +720,9 @@ fn suspended_factory_work_lets_a_session_end_and_starts_nothing_until_the_owner_
         factory.ok(&["suspend"]),
         "suspended factory work: 0 sessions finish their steps\n"
     );
-    assert_eq!(parsed(&factory.ok(&["suspend", "--json"])), done());
+    let mut told = parsed(&factory.ok(&["suspend", "--json"]));
+    assert!(told["ok"]["identity"].take().is_string());
+    assert_eq!(told, json!({"ok": {"reply": "done", "identity": null}}));
     thread::sleep(Duration::from_millis(500));
     let ran = ["w1", "w2", "w3"].map(|work| sessions(&factory, work));
     assert_eq!(ran, [1, 0, 0]);

@@ -651,7 +651,7 @@ fn misfits(sent: &SentRequest) -> Vec<FieldProblem> {
     wrong
 }
 
-fn is_identity(text: &str) -> bool {
+pub fn is_identity(text: &str) -> bool {
     text.len() == 32
         && text
             .bytes()

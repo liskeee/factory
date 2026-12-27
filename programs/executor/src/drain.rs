@@ -114,12 +114,13 @@ impl Drain {
         held.stopped = false;
         if !held.signalled {
             for stop in stops.drain(..) {
-                let resumed = Response::Refused(Failure {
+                let resumed = Failure {
                     code: "executor-resumed".into(),
                     description: "the executor was resumed before its sessions had ended, so it goes on and takes work".into(),
                     retry_safe: true,
                     problems: Vec::new(),
-                });
+                };
+                let resumed = Response::Refused(resumed.into());
                 // one that is about to go reads nothing any more
                 let _ = write_message(&mut &*stop, &resumed);
             }

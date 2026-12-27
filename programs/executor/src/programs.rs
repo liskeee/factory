@@ -294,14 +294,14 @@ pub fn serve(options: &Options, drain: &Drain, stream: UnixStream) -> io::Result
     let connection = Arc::new(writer);
     let done = |done: Result<(), Failure>| match done {
         Ok(()) => Response::Ok(Reply::Done),
-        Err(failure) => Response::Refused(failure),
+        Err(failure) => Response::Refused(failure.into()),
     };
     let response = match request {
         Ok(Request::NameHarnessProgram { harness, path }) => done(name(options, &harness, &path)),
         Ok(Request::CheckReadiness) => Response::Ok(readiness::check(options, readiness::ANSWER)),
         Ok(Request::StopExecutor) => match drain.stop(&connection) {
             Ok(sessions) => Response::Ok(Reply::Stopping { sessions }),
-            Err(failure) => Response::Refused(failure),
+            Err(failure) => Response::Refused(failure.into()),
         },
         Ok(Request::ShowExecutor) => Response::Ok(Reply::Executor {
             executor: drain.view(),
@@ -310,13 +310,13 @@ pub fn serve(options: &Options, drain: &Drain, stream: UnixStream) -> io::Result
         Err(failure) => {
             // the sender may still write, and would then not read a refusal that the socket cannot hold
             let _ = connection.shutdown(Shutdown::Read);
-            Response::Refused(failure)
+            Response::Refused(failure.into())
         }
         Ok(_) => Response::Refused(refused(
             "wrong-channel",
             None,
             "the control channel of the executor takes only the location of a harness program, the readiness check, and the stop, the state and the resume of the executor",
-        )),
+        ).into()),
     };
     let written = write_message(&mut &*connection, &response);
     drop(in_hand);

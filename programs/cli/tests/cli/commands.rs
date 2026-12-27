@@ -40,6 +40,7 @@ Entry points:
   factory suspend | factory resume
   factory backup <path>
   factory update <component>... --from <directory>
+  factory receipt show|list                 commands sent and their outcome
 
 Every command takes --json. The commands that move a work take --wait.
 ";
@@ -118,7 +119,7 @@ fn a_usage_error_with_json_is_one_failure_on_standard_output() {
     let [stdout, stderr] = factory(&["work", "shout", "--json"]);
     assert_eq!(
         stdout,
-        "{\"refused\":{\"code\":\"usage\",\"description\":\"unknown action `work shout`\",\"problems\":[],\"retry_safe\":false}}\n"
+        "{\"refused\":{\"code\":\"usage\",\"description\":\"unknown action `work shout`\",\"identity\":null,\"problems\":[],\"retry_safe\":false,\"state\":null}}\n"
     );
     assert_eq!(stderr, "");
     let [stdout, stderr] = factory(&["work", "shout"]);
@@ -163,7 +164,7 @@ fn an_argument_that_is_not_utf_8_is_a_usage_error() {
     let [stdout, stderr] = run(&["--json"]);
     assert_eq!(
         stdout,
-        "{\"refused\":{\"code\":\"usage\",\"description\":\"the argument `raport-\u{fffd}.txt` is not UTF-8\",\"problems\":[],\"retry_safe\":false}}\n"
+        "{\"refused\":{\"code\":\"usage\",\"description\":\"the argument `raport-\u{fffd}.txt` is not UTF-8\",\"identity\":null,\"problems\":[],\"retry_safe\":false,\"state\":null}}\n"
     );
     assert_eq!(stderr, "");
 }

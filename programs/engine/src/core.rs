@@ -167,7 +167,7 @@ impl Core {
     // Carries out a command that changes the store and keeps its receipt, or answers one that came before from its
     // receipt. `lines` is the checksum of its lines.
     pub fn carry_out(&mut self, identity: &str, lines: &Sha256, request: Request) -> Response {
-        response(self.receive(identity, lines, request))
+        commanded(self.receive(identity, lines, request))
     }
 
     fn receive(
@@ -202,16 +202,13 @@ impl Core {
                 ),
             ));
         }
-        let named = serde_json::to_value(&request).expect("a request is JSON");
-        let name = |field: &str| named[field].as_str().map(str::to_string);
-        let work = name("work");
-        let known = work.as_ref().and_then(|work| state.work(work));
+        let known = request.text("work").and_then(|work| state.work(&work));
         let precondition = known.map(Work::precondition).unwrap_or_default();
         let receipt = Receipt {
             identity: identity.into(),
             authority: "owner".into(),
-            command: name("command").unwrap_or_default(),
-            target: work.or_else(|| name("project")).or_else(|| name("harness")),
+            command: request.text("command").unwrap_or_default(),
+            target: request.target(),
             digest: digest(lines, &precondition),
             precondition,
             executing: false,
@@ -255,7 +252,7 @@ impl Core {
         let became = made.as_ref().map(|_| at);
         let became = became.map_err(|problem| kept(vec![problem.clone()]));
         let recorded = self.factory.record_backup(identity, became);
-        response(match (made, recorded) {
+        commanded(match (made, recorded) {
             (Ok(bytes), Ok(())) => Ok(Reply::Backup { path, bytes }),
             (Err(problem), _) => Err(problem.into()),
             // the file is whole and stays
@@ -1055,8 +1052,23 @@ impl Core {
 fn response(answered: Result<Reply, Refusal>) -> Response {
     match answered {
         Ok(reply) => Response::Ok(reply),
-        Err(refusal) => Response::Refused(failure(refusal)),
+        Err(refusal) => Response::Refused(failure(refusal).into()),
     }
+}
+
+// the same for a command that changes the store, which tells the state of its receipt where it is refused
+pub fn commanded(answered: Result<Reply, Refusal>) -> Response {
+    let mut response = response(answered);
+    if let Response::Refused(refusal) = &mut response {
+        refusal.state = match refusal.code.as_str() {
+            // neither left a receipt of this command
+            "identity-reused" | "unknown-command" => None,
+            // a record that failed may be in the store all the same
+            "store-failed" => Some("uncertain".into()),
+            _ => Some("failed".into()),
+        };
+    }
+    response
 }
 
 // the checksum of the lines of a command
@@ -1494,6 +1506,7 @@ mod tests {
             (failure.code.as_str(), failure.retry_safe),
             ("store-failed", false)
         );
+        assert_eq!(failure.state.as_deref(), Some("uncertain"));
         let told = "the backup at `/copies/a.tar` is complete, but the store did not record it: ";
         assert!(failure.description.starts_with(told), "{failure:?}");
         assert!(core.has_ended());

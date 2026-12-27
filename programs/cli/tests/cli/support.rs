@@ -1106,3 +1106,14 @@ fn quoted(argument: &str) -> String {
 pub fn read(path: &Path) -> String {
     fs::read_to_string(path).unwrap()
 }
+
+// Whether a command that moves a work printed its identity in its second line: gives it with the output without that line.
+pub fn identified(stdout: &str) -> (String, String) {
+    let told = stdout.split_once('\n').and_then(|(sentence, rest)| {
+        let (identity, rest) = rest.strip_prefix("command ")?.split_once('\n')?;
+        let digits = |digit: char| matches!(digit, '0'..='9' | 'a'..='f');
+        let whole = identity.len() == 32 && identity.chars().all(digits);
+        whole.then(|| (identity.to_string(), format!("{sentence}\n{rest}")))
+    });
+    told.unwrap_or_else(|| panic!("no identity in the second line: {stdout}"))
+}

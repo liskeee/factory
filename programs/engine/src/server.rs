@@ -15,7 +15,7 @@ use contracts::{
 use workflow::{Factory, Machine, Problem, Refusal, UnfinishedFiles};
 use workspace::{Backup, Fault, Sha256};
 
-use crate::core::{Core, Task, checksum, failure, now};
+use crate::core::{Core, Task, checksum, commanded, failure, now};
 use crate::executor::lock;
 use crate::restore;
 use crate::store::GitStore;
@@ -244,7 +244,7 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
             ..
         }) => match unfinished_files(shared, &work, path.as_deref()) {
             Ok(reply) => Response::Ok(reply),
-            Err(failure) => Response::Refused(failure),
+            Err(failure) => Response::Refused(failure.into()),
         },
         Ok(mut sent) => {
             let mut response = match sent.identity.take() {
@@ -266,7 +266,8 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
                 match workspace::size(&shared.options.workspace) {
                     Ok(bytes) => *store_bytes = Some(bytes),
                     Err(error) => {
-                        response = Response::Refused(failure(Refusal::Store(error.to_string())));
+                        let refusal = Refusal::Store(error.to_string());
+                        response = Response::Refused(failure(refusal).into());
                     }
                 }
             }
@@ -275,7 +276,7 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
         Err(failure) => {
             // the sender may still write, and would then not read a refusal that the socket cannot hold
             let _ = writer.shutdown(Shutdown::Read);
-            Response::Refused(failure)
+            Response::Refused(failure.into())
         }
     };
     let written = send_message(&mut writer, response);
@@ -295,7 +296,7 @@ fn back_up(shared: &Shared, identity: &str, lines: &Sha256, path: String) -> Res
     let mut core = lock(&shared.core);
     let record = match core.last_record() {
         Ok(record) => record,
-        Err(refusal) => return Response::Refused(failure(refusal)),
+        Err(refusal) => return commanded(Err(refusal)),
     };
     let at = contracts::utc(now());
     let request = Request::Backup { path: path.clone() };

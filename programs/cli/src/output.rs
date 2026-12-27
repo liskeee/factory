@@ -1,52 +1,81 @@
 use std::io::{self, Write};
 
 use contracts::{
-    ConsentView, EntryView, ExecutorView, Failure, FlowView, HarnessView, LimitsView, Reply,
-    ReportView, Response, SessionView, Spread, StatusView, utc,
+    ConsentView, EntryView, ExecutorView, Failure, FlowView, HarnessView, LimitsView, ReceiptView,
+    Reply, ReportView, Response, SessionView, Spread, StatusView, utc,
 };
 
-use crate::client;
+use crate::{client, receipts};
 
 // Standard output is written here alone, and flushed, since what stays in its buffer would fail
-// unseen at the exit. A reader that is gone ends the output and leaves the command its status;
-// any other write that fails is a failure of the command.
+// unseen at the exit. A reader that is gone ends the output and leaves the command its status, and
+// gives `false`; any other write that fails is a failure of the command.
 fn print(
     content: impl FnOnce(&mut io::StdoutLock<'static>) -> io::Result<()>,
-) -> Result<(), Failure> {
+) -> Result<bool, Failure> {
     let mut out = io::stdout().lock();
     match content(&mut out).and_then(|()| out.flush()) {
-        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
-            Err(client::local(format!("standard output: {error}")))
-        }
-        _ => Ok(()),
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(error) => Err(client::local(format!("standard output: {error}"))),
     }
 }
 
-pub fn write(bytes: &[u8]) -> Result<(), Failure> {
+pub fn write(bytes: &[u8]) -> Result<bool, Failure> {
     print(|out| out.write_all(bytes))
 }
 
-pub fn json(response: &Response) -> Result<(), Failure> {
-    let object = response.with_nulls();
+// Writes the object of `--json`. A command that changes the store tells its identity there, and a failure has the field
+// always.
+pub fn json(response: &Response, identity: Option<&str>) -> Result<bool, Failure> {
+    let mut object = response.with_nulls();
+    match response {
+        Response::Refused(_) => object["refused"]["identity"] = identity.into(),
+        Response::Ok(_) if identity.is_some() => object["ok"]["identity"] = identity.into(),
+        Response::Ok(_) => {}
+    }
     print(|out| writeln!(out, "{object}"))
 }
 
-pub fn reply(reply: Reply, done: &str, as_json: bool) -> Result<(), Failure> {
+pub fn reply(reply: Reply, done: &str, as_json: bool) -> Result<bool, Failure> {
+    reply_to(None, reply, done, as_json)
+}
+
+// the same with the identity of the command that it answers
+pub fn reply_to(
+    identity: Option<&str>,
+    reply: Reply,
+    done: &str,
+    as_json: bool,
+) -> Result<bool, Failure> {
     if as_json {
-        return json(&Response::Ok(reply));
+        return json(&Response::Ok(reply), identity);
     }
-    print(|out| plain(out, &reply, done))
+    print(|out| {
+        plain(out, &reply, done)?;
+        match identity {
+            Some(identity) => writeln!(out, "command {identity}"),
+            None => Ok(()),
+        }
+    })
 }
 
 fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
     match reply {
         // the command that asked says what it did, what it waits for or where the files are, and it makes the state of
-        // the executor a reply `status`; no command asks for a receipt, and none gets one, as each is sent once
-        Reply::Done
-        | Reply::Stopping { .. }
-        | Reply::Export { .. }
-        | Reply::Executor { .. }
-        | Reply::Receipt { .. } => writeln!(out, "{done}")?,
+        // the executor a reply `status`
+        Reply::Done | Reply::Stopping { .. } | Reply::Export { .. } | Reply::Executor { .. } => {
+            writeln!(out, "{done}")?;
+        }
+        // to a lookup alone: this program sends each command once, and gets none for it
+        Reply::Receipt { .. } => write!(out, "{}", receipt(&receipts::view(reply)))?,
+        Reply::Receipts { receipts } if receipts.is_empty() => {
+            writeln!(out, "no command waits for a reply")?;
+        }
+        Reply::Receipts { receipts } => {
+            let lines: Vec<_> = receipts.iter().map(receipt).collect();
+            write!(out, "{}", lines.join("\n"))?;
+        }
         Reply::Backup { path, bytes } => writeln!(out, "backed up to {path} ({bytes} bytes)")?,
         Reply::FlowAdded { flow } => writeln!(out, "added flow {flow}")?,
         Reply::Flow { text, .. } => match text.ends_with('\n') {
@@ -174,6 +203,30 @@ fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+// a command with what became of it, where one that the engine never accepted has no state
+fn receipt(view: &ReceiptView) -> String {
+    let words: Vec<_> = view.command.iter().chain(&view.target).cloned().collect();
+    let command = match words.is_empty() {
+        true => String::new(),
+        false => format!(": {}", words.join(" ")),
+    };
+    let mut lines = format!(
+        "command {}{command}\nstate: {}\nretry: {}\n",
+        view.identity,
+        view.state.as_deref().unwrap_or("never accepted"),
+        if view.retry_safe { "safe" } else { "not safe" }
+    );
+    match (&view.accepted_at, &view.sent_at) {
+        (Some(accepted_at), _) => lines += &format!("accepted: {accepted_at}\n"),
+        (None, Some(sent_at)) => lines += &format!("sent: {sent_at}\n"),
+        (None, None) => {}
+    }
+    if let Some(failure) = &view.failure {
+        lines += &format!("failure: {}: {}\n", failure.code, failure.description);
+    }
+    lines
 }
 
 fn program(state: &str, version: &Option<String>) -> String {
