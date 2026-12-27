@@ -165,13 +165,6 @@ impl WorkClone {
     pub fn put_back(&self, branch: &str, commit: &str) -> io::Result<()> {
         let commit = object_id(commit)?;
         end_in_progress(&self.path.join(".git"))?;
-        let checkout = ["checkout", "--quiet", "--force", "-B", branch, &commit];
-        self.git(Access::Write, &checkout)?;
-        // The checkout passes over a file that a session marked skip-worktree (`S`), by hand or with a sparse checkout,
-        // whose patterns take files away again at a later merge. What ends both runs only where there is one: it leaves
-        // the extension `worktreeConfig` in the configuration, for which some programs refuse to read the clone.
-        // shortcut: the names of some 600,000 files are more than an execution may print, which fails the put back;
-        // read them as they come once a repository is that large
         let sparse = [
             "config",
             "--type=bool",
@@ -179,15 +172,26 @@ impl WorkClone {
             "--get",
             "core.sparseCheckout",
         ];
-        if self.git(Access::Read, &sparse)?.trim() == "true"
-            || self
-                .git(Access::Read, &["ls-files", "-t"])?
-                .lines()
-                .any(|file| file.starts_with("S "))
-        {
+        // ended only where a session made one, whose patterns take files away: the end leaves the extension
+        // `worktreeConfig` in the configuration, for which some programs refuse to read the clone
+        if self.git(Access::Read, &sparse)?.trim() == "true" {
             self.git(Access::Write, &["sparse-checkout", "disable"])?;
-            self.git(Access::Write, &checkout)?;
         }
+        // The checkout passes over a file that a session marked skip-worktree (`S`), and it keeps the mark
+        // assume-unchanged (a small letter), under which `git add --all` passes over what a later session changes.
+        // Where it has to write another content over a change that either mark hides, it fails. An index made anew has
+        // no marks. But every file is written again for it, and one that only a dropped commit tracks stays where it is
+        // ignored, so it is made only where there is a mark, or where the names of the files, some 600,000 of them, are
+        // more than an execution may print.
+        let marked = |file: &str| file.starts_with('S') || file.starts_with(char::is_lowercase);
+        let listed = self.git(Access::Read, &["ls-files", "-v"]);
+        if listed.map_or(true, |files| files.lines().any(marked)) {
+            self.git(Access::Write, &["read-tree", "--empty"])?;
+        }
+        let checkout = ["checkout", "--quiet", "--force", "-B", branch, &commit];
+        self.git(Access::Write, &checkout)?;
+        // after the checkout, since it makes a stash of the changes that a merge had put aside
+        self.git(Access::Write, &["stash", "clear"])?;
         self.remove_untracked()?;
         // a handover takes the whole history, of which the checkout reads the last commit alone, and that of the base
         // where the session merged it
@@ -275,8 +279,10 @@ impl WorkClone {
 
     // A commit of the session under another author or committer than `identity`, read where no
     // session writes. Only the commits the start does not reach and the origin does not hold
-    // count, so the commits of a base branch or a tag brought in by a merge are not checked. Git works in
-    // the origin, whose heads may have moved past the ones that the clone took.
+    // count, so the commits of a base branch, a tag or a pull request brought in by a merge are not checked. Git works
+    // in the origin, whose heads may have moved past the ones that the clone took.
+    // shortcut: what a session merged from a branch that the origin rewrote since, or took away with no pull request,
+    // is under no reference and counts as its own; look for it among the objects of the origin once one is seen
     pub fn foreign_commit(
         &self,
         commit: &str,
@@ -294,8 +300,7 @@ impl WorkClone {
                 &start,
                 // behind the two ids, which must be there; the refresh for another work may take a head away meanwhile
                 "--ignore-missing",
-                "--branches",
-                "--tags",
+                "--all",
             ],
         )?;
         Ok(made.lines().find_map(|line| {
@@ -962,7 +967,7 @@ mod tests {
         // no Git on the host read a mirror: the ones traced are those of the tests
         let trace = fs::read_to_string(trace).unwrap();
         assert!(trace.contains("git commit"), "{trace}");
-        for read in ["remote.origin.url", "--branches"] {
+        for read in ["remote.origin.url", "--ignore-missing"] {
             assert!(!trace.contains(read), "{read} in {trace}");
         }
         let _ = fs::remove_dir_all(&root);
@@ -1047,7 +1052,7 @@ mod tests {
     }
 
     #[test]
-    fn what_a_dropped_session_had_in_progress_ends_with_the_put_back_and_brings_no_commit_back() {
+    fn what_a_dropped_session_had_in_progress_ends_with_the_put_back_and_brings_nothing_back() {
         let Some(root) = root("in-progress") else {
             return;
         };
@@ -1066,18 +1071,29 @@ mod tests {
         let (one, two) = (commit("factory/w1", "one"), commit("factory/w1", "two"));
         let place = clone.path().join(".git");
         for (state, arguments) in [
-            ("rebase-merge", &["rebase", "--exec", "false", &start][..]),
-            ("rebase-apply", &["rebase", "--apply", "other"]),
+            (
+                "rebase-merge",
+                &["rebase", "--autostash", "--exec", "false", &start][..],
+            ),
+            (
+                "rebase-apply",
+                &["rebase", "--autostash", "--apply", "other"],
+            ),
             ("sequencer", &["cherry-pick", &one, &two]),
             ("BISECT_LOG", &["bisect", "start", &two, &start]),
+            // the checkout that ends such a merge makes a stash of the changes
+            ("MERGE_AUTOSTASH", &["merge", "--autostash", "other"]),
+            ("refs/stash", &["stash"]),
         ] {
             git(&["reset", "--quiet", "--hard", &two]).unwrap();
-            // each but the last ends with an error where it stops in the middle
+            fs::write(clone.path().join(".gitignore"), "half-done\n").unwrap();
+            // most end with an error where they stop in the middle
             let _ = git(arguments);
             assert!(place.join(state).exists(), "{state}");
             clone.put_back("factory/w1", &start).unwrap();
             assert!(!place.join(state).exists(), "{state} stayed");
             assert!(git(&["rebase", "--abort"]).is_err(), "{state}");
+            assert_eq!(git(&["stash", "list"]).unwrap(), "", "{state}");
             assert_eq!(clone.branch_commit("factory/w1").unwrap(), start);
         }
 
@@ -1114,7 +1130,8 @@ mod tests {
             clone.put_back("factory/w1", &start).unwrap();
             assert_eq!(fs::read_to_string(&guide).unwrap(), "base\n");
             // Git tells an entry that it passes over by another letter
-            assert!(!git(&["ls-files", "-t"]).unwrap().contains("S "));
+            let files = git(&["ls-files", "-v"]).unwrap();
+            assert!(files.lines().all(|file| file.starts_with("H ")), "{files}");
             assert!(git(&["sparse-checkout", "list"]).is_err(), "still sparse");
         };
         put_back();
@@ -1125,15 +1142,24 @@ mod tests {
         fs::remove_dir_all(&info).unwrap();
         std::os::unix::fs::symlink(&other, &info).unwrap();
         put_back();
-        // the end of a sparse checkout leaves this behind, which some programs that read a repository refuse
-        let own_settings = clone.path().join(".git/config.worktree");
-        assert!(!own_settings.exists());
         fs::remove_file(&info).unwrap();
         fs::create_dir(&info).unwrap();
 
-        git(&["update-index", "--skip-worktree", "docs/guide"]).unwrap();
-        fs::write(&guide, "hidden\n").unwrap();
-        put_back();
+        for mark in ["--skip-worktree", "--assume-unchanged"] {
+            let hide = || {
+                git(&["update-index", mark, "docs/guide"]).unwrap();
+                fs::write(&guide, "hidden\n").unwrap();
+                put_back();
+            };
+            hide();
+            // Git checks out no other content over a change that is hidden from it
+            fs::write(&guide, "committed\n").unwrap();
+            commit_all(clone.path(), "committed");
+            hide();
+        }
+        // the end of a sparse checkout leaves this behind, which some programs that read a repository refuse
+        let own_settings = clone.path().join(".git/config.worktree");
+        assert!(!own_settings.exists());
 
         git(&["sparse-checkout", "set", "src"]).unwrap();
         assert!(!guide.exists());
@@ -1152,7 +1178,7 @@ mod tests {
     }
 
     #[test]
-    fn the_commits_of_a_base_or_a_tag_that_a_session_merged_are_not_its_own_also_once_the_origin_moved_on()
+    fn the_commits_that_a_session_merged_from_the_origin_are_not_its_own_also_once_the_origin_moved_on()
      {
         let Some(root) = root("merged-base") else {
             return;
@@ -1164,33 +1190,29 @@ mod tests {
             let commit = ["commit", "--quiet", "--allow-empty", &author, "-m", name];
             host_git(directory, &commit).unwrap();
         };
+        let in_origin = |arguments: &[&str]| host_git(&origin, arguments).unwrap();
         commit_as(&origin, "colleague");
         // a hotfix that was pushed as a tag alone, beside a tag that names no commit
-        for arguments in [
-            &["checkout", "--quiet", "--detach"][..],
-            &[
-                "commit",
-                "--quiet",
-                "--allow-empty",
-                "--author=hotfix <hotfix@localhost>",
-                "-m",
-                "hotfix",
-            ],
-            &["tag", "v1.0.1"],
-            &["tag", "notes", "HEAD:readme.md"],
-            &["checkout", "--quiet", "main"],
-        ] {
-            host_git(&origin, arguments).unwrap();
-        }
+        in_origin(&["checkout", "--quiet", "--detach"]);
+        commit_as(&origin, "hotfix");
+        in_origin(&["tag", "v1.0.1"]);
+        in_origin(&["tag", "notes", "HEAD:readme.md"]);
+        // and a branch with a pull request
+        in_origin(&["checkout", "--quiet", "-b", "feature", "main"]);
+        commit_as(&origin, "reviewer");
+        in_origin(&["update-ref", "refs/pull/12/head", "HEAD"]);
+        in_origin(&["checkout", "--quiet", "main"]);
         let clone = clone_of(&origin, &root);
         clone.put_back("factory/w1", &start).unwrap();
         commit_as(clone.path(), "test");
-        for merged in ["origin/main", "v1.0.1"] {
+        for merged in ["origin/main", "v1.0.1", "origin/feature"] {
             let merge = ["merge", "--quiet", "--no-edit", merged];
             host_git(clone.path(), &merge).unwrap();
         }
-        // the refresh for another work, or for a fresh start of this one, brings a head this clone did not take
+        // the refresh for another work, or for a fresh start of this one, brings a head this clone did not take, and
+        // takes away the branch, which the hosting deleted as it merged the pull request
         commit_as(&origin, "colleague");
+        in_origin(&["branch", "--quiet", "-D", "feature"]);
 
         let identity = ("test".to_string(), "test@localhost".to_string());
         let foreign = || {
