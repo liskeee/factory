@@ -1961,7 +1961,7 @@ fn unknown_skills(state: &State, project: &str, flow: &Flow) -> Vec<Problem> {
                     code: "unknown-skill",
                     field: Some("flow"),
                     description: format!(
-                        "step `{}` names the skill `{skill}`, which project `{project}` does not know",
+                        "step `{}` names the skill `{skill}`, which project `{project}` does not know: add it with `factory skill add <directory>`",
                         step.name
                     ),
                 });

@@ -1,7 +1,16 @@
 #!/bin/sh
 # The service manager of a scenario, in place of that of the person who runs the tests: it writes each call down in the
-# root of the scenario and finds no unit. It needs no other program, as the PATH of a scenario may hold none.
-echo "$*" >> "${0%/bin/systemctl}/systemctl.log"
+# root of the scenario, starts nothing and finds the units that an installation left in the home of the scenario. Where
+# `systemctl.says` stands in the root, the call fails with its line, and it hangs where that is a pipe with no writer.
+# It needs no other program, as the PATH of a scenario may hold none.
+root=${0%/bin/systemctl}
+echo "$*" >> "$root/systemctl.log"
+if [ -e "$root/systemctl.says" ]; then
+    read -r said < "$root/systemctl.says"
+    echo "$said" >&2
+    exit 1
+fi
 for unit; do :; done
+[ "$unit" = daemon-reload ] || [ -e "$root/home/.config/systemd/user/$unit" ] && exit
 echo "Unit $unit not found." >&2
 exit 5

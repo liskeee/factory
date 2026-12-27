@@ -56,6 +56,16 @@ impl Instance {
         self.directory("XDG_CONFIG_HOME", ".config")
     }
 
+    // the programs of an installation
+    pub fn components(&self) -> Result<PathBuf, String> {
+        Ok(self.data()?.join("components"))
+    }
+
+    // where the service manager of the user finds a unit, also beside an XDG_CONFIG_HOME that only a shell may know
+    pub fn units(&self) -> Result<PathBuf, String> {
+        Ok(self.home()?.join(".config/systemd/user"))
+    }
+
     pub fn store(&self) -> Result<PathBuf, String> {
         Ok(self.data()?.join("workspace"))
     }
@@ -115,7 +125,7 @@ impl Instance {
     }
 
     // an empty one stands for one that is not there
-    fn variable(&self, name: &str) -> Option<&OsString> {
+    pub fn variable(&self, name: &str) -> Option<&OsString> {
         let value = self.environment.get(OsStr::new(name));
         value.filter(|value| !value.is_empty())
     }
@@ -185,6 +195,7 @@ mod tests {
                 instance.data(),
                 instance.state(),
                 instance.configuration(),
+                instance.components(),
                 instance.store_lock(),
                 instance.executor_lock(),
                 instance.channel_path(),
@@ -201,6 +212,7 @@ mod tests {
                 format!("/home/owner/.local/share/{stem}"),
                 format!("/home/owner/.local/state/{stem}"),
                 format!("/home/owner/.config/{stem}"),
+                format!("/home/owner/.local/share/{stem}/components"),
                 format!("/home/owner/.local/share/{stem}/workspace/.git/factory.lock"),
                 format!("/home/owner/.local/state/{stem}/executor.lock"),
                 format!("/run/user/1000/{stem}/engine.sock"),
@@ -214,6 +226,7 @@ mod tests {
             "/data/factory-dev",
             "/state/factory-dev",
             "/config/factory-dev",
+            "/data/factory-dev/components",
             "/data/factory-dev/workspace/.git/factory.lock",
             "/state/factory-dev/executor.lock",
             "/run/user/1000/factory-dev/engine.sock",
@@ -236,6 +249,9 @@ mod tests {
         assert_eq!(places(&[&home[..], &dev].concat()), in_home("factory-dev"));
         // no home is needed where every directory has a variable of its own
         assert_eq!(places(&[&[runtime][..], &set, &dev].concat()), named);
+        // the units of every instance lie in the home, whatever the variables say
+        let units = instance(&[&home[..], &set, &dev].concat()).units();
+        assert_eq!(units, Ok("/home/owner/.config/systemd/user".into()));
     }
 
     #[test]

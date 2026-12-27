@@ -5,6 +5,7 @@ mod machine;
 mod messages;
 mod program;
 mod schema;
+mod services;
 mod state;
 
 pub use channel::{
@@ -14,8 +15,9 @@ pub use channel::{
 pub use instance::Instance;
 pub use machine::*;
 pub use messages::*;
-pub use program::{end_asked, end_signal, serve_each};
+pub use program::{end_asked, end_signal, refuse_replaced, serve_each, take_lock};
 pub use schema::{CLIENT, Contract, MACHINE};
+pub use services::systemctl;
 pub use state::{
     EXECUTOR_DRAINING, EXECUTOR_STOPPED, end_stop_intent, harness_program, harness_program_file,
     keep_stop_intent, no_new_work, state_unwritable, stopped_by_owner,

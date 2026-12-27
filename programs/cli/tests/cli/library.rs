@@ -67,8 +67,8 @@ fn a_work_gets_the_skills_its_step_names_from_the_store_and_the_library_starts_w
         "unknown-skill",
     );
     assert!(
-        missing.contains("step `Specification` names the skill `specification`, which project `bookshop` does not know")
-            && missing.contains("step `Specification` names the skill `grilling`, which project `bookshop` does not know"),
+        missing.contains("step `Specification` names the skill `specification`, which project `bookshop` does not know: add it with `factory skill add <directory>`")
+            && missing.contains("step `Specification` names the skill `grilling`, which project `bookshop` does not know: add it with `factory skill add <directory>`"),
         "{missing}"
     );
 

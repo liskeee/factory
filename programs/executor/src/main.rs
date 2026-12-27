@@ -5,7 +5,7 @@ mod programs;
 mod readiness;
 mod session;
 
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File};
 use std::io;
 use std::net::Shutdown;
 use std::os::unix::fs::DirBuilderExt;
@@ -13,7 +13,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use contracts::{
     ChannelError, Failure, Instance, MACHINE, Order, PrepareReport, PushReport, SessionReport,
@@ -109,6 +109,8 @@ fn run() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let lock = File::create(instance.executor_lock()?).map_err(|error| error.to_string())?;
     take(&lock, &options.state)?;
+    // it starts its helpers from its own file, and would mix two versions
+    contracts::refuse_replaced().map_err(|error| error.to_string())?;
     // no session runs yet, so a lock in there was left by one that ended with the executor before this one
     let _ = sandbox::remove_tree(&options.state.join(session::LOGIN_DIRECTORY));
     // before a program can reach the executor, so that the signal never ends one that serves
@@ -142,25 +144,14 @@ fn run() -> Result<(), String> {
     listen(&listener, options, drain, "engine", serve)
 }
 
-// Takes the lock of the state, for which a start waits up to a second, as the engine does for that of its store: an
-// executor that ends holds it a moment longer.
 fn take(lock: &File, state: &Path) -> Result<(), String> {
-    let (start, state) = (Instant::now(), state.display());
-    loop {
-        match lock.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(1) => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(TryLockError::WouldBlock) => {
-                return Err(format!("another executor owns the state at {state}"));
-            }
-            Err(TryLockError::Error(error)) => {
-                return Err(format!(
-                    "the lock of the state at {state} cannot be taken: {error}"
-                ));
-            }
-        }
+    let state = state.display();
+    match contracts::take_lock(lock) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("another executor owns the state at {state}")),
+        Err(error) => Err(format!(
+            "the lock of the state at {state} cannot be taken: {error}"
+        )),
     }
 }
 

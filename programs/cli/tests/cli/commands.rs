@@ -15,6 +15,7 @@ fn a_bare_invocation_prints_help_without_an_engine() {
     let help = "factory - the native Software Factory
 
 Entry points:
+  factory install --from <directory>        set up this machine from a local build
   factory check                             the readiness of this machine
   factory pending                           decisions waiting for the owner
 
@@ -33,8 +34,9 @@ Entry points:
   factory work retry|back|pass|end <work>   answer a stop, or end a work
   factory work flow|harness <work> ...
 
-  factory engine stop
-  factory executor stop|status|resume
+  factory engine stop|autostart
+  factory executor stop|status|resume|autostart
+  factory update <component>... --from <directory>
 
 Every command takes --json. The commands that move a work take --wait.
 ";
@@ -516,7 +518,7 @@ fn a_flow_that_requires_what_its_harness_lacks_is_refused_at_a_filing_and_at_a_c
   flow: project `bookshop` forbids `merge`, which flow `required` holds (operation-forbidden)
 ";
     let others = format!(
-        "{forbidden}  flow: step `Publish` names the skill `draft`, which project `bookshop` does not know (unknown-skill)\n"
+        "{forbidden}  flow: step `Publish` names the skill `draft`, which project `bookshop` does not know: add it with `factory skill add <directory>` (unknown-skill)\n"
     );
     let lacks = "  flow: step `Build` requires `live-question`, which the harness `stand-in` lacks (capability-missing)
   flow: step `Build` requires `token-usage`, which the harness `stand-in` lacks (capability-missing)

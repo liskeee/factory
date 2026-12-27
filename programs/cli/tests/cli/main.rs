@@ -7,6 +7,7 @@ mod executor;
 mod harnesses;
 mod hold;
 mod hosting;
+mod install;
 mod instances;
 mod library;
 mod lifecycle;

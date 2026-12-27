@@ -1,3 +1,4 @@
+use std::fs::{File, TryLockError};
 use std::io::{self, Read};
 use std::mem::MaybeUninit;
 use std::os::fd::IntoRawFd;
@@ -5,7 +6,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::ptr;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // the pipe through which the handler of the end signal tells the program, and `ASKED` once it has told it
 static TELLS: AtomicI32 = AtomicI32::new(-1);
@@ -50,6 +51,34 @@ extern "C" fn tell(_: libc::c_int) {
         libc::write(tells, [0_u8].as_ptr().cast(), 1);
         *errno = before;
     }
+}
+
+// Tries for up to a second to take the lock that a program holds for as long as it runs, and gives whether it is taken:
+// one that ends holds its lock a moment longer.
+pub fn take_lock(lock: &File) -> io::Result<bool> {
+    let start = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(1) => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
+// Refuses the start of a program whose file an installation replaced meanwhile. It is asked behind the lock of the
+// program, which the installation holds until the new file is in its place.
+pub fn refuse_replaced() -> io::Result<()> {
+    // for a file that is gone the system names a path that does not exist
+    if std::env::current_exe()?.try_exists()? {
+        return Ok(());
+    }
+    Err(io::Error::other(
+        "its file was replaced while it started: start it again",
+    ))
 }
 
 // Serves each connection of the listener on a thread of its own, for as long as the program runs. `failed` tells of a

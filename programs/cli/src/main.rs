@@ -1,5 +1,6 @@
 mod arguments;
 mod client;
+mod install;
 mod interrupt;
 mod output;
 
@@ -22,6 +23,7 @@ use interrupt::Interrupt;
 const HELP: &str = "factory - the native Software Factory
 
 Entry points:
+  factory install --from <directory>        set up this machine from a local build
   factory check                             the readiness of this machine
   factory pending                           decisions waiting for the owner
 
@@ -40,8 +42,9 @@ Entry points:
   factory work retry|back|pass|end <work>   answer a stop, or end a work
   factory work flow|harness <work> ...
 
-  factory engine stop
-  factory executor stop|status|resume
+  factory engine stop|autostart
+  factory executor stop|status|resume|autostart
+  factory update <component>... --from <directory>
 
 Every command takes --json. The commands that move a work take --wait.
 ";
@@ -63,6 +66,18 @@ enum Plan {
     },
     ShowExecutor,
     ResumeExecutor,
+    Install {
+        build: String,
+    },
+    Update {
+        components: Vec<&'static str>,
+        build: String,
+    },
+    // of the `engine` or the `executor` at login
+    Autostart {
+        program: &'static str,
+        on: bool,
+    },
 }
 
 // Why a command sent nothing: the owner wrote it wrong, or this program could not carry it out.
@@ -340,17 +355,18 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
         }
         "work" => work_plan(arguments)?,
         "engine" => {
-            let action = arguments.word("stop")?;
+            let action = arguments.word("stop or autostart")?;
             match action.as_str() {
                 "stop" => Plan::Stop {
                     program: "engine",
                     wait: arguments.flag("--wait"),
                 },
+                "autostart" => autostart_plan(arguments, "engine")?,
                 other => return Err(format!("unknown action `engine {other}`").into()),
             }
         }
         "executor" => {
-            let action = arguments.word("stop, status or resume")?;
+            let action = arguments.word("stop, status, resume or autostart")?;
             match action.as_str() {
                 "stop" => Plan::Stop {
                     program: "executor",
@@ -358,8 +374,26 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
                 },
                 "status" => Plan::ShowExecutor,
                 "resume" => Plan::ResumeExecutor,
+                "autostart" => autostart_plan(arguments, "executor")?,
                 other => return Err(format!("unknown action `executor {other}`").into()),
             }
+        }
+        "install" => Plan::Install {
+            build: arguments.option("--from").ok_or("install needs --from")?,
+        },
+        "update" => {
+            let build = arguments.option("--from").ok_or("update needs --from")?;
+            let what = "cli, engine or executor";
+            let mut components = Vec::new();
+            for word in std::iter::once(arguments.word(what)?).chain(arguments.words()) {
+                let known = install::COMPONENTS.into_iter().find(|known| *known == word);
+                let component = known.ok_or_else(|| format!("expected {what}, found `{word}`"))?;
+                if components.contains(&component) {
+                    return Err(format!("update names {component} twice").into());
+                }
+                components.push(component);
+            }
+            Plan::Update { components, build }
         }
         "check" => send(Request::CheckReadiness, String::new()),
         "pending" => {
@@ -419,6 +453,15 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
     };
     arguments.finish()?;
     Ok(plan)
+}
+
+fn autostart_plan(arguments: &mut Arguments, program: &'static str) -> Result<Plan, Fault> {
+    let on = match arguments.word("on or off")?.as_str() {
+        "on" => true,
+        "off" => false,
+        other => return Err(format!("autostart takes on or off, not `{other}`").into()),
+    };
+    Ok(Plan::Autostart { program, on })
 }
 
 // `<name>=<address>` of a repository, with the base branch `--base` gave for it
@@ -825,6 +868,28 @@ fn run(instance: &Instance, plan: Plan, json: bool) -> Result<ExitCode, Failure>
                     output::reply(&Reply::Done, &told, json)?;
                 }
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Plan::Install { build } => {
+            install::install(instance, &build)?;
+            let done = format!("installed cli, engine and executor from {build}");
+            output::reply(&Reply::Done, &done, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Plan::Update { components, build } => {
+            install::update(instance, &components, &build)?;
+            let done: Vec<_> = components
+                .iter()
+                .map(|component| format!("updated {component} from {build}"))
+                .collect();
+            output::reply(&Reply::Done, &done.join("\n"), json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Plan::Autostart { program, on } => {
+            install::autostart(instance, program, on)?;
+            let turned = if on { "on" } else { "off" };
+            let done = format!("turned the start of the {program} at login {turned}");
+            output::reply(&Reply::Done, &done, json)?;
             Ok(ExitCode::SUCCESS)
         }
         Plan::Send {

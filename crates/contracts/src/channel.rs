@@ -80,7 +80,7 @@ pub fn hosting_token(host: &str) -> Result<String, String> {
 }
 
 // Runs a program to its end, or ends it by force where it runs past the limit.
-fn output_within(limit: Duration, command: &mut Command) -> io::Result<Output> {
+pub(crate) fn output_within(limit: Duration, command: &mut Command) -> io::Result<Output> {
     // the thread that waits for the program is there before it, so that none is left with nobody to wait for its end
     let (gives, given) = mpsc::channel::<Child>();
     let (says, heard) = mpsc::channel();

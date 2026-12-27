@@ -524,7 +524,7 @@ impl Drop for Factory {
             let ended = heard.recv_timeout(Duration::from_secs(30));
             ended.expect("the engine of the scenario runs on").unwrap();
         }
-        // no scenario expects a call yet: one that does takes the file away once it has read it
+        // a scenario that expects calls takes the file away once it has read them
         let calls = fs::read_to_string(self.root.join("systemctl.log")).unwrap_or_default();
         assert!(calls.is_empty(), "the scenario called systemctl:\n{calls}");
         // an engine starts on no log with an event that does not apply, so one that recorded such an event would shut
@@ -554,7 +554,7 @@ impl Drop for Factory {
     }
 }
 
-fn program(name: &str) -> PathBuf {
+pub fn program(name: &str) -> PathBuf {
     static BUILT: Once = Once::new();
     BUILT.call_once(|| {
         let status = Command::new(env!("CARGO"))
@@ -678,6 +678,22 @@ impl Factory {
             name: name.into(),
             variables,
             channel: channel.into(),
+            child,
+        });
+        pid
+    }
+
+    // starts a program of the installation in the scenario and does not wait for it, as it is to end by itself
+    pub fn spawn_installed(&mut self, name: &str) -> u32 {
+        let mut command = Command::new(self.path(&format!("data/factory/components/{name}")));
+        self.apart(&mut command);
+        let log = fs::File::create(self.path(&format!("{name}.log"))).unwrap();
+        let child = command.stdin(Stdio::null()).stderr(log).spawn().unwrap();
+        let pid = child.id();
+        self.processes.push(Process {
+            name: name.into(),
+            variables: Vec::new(),
+            channel: String::new(),
             child,
         });
         pid

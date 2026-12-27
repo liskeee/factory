@@ -82,6 +82,7 @@ pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<En
     let store = workspace::Store::open(&options.workspace)?;
     let head = store.head()?;
     let factory = Factory::new(GitStore(store));
+    contracts::refuse_replaced()?;
     // once more behind the lock of the store, as a restore may have put this one here meanwhile
     if let Some(marker) = restore::marker(&options.workspace)? {
         restore::take_over(marker, &head, &options, &factory)?;
