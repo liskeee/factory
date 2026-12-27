@@ -34,6 +34,7 @@ Entry points:
   factory work flow|harness <work> ...
 
   factory engine stop
+  factory executor stop|status|resume
 
 Every command takes --json. The commands that move a work take --wait.
 ";

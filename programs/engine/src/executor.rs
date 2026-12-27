@@ -2,13 +2,13 @@ use std::collections::BTreeMap;
 use std::io::BufReader;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use contracts::{
-    EndOrder, EndReport, FILE_LIMIT, Failure, FolderFile, MACHINE, MachineStop, Order,
-    PrepareOrder, PrepareReport, Progress, PushOrder, PushReport, RepositoryAtStep,
+    EXECUTOR_STOPPED, EndOrder, EndReport, FILE_LIMIT, Failure, FolderFile, MACHINE, MachineStop,
+    Order, PrepareOrder, PrepareReport, Progress, PushOrder, PushReport, RepositoryAtStep,
     RepositoryCommit, RepositoryToPrepare, SessionCause, SessionMessage, SessionOrder,
     SessionReport, SessionStart, SessionUsage, StepResult, UnfinishedOrder, UnfinishedReport,
     read_message, write_message,
@@ -31,7 +31,7 @@ use crate::server::VERSION;
 const HOSTING_HOST: &str = "github.com";
 
 pub struct LocalExecutor {
-    channel: PathBuf,
+    place: Place,
     // the name of the instance in the branch of every work, `main` for the default one
     instance: String,
     waiting: Waiting,
@@ -41,6 +41,13 @@ pub struct LocalExecutor {
     budget: Arc<Budget>,
     // what the turns of an operation leave for the next one, by work, step and visit: a retry is a visit of its own
     remembered: Mutex<BTreeMap<(String, String, u32), Remembered>>,
+}
+
+// where the executor of this machine is asked, and its state directory, which holds the stop of the owner
+#[derive(Clone)]
+struct Place {
+    channel: PathBuf,
+    state: PathBuf,
 }
 
 // A running session: the connection, which stops it once the engine closes its writing half, and its last running total.
@@ -80,9 +87,13 @@ fn whole_seconds(value: &str) -> Option<Duration> {
 }
 
 impl LocalExecutor {
-    pub fn from_env(channel: PathBuf, instance: String) -> Result<LocalExecutor, String> {
+    pub fn from_env(
+        channel: PathBuf,
+        state: PathBuf,
+        instance: String,
+    ) -> Result<LocalExecutor, String> {
         Ok(LocalExecutor {
-            channel,
+            place: Place { channel, state },
             instance,
             waiting: Waiting {
                 interval: setting("FACTORY_POLL_SECONDS", 30)?,
@@ -105,9 +116,7 @@ impl LocalExecutor {
         let mut remembered = lock(&self.remembered).remove(&visit).unwrap_or_default();
         let end = Operations {
             hosting: &github,
-            publisher: &mut ExecutorPublisher {
-                channel: &self.channel,
-            },
+            publisher: &mut ExecutorPublisher(&self.place),
             budget: &self.budget,
             now: &now,
             remembered: &mut remembered,
@@ -141,10 +150,6 @@ impl LocalExecutor {
         end
     }
 
-    fn exchange<T: DeserializeOwned>(&self, order: &Order) -> Result<T, String> {
-        exchange(&self.channel, order)
-    }
-
     // The checks of the harness and of the machine and the refresh of the mirrors before a session,
     // with the heads of the base branches, or the end of the turn before the session.
     fn prepare(
@@ -167,7 +172,7 @@ impl LocalExecutor {
             toolchains: request.toolchains.clone(),
             host_tools: request.host_tools.clone(),
         });
-        Ok(match self.exchange::<PrepareReport>(&order)? {
+        Ok(match self.place.exchange::<PrepareReport>(&order)? {
             PrepareReport::Prepared { heads } => Ok(heads),
             PrepareReport::Stopped { stop } => {
                 // a stop added here is added to `before_session` of the fold too, or its retry starts a new visit
@@ -206,10 +211,37 @@ struct Connection {
     writer: UnixStream,
 }
 
-fn exchange<T: DeserializeOwned>(channel: &Path, order: &Order) -> Result<T, String> {
-    connect(channel)?.send(order).map_err(|error| {
-        format!("the connection to the executor was lost, the order may still run: {error}")
-    })
+impl Place {
+    fn exchange<T: DeserializeOwned>(&self, order: &Order) -> Result<T, String> {
+        let connection = self
+            .connect(order.is_new_work())
+            .map_err(|failure| failure.description)?;
+        connection.send(order).map_err(|error| {
+            format!("the connection to the executor was lost, the order may still run: {error}")
+        })
+    }
+
+    // Nothing is ordered until the executor has welcomed the engine. One that drains or that the owner stopped welcomes
+    // it, and takes no new work. The code tells each fault apart from an executor that is not there.
+    fn connect(&self, new_work: bool) -> Result<Connection, Failure> {
+        let own = MACHINE.hello("factory-engine", VERSION);
+        let opened = match new_work {
+            true => contracts::connect_for_work(&self.channel, "executor", &MACHINE, &own),
+            false => contracts::connect(&self.channel, "executor", &MACHINE, &own),
+        };
+        opened
+            .map(|(reader, writer)| Connection { reader, writer })
+            .map_err(|failure| {
+                // one that is not there cannot say that the owner stopped it
+                let stopped = failure.code == "executor-unreachable"
+                    && contracts::stopped_by_owner(&self.state)
+                    && contracts::unserved(&self.channel);
+                match stopped {
+                    true => contracts::no_new_work(EXECUTOR_STOPPED),
+                    false => failure,
+                }
+            })
+    }
 }
 
 impl Connection {
@@ -250,17 +282,7 @@ impl Drop for Connection {
     }
 }
 
-// nothing is ordered until the executor has welcomed the engine
-fn connect(channel: &Path) -> Result<Connection, String> {
-    let own = MACHINE.hello("factory-engine", VERSION);
-    let (reader, writer) = contracts::connect(channel, "executor", &MACHINE, &own)
-        .map_err(|failure| failure.description)?;
-    Ok(Connection { reader, writer })
-}
-
-struct ExecutorPublisher<'a> {
-    channel: &'a Path,
-}
+struct ExecutorPublisher<'a>(&'a Place);
 
 impl Publisher for ExecutorPublisher<'_> {
     fn push(
@@ -276,7 +298,7 @@ impl Publisher for ExecutorPublisher<'_> {
             slug: repository.slug.clone(),
             branch: repository.branch.clone(),
         });
-        match exchange::<PushReport>(self.channel, &order)? {
+        match self.0.exchange::<PushReport>(&order)? {
             PushReport::Pushed => Ok(Ok(())),
             PushReport::Rejected { reason } => Ok(Err(HostingError::Refused(reason))),
             PushReport::Failed { reason } => Ok(Err(HostingError::Transient(format!(
@@ -303,13 +325,13 @@ impl Machine for LocalExecutor {
     }
 
     fn unfinished_files(&self) -> UnfinishedFiles {
-        let channel = self.channel.clone();
+        let place = self.place.clone();
         Arc::new(move |work, path| {
             let order = Order::ReadUnfinished(UnfinishedOrder {
                 work: work.into(),
                 path: path.map(str::to_string),
             });
-            Ok(match exchange::<UnfinishedReport>(&channel, &order)? {
+            Ok(match place.exchange::<UnfinishedReport>(&order)? {
                 UnfinishedReport::Found { files, asked } => {
                     Ok((files, asked.map(|file| file.content)))
                 }
@@ -332,7 +354,7 @@ impl Machine for LocalExecutor {
         lock(&self.remembered).retain(|(of, ..), _| of != work);
         let mut left = Vec::new();
         let order = Order::EndWork(EndOrder { work: work.into() });
-        match self.exchange::<EndReport>(&order) {
+        match self.place.exchange::<EndReport>(&order) {
             Ok(EndReport::Removed) => {}
             Ok(EndReport::Refused {
                 failure: Failure { description, .. },
@@ -345,9 +367,7 @@ impl Machine for LocalExecutor {
         left.extend(
             Operations {
                 hosting: &hosting(),
-                publisher: &mut ExecutorPublisher {
-                    channel: &self.channel,
-                },
+                publisher: &mut ExecutorPublisher(&self.place),
                 budget: &self.budget,
                 now: &now,
                 remembered: &mut Remembered::default(),
@@ -405,7 +425,11 @@ impl Machine for LocalExecutor {
                 commit: repository.commit.clone(),
             });
         }
-        let connection = connect(&self.channel)?;
+        // a session whose start is recorded is one that the executor waits for, also where it drains from here on
+        let connection = self
+            .place
+            .connect(true)
+            .map_err(|failure| failure.description)?;
         let stream = connection
             .writer
             .try_clone()
@@ -832,7 +856,8 @@ mod tests {
             assert!(told.contains("test result: ok. 1 passed"), "{told}");
             return;
         }
-        let executor = LocalExecutor::from_env(PathBuf::new(), "main".into()).unwrap();
+        let executor =
+            LocalExecutor::from_env(PathBuf::new(), PathBuf::new(), "main".into()).unwrap();
         assert_eq!(executor.waiting.interval, Duration::from_secs(30));
         assert_eq!(executor.waiting.limit, Duration::from_secs(3600));
     }
@@ -847,7 +872,8 @@ mod tests {
         let socket = UnixStream::from(OwnedFd::from(listener.try_clone().unwrap()));
         let limit = Some(Duration::from_secs(5));
         socket.set_read_timeout(limit).unwrap();
-        let executor = LocalExecutor::from_env(channel, "main".into()).unwrap();
+        let state = root.join("state");
+        let executor = LocalExecutor::from_env(channel, state, "main".into()).unwrap();
         (root, listener, executor)
     }
 
@@ -962,6 +988,73 @@ mod tests {
             assert_eq!(end, Err(told));
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn an_executor_that_takes_no_new_work_records_no_start_and_is_asked_for_the_rest() {
+        let (root, listener, executor) = played("refuses-work");
+        let refusing = || {
+            let (stream, _) = listener.accept().unwrap();
+            let own = MACHINE.hello("factory-executor", VERSION);
+            let refuses = || Some(contracts::EXECUTOR_DRAINING.to_string());
+            let opened =
+                contracts::greet_for_work(stream, "factory-engine", &MACHINE, &own, refuses);
+            opened.unwrap().unwrap()
+        };
+        let drains = contracts::no_new_work(contracts::EXECUTOR_DRAINING).description;
+        std::thread::scope(|scope| {
+            let step =
+                || scope.spawn(|| executor.run_step(request("w1"), &mut |_| panic!("a start")));
+            // before the preparation, and after it
+            let refused = step();
+            assert!(closed(&mut refusing().1), "a preparation was ordered");
+            assert_eq!(refused.join().unwrap(), Err(drains.clone()));
+            let refused = step();
+            let heads = Vec::new();
+            write_message(&mut ordered(&listener), &PrepareReport::Prepared { heads }).unwrap();
+            assert!(closed(&mut refusing().1), "a session was ordered");
+            assert_eq!(refused.join().unwrap(), Err(drains.clone()));
+
+            let ended = scope.spawn(|| executor.end_work("w1", &[], false));
+            let (mut reader, mut writer) = refusing();
+            let order = read_message::<Order>(&mut reader).unwrap();
+            assert!(matches!(order, Order::EndWork(_)), "{order:?}");
+            write_message(&mut writer, &EndReport::Removed).unwrap();
+            assert_eq!(ended.join().unwrap(), [""; 0]);
+            let read = scope.spawn(|| Machine::unfinished_files(&executor)("w1", None));
+            let (mut reader, mut writer) = refusing();
+            let order = read_message::<Order>(&mut reader).unwrap();
+            assert!(matches!(order, Order::ReadUnfinished(_)), "{order:?}");
+            let (files, asked) = (vec!["steps/plan.md".into()], None);
+            write_message(&mut writer, &UnfinishedReport::Found { files, asked }).unwrap();
+            let files = vec!["steps/plan.md".to_string()];
+            assert_eq!(read.join().unwrap(), Ok(Ok((files, None))));
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_executor_that_is_not_there_is_told_apart_from_one_that_the_owner_stopped() {
+        let (root, listener, executor) = played("not-there");
+        let code = || {
+            executor
+                .place
+                .connect(false)
+                .err()
+                .map(|failure| failure.code)
+        };
+        let state = &executor.place.state;
+        contracts::keep_stop_intent(state).unwrap();
+        std::thread::scope(|scope| {
+            let opened = scope.spawn(code);
+            welcomed(&listener);
+            assert_eq!(opened.join().unwrap(), None);
+        });
+        drop(listener);
+        assert_eq!(code().as_deref(), Some("executor-stopped"));
+        contracts::end_stop_intent(state).unwrap();
+        assert_eq!(code().as_deref(), Some("executor-unreachable"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1138,9 +1231,7 @@ mod tests {
             base: "main".into(),
             branch: executor.branch("w1"),
         };
-        let mut publisher = ExecutorPublisher {
-            channel: &executor.channel,
-        };
+        let mut publisher = ExecutorPublisher(&executor.place);
         let mut pushed = |report: PushReport| {
             std::thread::scope(|scope| {
                 let push = scope.spawn(|| publisher.push("w1", &repository, "1111"));
@@ -1245,7 +1336,7 @@ mod tests {
     #[test]
     fn what_a_turn_leaves_is_that_of_its_work_step_and_visit_until_the_cleanup_of_the_work() {
         let channel = PathBuf::from("/nonexistent/executor.sock");
-        let executor = LocalExecutor::from_env(channel, "main".into()).unwrap();
+        let executor = LocalExecutor::from_env(channel, PathBuf::new(), "main".into()).unwrap();
         let visits = [
             ("w1", "wait-for-checks", 1),
             ("w1", "wait-for-checks", 2),

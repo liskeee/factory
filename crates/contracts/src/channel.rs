@@ -17,7 +17,7 @@ use serde::de::DeserializeOwned;
 use crate::schema::{Contract, Message, fits};
 use crate::{
     ConnectionRefusal, Failure, FieldProblem, Greeting, Hello, SelectedVersion, SpokenRange,
-    Welcome, escaped,
+    Welcome, escaped, no_new_work,
 };
 
 pub const MESSAGE_LIMIT: u64 = 1 << 30;
@@ -206,16 +206,31 @@ pub fn connect(
     contract: &Contract,
     own: &Hello,
 ) -> Result<Connection, Failure> {
-    connect_within(GREETING_LIMIT, channel, peer, contract, own)
+    let opened = connect_within(GREETING_LIMIT, channel, peer, contract, own);
+    opened.map(|(connection, _)| connection)
 }
 
+// The same for new work, which an executor that drains or that the owner stopped refuses as it welcomes the engine.
+pub fn connect_for_work(
+    channel: &Path,
+    peer: &str,
+    contract: &Contract,
+    own: &Hello,
+) -> Result<Connection, Failure> {
+    match connect_within(GREETING_LIMIT, channel, peer, contract, own)? {
+        (connection, None) => Ok(connection),
+        (_, Some(code)) => Err(no_new_work(&code)),
+    }
+}
+
+// Gives beside the connection the code with which the peer takes no new work.
 fn connect_within(
     limit: Duration,
     channel: &Path,
     peer: &str,
     contract: &Contract,
     own: &Hello,
-) -> Result<Connection, Failure> {
+) -> Result<(Connection, Option<String>), Failure> {
     let foreign = |error: io::Error| failed("foreign-peer", false, error.to_string());
     let unreachable = |told| failed(&format!("{peer}-unreachable"), true, told);
     let served = format!("{peer} at {}", channel.display());
@@ -281,7 +296,7 @@ fn connect_within(
         let told = format!("the {served} chose the {name} {major}.{minor}, {asked}");
         return Err(failed("protocol-incompatible", true, told));
     }
-    Ok((reader, stream))
+    Ok(((reader, stream), welcome.refuses_work))
 }
 
 fn greeted(
@@ -308,7 +323,19 @@ pub fn greet(
     contract: &Contract,
     own: &Hello,
 ) -> io::Result<Option<Connection>> {
-    greet_up_to(MESSAGE_LIMIT, stream, peer, contract, own)
+    greet_up_to(MESSAGE_LIMIT, stream, peer, contract, own, || None)
+}
+
+// The same with the code for which this program takes no new work, if there is one. It is asked for as the peer is
+// about to be welcomed.
+pub fn greet_for_work(
+    stream: UnixStream,
+    peer: &str,
+    contract: &Contract,
+    own: &Hello,
+    refuses_work: impl FnOnce() -> Option<String>,
+) -> io::Result<Option<Connection>> {
+    greet_up_to(MESSAGE_LIMIT, stream, peer, contract, own, refuses_work)
 }
 
 fn greet_up_to(
@@ -317,6 +344,7 @@ fn greet_up_to(
     peer: &str,
     contract: &Contract,
     own: &Hello,
+    refuses_work: impl FnOnce() -> Option<String>,
 ) -> io::Result<Option<Connection>> {
     // a connection that was accepted has the name its program bound, which lies in the channel directory
     if let Some(directory) = stream.local_addr()?.as_pathname().and_then(Path::parent) {
@@ -362,6 +390,7 @@ fn greet_up_to(
                 requires: own.requires.clone(),
                 protocol,
                 capabilities: own.capabilities.clone(),
+                refuses_work: refuses_work(),
             };
             write_message(&mut writer, &Greeting::Welcome(welcome))?;
             Ok(Some((reader, writer)))
@@ -784,6 +813,38 @@ mod tests {
     }
 
     #[test]
+    fn an_executor_that_takes_no_new_work_says_so_in_its_welcome_and_is_there_for_the_rest() {
+        let (root, channel) = place("channel-work");
+        let listener = bind_private(&channel).unwrap();
+        let own = MACHINE.hello("factory-executor", "0.3.1");
+        let engine = MACHINE.hello("factory-engine", "0.3.1");
+        let opened = |refuses: Option<&str>, for_work: bool| {
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let (stream, _) = listener.accept().unwrap();
+                    let refuses = || refuses.map(str::to_string);
+                    greet_for_work(stream, "factory-engine", &MACHINE, &own, refuses).unwrap()
+                });
+                let opened = match for_work {
+                    true => connect_for_work(&channel, "executor", &MACHINE, &engine),
+                    false => connect(&channel, "executor", &MACHINE, &engine),
+                };
+                opened.map(|_| ())
+            })
+        };
+        assert_eq!(opened(None, true), Ok(()));
+        for code in [crate::EXECUTOR_DRAINING, crate::EXECUTOR_STOPPED] {
+            assert_eq!(opened(Some(code), false), Ok(()));
+            let refused = opened(Some(code), true).unwrap_err();
+            assert_eq!((refused.code.as_str(), refused.retry_safe), (code, true));
+            // only the owner ends his stop
+            let names = refused.description.contains("`factory executor resume`");
+            assert_eq!(names, code == crate::EXECUTOR_STOPPED, "{refused:?}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn each_end_refuses_a_component_it_does_not_expect_and_a_package_version_it_does_not_work_with()
     {
         let (root, channel) = place("channel-component");
@@ -824,7 +885,7 @@ mod tests {
             let greeted = |limit: usize| {
                 let (mut asking, answering) = UnixStream::pair().unwrap();
                 asking.write_all(&line).unwrap();
-                let opened = greet_up_to(limit as u64, answering, peer, contract, &own)
+                let opened = greet_up_to(limit as u64, answering, peer, contract, &own, || None)
                     .unwrap()
                     .is_some();
                 (opened, io::read_to_string(asking).unwrap())

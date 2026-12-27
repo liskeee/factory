@@ -8,16 +8,21 @@ use std::time::{Duration, Instant};
 use contracts::{CLIENT, Request};
 use serde_json::{Value, json};
 
-use crate::executor::{origin, scene_of, show_work_until, wait_for_file};
+use crate::executor::{hold_session, origin, program, scene_of, show_work_until, wait_for_file};
 use crate::instances::ended;
 use crate::session_limit::{filing, set_up};
 use crate::support::{Factory, read};
 
 const ENGINE: &str = "factory-engine";
+const EXECUTOR: &str = "factory-executor";
 const PASSED: &str = r#"printf '{"verdict":"passed"}' > "$result""#;
 const STOPS: &str = "the engine stops when 1 session has ended\n";
 const ABSENT: &str = "the engine is not running\n";
 const AT_APPROVE: &str = "status: waiting for the owner's consent at Approve\n";
+const DRAINS: &str = "the executor drains: 1 session runs\n";
+const NO_EXECUTOR: &str = "the executor is not running\n";
+const RESUMED: &str = "resumed the executor\n";
+const OWNER_STOPPED: &str = "status: waiting for an executor at Build: the owner stopped the executor of this machine: let it take work again with `factory executor resume`\n";
 
 // a factory with the project and the flows of `set_up` and a repository that a session can work in
 fn started(name: &str) -> Option<Factory> {
@@ -54,6 +59,55 @@ fn assert_built_at_once(factory: &Factory, work: &str) {
         "{show}"
     );
     assert_eq!(sessions(factory, work), 1, "{show}");
+}
+
+// A hook of the Git of the store. A shell writes it: had this process written it, a program that another scenario starts
+// meanwhile would hold it open, and Git could not run it.
+fn hook_of_the_store(factory: &Factory, name: &str, script: &str) {
+    let file = format!(".git/hooks/{name}");
+    let written = format!(
+        "mkdir -p .git/hooks && cat > {file} << 'end' && chmod +x {file}\n#!/bin/sh\n{script}\nend"
+    );
+    let mut shell = Command::new("sh");
+    let store = factory.path("data/factory/workspace");
+    let written = shell.args(["-c", &written]).current_dir(store).status();
+    assert!(written.unwrap().success());
+}
+
+// a program that wrote down these two lines of its status, SigBlk and SigIgn, ends at the end signal
+fn assert_takes_the_end_signal(signals: &str) {
+    let masks: Vec<u64> = signals
+        .lines()
+        .map(|line| u64::from_str_radix(line.split_whitespace().last().unwrap(), 16).unwrap())
+        .collect();
+    assert_eq!(masks.len(), 2, "{signals}");
+    let of_term = 1 << (libc::SIGTERM - 1);
+    assert!(masks.iter().all(|mask| mask & of_term == 0), "{signals}");
+}
+
+// what `factory executor status` prints, with `<n>` for each duration
+fn executor_status(factory: &Factory) -> String {
+    let status = factory.ok(&["executor", "status"]);
+    let lines = status.lines().map(|line| {
+        let Some(session) = line.strip_prefix("session ") else {
+            return format!("{line}\n");
+        };
+        let (session, lasted) = session.split_once(", ").unwrap();
+        let seconds: u64 = lasted.strip_suffix(" s").unwrap().parse().unwrap();
+        assert!(seconds < 60, "{status}");
+        format!("session {session}, <n> s\n")
+    });
+    lines.collect()
+}
+
+// the line `executor` of one that runs, with its version after its state
+fn running(state: &str) -> String {
+    let version = concat!(", version ", env!("CARGO_PKG_VERSION"), ",");
+    format!("executor: {state}\n").replacen(',', version, 1)
+}
+
+fn intent(factory: &Factory) -> bool {
+    factory.path("state/factory/stopped").exists()
 }
 
 fn done() -> Value {
@@ -124,16 +178,11 @@ fn the_end_signal_stops_the_engine_in_its_ordinary_way_and_reaches_every_program
     let Some(mut factory) = started("stop-engine-signal") else {
         return;
     };
-    // a shell writes the hook: had this process written it, a program that another scenario starts meanwhile would hold
-    // it open, and Git could not run it
-    let hook = "mkdir -p .git/hooks && cat > .git/hooks/pre-commit << 'end' && chmod +x .git/hooks/pre-commit
-#!/bin/sh
-grep '^Sig[BI]' /proc/self/status > .git/signals
-end";
-    let store = factory.path("data/factory/workspace");
-    let mut shell = Command::new("sh");
-    let written = shell.args(["-c", hook]).current_dir(&store).status();
-    assert!(written.unwrap().success());
+    hook_of_the_store(
+        &factory,
+        "pre-commit",
+        "grep '^Sig[BI]' /proc/self/status > .git/signals",
+    );
     file_held(&factory, "w1");
 
     factory.note("The service manager ends the engine twice while a session runs.");
@@ -146,14 +195,8 @@ end";
     assert_eq!(factory.ended(ENGINE), Some(0));
 
     factory.note("A Git of the engine neither blocks nor ignores the signal.");
-    let signals = read(&store.join(".git/signals"));
-    let masks: Vec<u64> = signals
-        .lines()
-        .map(|line| u64::from_str_radix(line.split_whitespace().last().unwrap(), 16).unwrap())
-        .collect();
-    assert_eq!(masks.len(), 2, "{signals}");
-    let of_term = 1 << (libc::SIGTERM - 1);
-    assert!(masks.iter().all(|mask| mask & of_term == 0), "{signals}");
+    let signals = factory.path("data/factory/workspace/.git/signals");
+    assert_takes_the_end_signal(&read(&signals));
 
     factory.note("The next engine goes on, and with no session it ends at once.");
     factory.start_again(ENGINE);
@@ -305,6 +348,362 @@ fn a_stop_whose_engine_goes_away_before_its_reply_says_so_and_one_that_stays_has
             assert!(run.stderr.starts_with(lost), "{}", run.stderr);
         }
     }
+}
+
+#[test]
+fn an_executor_that_the_owner_stops_ends_its_session_and_takes_no_new_work_until_he_resumes_it() {
+    let Some(mut factory) = started("stop-executor") else {
+        return;
+    };
+    factory.note("The Build of w1 is killed and leaves a file, and the session of w2 runs.");
+    scene_of(
+        &factory,
+        "w1",
+        1,
+        "echo half > \"$folder/steps/half.md\"\nkill -KILL $$\n",
+    );
+    factory.exits(11, &filing("quick", "stand-in", true));
+    file_held(&factory, "w2");
+    scene_of(&factory, "w3", 1, PASSED);
+    scene_of(&factory, "w4", 1, PASSED);
+
+    factory.note("The owner stops the executor, which ends the session it runs and starts none.");
+    let mut waits = factory.begin(&["executor", "stop", "--wait"]);
+    assert_eq!(waits.accepted(), DRAINS);
+    assert_eq!(factory.ok(&["executor", "stop"]), DRAINS);
+    let show = factory.exits(12, &filing("quick", "stand-in", true));
+    assert!(show.contains(OWNER_STOPPED), "{show}");
+    let show = factory.ok(&["work", "show", "w2"]);
+    assert!(show.contains("status: running Build\n"), "{show}");
+
+    factory
+        .note("He still reads the files of the unfinished step and ends its work, whose files go.");
+    let read_half = ["work", "read", "w1", "steps/half.md", "--unfinished"];
+    assert_eq!(factory.ok(&read_half), "half\n");
+    let ended = factory.ok(&["work", "end", "w1", "--wait"]);
+    assert!(!ended.contains("cleanup left"), "{ended}");
+    assert!(!factory.path("state/factory/works/w1").exists());
+    let check = factory.ok(&["check"]);
+    assert!(check.ends_with("ready\n"), "{check}");
+
+    factory.note("The session ends, its result is recorded, and the executor ends with it.");
+    let_go(&factory, "w2");
+    let run = waits.finish(&factory);
+    assert_eq!(run.stdout, format!("{DRAINS}stopped the executor\n"));
+    assert_eq!((run.status, run.stderr.as_str()), (0, ""));
+    assert_eq!(factory.ended(EXECUTOR), Some(0));
+    assert_built_at_once(&factory, "w2");
+
+    factory.note("Neither its end nor a start by hand ends the word of the owner.");
+    show_work_until(&factory, "w3", OWNER_STOPPED);
+    factory.start_again(EXECUTOR);
+    assert_eq!(
+        executor_status(&factory),
+        running("running, 0 sessions, stopped by the owner")
+    );
+    let show = factory.exits(12, &filing("quick", "stand-in", true));
+    assert!(show.contains(OWNER_STOPPED), "{show}");
+    assert_eq!(sessions(&factory, "w3"), 0);
+
+    factory.note("He resumes it, and the work that waited walks on.");
+    assert_eq!(factory.ok(&["executor", "resume"]), RESUMED);
+    assert_built_at_once(&factory, "w3");
+    assert_built_at_once(&factory, "w4");
+}
+
+#[test]
+fn the_stop_of_the_owner_outlives_a_killed_executor_and_a_resume_during_a_drain_keeps_it() {
+    let Some(mut factory) = started("stop-executor-resume") else {
+        return;
+    };
+    file_held(&factory, "w1");
+
+    factory.note(
+        "The owner stops the executor and resumes it before its session has ended, so it goes on.",
+    );
+    let stop = ["executor", "stop", "--wait"];
+    let mut waits = factory.begin(&stop);
+    let waits_in_json = factory.begin(&["executor", "stop", "--wait", "--json"]);
+    let mut given_up = factory.begin(&stop);
+    assert_eq!(waits.accepted(), DRAINS);
+    assert_eq!(given_up.accepted(), DRAINS);
+    waits_in_json.takes_ctrl_c();
+    given_up.interrupt();
+    let run = given_up.finish(&factory);
+    assert_eq!(
+        run.stderr,
+        "factory: refused (wait-interrupted): stopped waiting; the command was accepted and the executor stops once its sessions have ended\n"
+    );
+    assert_eq!((run.status, run.stdout.as_str()), (130, DRAINS));
+    assert!(intent(&factory));
+    assert_eq!(factory.ok(&["executor", "resume"]), RESUMED);
+    let run = waits.finish(&factory);
+    let told =
+        "the executor was resumed before its sessions had ended, so it goes on and takes work";
+    assert_eq!(
+        run.stderr,
+        format!("factory: refused (executor-resumed): {told}\n")
+    );
+    assert_eq!((run.status, run.stdout.as_str()), (1, DRAINS));
+    let run = waits_in_json.finish(&factory);
+    let failure = json!({"code": "executor-resumed", "description": told, "retry_safe": true,
+        "problems": []});
+    assert_eq!(
+        (run.status, parsed(&run.stdout)),
+        (1, json!({"refused": failure}))
+    );
+    assert!(!intent(&factory));
+    let_go(&factory, "w1");
+    assert_built_at_once(&factory, "w1");
+    file_held(&factory, "w2");
+
+    factory.note(
+        "He stops it again, it is killed, and the next one takes no order until he resumes it.",
+    );
+    let in_json = factory.ok(&["executor", "stop", "--json"]);
+    assert_eq!(parsed(&in_json), done());
+    factory.kill(EXECUTOR);
+    show_work_until(
+        &factory,
+        "w2",
+        "a session did not finish: the executor stopped",
+    );
+    factory.start_again(EXECUTOR);
+    scene_of(&factory, "w2", 2, PASSED);
+    scene_of(&factory, "w3", 1, PASSED);
+    // the order of a new work reaches the executor at once, and w2 waits for its next try
+    let show = factory.exits(12, &filing("quick", "stand-in", true));
+    assert!(show.contains(OWNER_STOPPED), "{show}");
+    show_work_until(&factory, "w2", OWNER_STOPPED);
+    let check = factory.ok(&["check"]);
+    assert!(check.ends_with("ready\n"), "{check}");
+    assert_eq!([sessions(&factory, "w2"), sessions(&factory, "w3")], [1, 0]);
+    assert_eq!(
+        parsed(&factory.ok(&["executor", "resume", "--json"])),
+        done()
+    );
+    show_work_until(&factory, "w2", AT_APPROVE);
+    assert_eq!(sessions(&factory, "w2"), 2);
+    assert_built_at_once(&factory, "w3");
+}
+
+#[test]
+fn the_exit_of_a_drained_executor_cuts_no_answer_to_a_command() {
+    let Some(mut factory) = crate::check::start("stop-executor-answers") else {
+        return;
+    };
+    let mise = r#"PATH=/usr/bin:/bin
+touch scenes/asked
+for i in $(seq 600); do [ -e scenes/go ] && break; sleep 0.05; done
+echo 2026.11.4"#;
+    program(&factory, "mise", mise);
+
+    factory.note("The owner stops the executor while a check of the machine waits for mise.");
+    let drains = "the executor drains: 0 sessions run\n";
+    let stopped = format!("{drains}stopped the executor\n");
+    let check = factory.begin(&["check"]);
+    wait_for_file(&factory, "asked");
+    let mut waits = factory.begin(&["executor", "stop", "--wait"]);
+    assert_eq!(waits.accepted(), drains);
+    factory.write("scenes/go", "");
+    let run = check.finish(&factory);
+    assert_eq!((run.status, run.stderr.as_str()), (0, ""));
+    assert!(run.stdout.contains("mise: 2026.11.4\n"), "{}", run.stdout);
+    assert_eq!(waits.finish(&factory).stdout, stopped);
+    assert_eq!(factory.ended(EXECUTOR), Some(0));
+
+    factory.note("He stops one that has nothing in hand.");
+    factory.start_again(EXECUTOR);
+    assert_eq!(factory.ok(&["executor", "stop", "--wait"]), stopped);
+    assert_eq!(factory.ended(EXECUTOR), Some(0));
+}
+
+#[test]
+fn a_command_that_meets_the_exit_of_the_executor_finds_it_gone() {
+    let factory = Factory::without_programs("stop-executor-exits");
+    let channel = factory.path("run/factory/executor-control.sock");
+    let gone = [
+        ("stop", NO_EXECUTOR.into(), true),
+        ("resume", format!("{RESUMED}{NO_EXECUTOR}"), false),
+    ];
+    for (command, told, kept) in gone {
+        // the system closes the connections of a program that exits, and a moment later the socket on which it listens
+        let listener = contracts::bind_private(&channel).unwrap();
+        let asks = factory.begin(&["executor", command]);
+        let (stream, _) = listener.accept().unwrap();
+        let own = CLIENT.hello(EXECUTOR, env!("CARGO_PKG_VERSION"));
+        drop(contracts::greet(stream, "factory", &CLIENT, &own).unwrap());
+        thread::sleep(Duration::from_millis(200));
+        drop(listener);
+        let run = asks.finish(&factory);
+        assert_eq!((run.stderr.as_str(), run.stdout), ("", told));
+        assert_eq!((run.status, intent(&factory)), (0, kept));
+    }
+}
+
+#[test]
+fn a_stop_with_no_executor_keeps_the_word_of_the_owner_and_the_end_signal_leaves_none() {
+    let Some(mut factory) = started("stop-no-executor") else {
+        return;
+    };
+    scene_of(&factory, "w1", 1, PASSED);
+    factory.kill(EXECUTOR);
+    let show = factory.exits(12, &filing("quick", "stand-in", true));
+    assert!(show.contains("Build: no executor at "), "{show}");
+
+    factory.note(
+        "No executor runs, and the owner stops it: the work waits for his word and for no start.",
+    );
+    assert_eq!(factory.ok(&["executor", "stop", "--wait"]), NO_EXECUTOR);
+    assert!(intent(&factory));
+    let in_json = factory.ok(&["executor", "stop", "--json"]);
+    assert_eq!(parsed(&in_json), done());
+    show_work_until(&factory, "w1", OWNER_STOPPED);
+    let not_there = format!("{RESUMED}{NO_EXECUTOR}");
+    assert_eq!(factory.ok(&["executor", "resume"]), not_there);
+    assert!(!intent(&factory));
+    show_work_until(&factory, "w1", "Build: no executor at ");
+    assert_eq!(factory.ok(&["executor", "resume"]), not_there);
+    factory.start_again(EXECUTOR);
+    assert_built_at_once(&factory, "w1");
+
+    factory.note("The service manager ends the executor twice while a session runs, which it brings to its end.");
+    let signals = "grep '^Sig[BI]' /proc/self/status > \"$scenes/signals\"\n";
+    let held = "touch \"$scenes/runs\"\nwhile [ ! -e \"$scenes/go\" ]; do sleep 0.05; done\n";
+    scene_of(&factory, "w2", 1, &format!("{signals}{held}{PASSED}"));
+    scene_of(&factory, "w3", 1, PASSED);
+    factory.ok(&filing("quick", "stand-in", false));
+    wait_for_file(&factory, "w2/runs");
+    factory.terminate(EXECUTOR);
+    factory.terminate(EXECUTOR);
+    let show = factory.exits(12, &filing("quick", "stand-in", true));
+    let drains = "status: waiting for an executor at Build: the executor of this machine drains: it ends once the work it took has ended, and takes no new work\n";
+    assert!(show.contains(drains), "{show}");
+    let draining = running("draining, 1 session") + "session w2 Build, <n> s\n";
+    assert_eq!(executor_status(&factory), draining);
+
+    factory.note("A resume ends the word of the owner alone, and the executor still ends.");
+    let mut waits = factory.begin(&["executor", "stop", "--wait"]);
+    assert_eq!(waits.accepted(), DRAINS);
+    assert!(intent(&factory));
+    assert_eq!(factory.ok(&["executor", "resume"]), RESUMED);
+    assert_eq!(executor_status(&factory), draining);
+    let_go(&factory, "w2");
+    let run = waits.finish(&factory);
+    assert_eq!(run.stdout, format!("{DRAINS}stopped the executor\n"));
+    assert_eq!(factory.ended(EXECUTOR), Some(0));
+    assert_built_at_once(&factory, "w2");
+    assert_takes_the_end_signal(&read(&factory.path("scenes/w2/signals")));
+    assert!(!intent(&factory));
+    factory.start_again(EXECUTOR);
+    assert_built_at_once(&factory, "w3");
+}
+
+#[test]
+fn the_status_of_the_executor_tells_its_state_its_sessions_and_the_word_of_the_owner() {
+    let mut factory = Factory::without_programs("executor-status");
+    let in_json = |factory: &Factory, state: &str, stopped_by_owner: bool, works: &[&str]| {
+        let mut status = parsed(&factory.ok(&["executor", "status", "--json"]));
+        let sessions = status["ok"]["executor"]["sessions"].as_array_mut();
+        for session in sessions.unwrap() {
+            assert!(session["seconds"].take().as_u64().unwrap() < 60);
+        }
+        let sessions = works
+            .iter()
+            .map(|work| json!({"work": work, "step": "Build", "seconds": null}));
+        let version = (state != "stopped").then_some(env!("CARGO_PKG_VERSION"));
+        let executor = json!({"state": state, "version": version,
+            "stopped_by_owner": stopped_by_owner, "sessions": sessions.collect::<Vec<_>>()});
+        let expected = json!({"reply": "status", "engine": null, "executor": executor,
+            "suspended": null, "store_bytes": null, "last_backup": null, "findings": null});
+        assert_eq!(status, json!({ "ok": expected }));
+    };
+    assert_eq!(executor_status(&factory), "executor: stopped\n");
+    in_json(&factory, "stopped", false, &[]);
+    assert!(!factory.path("state").exists());
+    assert_eq!(factory.ok(&["executor", "stop"]), NO_EXECUTOR);
+    let stopped = "executor: stopped, stopped by the owner\n";
+    assert_eq!(executor_status(&factory), stopped);
+    in_json(&factory, "stopped", true, &[]);
+    drop(factory);
+
+    let Some(started) = started("executor-status-running") else {
+        return;
+    };
+    factory = started;
+    assert_eq!(executor_status(&factory), running("running, 0 sessions"));
+    in_json(&factory, "running", false, &[]);
+    file_held(&factory, "w1");
+    file_held(&factory, "w2");
+    let sessions = "session w1 Build, <n> s\nsession w2 Build, <n> s\n";
+    assert_eq!(
+        executor_status(&factory),
+        running("running, 2 sessions") + sessions
+    );
+    in_json(&factory, "running", false, &["w1", "w2"]);
+    assert_eq!(
+        factory.ok(&["executor", "stop"]),
+        "the executor drains: 2 sessions run\n"
+    );
+    assert_eq!(
+        executor_status(&factory),
+        running("draining, 2 sessions, stopped by the owner") + sessions
+    );
+    in_json(&factory, "draining", true, &["w1", "w2"]);
+    let_go(&factory, "w1");
+    let_go(&factory, "w2");
+    assert_eq!(factory.ended(EXECUTOR), Some(0));
+    assert_eq!(executor_status(&factory), stopped);
+}
+
+#[test]
+fn a_drain_that_begins_between_a_preparation_and_its_order_costs_no_fresh_start() {
+    let Some(mut factory) = started("stop-executor-between") else {
+        return;
+    };
+    scene_of(&factory, "w1", 1, PASSED);
+    hook_of_the_store(
+        &factory,
+        "commit-msg",
+        "grep -q 'session started' \"$1\" || exit 0\ntouch .git/held\nwhile [ ! -e .git/go ]; do sleep 0.05; done",
+    );
+    factory.ok(&filing("quick", "stand-in", false));
+    let held = factory.path("data/factory/workspace/.git/held");
+    for _ in 0..500 {
+        if held.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(held.exists(), "no session was started");
+
+    factory.note("The engine records the start of a session that the executor was asked for, and the owner stops the executor.");
+    assert_eq!(
+        factory.ok(&["executor", "stop"]),
+        "the executor drains: 0 sessions run\n"
+    );
+    assert_eq!(
+        executor_status(&factory),
+        running("draining, 0 sessions, stopped by the owner")
+    );
+    factory.write("data/factory/workspace/.git/go", "");
+    assert_built_at_once(&factory, "w1");
+    assert_eq!(factory.ended(EXECUTOR), Some(0));
+}
+
+#[test]
+fn an_end_that_cannot_be_confirmed_ends_a_draining_executor_with_its_own_status() {
+    let Some(mut factory) = started("stop-executor-unconfirmed") else {
+        return;
+    };
+    file_held(&factory, "w1");
+    if !hold_session(&factory, "w1") {
+        return;
+    }
+    assert_eq!(factory.ok(&["executor", "stop"]), DRAINS);
+    factory.ok(&["work", "end", "w1"]);
+    assert_eq!(factory.ended(EXECUTOR), Some(10));
+    assert!(intent(&factory));
 }
 
 #[test]

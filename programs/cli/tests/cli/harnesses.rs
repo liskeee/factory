@@ -673,7 +673,7 @@ fn start_with_fake_agent(name: &str) -> Option<Factory> {
 
 #[test]
 fn the_owner_names_the_program_of_a_harness_on_this_machine_and_an_added_harness_runs() {
-    let Some(factory) = start_with_fake_agent("harness-program") else {
+    let Some(mut factory) = start_with_fake_agent("harness-program") else {
         return;
     };
     factory.write("kilo.json", KILO);
@@ -728,6 +728,8 @@ fn the_owner_names_the_program_of_a_harness_on_this_machine_and_an_added_harness
         read(&factory.path("state/factory/harness-programs/codex")),
         format!("{release}\n")
     );
+    factory.note("The views of a harness show the location also while no executor runs.");
+    factory.kill("factory-executor");
     let show = factory.ok(&["harness", "show", "codex"]);
     assert!(
         show.contains(&format!("state: ready\nprogram: {release}\n")),
@@ -749,6 +751,7 @@ fn the_owner_names_the_program_of_a_harness_on_this_machine_and_an_added_harness
     };
     assert_eq!(listed("codex"), release.as_str());
     assert_eq!(listed("opencode"), Value::Null);
+    factory.start_again("factory-executor");
 
     factory.note("The owner adds the fake ACP agent, names the directory that holds it, and a work runs on it.");
     factory.write("fake.json", FAKE);

@@ -1,3 +1,4 @@
+mod drain;
 mod locks;
 mod operation;
 mod programs;
@@ -15,9 +16,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use contracts::{
-    Failure, Instance, MACHINE, Order, PrepareReport, PushReport, SessionReport,
+    ChannelError, Failure, Instance, MACHINE, Order, PrepareReport, PushReport, SessionReport,
     UNRESOLVED_EXECUTION, read_message, write_message,
 };
+use drain::Drain;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 // the status of an end the executor could not confirm, which its service never restarts
@@ -109,15 +111,35 @@ fn run() -> Result<(), String> {
     take(&lock, &options.state)?;
     // no session runs yet, so a lock in there was left by one that ended with the executor before this one
     let _ = sandbox::remove_tree(&options.state.join(session::LOGIN_DIRECTORY));
+    // before a program can reach the executor, so that the signal never ends one that serves
+    let end_asked = contracts::end_signal().map_err(|error| error.to_string())?;
+    let drain = Arc::new(Drain::new(&options.state));
+    let signalled = Arc::clone(&drain);
+    std::thread::spawn(move || {
+        end_asked();
+        signalled.signal();
+    });
+    let drained = Arc::clone(&drain);
+    std::thread::spawn(move || {
+        drained.wait();
+        std::process::exit(0);
+    });
     let options = Arc::new(options);
     let control = contracts::bind_private(&options.control).map_err(|error| error.to_string())?;
-    let of_control = Arc::clone(&options);
+    let (of_control, drain_of_control) = (Arc::clone(&options), Arc::clone(&drain));
     // the control channel is served beside the engine's
     std::thread::spawn(move || {
-        listen(&control, of_control, "control channel", programs::serve);
+        let serve = programs::serve;
+        listen(
+            &control,
+            of_control,
+            drain_of_control,
+            "control channel",
+            serve,
+        );
     });
     let listener = contracts::bind_private(&options.channel).map_err(|error| error.to_string())?;
-    listen(&listener, options, "engine", serve)
+    listen(&listener, options, drain, "engine", serve)
 }
 
 // Takes the lock of the state, for which a start waits up to a second, as the engine does for that of its store: an
@@ -147,12 +169,13 @@ fn take(lock: &File, state: &Path) -> Result<(), String> {
 fn listen(
     listener: &UnixListener,
     options: Arc<Options>,
+    drain: Arc<Drain>,
     peer: &'static str,
-    serve: fn(&Options, UnixStream) -> io::Result<()>,
+    serve: fn(&Options, &Drain, UnixStream) -> io::Result<()>,
 ) -> ! {
     contracts::serve_each(
         listener,
-        move |stream| serve(&options, stream),
+        move |stream| serve(&options, &drain, stream),
         move |error| failed_connection(peer, error),
     )
 }
@@ -176,15 +199,34 @@ impl Drop for Closing {
 // what the executor says of itself on both of its sockets
 const COMPONENT: &str = "factory-executor";
 
-fn serve(options: &Options, stream: UnixStream) -> io::Result<()> {
+fn serve(options: &Options, drain: &Drain, stream: UnixStream) -> io::Result<()> {
     let _closing = Closing(stream.try_clone()?);
     let own = MACHINE.hello(COMPONENT, VERSION);
-    let opened = contracts::greet(stream, "factory-engine", &MACHINE, &own)?;
+    // from the welcome, which tells the engine whether new work is taken, until the report is written
+    // shortcut: a drain waits for good for an engine that was welcomed and hangs before its order, limit the time for the
+    // order once an owner meets a drain with no session that does not end
+    let mut in_hand = None;
+    let mut refuses = None;
+    let opened = contracts::greet_for_work(stream, "factory-engine", &MACHINE, &own, || {
+        in_hand = Some(drain.take());
+        refuses = drain.refuses_work();
+        refuses.map(str::to_string)
+    })?;
     let Some((mut reader, mut writer)) = opened else {
         return Ok(());
     };
     match read_message::<Order>(&mut reader) {
-        Ok(order) => carry_out(options, order, writer),
+        Ok(order) if refuses.is_some() && order.is_new_work() => Err(io::Error::other(
+            "it ordered new work after a welcome that refused it",
+        )),
+        Ok(order) => {
+            if let (Order::RunSession(order), Some(in_hand)) = (&order, &in_hand) {
+                in_hand.runs(&order.work, &order.step);
+            }
+            carry_out(options, order, writer)
+        }
+        // an engine whose work was refused, or whose store did not record the start, orders nothing
+        Err(ChannelError::Closed) => Ok(()),
         Err(error) => {
             let failure = Failure {
                 code: "invalid-order".into(),
@@ -491,13 +533,45 @@ mod tests {
         let mut order = session_order(serde_json::json!([]));
         order.harness = session::CLAUDE_CODE.into();
         write_message(&mut engine, &Order::RunSession(Box::new(order))).unwrap();
-        serve(&options("order-over"), connection).unwrap();
+        let options = options("order-over");
+        serve(&options, &Drain::new(&options.state), connection).unwrap();
         let limit = Some(Duration::from_secs(10));
         engine.set_read_timeout(limit).unwrap();
         let mut told = String::new();
         engine.read_to_string(&mut told).unwrap();
         let refused = "no location of the program of claude-code is named on this machine";
         assert!(told.contains(refused), "{told}");
+    }
+
+    #[test]
+    fn an_executor_that_takes_no_new_work_cleans_up_and_closes_on_an_engine_that_orders_more() {
+        let options = options("refuses-work");
+        let drain = Drain::new(&options.state);
+        drain.signal();
+        // whether the connection was served to its end, and what the engine was told after the welcome
+        let served = |order: Option<serde_json::Value>| {
+            let (mut engine, connection) = UnixStream::pair().unwrap();
+            let hello = MACHINE.hello("factory-engine", VERSION);
+            write_message(&mut engine, &hello).unwrap();
+            if let Some(order) = order {
+                write_message(&mut engine, &order).unwrap();
+            }
+            engine.shutdown(Shutdown::Write).unwrap();
+            let served = serve(&options, &drain, connection).is_ok();
+            let told = io::read_to_string(engine).unwrap();
+            let (welcome, told) = told.split_once('\n').unwrap();
+            assert!(welcome.contains(r#""refuses_work":"executor-draining""#));
+            (served, told.to_string())
+        };
+        for order in isolated_orders() {
+            assert_eq!(served(Some(order)), (false, String::new()));
+        }
+        let cleanup = serde_json::json!({"order": "end-work", "work": "w1"});
+        let removed = "{\"end\":\"removed\"}\n".to_string();
+        assert_eq!(served(Some(cleanup)), (true, removed));
+        // an engine that has only new work orders nothing
+        assert_eq!(served(None), (true, String::new()));
+        drain.wait();
     }
 
     #[test]

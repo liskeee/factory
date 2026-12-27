@@ -47,7 +47,11 @@
           "type": "string"
         },
         "protocol": { "$ref": "#/definitions/SelectedVersion" },
-        "capabilities": { "type": "array", "items": { "type": "string" } }
+        "capabilities": { "type": "array", "items": { "type": "string" } },
+        "refuses_work": {
+          "description": "the code for which the executor takes no new work, `executor-draining` or `executor-stopped`; absent where it takes work",
+          "type": ["string", "null"]
+        }
       },
       "required": ["component", "version", "requires", "protocol", "capabilities"]
     },

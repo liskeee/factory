@@ -1,8 +1,8 @@
 use std::io::{self, Write};
 
 use contracts::{
-    ConsentView, EntryView, ExportedFile, Failure, FlowView, HarnessView, LimitsView, ProjectView,
-    Reply, ReportView, Response, SessionView, Spread, StatusView, WorkView,
+    ConsentView, EntryView, ExecutorView, ExportedFile, Failure, FlowView, HarnessView, LimitsView,
+    ProjectView, Reply, ReportView, Response, SessionView, Spread, StatusView, WorkView,
 };
 use serde_json::json;
 
@@ -39,6 +39,16 @@ pub fn exported(files: &[ExportedFile]) -> Result<(), Failure> {
         .map(|file| json!({"path": file.path, "bytes": file.content.len()}))
         .collect();
     let object = json!({"ok": {"reply": "export", "files": files}});
+    print(|out| writeln!(out, "{object}"))
+}
+
+// the state of the executor, in the reply `status`, whose other fields only the engine knows
+pub fn executor(view: &ExecutorView, as_json: bool) -> Result<(), Failure> {
+    if !as_json {
+        return write(executor_lines(view).as_bytes());
+    }
+    let object = json!({"ok": {"reply": "status", "engine": null, "executor": view,
+        "suspended": null, "store_bytes": null, "last_backup": null, "findings": null}});
     print(|out| writeln!(out, "{object}"))
 }
 
@@ -134,11 +144,7 @@ fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
         Reply::HarnessAdded { harness } => writeln!(out, "added harness {harness}")?,
         Reply::Harnesses { harnesses } => write!(out, "{}", harness_lines(harnesses))?,
         Reply::Harness(view) => write!(out, "{}", harness(view))?,
-        Reply::HarnessProgram { program } => writeln!(
-            out,
-            "{}",
-            program.as_deref().unwrap_or("none named on this machine")
-        )?,
+        Reply::Executor(view) => write!(out, "{}", executor_lines(view))?,
         Reply::Readiness { ready, checks } => {
             for check in checks {
                 writeln!(
@@ -151,6 +157,27 @@ fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+// the line of the program and one for each session it runs
+fn executor_lines(view: &ExecutorView) -> String {
+    let mut lines = format!("executor: {}", view.state);
+    if let Some(version) = &view.version {
+        let sessions = match view.sessions.len() {
+            1 => "1 session".into(),
+            sessions => format!("{sessions} sessions"),
+        };
+        lines += &format!(", version {version}, {sessions}");
+    }
+    if view.stopped_by_owner {
+        lines += ", stopped by the owner";
+    }
+    lines.push('\n');
+    for session in &view.sessions {
+        let (work, step) = (&session.work, &session.step);
+        lines += &format!("session {work} {step}, {} s\n", session.seconds);
+    }
+    lines
 }
 
 // columns divided by two spaces: the name, the state, the sessions of the limit and the limit state

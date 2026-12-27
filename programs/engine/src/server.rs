@@ -318,7 +318,8 @@ mod tests {
             works: root.join("works"),
             channel: root.join("run/engine.sock"),
         };
-        let machine = LocalExecutor::from_env(root.join("run/executor.sock"), "main".into());
+        let channel = root.join("run/executor.sock");
+        let machine = LocalExecutor::from_env(channel, root.join("state"), "main".into());
         let engine = start(options, machine.unwrap()).unwrap();
         (root, engine)
     }

@@ -9,7 +9,7 @@ use crate::executor::{GIT, hold_execution, program};
 use crate::support::{Factory, read};
 
 // an executor whose PATH is `bin` of the scenario alone, with a `gh` that has no login
-fn start(name: &str) -> Option<Factory> {
+pub fn start(name: &str) -> Option<Factory> {
     let root = std::env::temp_dir().join(format!("factory-{name}-{}", std::process::id()));
     let settings = [
         ("PATH", root.join("bin").display().to_string()),

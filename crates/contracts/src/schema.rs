@@ -675,12 +675,16 @@ mod tests {
             let title = format!("{} {major}.{max}", contract.name);
             assert_eq!(contract.document["title"], title);
         }
-        // the types of the opening are made from one document and serve both
+        // The types of the opening are made from the document of the Machine contract and serve both. Its welcome alone
+        // tells whether new work is taken.
+        let mut opening = MACHINE.document.clone();
+        let welcome = opening["definitions"]["Welcome"]["properties"].as_object_mut();
+        welcome.unwrap().remove("refuses_work").unwrap();
         for (message, _) in MESSAGES {
-            let [client, machine] = [&*CLIENT, &*MACHINE].map(|contract| {
+            let [client, machine] = [&CLIENT.document, &opening].map(|document| {
                 let mut found = BTreeSet::new();
-                reached(&contract.document, message, &mut found);
-                let of = |name| (name, &contract.document["definitions"][name]);
+                reached(document, message, &mut found);
+                let of = |name| (name, &document["definitions"][name]);
                 found.into_iter().map(of).collect::<Vec<_>>()
             });
             assert_eq!(client, machine);

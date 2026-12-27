@@ -850,13 +850,15 @@ impl Core {
                 }
             }
             Request::NameHarnessProgram { .. }
-            | Request::ShowHarnessProgram { .. }
-            | Request::CheckReadiness => {
+            | Request::CheckReadiness
+            | Request::StopExecutor
+            | Request::ShowExecutor
+            | Request::ResumeExecutor => {
                 return Err(Refusal::Problems(vec![workflow::Problem {
                     code: "wrong-channel",
                     field: None,
                     description:
-                        "the programs and the readiness of a machine belong to its executor".into(),
+                        "the programs and the readiness of a machine and the stop of its executor belong to that executor".into(),
                 }]));
             }
         })

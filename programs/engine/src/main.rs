@@ -14,6 +14,7 @@ fn main() -> ExitCode {
         let options = factory_engine::Options::of(&instance)?;
         let executor = factory_engine::LocalExecutor::from_env(
             instance.executor_channel_path()?,
+            instance.state()?,
             options.instance.clone(),
         )?;
         let engine = factory_engine::start(options, executor).map_err(|error| error.to_string())?;

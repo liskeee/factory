@@ -89,24 +89,19 @@ fn a_work_waits_for_an_executor_that_hangs_and_walks_on_once_it_answers_again() 
     );
     assert!(filed.contains(&waits), "{filed}");
 
-    factory.note("The list of the harnesses, which shows nothing that the executor knows, does not wait for it.");
+    factory.note("The list of the harnesses does not wait for it, also not in JSON with the location of each program.");
     let asked = Instant::now();
     factory.ok(&["harness", "list"]);
+    factory.ok(&["harness", "list", "--json"]);
     let took = asked.elapsed();
     assert!(took < Duration::from_secs(10), "the list took {took:?}");
 
-    factory.note("The readiness check says the same, and the list in JSON asks the executor once and not for each harness. An executor with another state does not start over it.");
+    factory.note("The readiness check says the same, and an executor with another state does not start over it.");
     let control = factory.path("run/factory/executor-control.sock");
-    let asked = Instant::now();
-    let listing = factory.begin(&["harness", "list", "--json"]);
     let failure = refused(&factory, "check");
     assert_eq!(failure["code"], "executor-unreachable");
     let told = hangs("executor", &control, executor);
     assert_eq!(failure["description"], told);
-    let listed = listing.finish(&factory);
-    assert_eq!(listed.status, 0, "{}", listed.stderr);
-    let took = asked.elapsed();
-    assert!(took < Duration::from_secs(20), "the list took {took:?}");
     let mut other = factory.program("factory-executor");
     other.env("XDG_STATE_HOME", factory.path("other"));
     let (status, told, _) = ended(&factory, &mut other);

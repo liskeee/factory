@@ -222,15 +222,17 @@ pub enum Request {
     // Asks the engine to stop in its ordinary way. The connection stays open after the reply `stopping` until the program
     // has exited, so a client that reads on learns of the end.
     StopEngine,
-    // the three requests of the executor's control channel, which the engine refuses
+    // the requests of the executor's control channel, which the engine refuses
     NameHarnessProgram {
         harness: String,
         path: String,
     },
-    ShowHarnessProgram {
-        harness: String,
-    },
     CheckReadiness,
+    // Asks the executor to drain and to keep the stop intent of the owner. Its connection stays open as that of
+    // `StopEngine`, and an executor that is resumed before its end refuses the stop on it after all.
+    StopExecutor,
+    ShowExecutor,
+    ResumeExecutor,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,17 +330,32 @@ pub enum Reply {
         harnesses: Vec<HarnessView>,
     },
     Harness(Box<HarnessView>),
-    HarnessProgram {
-        program: Option<String>,
-    },
     // a program that was asked to stop, with the sessions that it waits for
     Stopping {
         sessions: u32,
     },
+    Executor(ExecutorView),
     Readiness {
         ready: bool,
         checks: Vec<ReadinessCheck>,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutorView {
+    // `running`, `draining` or `stopped`
+    pub state: String,
+    // `None` where no executor runs
+    pub version: Option<String>,
+    pub stopped_by_owner: bool,
+    pub sessions: Vec<ExecutorSession>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutorSession {
+    pub work: String,
+    pub step: String,
+    pub seconds: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,7 +373,7 @@ pub struct HarnessView {
     // `ready` or `held`, with the reason of a hold
     pub state: String,
     pub reason: Option<String>,
-    // the location named on the machine of the CLI, which the CLI asks its executor for
+    // the location named on the machine of the CLI, which the CLI looks up there
     pub program: Option<String>,
     pub session_limit: u32,
     pub session_limit_default: u32,

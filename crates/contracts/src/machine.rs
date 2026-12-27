@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::messages::{Asked, Failure, RepositoryCommit};
 
-// The opening of a connection has one form in both contracts, so its types serve both.
+// The opening of a connection has one form in both contracts, but for the `refuses_work` of the Machine contract, which a
+// welcome of the client contract leaves out. So its types serve both.
 typify::import_types!(
     schema = "schemas/machine/20.0.json",
     derives = [PartialEq, Eq],
@@ -105,6 +106,14 @@ pub enum Order {
     EndWork(EndOrder),
     // answered at once, also while a session runs
     ReadUnfinished(UnfinishedOrder),
+}
+
+impl Order {
+    // Whether an executor that drains or that the owner stopped does not take it. The cleanup of an ended work and a look
+    // at the files of an unfinished step are no new work.
+    pub fn is_new_work(&self) -> bool {
+        !matches!(self, Order::EndWork(_) | Order::ReadUnfinished(_))
+    }
 }
 
 // The files of steps an unfinished step left in the work folder on the executor.

@@ -4,7 +4,7 @@ mod interrupt;
 mod output;
 
 use std::fs;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::num::NonZeroU32;
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
@@ -12,8 +12,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use contracts::{
-    ClassEntry, Failure, Instance, Keep, Reply, RepositoryChoice, RepositorySetting, Request,
-    Response, SentFile, StatusView,
+    ClassEntry, ExecutorView, Failure, Instance, Keep, Reply, RepositoryChoice, RepositorySetting,
+    Request, Response, SentFile, StatusView, read_message,
 };
 
 use arguments::Arguments;
@@ -41,6 +41,7 @@ Entry points:
   factory work flow|harness <work> ...
 
   factory engine stop
+  factory executor stop|status|resume
 
 Every command takes --json. The commands that move a work take --wait.
 ";
@@ -55,9 +56,13 @@ enum Plan {
         work: String,
         directory: String,
     },
-    StopEngine {
+    // stops the `engine` or the `executor`
+    Stop {
+        program: &'static str,
         wait: bool,
     },
+    ShowExecutor,
+    ResumeExecutor,
 }
 
 // Why a command sent nothing: the owner wrote it wrong, or this program could not carry it out.
@@ -337,10 +342,23 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
         "engine" => {
             let action = arguments.word("stop")?;
             match action.as_str() {
-                "stop" => Plan::StopEngine {
+                "stop" => Plan::Stop {
+                    program: "engine",
                     wait: arguments.flag("--wait"),
                 },
                 other => return Err(format!("unknown action `engine {other}`").into()),
+            }
+        }
+        "executor" => {
+            let action = arguments.word("stop, status or resume")?;
+            match action.as_str() {
+                "stop" => Plan::Stop {
+                    program: "executor",
+                    wait: arguments.flag("--wait"),
+                },
+                "status" => Plan::ShowExecutor,
+                "resume" => Plan::ResumeExecutor,
+                other => return Err(format!("unknown action `executor {other}`").into()),
             }
         }
         "check" => send(Request::CheckReadiness, String::new()),
@@ -789,8 +807,24 @@ fn run(instance: &Instance, plan: Plan, json: bool) -> Result<ExitCode, Failure>
             }
             Ok(ExitCode::SUCCESS)
         }
-        Plan::StopEngine { wait } => {
-            stop_engine(instance, wait, json)?;
+        Plan::Stop { program, wait } => {
+            stop(instance, program, wait, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Plan::ShowExecutor => {
+            output::executor(&executor(instance)?, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Plan::ResumeExecutor => {
+            let resumed = "resumed the executor";
+            match client::exchange_if_it_runs(instance, Request::ResumeExecutor)? {
+                Some((reply, _)) => output::reply(&reply, resumed, json)?,
+                None => {
+                    contracts::end_stop_intent(&instance.state().map_err(client::local)?)?;
+                    let told = format!("{resumed}\nthe executor is not running");
+                    output::reply(&Reply::Done, &told, json)?;
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
         Plan::Send {
@@ -806,15 +840,11 @@ fn run(instance: &Instance, plan: Plan, json: bool) -> Result<ExitCode, Failure>
                 Reply::Harnesses { harnesses } if json => harnesses.as_mut_slice(),
                 _ => &mut [],
             };
-            for view in views {
-                let asked = Request::ShowHarnessProgram {
-                    harness: view.harness.clone(),
-                };
-                // no executor on this machine names no location, and one that hangs is waited for once
-                let Ok(Reply::HarnessProgram { program }) = client::send(instance, asked) else {
-                    break;
-                };
-                view.program = program;
+            if !views.is_empty() {
+                let state = instance.state().map_err(client::local)?;
+                for view in views {
+                    view.program = contracts::harness_program(&state, &view.harness);
+                }
             }
             let Some(work) = wait_for else {
                 output::reply(&reply, &done, json)?;
@@ -833,53 +863,54 @@ fn run(instance: &Instance, plan: Plan, json: bool) -> Result<ExitCode, Failure>
     }
 }
 
-// Asks the engine to stop and, with `wait`, waits until its program has exited. An object of JSON is written once, as
-// the command returns.
-fn stop_engine(instance: &Instance, wait: bool, json: bool) -> Result<(), Failure> {
-    let asked = client::exchange(instance, Request::StopEngine);
-    // an engine that another stop ended in this moment closes the connection with no reply
-    if let Err(failure) = &asked
-        && matches!(
-            failure.code.as_str(),
-            "engine-unreachable" | "connection-lost"
-        )
-        && contracts::unserved(&instance.channel_path().map_err(client::local)?)
-    {
-        return output::reply(&Reply::Done, "the engine is not running", json);
-    }
-    let (reply, connection) = asked?;
+// Asks the engine or the executor to stop and, with `wait`, waits until its program has exited. An object of JSON is
+// written once, as the command returns.
+fn stop(instance: &Instance, program: &str, wait: bool, json: bool) -> Result<(), Failure> {
+    let of_engine = program == "engine";
+    let request = match of_engine {
+        true => Request::StopEngine,
+        false => Request::StopExecutor,
+    };
+    let Some((reply, connection)) = client::exchange_if_it_runs(instance, request)? else {
+        if !of_engine {
+            // the next one takes no work either
+            contracts::keep_stop_intent(&instance.state().map_err(client::local)?)?;
+        }
+        let told = format!("the {program} is not running");
+        return output::reply(&Reply::Done, &told, json);
+    };
     let Reply::Stopping { sessions } = reply else {
         return Err(client::unexpected(&reply));
     };
     let interrupt = Interrupt::block();
     if !(wait && json) {
-        let ended = match sessions {
-            1 => "1 session has ended".into(),
-            _ => format!("{sessions} sessions have ended"),
+        let told = match (of_engine, sessions) {
+            (true, 1) => "the engine stops when 1 session has ended".into(),
+            (true, _) => format!("the engine stops when {sessions} sessions have ended"),
+            (false, 1) => "the executor drains: 1 session runs".into(),
+            (false, _) => format!("the executor drains: {sessions} sessions run"),
         };
-        output::reply(
-            &Reply::Done,
-            &format!("the engine stops when {ended}"),
-            json,
-        )?;
+        output::reply(&Reply::Done, &told, json)?;
     }
     if wait {
-        until_closed(connection, &interrupt)?;
-        output::reply(&Reply::Done, "stopped the engine", json)?;
+        until_closed(program, connection, &interrupt)?;
+        output::reply(&Reply::Done, &format!("stopped the {program}"), json)?;
     }
     Ok(())
 }
 
-// The engine leaves the connection of a stop to the end of its program, so this waits for that very program.
+// A program leaves the connection of a stop to its end, so this waits for that very program. An executor that is resumed
+// before its end refuses the stop on it.
 fn until_closed(
+    program: &str,
     mut connection: BufReader<UnixStream>,
     interrupt: &Interrupt,
 ) -> Result<(), Failure> {
     let look = Duration::from_millis(20);
     let limited = connection.get_ref().set_read_timeout(Some(look));
-    limited.map_err(|error| client::local(format!("cannot wait for the engine: {error}")))?;
-    while let Err(error) = connection.read(&mut [0])
-        // a command that the owner suspends and brings back is interrupted here, and the engine is there still
+    limited.map_err(|error| client::local(format!("cannot wait for the {program}: {error}")))?;
+    while let Err(error) = connection.fill_buf()
+        // a command that the owner suspends and brings back is interrupted here, and the program is there still
         && matches!(
             error.kind(),
             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
@@ -888,13 +919,35 @@ fn until_closed(
         if interrupt.came_within(Duration::ZERO) {
             return Err(Failure {
                 code: "wait-interrupted".into(),
-                description: "stopped waiting; the command was accepted and the engine stops once its sessions have ended".into(),
+                description: format!(
+                    "stopped waiting; the command was accepted and the {program} stops once its sessions have ended"
+                ),
                 retry_safe: false,
                 problems: Vec::new(),
             });
         }
     }
-    Ok(())
+    match read_message::<Response>(&mut connection) {
+        Ok(Response::Refused(failure)) => Err(failure),
+        _ => Ok(()),
+    }
+}
+
+// the state of the executor as it tells it itself, or as its state directory does where it does not run
+fn executor(instance: &Instance) -> Result<ExecutorView, Failure> {
+    match client::exchange_if_it_runs(instance, Request::ShowExecutor)? {
+        Some((Reply::Executor(view), _)) => Ok(view),
+        Some((reply, _)) => Err(client::unexpected(&reply)),
+        None => {
+            let state = instance.state().map_err(client::local)?;
+            Ok(ExecutorView {
+                state: "stopped".into(),
+                version: None,
+                stopped_by_owner: contracts::stopped_by_owner(&state),
+                sessions: Vec::new(),
+            })
+        }
+    }
 }
 
 fn export(directory: &str, path: &str, content: &[u8]) -> Result<(), Failure> {

@@ -1,6 +1,6 @@
 // The locations of the harness programs the owner names on this machine, kept in
-// `<state>/harness-programs/<harness>`, and the control channel, which names and shows them and asks for the readiness
-// check.
+// `<state>/harness-programs/<harness>`, and the control channel, which names them, asks for the readiness check and
+// stops, shows and resumes the executor.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -11,10 +11,12 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::drain::Drain;
 use crate::session::{CLAUDE_CODE, CODEX, STAND_IN};
 use crate::{Options, locks, readiness};
 use contracts::{
-    CLIENT, Failure, FieldProblem, Reply, Request, Response, read_message, write_message,
+    CLIENT, Failure, FieldProblem, Reply, Request, Response, harness_program, harness_program_file,
+    read_message, write_message,
 };
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
@@ -65,10 +67,6 @@ fn refused(code: &str, field: Option<&str>, description: &str) -> Failure {
             description: description.into(),
         }],
     }
-}
-
-fn file(state: &Path, harness: &str) -> PathBuf {
-    state.join("harness-programs").join(harness)
 }
 
 // Whether the directory holds the program also for an execution, which has the directory at another place and beside it
@@ -165,31 +163,21 @@ pub fn name(options: &Options, harness: &str, path: &str) -> Result<(), Failure>
             &contracts::escaped(&missing),
         )
     })?;
-    let target = file(&options.state, harness);
+    let target = harness_program_file(&options.state, harness);
     // two commands at once would write one draft
     let _location = locks::lock(&target);
-    let written = |error: io::Error| Failure {
-        code: "state-unwritable".into(),
-        description: format!("{}: {error}", target.display()),
-        retry_safe: false,
-        problems: Vec::new(),
-    };
+    let written = |error: io::Error| contracts::state_unwritable(&target, &error);
     fs::create_dir_all(target.with_file_name("")).map_err(written)?;
     let draft = target.with_extension("new");
     fs::write(&draft, format!("{path}\n")).map_err(written)?;
     fs::rename(&draft, &target).map_err(written)
 }
 
-pub fn named(state: &Path, harness: &str) -> Option<String> {
-    let text = fs::read_to_string(file(state, harness)).ok()?;
-    Some(text.strip_suffix('\n').unwrap_or(&text).to_string())
-}
-
 // The program of a session, resolved at every start so that a harness that updates itself
 // behind a link is found at its new place.
 pub fn located(options: &Options, harness: &str, program: Option<&str>) -> Result<PathBuf, String> {
     let names = names(harness).map_err(|failure| failure.description)?;
-    let location = named(&options.state, harness).ok_or_else(|| {
+    let location = harness_program(&options.state, harness).ok_or_else(|| {
         format!(
             "no location of the program of {harness} is named on this machine: name it with `factory harness program {harness} <path>`"
         )
@@ -213,7 +201,7 @@ pub fn checked(options: &Options) -> Vec<(String, (&'static str, String))> {
     let found = |harness: String| {
         // a draft that was left there has the name of no harness
         let names = names(&harness).ok()?;
-        let location = named(&options.state, &harness)?;
+        let location = harness_program(&options.state, &harness)?;
         let told = match (holds(options, Path::new(&location), &names, None), &names) {
             (Err(fault), _) => ("failed", fault),
             // shortcut: the directory alone is verified, with no version, as the configuration that names the program
@@ -291,26 +279,33 @@ fn version(harness: &str, names: &Names, location: PathBuf) -> io::Result<Option
     Ok(version.map(str::to_string))
 }
 
-pub fn serve(options: &Options, stream: UnixStream) -> io::Result<()> {
+pub fn serve(options: &Options, drain: &Drain, stream: UnixStream) -> io::Result<()> {
     let own = CLIENT.hello(crate::COMPONENT, crate::VERSION);
     let opened = contracts::greet(stream, "factory", &CLIENT, &own)?;
     let Some((mut reader, mut writer)) = opened else {
         return Ok(());
     };
     let invalid = |error: contracts::ChannelError| io::Error::other(error.to_string());
-    let response = match read_message::<Request>(&mut reader).map_err(invalid)? {
-        Request::NameHarnessProgram { harness, path } => match name(options, &harness, &path) {
-            Ok(()) => Response::Ok(Reply::Done),
+    let request = read_message::<Request>(&mut reader).map_err(invalid)?;
+    // the end of the executor waits for the answer
+    let _in_hand = drain.take();
+    let done = |done: Result<(), Failure>| match done {
+        Ok(()) => Response::Ok(Reply::Done),
+        Err(failure) => Response::Refused(failure),
+    };
+    let response = match request {
+        Request::NameHarnessProgram { harness, path } => done(name(options, &harness, &path)),
+        Request::CheckReadiness => Response::Ok(readiness::check(options, readiness::ANSWER)),
+        Request::StopExecutor => match drain.stop(writer.try_clone()?) {
+            Ok(sessions) => Response::Ok(Reply::Stopping { sessions }),
             Err(failure) => Response::Refused(failure),
         },
-        Request::ShowHarnessProgram { harness } => Response::Ok(Reply::HarnessProgram {
-            program: named(&options.state, &harness),
-        }),
-        Request::CheckReadiness => Response::Ok(readiness::check(options, readiness::ANSWER)),
+        Request::ShowExecutor => Response::Ok(Reply::Executor(drain.view())),
+        Request::ResumeExecutor => done(drain.resume()),
         _ => Response::Refused(refused(
             "wrong-channel",
             None,
-            "the control channel of the executor takes only the location of a harness program and the readiness check",
+            "the control channel of the executor takes only the location of a harness program, the readiness check, and the stop, the state and the resume of the executor",
         )),
     };
     write_message(&mut writer, &response)
@@ -515,7 +510,8 @@ mod tests {
         let mut hello = CLIENT.hello("factory", crate::VERSION);
         hello.protocol.major = 900;
         write_message(&mut client, &hello).unwrap();
-        serve(&crate::tests::options("control-protocol"), stream).unwrap();
+        let options = crate::tests::options("control-protocol");
+        serve(&options, &Drain::new(&options.state), stream).unwrap();
         let answer = read_message::<Greeting>(&mut BufReader::new(client)).unwrap();
         let Greeting::Refused(refusal) = answer else {
             panic!("{answer:?}");
@@ -538,7 +534,7 @@ mod tests {
                 });
             }
         });
-        let left = named(&options.state, "kilo").unwrap();
+        let left = harness_program(&options.state, "kilo").unwrap();
         assert!(locations.contains(&PathBuf::from(&left)), "{left}");
         fs::remove_dir_all(root).unwrap();
     }

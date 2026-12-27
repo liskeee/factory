@@ -5,13 +5,18 @@ mod machine;
 mod messages;
 mod program;
 mod schema;
+mod state;
 
 pub use channel::{
-    ChannelError, bind_private, connect, greet, hosting_token, log, login_token, read_message,
-    unserved, write_message,
+    ChannelError, bind_private, connect, connect_for_work, greet, greet_for_work, hosting_token,
+    log, login_token, read_message, unserved, write_message,
 };
 pub use instance::Instance;
 pub use machine::*;
 pub use messages::*;
 pub use program::{end_asked, end_signal, serve_each};
 pub use schema::{CLIENT, Contract, MACHINE};
+pub use state::{
+    EXECUTOR_DRAINING, EXECUTOR_STOPPED, end_stop_intent, harness_program, harness_program_file,
+    keep_stop_intent, no_new_work, state_unwritable, stopped_by_owner,
+};
