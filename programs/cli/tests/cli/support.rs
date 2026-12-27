@@ -1069,6 +1069,8 @@ impl Factory {
             .env("PATH", format!("{}:{machine}", self.path("bin").display()))
             // no login of `gh` unless a scenario names the machine's own: no scenario reaches the hosting by chance
             .env("GH_CONFIG_DIR", self.path("gh"))
+            // else it sends its telemetry, and writes into the state directory after the scenario has removed it
+            .env("GH_TELEMETRY", "0")
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
             .env_remove("DBUS_SESSION_BUS_ADDRESS");
