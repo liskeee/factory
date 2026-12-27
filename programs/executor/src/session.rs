@@ -455,13 +455,11 @@ fn acp_harness<'a>(
     Ok(Harness::Acp(Box::new(configuration), release, home.into()))
 }
 
-// The global Git identity of the machine, read before every session and recorded nowhere. The error is that of a Git
-// that told nothing, so that no owner is asked to set an identity that may be there.
+// The global Git identity of the machine as a commit carries it, read before every session and recorded nowhere. The
+// error is that of a Git that told nothing, so that no owner is asked to set an identity that may be there.
 pub fn identity(limit: Duration) -> Result<Option<(String, String)>, String> {
-    let read = |key: &str| {
-        let mut git = Command::new("git");
-        git.args(["config", "--global", "--get", key]);
-        let output = match sandbox::run_unisolated_within(&mut git, limit) {
+    let told = |git: &mut Command| {
+        let output = match sandbox::run_unisolated_within(git, limit) {
             Ok(output) => output,
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                 return Err(format!("cannot be read: `git` gave {error}"));
@@ -474,7 +472,23 @@ pub fn identity(limit: Duration) -> Result<Option<(String, String)>, String> {
             output.status.success() && !value.is_empty() && !value.contains(char::is_control);
         Ok(plain.then(|| value.to_string()))
     };
-    Ok(read("user.name")?.zip(read("user.email")?))
+    let read = |key: &str| told(Command::new("git").args(["config", "--global", "--get", key]));
+    let Some((name, email)) = read("user.name")?.zip(read("user.email")?) else {
+        return Ok(None);
+    };
+    // Git leaves out the angle brackets in both and such marks as quotes and commas at their ends, and the commits of a
+    // session are compared with what this gives. So the Git that a session has tells it: `<name> <<address>> <time>`.
+    let written = told(
+        Command::new(repositories::GIT)
+            .args(["var", "GIT_AUTHOR_IDENT"])
+            .envs(repositories::GIT_ENVIRONMENT)
+            .envs([("GIT_AUTHOR_NAME", name), ("GIT_AUTHOR_EMAIL", email)]),
+    )?;
+    Ok(written.and_then(|written| {
+        let (name, rest) = written.split_once(" <")?;
+        let (email, _) = rest.split_once('>')?;
+        (!email.is_empty()).then(|| (name.to_string(), email.to_string()))
+    }))
 }
 
 // Installs with mise, on the host and into a directory of the factory's own, what is not there
@@ -501,18 +515,19 @@ pub fn toolchains(
             _ => return Err(failed("it is no name@version")),
         };
         let place = data.join("installs").join(name).join(version);
+        let hold = |place: &Path| {
+            locks::lock_unless(place, || engine.gave_up())
+                .ok_or_else(|| failed("the engine gave up its order"))
+        };
         // mise makes `bin` before it is done, so a version that another work installs now is waited for, and one whose
         // install did not end well has this file beside it
-        let _version = locks::lock(&place);
+        let _version = hold(&place)?;
         let unfinished = state.join("installing").join(toolchain);
         let unwritable = |error: io::Error| failed(&format!("{}: {error}", unfinished.display()));
         if unfinished.exists() || !place.join("bin").is_dir() {
             // shortcut: an install has no time limit, and one that stalls holds every work that misses a version for
             // good; give it a time limit once an install is seen to stall
-            let _installs = locks::lock(&data);
-            if engine.gave_up() {
-                return Err(failed("the engine gave up its order"));
-            }
+            let _installs = hold(&data)?;
             fs::create_dir_all(state.join("installing"))
                 .and_then(|()| File::create(&unfinished))
                 .map_err(unwritable)?;
@@ -731,6 +746,7 @@ fn run_session(
         skill: order.skill.as_deref(),
         skill_delivery,
         repositories: &repositories,
+        branch: &order.branch,
         result_file: Path::new(RESULT_FILE),
         interrupted,
         kept,
@@ -1728,6 +1744,32 @@ exit 1
     }
 
     #[test]
+    fn the_commit_identity_is_the_configured_one_in_the_form_in_which_git_writes_it() {
+        let state = crate::tests::options("written-identity").state;
+        if std::env::var_os("FACTORY_TEST_ONCE_MORE").is_none() {
+            fs::create_dir_all(&state).unwrap();
+            let test = "session::tests::the_commit_identity_is_the_configured_one_in_the_form_in_which_git_writes_it";
+            crate::tests::once_more(&state, test);
+            return fs::remove_dir_all(&state).unwrap();
+        }
+        let jan = Some(("Jan Kowalski".to_string(), "jan@example.org".to_string()));
+        for (name, email, written) in [
+            ("Jan Kowalski", "jan@example.org", &jan),
+            ("Jan Kowalski", "<jan@example.org>", &jan),
+            (r#"\"Jan Kowalski\","#, "jan@example.org", &jan),
+            // nothing is left of it
+            (r#"\",\""#, "jan@example.org", &None),
+            ("Jan Kowalski", "<>", &None),
+        ] {
+            // the global configuration of this process
+            let configured = format!("[user]\nname = {name}\nemail = {email}\n");
+            fs::write("gitconfig", configured).unwrap();
+            let read = identity(readiness::ANSWER).unwrap();
+            assert_eq!(&read, written, "{name} {email}");
+        }
+    }
+
+    #[test]
     fn an_install_holds_its_version_and_every_other_install_and_no_installed_version() {
         let test = "an_install_holds_its_version_and_every_other_install_and_no_installed_version";
         let Some(state) = with_mise(test) else {
@@ -1810,6 +1852,26 @@ exit 1
             ]
         );
         assert_eq!(fs::read_to_string(state.join("ran")).unwrap(), "node@1.0\n");
+    }
+
+    #[test]
+    fn an_order_that_is_given_up_waits_for_no_install_of_another_work() {
+        let state = crate::tests::options("install-held").state;
+        let data = state.join("toolchains");
+        // the other work installs the same version, or another one
+        for place in [data.join("installs/rust/1.0"), data] {
+            let _installs = locks::lock(&place);
+            let (engine, connection) = UnixStream::pair().unwrap();
+            let watch = EngineWatch::start(&connection).unwrap();
+            let (state, (says, heard)) = (state.clone(), mpsc::channel());
+            thread::spawn(move || says.send(toolchains(&state, &["rust@1.0".into()], &watch)));
+            let early = heard.recv_timeout(Duration::from_millis(200));
+            assert!(early.is_err(), "it did not wait: {early:?}");
+            drop(engine);
+            let given_up = ("rust@1.0".into(), "the engine gave up its order".into());
+            let told = heard.recv_timeout(Duration::from_secs(5));
+            assert_eq!(told, Ok(Err(given_up)), "{}", place.display());
+        }
     }
 
     #[test]

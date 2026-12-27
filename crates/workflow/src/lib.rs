@@ -841,15 +841,18 @@ impl<S: Store> Factory<S> {
                     continue;
                 }
                 match project.repository(&choice.name) {
-                    Some(repository) => repositories.push(WorkRepository {
-                        name: choice.name.clone(),
-                        writable: choice.writable,
-                        address: repository.address.clone(),
-                        base: choice
-                            .base
-                            .clone()
-                            .unwrap_or_else(|| repository.base.clone()),
-                    }),
+                    Some(repository) => {
+                        let base = choice.base.as_ref().unwrap_or(&repository.base);
+                        if let Some(fault) = base_fault(base) {
+                            problem("base-invalid", "repositories", fault);
+                        }
+                        repositories.push(WorkRepository {
+                            name: choice.name.clone(),
+                            writable: choice.writable,
+                            address: repository.address.clone(),
+                            base: base.clone(),
+                        });
+                    }
                     None => problem(
                         "unknown-repository",
                         "repositories",
@@ -2156,6 +2159,27 @@ fn component(word: &str) -> bool {
     !["", ".", ".."].contains(&word) && !word.contains('/') && !word.contains(char::is_control)
 }
 
+// Whether Git takes the name for a branch, by the rules of `git check-ref-format --branch`, as the executor asks again
+// before the name reaches its Git.
+pub fn branch_name(name: &str) -> bool {
+    let part = |part: &str| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock");
+    name.split('/').all(part)
+        && !name.starts_with('-')
+        && !name.ends_with('.')
+        && name != "HEAD"
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.contains(|letter: char| letter.is_control() || " ~^:?*[\\".contains(letter))
+}
+
+// The fault of a base that no repository can have, which would come back at every preparation of a work.
+fn base_fault(base: &str) -> Option<String> {
+    (!branch_name(base)).then(|| {
+        let shown = base.escape_debug();
+        format!("the base `{shown}` is no name that Git takes for a branch")
+    })
+}
+
 // Every fault of the data of a project at once, as the engine refuses them.
 fn project_problems(data: &ProjectData) -> Vec<Problem> {
     let mut problems = Vec::new();
@@ -2216,6 +2240,9 @@ fn project_problems(data: &ProjectData) -> Vec<Problem> {
                     repository.address
                 ),
             );
+        }
+        if let Some(fault) = base_fault(&repository.base) {
+            problem("base-invalid", "repositories", fault);
         }
     }
     for word in &data.forbidden {
@@ -2482,6 +2509,31 @@ mod tests {
             state.works.iter().map(waits).collect(),
             next.map(|(work, _)| work.id.as_str()),
         )
+    }
+
+    #[test]
+    fn a_branch_has_a_name_that_git_takes() {
+        // as `git check-ref-format --branch` says of each
+        for name in [
+            "main",
+            "release/1.0+build",
+            "fix#12",
+            "release@2",
+            "główna",
+            "@",
+            "a./-b",
+            "refs/heads/HEAD",
+            "a\"'`$(b);{c}|<d>&%2e!,=]",
+        ] {
+            assert!(branch_name(name), "{name:?}");
+        }
+        for name in [
+            "", "HEAD", "-f", "/a", "a/", "a//b", "a/.b", "a..b", "a.", "a.lock", "a.lock/b",
+            "a@{1}", "a b", "main ", "a\tb", "a\u{7f}b", "a~1", "a^", "a:b", "a?", "a*", "a[",
+            "a\\b",
+        ] {
+            assert!(!branch_name(name), "{name:?}");
+        }
     }
 
     #[test]

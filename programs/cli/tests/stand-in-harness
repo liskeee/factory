@@ -4,7 +4,7 @@ message=$1
 folder=$(sed -n 's/^Work folder: //p' <<<"$message")
 result=$(sed -n 's/^Result file: //p' <<<"$message")
 repository() {
-    sed -n "s/^Repository $1 ([a-z-]*): //p" <<<"$message"
+    sed -n "s/^Repository $1 ([^)]*): //p" <<<"$message"
 }
 scenes=$STAND_IN_SCENES
 # a work with a directory of its own takes its scenes there, where only its own sessions count

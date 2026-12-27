@@ -164,10 +164,30 @@ impl WorkClone {
 
     pub fn put_back(&self, branch: &str, commit: &str) -> io::Result<()> {
         let commit = object_id(commit)?;
-        self.git(
-            Access::Write,
-            &["checkout", "--quiet", "--force", "-B", branch, &commit],
-        )?;
+        end_in_progress(&self.path.join(".git"))?;
+        let checkout = ["checkout", "--quiet", "--force", "-B", branch, &commit];
+        self.git(Access::Write, &checkout)?;
+        // The checkout passes over a file that a session marked skip-worktree (`S`), by hand or with a sparse checkout,
+        // whose patterns take files away again at a later merge. What ends both runs only where there is one: it leaves
+        // the extension `worktreeConfig` in the configuration, for which some programs refuse to read the clone.
+        // shortcut: the names of some 600,000 files are more than an execution may print, which fails the put back;
+        // read them as they come once a repository is that large
+        let sparse = [
+            "config",
+            "--type=bool",
+            "--default=false",
+            "--get",
+            "core.sparseCheckout",
+        ];
+        if self.git(Access::Read, &sparse)?.trim() == "true"
+            || self
+                .git(Access::Read, &["ls-files", "-t"])?
+                .lines()
+                .any(|file| file.starts_with("S "))
+        {
+            self.git(Access::Write, &["sparse-checkout", "disable"])?;
+            self.git(Access::Write, &checkout)?;
+        }
         self.remove_untracked()?;
         // a handover takes the whole history, of which the checkout reads the last commit alone, and that of the base
         // where the session merged it
@@ -255,7 +275,7 @@ impl WorkClone {
 
     // A commit of the session under another author or committer than `identity`, read where no
     // session writes. Only the commits the start does not reach and the origin does not hold
-    // count, so the commits of a base branch brought in by a merge are not checked. Git works in
+    // count, so the commits of a base branch or a tag brought in by a merge are not checked. Git works in
     // the origin, whose heads may have moved past the ones that the clone took.
     pub fn foreign_commit(
         &self,
@@ -275,6 +295,7 @@ impl WorkClone {
                 // behind the two ids, which must be there; the refresh for another work may take a head away meanwhile
                 "--ignore-missing",
                 "--branches",
+                "--tags",
             ],
         )?;
         Ok(made.lines().find_map(|line| {
@@ -652,6 +673,25 @@ pub fn remove_locks(git: &Path) {
     }
 }
 
+// Ends the rebase, the sequence of picks and the bisect that a session left in progress in a Git directory. A checkout
+// ends a merge alone, and `git rebase --abort` would bring back the commits that are dropped. No link is followed here
+// either, and what is no directory is told by the next Git.
+fn end_in_progress(git: &Path) -> io::Result<()> {
+    if !git.symlink_metadata().is_ok_and(|found| found.is_dir()) {
+        return Ok(());
+    }
+    for entry in fs::read_dir(git)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if ["rebase-merge", "rebase-apply", "sequencer"].contains(&name.as_str())
+            || name.starts_with("BISECT_")
+        {
+            sandbox::remove_tree(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 // What is no directory at the paths and below them. No link is followed, also not one in place of a path itself.
 fn files(mut paths: Vec<PathBuf>) -> impl Iterator<Item = (PathBuf, fs::Metadata)> {
     std::iter::from_fn(move || {
@@ -1007,7 +1047,113 @@ mod tests {
     }
 
     #[test]
-    fn the_commits_of_a_base_that_a_session_merged_are_not_its_own_also_once_the_origin_moved_on() {
+    fn what_a_dropped_session_had_in_progress_ends_with_the_put_back_and_brings_no_commit_back() {
+        let Some(root) = root("in-progress") else {
+            return;
+        };
+        let origin = origin(&root);
+        let clone = clone_of(&origin, &root);
+        let start = base_head(&origin, "main", LIMIT).unwrap().unwrap();
+        let git = |arguments: &[&str]| host_git(clone.path(), arguments);
+        let commit = |branch: &str, message: &str| {
+            fs::write(clone.path().join("readme.md"), message).unwrap();
+            commit_all(clone.path(), message);
+            clone.branch_commit(branch).unwrap()
+        };
+        clone.put_back("other", &start).unwrap();
+        commit("other", "other");
+        clone.put_back("factory/w1", &start).unwrap();
+        let (one, two) = (commit("factory/w1", "one"), commit("factory/w1", "two"));
+        let place = clone.path().join(".git");
+        for (state, arguments) in [
+            ("rebase-merge", &["rebase", "--exec", "false", &start][..]),
+            ("rebase-apply", &["rebase", "--apply", "other"]),
+            ("sequencer", &["cherry-pick", &one, &two]),
+            ("BISECT_LOG", &["bisect", "start", &two, &start]),
+        ] {
+            git(&["reset", "--quiet", "--hard", &two]).unwrap();
+            // each but the last ends with an error where it stops in the middle
+            let _ = git(arguments);
+            assert!(place.join(state).exists(), "{state}");
+            clone.put_back("factory/w1", &start).unwrap();
+            assert!(!place.join(state).exists(), "{state} stayed");
+            assert!(git(&["rebase", "--abort"]).is_err(), "{state}");
+            assert_eq!(clone.branch_commit("factory/w1").unwrap(), start);
+        }
+
+        // a session may leave a link in such a place, and in that of the whole Git directory
+        let outside = root.join("outside");
+        fs::create_dir_all(outside.join("rebase-merge")).unwrap();
+        let link = |to: &Path, at: &Path| std::os::unix::fs::symlink(to, at).unwrap();
+        link(&outside, &place.join("rebase-merge"));
+        clone.put_back("factory/w1", &start).unwrap();
+        assert!(place.join("rebase-merge").symlink_metadata().is_err());
+        fs::rename(&place, root.join("away")).unwrap();
+        link(&outside, &place);
+        assert!(clone.put_back("factory/w1", &start).is_err());
+        assert!(outside.join("rebase-merge").exists(), "a link was followed");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_put_back_gives_the_files_that_a_session_hid_from_git_and_ends_its_sparse_checkout() {
+        let Some(root) = root("sparse") else {
+            return;
+        };
+        let origin = origin(&root);
+        for file in ["src/main", "docs/guide"] {
+            fs::create_dir_all(origin.join(file).parent().unwrap()).unwrap();
+            fs::write(origin.join(file), "base\n").unwrap();
+        }
+        commit_all(&origin, "directories");
+        let clone = clone_of(&origin, &root);
+        let start = base_head(&origin, "main", LIMIT).unwrap().unwrap();
+        let git = |arguments: &[&str]| host_git(clone.path(), arguments);
+        let guide = clone.path().join("docs/guide");
+        let put_back = || {
+            clone.put_back("factory/w1", &start).unwrap();
+            assert_eq!(fs::read_to_string(&guide).unwrap(), "base\n");
+            // Git tells an entry that it passes over by another letter
+            assert!(!git(&["ls-files", "-t"]).unwrap().contains("S "));
+            assert!(git(&["sparse-checkout", "list"]).is_err(), "still sparse");
+        };
+        put_back();
+        // a session may leave a link to the patterns of another repository
+        let (info, other) = (clone.path().join(".git/info"), root.join("other"));
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("sparse-checkout"), "src\n").unwrap();
+        fs::remove_dir_all(&info).unwrap();
+        std::os::unix::fs::symlink(&other, &info).unwrap();
+        put_back();
+        // the end of a sparse checkout leaves this behind, which some programs that read a repository refuse
+        let own_settings = clone.path().join(".git/config.worktree");
+        assert!(!own_settings.exists());
+        fs::remove_file(&info).unwrap();
+        fs::create_dir(&info).unwrap();
+
+        git(&["update-index", "--skip-worktree", "docs/guide"]).unwrap();
+        fs::write(&guide, "hidden\n").unwrap();
+        put_back();
+
+        git(&["sparse-checkout", "set", "src"]).unwrap();
+        assert!(!guide.exists());
+        put_back();
+
+        // Git marks no file that a merge left in conflict, and a later merge would take it away
+        for branch in ["other", "factory/w1"] {
+            clone.put_back(branch, &start).unwrap();
+            fs::write(&guide, branch).unwrap();
+            commit_all(clone.path(), branch);
+        }
+        git(&["sparse-checkout", "set", "src"]).unwrap();
+        assert!(git(&["merge", "other"]).is_err());
+        put_back();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_commits_of_a_base_or_a_tag_that_a_session_merged_are_not_its_own_also_once_the_origin_moved_on()
+     {
         let Some(root) = root("merged-base") else {
             return;
         };
@@ -1019,11 +1165,30 @@ mod tests {
             host_git(directory, &commit).unwrap();
         };
         commit_as(&origin, "colleague");
+        // a hotfix that was pushed as a tag alone, beside a tag that names no commit
+        for arguments in [
+            &["checkout", "--quiet", "--detach"][..],
+            &[
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "--author=hotfix <hotfix@localhost>",
+                "-m",
+                "hotfix",
+            ],
+            &["tag", "v1.0.1"],
+            &["tag", "notes", "HEAD:readme.md"],
+            &["checkout", "--quiet", "main"],
+        ] {
+            host_git(&origin, arguments).unwrap();
+        }
         let clone = clone_of(&origin, &root);
         clone.put_back("factory/w1", &start).unwrap();
         commit_as(clone.path(), "test");
-        let merge = ["merge", "--quiet", "--no-edit", "origin/main"];
-        host_git(clone.path(), &merge).unwrap();
+        for merged in ["origin/main", "v1.0.1"] {
+            let merge = ["merge", "--quiet", "--no-edit", merged];
+            host_git(clone.path(), &merge).unwrap();
+        }
         // the refresh for another work, or for a fresh start of this one, brings a head this clone did not take
         commit_as(&origin, "colleague");
 

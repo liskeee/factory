@@ -266,6 +266,51 @@ fn a_project_takes_a_repository_named_by_one_plain_path_component_alone() {
 }
 
 #[test]
+fn a_base_has_a_name_that_git_takes_for_a_branch_in_a_project_and_in_a_filing() {
+    let factory = Factory::start("project-bases");
+    let flow = "flow quick\nrounds 1\nsession Build class=fast\n";
+    factory.write("quick.flow", flow);
+    factory.ok(&["flow", "add", "quick.flow"]);
+    let api = "api=github:owner/api";
+    let add = ["project", "add", "bookshop", "--repository", api, "--base"];
+    factory.ok(&[&add[..], &["release/1.0+build"]].concat());
+    let set = ["project", "repository", "bookshop", api, "--base"];
+    for base in ["fix#12", "release@2", "główna"] {
+        factory.ok(&[&set[..], &[base]].concat());
+    }
+    let shown = factory.ok(&["project", "show", "bookshop"]);
+    assert!(
+        shown.contains(" api github:owner/api, base główna, "),
+        "{shown}"
+    );
+    let file = ["work", "file", "bookshop", "--flow", "quick"];
+    let file = [&file[..], &["--harness", "stand-in", "A request."]].concat();
+    for (base, shown) in [
+        ("main ", "main "),
+        ("", ""),
+        ("release/../main", "release/../main"),
+        ("main\n", "main\\n"),
+    ] {
+        let problem = format!("the base `{shown}` is no name that Git takes for a branch");
+        let refusal = format!(
+            "factory: refused (base-invalid): {problem}\n  repositories: {problem} (base-invalid)\n"
+        );
+        let mut other = add;
+        other[2] = "other";
+        let chosen = format!("api={base}");
+        for command in [
+            [&other[..], &[base]].concat(),
+            [&set[..], &[base]].concat(),
+            [&file[..], &["--repository", &chosen]].concat(),
+        ] {
+            let run = factory.run(&command);
+            assert_eq!(run.status, 1, "{command:?}: {}", run.stdout);
+            assert_eq!(run.stderr, refusal);
+        }
+    }
+}
+
+#[test]
 fn a_project_is_named_by_one_plain_path_component_alone() {
     let factory = Factory::start("project-names");
     let add = |name: &str, repository: &str| {

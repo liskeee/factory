@@ -191,10 +191,9 @@ fn heads(
             )));
         }
         // no other order is in the mirror until its head is read, and this one is in one mirror at a time
-        let _mirror = locks::lock(&mirror);
-        if engine.gave_up() {
+        let Some(_mirror) = locks::lock_unless(&mirror, || engine.gave_up()) else {
             return Err(other("the engine gave up the preparation".into()));
-        }
+        };
         let fetched = repositories::mirror(
             &mirror,
             &remote,
@@ -519,15 +518,17 @@ fn slug(text: &str) -> bool {
     matches!((parts.next(), parts.next(), parts.next()), (Some(owner), Some(name), None) if single(owner).is_ok() && single(name).is_ok())
 }
 
-pub fn branch(text: &str) -> bool {
-    !text.is_empty()
-        && !text.starts_with(['/', '-', '.'])
-        && !text.ends_with(['/', '.'])
-        && !text.contains("..")
-        && !text.contains("//")
-        && text
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_./".contains(&byte))
+// Whether Git takes the name for a branch, by the rules of `git check-ref-format --branch`, as the engine asks of each
+// base that it takes.
+pub fn branch(name: &str) -> bool {
+    let part = |part: &str| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock");
+    name.split('/').all(part)
+        && !name.starts_with('-')
+        && !name.ends_with('.')
+        && name != "HEAD"
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.contains(|letter: char| letter.is_control() || " ~^:?*[\\".contains(letter))
 }
 
 #[cfg(test)]
@@ -931,13 +932,44 @@ mod tests {
     }
 
     #[test]
+    fn a_preparation_that_is_given_up_waits_for_no_mirror_that_another_order_refreshes() {
+        let options = crate::tests::options("mirror-held");
+        let address = "github:owner/api";
+        let order = PrepareWork {
+            repositories: vec![RepositoryToPrepare {
+                name: "api".into(),
+                address: address.into(),
+                base: Some("main".into()),
+            }],
+            ..prepared(1)
+        };
+        // for as long as this test runs
+        let _refreshed = locks::lock(&mirror_of(&options.state, address).unwrap().0);
+        let (engine, connection) = UnixStream::pair().unwrap();
+        let watch = EngineWatch::start(&connection).unwrap();
+        let state = options.state.clone();
+        let (says, heard) = mpsc::channel();
+        thread::spawn(move || says.send(super::heads(&options, &order, &watch)));
+        let early = heard.recv_timeout(Duration::from_millis(200));
+        assert!(early.is_err(), "it did not wait: {early:?}");
+        drop(engine);
+        let given_up = (
+            "executor-failed",
+            "the engine gave up the preparation".into(),
+        );
+        let told = heard.recv_timeout(Duration::from_secs(5));
+        assert_eq!(told, Ok(Err(given_up)));
+        fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
     fn a_branch_that_is_gone_refuses_a_preparation_only_where_the_order_names_it_as_a_base() {
         if !sandbox::available() {
             eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
             return;
         }
         let options = crate::tests::options("base-gone");
-        crate::tests::mirror(&options);
+        let mirror = crate::tests::mirror(&options);
         let heads = |base: Option<&str>| {
             let order = PrepareWork {
                 order: PrepareWorkOrder::PrepareWork,
@@ -960,6 +992,14 @@ mod tests {
             cause: "the repository api has no branch gone".into(),
         };
         assert_eq!(heads(Some("gone")), Err(PrepareReport::Stopped { stop }));
+        // a name may hold more than letters and digits
+        for base in ["release/1.0+build", "fix#12", "release@2", "główna"] {
+            let made = format!("git branch '{base}' && git rev-parse '{base}'");
+            let commit = crate::tests::shell(&mirror, &made).trim().into();
+            let repository = "api".into();
+            let head = RepositoryCommit { repository, commit };
+            assert_eq!(heads(Some(base)), Ok(vec![head]), "{base}");
+        }
         fs::remove_dir_all(&options.state).unwrap();
     }
 
@@ -1060,10 +1100,47 @@ mod tests {
         assert!(slug("owner/repo.name"));
         assert!(!slug("owner/repo/extra"));
         assert!(!slug("../repo"));
-        assert!(branch("factory/main/w1"));
-        assert!(!branch("factory/../main"));
-        assert!(!branch("-f"));
-        assert!(!branch("a b"));
+        // Git itself says of each whether it takes it
+        for name in [
+            "factory/main/w1",
+            "release/1.0+build",
+            "fix#12",
+            "release@2",
+            "główna",
+            "@",
+            "a./-b",
+            "refs/heads/HEAD",
+            "a\"'`$(b);{c}|<d>&%2e!,=]",
+            "",
+            "HEAD",
+            "-f",
+            "/a",
+            "a/",
+            "a//b",
+            "a/.b",
+            "a..b",
+            "a.",
+            "a.lock",
+            "a.lock/b",
+            "a@{1}",
+            "a b",
+            "main ",
+            "a\tb",
+            "a\nb",
+            "a\u{7f}b",
+            "a~1",
+            "a^",
+            "a:b",
+            "a?",
+            "a*",
+            "a[",
+            "a\\b",
+        ] {
+            let mut git = Command::new(repositories::GIT);
+            git.args(["check-ref-format", "--branch", name]);
+            let taken = git.output().unwrap().status.success();
+            assert_eq!(branch(name), taken, "{name:?}");
+        }
     }
 
     #[test]

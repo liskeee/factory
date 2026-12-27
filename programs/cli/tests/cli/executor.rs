@@ -293,7 +293,7 @@ printf '{"verdict":"passed"}' > "$result"
         "\nNote of this step: Keep the plan to one page.\n",
         "Skill: writing-plans",
         "inputs/instructions/api.md",
-        "Repository api (write): ",
+        "Repository api (write, only commits on the branch factory/main/w1 pass): ",
         "Repository web (read-only): ",
         "only committed work passes",
         "If you cannot do what the step asks, do not pass it: end with a question to the owner and say what stopped you.",
@@ -2267,6 +2267,9 @@ fn a_session_gets_its_toolchains_and_kept_cache_and_commits_only_as_the_machine(
     let Some(factory) = Factory::start_processes("executor-toolchains") else {
         return;
     };
+    // Git takes the address so and writes it into a commit without the brackets
+    let identity = "[user]\n\tname = owner\n\temail = <owner@localhost>\n";
+    factory.write("gitconfig", identity);
     set_up(&factory);
     factory.ok(&["project", "toolchains", "bookshop", "fake@1.0"]);
     // an installed toolchain, so that mise is not asked

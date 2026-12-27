@@ -612,18 +612,7 @@ fn checked(repository: &HostedRepository) -> Result<Checked, HostingError> {
         .filter(|(owner, name)| part(owner) && part(name))
         .ok_or_else(|| refused("address"))?;
     let branch = &repository.branch;
-    let ref_name = !branch.is_empty()
-        && !branch.starts_with(['/', '-', '.'])
-        && !branch.ends_with(['/', '.'])
-        && !branch.ends_with(".lock")
-        && !branch.contains("..")
-        && !branch.contains("//")
-        && !branch.contains("@{")
-        && branch.split('/').all(|segment| !segment.starts_with('.'))
-        && branch
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_./".contains(&byte));
-    if !ref_name {
+    if !workflow::branch_name(branch) {
         return Err(refused("branch"));
     }
     Ok(Checked {
@@ -1127,20 +1116,13 @@ mod tests {
         assert_eq!(plain.slug, "owner/api.rs");
         assert_eq!(plain.branch, "factory/run-1-w1");
         assert_eq!(encoded("owner:factory/w1"), "owner%3Afactory%2Fw1");
+        let odd = checked(&hosted("owner/api", "fix#12/a&state=x%2e+ż")).unwrap();
+        assert_eq!(odd.branch, "fix%2312/a%26state%3Dx%252e%2B%C5%BC");
         for slug in ["owner", "owner/api/x", "../api", "owner/a?b", "owner/a b"] {
             assert!(checked(&hosted(slug, "factory/w1")).is_err(), "{slug}");
         }
         for branch in [
-            "",
-            "-x",
-            "a..b",
-            "a//b",
-            "a/.b",
-            "a.lock",
-            "a@{1",
-            "a?b",
-            "a&state=x",
-            "a b",
+            "", "-x", "a..b", "a//b", "a/.b", "a.lock", "a@{1", "a?b", "a b",
         ] {
             assert!(checked(&hosted("owner/api", branch)).is_err(), "{branch}");
         }
