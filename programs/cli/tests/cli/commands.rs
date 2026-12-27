@@ -115,7 +115,7 @@ fn a_usage_error_with_json_is_one_failure_on_standard_output() {
     let [stdout, stderr] = factory(&["work", "shout", "--json"]);
     assert_eq!(
         stdout,
-        "{\"refused\":{\"code\":\"usage\",\"description\":\"unknown action `work shout`\",\"retry_safe\":false,\"problems\":[]}}\n"
+        "{\"refused\":{\"code\":\"usage\",\"description\":\"unknown action `work shout`\",\"problems\":[],\"retry_safe\":false}}\n"
     );
     assert_eq!(stderr, "");
     let [stdout, stderr] = factory(&["work", "shout"]);
@@ -160,7 +160,7 @@ fn an_argument_that_is_not_utf_8_is_a_usage_error() {
     let [stdout, stderr] = run(&["--json"]);
     assert_eq!(
         stdout,
-        "{\"refused\":{\"code\":\"usage\",\"description\":\"the argument `raport-\u{fffd}.txt` is not UTF-8\",\"retry_safe\":false,\"problems\":[]}}\n"
+        "{\"refused\":{\"code\":\"usage\",\"description\":\"the argument `raport-\u{fffd}.txt` is not UTF-8\",\"problems\":[],\"retry_safe\":false}}\n"
     );
     assert_eq!(stderr, "");
 }
@@ -374,7 +374,7 @@ fn the_works_are_listed_in_the_order_of_filing_and_the_ended_ones_only_with_all(
     let json = factory.ok(&["work", "list", "--project", "client", "--json"]);
     assert_eq!(
         json,
-        "{\"ok\":{\"reply\":\"works\",\"works\":[{\"work\":\"w3\",\"project\":\"client\",\"flow\":\"one\",\"harness\":\"stand-in\",\"parent\":null,\"status\":{\"state\":\"waiting-answer\",\"step\":\"Build\",\"questions\":[{\"question\":\"Which?\",\"recommendation\":\"this one\"}]}}]}}\n"
+        "{\"ok\":{\"reply\":\"works\",\"works\":[{\"flow\":\"one\",\"harness\":\"stand-in\",\"parent\":null,\"project\":\"client\",\"status\":{\"questions\":[{\"question\":\"Which?\",\"recommendation\":\"this one\"}],\"state\":\"waiting-answer\",\"step\":\"Build\"},\"work\":\"w3\"}]}}\n"
     );
     for line in [
         &["work", "list", "--project", "clinet"][..],
@@ -397,7 +397,7 @@ fn the_works_are_listed_in_the_order_of_filing_and_the_ended_ones_only_with_all(
 
     assert_eq!(
         factory.ok(&["work", "read", "w1", "steps/plan.md", "--json"]),
-        "{\"ok\":{\"reply\":\"content\",\"content\":\"cGxhbgo=\"}}\n"
+        "{\"ok\":{\"content\":\"cGxhbgo=\",\"reply\":\"content\"}}\n"
     );
     let exported: serde_json::Value =
         serde_json::from_str(&factory.ok(&["work", "export", "w1", "out", "--json"])).unwrap();

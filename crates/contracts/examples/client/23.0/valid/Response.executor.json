@@ -1,0 +1,1 @@
+{"ok": {"reply": "executor", "executor": {"state": "draining", "version": "0.3.0", "stopped_by_owner": true, "sessions": [{"work": "w7", "step": "Build", "seconds": 412}]}}}

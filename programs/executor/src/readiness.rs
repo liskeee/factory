@@ -406,7 +406,7 @@ mod tests {
                 ),
             ] {
                 let failed = format!(
-                    r#"{{"subject":"{subject}","outcome":"failed","description":"{description}"}}"#
+                    r#"{{"description":"{description}","outcome":"failed","subject":"{subject}"}}"#
                 );
                 assert!(told.contains(&failed), "{failed} is missing in {told}");
             }
@@ -508,9 +508,12 @@ mod tests {
                 "cannot be read: `git` gave no answer within 1 s",
             ),
         ] {
-            let failed =
-                format!(r#"{{"subject":"{subject}","outcome":"failed","description":"{fault}"#);
-            assert!(told.contains(&failed), "{failed} is missing in {told}");
+            let failed = format!(r#"","outcome":"failed","subject":"{subject}"}}"#);
+            let mut checks = told.split(r#"{"description":""#);
+            assert!(
+                checks.any(|check| check.starts_with(fault) && check.contains(&failed)),
+                "{subject}: {fault} is missing in {told}"
+            );
         }
         fs::remove_dir_all(&state).unwrap();
     }

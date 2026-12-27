@@ -159,7 +159,7 @@ fn walk_specification(factory: &Factory) {
     assert!(!answered.contains("branch: "), "{answered}");
     let shown = factory.ok(&["--json", "work", "show", "w1"]);
     assert!(
-        shown.contains(r#""branch":null,"pull_requests":[]"#),
+        shown.contains(r#""branch":null,"#) && shown.contains(r#""pull_requests":[],"#),
         "{shown}"
     );
 

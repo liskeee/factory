@@ -6,10 +6,10 @@ publish.workspace = true
 
 [dependencies]
 contracts.workspace = true
-serde_json.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 factory-engine.workspace = true
 workflow.workspace = true
 domain.workspace = true

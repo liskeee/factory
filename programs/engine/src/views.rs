@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use contracts::{
     ClassView, ConsentView, ContextSpread, CostView, EntryView, FileView, FlowView, HarnessView,
-    HeldHarness, LimitWindow, LimitsView, OutcomeView, PendingDecision, ProjectRepositoryView,
-    ProjectView, PullRequestView, ReportView, RepositoryCommit, RunningSessionView, SessionView,
-    Spread, StatusView, TokensSpread, UsageView, WorkLine, WorkRepositoryView, WorkView,
+    HeldHarness, LimitWindowView, LimitsView, OutcomeView, PendingDecision, ProjectRepositoryView,
+    PullRequestView, Reply, ReportView, RepositoryCommit, RunningSessionView, SessionView, Spread,
+    StatusView, TokensSpread, UsageView, WorkLine, WorkRepositoryView, utc,
 };
 use domain::{
     Asked, CLASSES, Command, Cost, Entry, Origin, Project, Session, StartReason, State, Status,
@@ -12,9 +12,9 @@ use domain::{
 };
 use workflow::Wait;
 
-pub fn project_view(project: &Project) -> ProjectView {
+pub fn project_view(project: &Project) -> Reply {
     let data = &project.data;
-    ProjectView {
+    Reply::Project {
         project: data.project.clone(),
         repositories: data
             .repositories
@@ -74,7 +74,7 @@ pub fn status_view(
             (_, None, Some(Wait::Limit { harness, resets_at })) => StatusView::WaitingForLimit {
                 step: name(*step),
                 harness: harness.into(),
-                resets_at,
+                resets_at: resets_at.map(utc),
             },
             (_, None, Some(Wait::Place { harness })) => StatusView::WaitingForPlace {
                 step: name(*step),
@@ -122,12 +122,12 @@ pub fn work_view(
     tokens: Option<u64>,
     now: u64,
     harnesses: &[sessions::Description],
-) -> WorkView {
+) -> Reply {
     let consent = match work.status {
         Status::WaitingConsent { step } => Some(consent_view(work, step)),
         _ => None,
     };
-    WorkView {
+    Reply::Work {
         work: work.id.clone(),
         project: work.project.clone(),
         flow: work.flow.name.clone(),
@@ -139,7 +139,6 @@ pub fn work_view(
             .map(|repository| WorkRepositoryView {
                 name: repository.name.clone(),
                 writable: repository.writable,
-                base: Some(repository.base.clone()),
             })
             .collect(),
         status,
@@ -236,15 +235,15 @@ pub fn harness_view(
         .iter()
         .rfind(|session| !session.usage.limits.is_empty())
         .map(|session| LimitsView {
-            read_at: session.ended,
+            read_at: utc(session.ended),
             windows: session
                 .usage
                 .limits
                 .iter()
-                .map(|limit| LimitWindow {
+                .map(|limit| LimitWindowView {
                     window: limit.window.clone(),
                     used_percent: limit.used_percent,
-                    resets_at: limit.resets_at,
+                    resets_at: utc(limit.resets_at),
                 })
                 .collect(),
         });
@@ -279,6 +278,40 @@ pub fn harness_view(
             .collect(),
         version_installed: installed,
         limits,
+    }
+}
+
+// the same view as the reply about that one harness
+pub fn harness_reply(view: HarnessView) -> Reply {
+    let HarnessView {
+        harness,
+        built_in,
+        state,
+        reason,
+        program,
+        session_limit,
+        session_limit_default,
+        sessions_running,
+        classes,
+        versions_run_against,
+        version_installed,
+        limits,
+        warnings,
+    } = view;
+    Reply::Harness {
+        harness,
+        built_in,
+        state,
+        reason,
+        program,
+        session_limit,
+        session_limit_default,
+        sessions_running,
+        classes,
+        versions_run_against,
+        version_installed,
+        limits,
+        warnings,
     }
 }
 
@@ -698,4 +731,113 @@ pub fn held_harnesses(state: &State) -> Vec<HeldHarness> {
         commands: vec![format!("factory harness resume {harness}")],
     })
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::iter::successors;
+
+    use serde_json::Value;
+
+    use super::*;
+
+    // The command line program takes no other word, and a view with one would be a lost connection there. Each word
+    // leads to the next in a match, which does not compile while one that `domain` has is missing.
+    #[test]
+    fn the_document_holds_every_word_that_domain_gives_and_no_other() {
+        let document = include_str!("../../../crates/contracts/schemas/client/23.0.json");
+        let document: Value = serde_json::from_str(document).unwrap();
+        let held = |list: &str, given: Vec<String>| {
+            let words = document["definitions"][list]["enum"].as_array().unwrap();
+            let words: BTreeSet<_> = words.iter().map(|word| word.as_str().unwrap()).collect();
+            let given: BTreeSet<_> = given.iter().map(String::as_str).collect();
+            assert_eq!(given, words, "{list}");
+        };
+
+        let cause = || "a cause".to_string();
+        let stops = successors(Some(StopReason::RoundLimit), |stop| {
+            Some(match stop {
+                StopReason::RoundLimit => StopReason::NoWayBack,
+                StopReason::NoWayBack => StopReason::Unfinished,
+                StopReason::Unfinished => StopReason::ConflictReturned {
+                    repository: "api".into(),
+                    base: "main".into(),
+                },
+                StopReason::ConflictReturned { .. } => {
+                    StopReason::ChecksWithoutResult { cause: cause() }
+                }
+                StopReason::ChecksWithoutResult { .. } => StopReason::PullRequestClosed {
+                    repository: "api".into(),
+                },
+                StopReason::PullRequestClosed { .. } => StopReason::HostingRefused {
+                    cause: cause(),
+                    open: Vec::new(),
+                },
+                StopReason::HostingRefused { .. } => StopReason::MergeIncomplete {
+                    repository: "api".into(),
+                    cause: cause(),
+                },
+                StopReason::MergeIncomplete { .. } => StopReason::NoCommitIdentity,
+                StopReason::NoCommitIdentity => StopReason::ToolchainInstallFailed {
+                    toolchain: "node@22".into(),
+                    cause: cause(),
+                },
+                StopReason::ToolchainInstallFailed { .. } => StopReason::HostToolMissing {
+                    tool: "ffmpeg".into(),
+                },
+                StopReason::HostToolMissing { .. } => StopReason::UnreadableQuestion,
+                StopReason::UnreadableQuestion => StopReason::UnknownEnd,
+                StopReason::UnknownEnd => StopReason::Restored,
+                StopReason::Restored => return None,
+            })
+        });
+        held("StopName", stops.map(|stop| stop.id().into()).collect());
+
+        let commands = successors(Some(Command::Retry), |command| {
+            Some(match command {
+                Command::Retry => Command::Back,
+                Command::Back => Command::Pass,
+                Command::Pass => Command::End,
+                Command::End => Command::Flow,
+                Command::Flow => Command::Harness,
+                Command::Harness => return None,
+            })
+        });
+        held(
+            "CommandName",
+            commands.map(|command| command.id().into()).collect(),
+        );
+
+        let reasons = successors(Some(StartReason::FirstRun), |reason| {
+            Some(match reason {
+                StartReason::FirstRun => StartReason::Round,
+                StartReason::Round => StartReason::FreshStart,
+                StartReason::FreshStart => StartReason::AfterLimit,
+                StartReason::AfterLimit => StartReason::AfterAnswer,
+                StartReason::AfterAnswer => StartReason::OwnerCommand,
+                StartReason::OwnerCommand => return None,
+            })
+        });
+        held("StartReason", reasons.map(reason_id).collect());
+
+        let report = || "steps/plan.md".to_string();
+        let verdicts = successors(Some(Verdict::Passed { report: None }), |verdict| {
+            Some(match verdict {
+                Verdict::Passed { .. } => Verdict::NotPassed { report: report() },
+                Verdict::NotPassed { .. } => Verdict::Question {
+                    questions: Vec::new(),
+                },
+                Verdict::Question { .. } => Verdict::FlowProposal { report: report() },
+                Verdict::FlowProposal { .. } => return None,
+            })
+        });
+        held(
+            "VerdictName",
+            verdicts
+                .map(|verdict| verdict_name(&verdict).into())
+                .collect(),
+        );
+
+        held("ClassName", CLASSES.map(String::from).to_vec());
+    }
 }

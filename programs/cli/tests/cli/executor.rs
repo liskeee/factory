@@ -2982,7 +2982,7 @@ printf 'HTTP/1.1 200 OK\r\n\r\n%s' "$found""#,
     let shown = factory.ok(&["--json", "work", "show", "w1"]);
     let reset: u64 = scene_file(&factory, "reset").trim().parse().unwrap();
     let status = format!(
-        r#""status":{{"state":"waiting-for-budget","step":"wait-for-checks","resets_at":{reset}}}"#
+        r#""status":{{"resets_at":{reset},"state":"waiting-for-budget","step":"wait-for-checks"}}"#
     );
     assert!(shown.contains(&status), "{shown}");
 

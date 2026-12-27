@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use contracts::{
-    ExportedFile, Failure, FieldProblem, Reply, Request, Response, SentFile, SkillView,
+    Bytes, Failure, FieldProblem, Reply, Request, Response, SentFile, SkillView,
     StandingAnswerView, StatusView,
 };
 use domain::{ClassEntry, ProjectData, ProjectRepository, State, Status, StepKind, Work};
@@ -509,9 +509,7 @@ impl Core {
             }
             Request::ShowProject { project } => {
                 let state = factory.state()?;
-                Reply::Project(Box::new(views::project_view(workflow::known_project(
-                    &state, &project,
-                )?)))
+                views::project_view(workflow::known_project(&state, &project)?)
             }
             Request::AddFlow { project, text } => Reply::FlowAdded {
                 flow: factory.add_flow(project.as_deref(), &text)?,
@@ -638,14 +636,14 @@ impl Core {
                 let state = factory.state()?;
                 let work = state.work(&work).ok_or_else(|| unknown_work(&work))?;
                 let tokens = (self.running_total)(&work.id);
-                Reply::Work(Box::new(views::work_view(
+                views::work_view(
                     work,
                     workflow::work_branch(&self.instance, &work.id),
                     self.status(&state, work),
                     tokens,
                     now(),
                     &workflow::harness_descriptions(&state),
-                )))
+                )
             }
             Request::ListWorks { project, all } => {
                 let state = factory.state()?;
@@ -678,7 +676,7 @@ impl Core {
                 step,
                 visit,
             } => Reply::Content {
-                content: factory.read_file(&work, &path, step.as_deref(), visit)?,
+                content: Bytes(factory.read_file(&work, &path, step.as_deref(), visit)?),
             },
             Request::ExportWork { work } => {
                 factory
@@ -688,10 +686,7 @@ impl Core {
                 let files = factory
                     .folder(&work)?
                     .into_iter()
-                    .map(|file| ExportedFile {
-                        path: file.path,
-                        content: file.content,
-                    })
+                    .map(|file| SentFile::new(file.path, file.content))
                     .collect();
                 Reply::Export { files }
             }
@@ -819,11 +814,7 @@ impl Core {
             Request::ShowHarness { harness } => {
                 let state = factory.state()?;
                 let described = workflow::known_harness(&state, "harness", &harness)?;
-                Reply::Harness(Box::new(views::harness_view(
-                    &state,
-                    &described,
-                    &self.taken(),
-                )))
+                views::harness_reply(views::harness_view(&state, &described, &self.taken()))
             }
             Request::ResumeHarness { harness } => {
                 factory.resume_harness(&harness)?;
@@ -960,7 +951,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use contracts::{EntryView, WorkView};
+    use contracts::EntryView;
     use domain::{Cause, RecordedPullRequest, StopReason, Usage, Verdict};
     use workflow::Start;
 
@@ -1032,14 +1023,44 @@ mod tests {
         }
     }
 
+    // the view of a work, whole in `reply`, and what the tests look at in it
+    #[derive(Debug, PartialEq)]
+    struct WorkView {
+        work: String,
+        harness: String,
+        status: StatusView,
+        history: Vec<EntryView>,
+        cleanup_left: Vec<String>,
+        reply: Reply,
+    }
+
     fn w1(core: &mut Core) -> WorkView {
         view(core, "w1")
     }
 
     fn view(core: &mut Core, work: &str) -> WorkView {
-        match core.handle(Request::ShowWork { work: work.into() }) {
-            Response::Ok(Reply::Work(view)) => *view,
-            other => panic!("{other:?}"),
+        let response = core.handle(Request::ShowWork { work: work.into() });
+        let Response::Ok(reply) = response else {
+            panic!("{response:?}");
+        };
+        let Reply::Work {
+            work,
+            harness,
+            status,
+            history,
+            cleanup_left,
+            ..
+        } = reply.clone()
+        else {
+            panic!("{reply:?}");
+        };
+        WorkView {
+            work,
+            harness,
+            status,
+            history,
+            cleanup_left,
+            reply,
         }
     }
 
@@ -1055,7 +1076,9 @@ mod tests {
     fn taken(core: &mut Core) -> u32 {
         let harness = "stand-in".to_string();
         match core.handle(Request::ShowHarness { harness }) {
-            Response::Ok(Reply::Harness(view)) => view.sessions_running,
+            Response::Ok(Reply::Harness {
+                sessions_running, ..
+            }) => sessions_running,
             other => panic!("{other:?}"),
         }
     }
@@ -1400,7 +1423,7 @@ exit 1";
                     StatusView::WaitingForLimit {
                         step: "Build".into(),
                         harness: "stand-in".into(),
-                        resets_at
+                        resets_at: resets_at.map(contracts::utc)
                     }
                 );
                 let wake = core
@@ -1443,7 +1466,7 @@ exit 1";
                 StatusView::WaitingForLimit {
                     step: "Build".into(),
                     harness: harness.into(),
-                    resets_at: Some(resets_at)
+                    resets_at: Some(contracts::utc(resets_at))
                 }
             );
         }

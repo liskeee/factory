@@ -688,7 +688,7 @@ fn the_owner_names_the_program_of_a_harness_on_this_machine_and_an_added_harness
     // the executor refuses it in the form of the engine
     let of_the_engine = factory.exits(1, &["harness", "show", "Kilo", "--json"]);
     assert!(
-        of_the_engine.contains(r#""problems":[{"code":"unknown-harness","field":"harness","#),
+        of_the_engine.contains(r#""problems":[{"code":"unknown-harness","#),
         "{of_the_engine}"
     );
     assert_eq!(

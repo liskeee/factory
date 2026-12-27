@@ -92,7 +92,8 @@ fn every_session_on_a_limited_harness_waits_for_its_reset_and_nothing_else_does(
     let shown = factory.ok(&["--json", "work", "show", "w1"]);
     assert!(
         shown.contains(&format!(
-            r#""status":{{"state":"waiting-for-limit","step":"Build","harness":"stand-in","resets_at":{resets_at}}}"#
+            r#""status":{{"harness":"stand-in","resets_at":"{}","state":"waiting-for-limit","step":"Build"}}"#,
+            utc(resets_at)
         )),
         "{shown}"
     );
@@ -189,7 +190,7 @@ fn a_work_waits_for_a_limit_whose_reset_is_unknown_until_the_owner_ends_it() {
     let shown = factory.ok(&["--json", "work", "show", "w1"]);
     assert!(
         shown.contains(
-            r#""status":{"state":"waiting-for-limit","step":"Build","harness":"stand-in","resets_at":null}"#
+            r#""status":{"harness":"stand-in","resets_at":null,"state":"waiting-for-limit","step":"Build"}"#
         ),
         "{shown}"
     );
@@ -232,7 +233,7 @@ fn a_harness_with_no_working_login_starts_no_session_and_nothing_else_waits_for_
     let shown = factory.ok(&["--json", "work", "show", "w2"]);
     assert!(
         shown.contains(&format!(
-            r#""status":{{"state":"waiting-for-harness","step":"Build","harness":"stand-in","reason":"{NO_LOGIN}"}}"#
+            r#""status":{{"harness":"stand-in","reason":"{NO_LOGIN}","state":"waiting-for-harness","step":"Build"}}"#
         )),
         "{shown}"
     );
@@ -294,7 +295,7 @@ fn the_owner_reads_which_harness_to_log_in_to_whatever_the_project() {
     assert_eq!(
         factory.ok(&[&["--json"], &of_cinema[..]].concat()),
         format!(
-            r#"{{"ok":{{"reply":"pending","decisions":[],"harnesses":[{{"harness":"stand-in","description":"held: {NO_LOGIN}","commands":["factory harness resume stand-in"]}}]}}}}"#
+            r#"{{"ok":{{"decisions":[],"harnesses":[{{"commands":["factory harness resume stand-in"],"description":"held: {NO_LOGIN}","harness":"stand-in"}}],"reply":"pending"}}}}"#
         ) + "\n"
     );
     let list = factory.ok(&["harness", "list"]);
@@ -307,7 +308,8 @@ fn the_owner_reads_which_harness_to_log_in_to_whatever_the_project() {
     );
     let shown = factory.ok(&["--json", "harness", "show", "stand-in"]);
     assert!(
-        shown.contains(&format!(r#""state":"held","reason":"{NO_LOGIN}","#)),
+        shown.contains(r#""state":"held","#)
+            && shown.contains(&format!(r#""reason":"{NO_LOGIN}","#)),
         "{shown}"
     );
 
@@ -553,7 +555,7 @@ fn the_owner_takes_a_work_off_a_held_harness_and_its_session_starts_on_the_named
     let shown = factory.ok(&["--json", "work", "show", "w1"]);
     assert!(
         shown.contains(
-            r#"{"entry":"command","command":"harness","step":"Build","description":"to solo"}"#
+            r#"{"command":"harness","description":"to solo","entry":"command","step":"Build"}"#
         ),
         "{shown}"
     );

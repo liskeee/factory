@@ -179,7 +179,7 @@ cd "$(repository api)"
     assert!(shown.contains(lost), "{shown}");
     let json = factory.ok(&["--json", "work", "show", "w2"]);
     let status = format!(
-        r#""status":{{"state":"stopped","step":"Build","stop":"restored","reason":"{reason}","commands":["retry","end"]}}"#
+        r#""status":{{"commands":["retry","end"],"reason":"{reason}","state":"stopped","step":"Build","stop":"restored"}}"#
     );
     assert!(json.contains(&status), "{json}");
     let pending = factory.ok(&["pending"]);

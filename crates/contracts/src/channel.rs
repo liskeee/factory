@@ -18,8 +18,8 @@ use serde::de::DeserializeOwned;
 use crate::messages::SentContent;
 use crate::schema::{Contract, LISTED, Message, fits, problem, shown};
 use crate::{
-    CLIENT, ConnectionRefusal, Failure, FieldProblem, Greeting, Hello, Request, SelectedVersion,
-    SpokenRange, Welcome, escaped, no_new_work,
+    CLIENT, ConnectionRefusal, Failure, FieldProblem, Greeting, Hello, Request, Response,
+    SelectedVersion, SpokenRange, Welcome, escaped, no_new_work,
 };
 
 pub const MESSAGE_LIMIT: u64 = 1 << 30;
@@ -553,9 +553,18 @@ pub fn send_request(writer: &mut impl Write, request: Request) -> io::Result<()>
     send_up_to(MESSAGE_LIMIT, writer, request)
 }
 
-fn send_up_to(limit: u64, writer: &mut impl Write, mut request: Request) -> io::Result<()> {
-    write_up_to(limit, writer, &request)?;
-    let files = request.files().into_iter().flat_map(|(_, files)| files);
+// The same for the answer.
+pub fn send_response(writer: &mut impl Write, response: Response) -> io::Result<()> {
+    send_up_to(MESSAGE_LIMIT, writer, response)
+}
+
+fn send_up_to(
+    limit: u64,
+    writer: &mut impl Write,
+    mut message: impl Message + Serialize,
+) -> io::Result<()> {
+    write_up_to(limit, writer, &message)?;
+    let files = message.files().into_iter().flat_map(|(_, files)| files);
     for file in files {
         let content = mem::take(&mut file.content);
         write_up_to(limit, writer, &SentContent { content })
@@ -579,21 +588,31 @@ pub fn receive_request(reader: &mut impl BufRead) -> Result<Request, Failure> {
     })
 }
 
-fn receive_up_to(limit: u64, reader: &mut impl BufRead) -> Result<Request, ChannelError> {
+// Receives the answer to a request with the contents of its files.
+pub fn receive_response(reader: &mut impl BufRead) -> Result<Response, ChannelError> {
+    receive_up_to(MESSAGE_LIMIT, reader)
+}
+
+fn receive_up_to<T: Message>(limit: u64, reader: &mut impl BufRead) -> Result<T, ChannelError> {
     let line = read_line(limit, reader)?;
-    // The request and what is told of its contents: once they are longer than the limit, no further wrong content is
-    // told. A line of a content can hold thousands of faults, and a request can announce thousands of lines.
+    // The message and what is told of its contents: once they are longer than the limit, no further wrong content is
+    // told. A line of a content can hold thousands of faults, and a message can announce thousands of lines.
     let mut length = line.len();
-    let mut request: Request = CLIENT.read(&line).map_err(ChannelError::Faults)?;
+    let mut message: T = CLIENT.read(&line).map_err(ChannelError::Faults)?;
     drop(line);
-    let Some((list, files)) = request.files() else {
-        return Ok(request);
+    let Some((list, files)) = message.files() else {
+        return Ok(message);
     };
     let mut wrong = Vec::new();
     for (at, file) in files.iter_mut().enumerate() {
         // behind a line that was read whole stands the one of the next file
         let mut whole = true;
-        let told = match receive(limit, &CLIENT, reader) {
+        let line = read_line(limit, reader);
+        let content = line.and_then(|line| {
+            let content = CLIENT.read_as(T::CONTENT, &line);
+            content.map_err(ChannelError::Faults)
+        });
+        let told = match content {
             Ok(SentContent { content }) if content.len() as u64 == file.bytes => {
                 file.content = content;
                 continue;
@@ -619,7 +638,7 @@ fn receive_up_to(limit: u64, reader: &mut impl BufRead) -> Result<Request, Chann
         }
     }
     if wrong.is_empty() {
-        Ok(request)
+        Ok(message)
     } else {
         Err(ChannelError::Faults(wrong))
     }
@@ -659,7 +678,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::{MACHINE, SentFile};
+    use crate::{MACHINE, Reply, SentFile};
 
     // One test at a time starts a program or takes a socket for unserved: a program that starts holds every open file
     // of this process for a moment, and so also a listener that a test has just closed.
@@ -1038,6 +1057,32 @@ mod tests {
         let mut reader = lines.as_bytes();
         assert_eq!(receive_request(&mut reader), Ok(request));
         assert!(reader.is_empty());
+    }
+
+    #[test]
+    fn the_contents_of_an_export_cross_after_the_reply_and_a_line_of_one_may_hold_more() {
+        let files = vec![
+            SentFile::new("steps/plan.md".into(), b"plan\n".to_vec()),
+            SentFile::new("empty".into(), Vec::new()),
+        ];
+        let reply = Response::Ok(Reply::Export { files });
+        let mut lines = Vec::new();
+        send_response(&mut lines, reply.clone()).unwrap();
+        let lines = String::from_utf8(lines).unwrap();
+        let first = r#"{"ok":{"reply":"export","files":[{"path":"steps/plan.md","bytes":5},{"path":"empty","bytes":0}]}}"#;
+        let contents = "{\"content\":\"cGxhbgo=\"}\n{\"content\":\"\"}\n";
+        assert_eq!(lines, format!("{first}\n{contents}"));
+        let received = |lines: &str| receive_response(&mut lines.as_bytes());
+        assert_eq!(received(&lines).unwrap(), reply);
+        let more = lines.replace(r#""content":"""#, r#""content":"","new":1"#);
+        assert_eq!(received(&more).unwrap(), reply);
+
+        let short = lines.replace("cGxhbgo=", "cGxhbg==");
+        let short = received(&short).unwrap_err().to_string();
+        let told = "the content of `steps/plan.md`: its length in bytes is 4 and not 5";
+        assert_eq!(short, format!("invalid message: `ok/files/0`: {told}"));
+        let cut = received(&format!("{first}\n")).unwrap_err().to_string();
+        assert!(cut.ends_with("the peer closed the channel"), "{cut}");
     }
 
     #[test]

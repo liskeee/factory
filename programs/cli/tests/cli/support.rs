@@ -972,7 +972,7 @@ impl Factory {
         let opened = contracts::connect(&channel, "engine", &CLIENT, &own);
         let (mut reader, mut writer) = opened.unwrap();
         contracts::send_request(&mut writer, request).unwrap();
-        contracts::read_message(&mut reader).unwrap()
+        contracts::receive_response(&mut reader).unwrap()
     }
 
     // a command that goes on in the background while the test runs others

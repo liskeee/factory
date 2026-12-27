@@ -64,10 +64,7 @@ fn a_waiting_command_returns_with_the_status_of_the_state_the_work_reaches() {
     stand_in.then("Build", passed(vec![file("plan.md", "# Plan\n")]));
     let answered = factory.exits(10, &["--json", "answer", "--wait", "w1", "The lowest."]);
     assert_eq!(answered.lines().count(), 1, "{answered}");
-    assert!(
-        answered.starts_with(r#"{"ok":{"reply":"work""#),
-        "{answered}"
-    );
+    assert!(answered.contains(r#""reply":"work","#), "{answered}");
     assert!(
         answered.contains(r#""state":"waiting-consent""#),
         "{answered}"

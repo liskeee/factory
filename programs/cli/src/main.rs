@@ -13,8 +13,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use contracts::{
-    ClassEntry, ExecutorView, Failure, Instance, Keep, Reply, RepositoryChoice, RepositorySetting,
-    Request, Response, SentFile, StatusView, read_message,
+    ChannelError, ClassEntry, ExecutorView, Failure, Instance, Keep, Reply, RepositoryChoice,
+    RepositorySetting, Request, Response, SentFile, StatusView, receive_response,
 };
 
 use arguments::Arguments;
@@ -842,12 +842,8 @@ fn run(instance: &Instance, plan: Plan, json: bool) -> Result<ExitCode, Failure>
             for file in files {
                 export(&directory, &file.path, &file.content)?;
             }
-            if json {
-                output::exported(files)?;
-            } else {
-                let done = format!("exported {} files of {work} to {directory}\n", files.len());
-                output::write(done.as_bytes())?;
-            }
+            let done = format!("exported {} files of {work} to {directory}", files.len());
+            output::reply(reply, &done, json)?;
             Ok(ExitCode::SUCCESS)
         }
         Plan::Stop { program, wait } => {
@@ -855,17 +851,26 @@ fn run(instance: &Instance, plan: Plan, json: bool) -> Result<ExitCode, Failure>
             Ok(ExitCode::SUCCESS)
         }
         Plan::ShowExecutor => {
-            output::executor(&executor(instance)?, json)?;
+            // only the engine knows the rest
+            let status = Reply::Status {
+                engine: None,
+                executor: Some(executor(instance)?),
+                suspended: None,
+                store_bytes: None,
+                last_backup: None,
+                findings: None,
+            };
+            output::reply(status, "", json)?;
             Ok(ExitCode::SUCCESS)
         }
         Plan::ResumeExecutor => {
             let resumed = "resumed the executor";
             match client::exchange_if_it_runs(instance, Request::ResumeExecutor)? {
-                Some((reply, _)) => output::reply(&reply, resumed, json)?,
+                Some((reply, _)) => output::reply(reply, resumed, json)?,
                 None => {
                     contracts::end_stop_intent(&instance.state().map_err(client::local)?)?;
                     let told = format!("{resumed}\nthe executor is not running");
-                    output::reply(&Reply::Done, &told, json)?;
+                    output::reply(Reply::Done, &told, json)?;
                 }
             }
             Ok(ExitCode::SUCCESS)
@@ -873,7 +878,7 @@ fn run(instance: &Instance, plan: Plan, json: bool) -> Result<ExitCode, Failure>
         Plan::Install { build } => {
             install::install(instance, &build)?;
             let done = format!("installed cli, engine and executor from {build}");
-            output::reply(&Reply::Done, &done, json)?;
+            output::reply(Reply::Done, &done, json)?;
             Ok(ExitCode::SUCCESS)
         }
         Plan::Update { components, build } => {
@@ -882,14 +887,14 @@ fn run(instance: &Instance, plan: Plan, json: bool) -> Result<ExitCode, Failure>
                 .iter()
                 .map(|component| format!("updated {component} from {build}"))
                 .collect();
-            output::reply(&Reply::Done, &done.join("\n"), json)?;
+            output::reply(Reply::Done, &done.join("\n"), json)?;
             Ok(ExitCode::SUCCESS)
         }
         Plan::Autostart { program, on } => {
             install::autostart(instance, program, on)?;
             let turned = if on { "on" } else { "off" };
             let done = format!("turned the start of the {program} at login {turned}");
-            output::reply(&Reply::Done, &done, json)?;
+            output::reply(Reply::Done, &done, json)?;
             Ok(ExitCode::SUCCESS)
         }
         Plan::Send {
@@ -899,20 +904,25 @@ fn run(instance: &Instance, plan: Plan, json: bool) -> Result<ExitCode, Failure>
         } => {
             let ending = matches!(request, Request::End { .. });
             let mut reply = client::send(instance, request)?;
-            let views = match &mut reply {
-                Reply::Harness(view) => std::slice::from_mut(&mut **view),
+            let shown = match &mut reply {
+                Reply::Harness {
+                    harness, program, ..
+                } => vec![(&*harness, program)],
                 // a line of the list shows no location
-                Reply::Harnesses { harnesses } if json => harnesses.as_mut_slice(),
-                _ => &mut [],
+                Reply::Harnesses { harnesses } if json => harnesses
+                    .iter_mut()
+                    .map(|view| (&view.harness, &mut view.program))
+                    .collect(),
+                _ => Vec::new(),
             };
-            if !views.is_empty() {
+            if !shown.is_empty() {
                 let state = instance.state().map_err(client::local)?;
-                for view in views {
-                    view.program = contracts::harness_program(&state, &view.harness);
+                for (harness, program) in shown {
+                    *program = contracts::harness_program(&state, harness);
                 }
             }
             let Some(work) = wait_for else {
-                output::reply(&reply, &done, json)?;
+                output::reply(reply, &done, json)?;
                 return Ok(ExitCode::SUCCESS);
             };
             let work = match &reply {
@@ -921,7 +931,7 @@ fn run(instance: &Instance, plan: Plan, json: bool) -> Result<ExitCode, Failure>
             };
             let interrupt = Interrupt::block();
             if !json {
-                output::reply(&reply, &done, json)?;
+                output::reply(reply, &done, json)?;
             }
             wait(instance, &work, ending, &interrupt, json)
         }
@@ -942,7 +952,7 @@ fn stop(instance: &Instance, program: &str, wait: bool, json: bool) -> Result<()
             contracts::keep_stop_intent(&instance.state().map_err(client::local)?)?;
         }
         let told = format!("the {program} is not running");
-        return output::reply(&Reply::Done, &told, json);
+        return output::reply(Reply::Done, &told, json);
     };
     let Reply::Stopping { sessions } = reply else {
         return Err(client::unexpected(&reply));
@@ -955,17 +965,17 @@ fn stop(instance: &Instance, program: &str, wait: bool, json: bool) -> Result<()
             (false, 1) => "the executor drains: 1 session runs".into(),
             (false, _) => format!("the executor drains: {sessions} sessions run"),
         };
-        output::reply(&Reply::Done, &told, json)?;
+        output::reply(Reply::Done, &told, json)?;
     }
     if wait {
         until_closed(program, connection, &interrupt)?;
-        output::reply(&Reply::Done, &format!("stopped the {program}"), json)?;
+        output::reply(Reply::Done, &format!("stopped the {program}"), json)?;
     }
     Ok(())
 }
 
 // A program leaves the connection of a stop to its end, so this waits for that very program. An executor that is resumed
-// before its end refuses the stop on it.
+// before its end refuses the stop on it, and whatever else comes there is no end of the program either.
 fn until_closed(
     program: &str,
     mut connection: BufReader<UnixStream>,
@@ -992,16 +1002,18 @@ fn until_closed(
             });
         }
     }
-    match read_message::<Response>(&mut connection) {
+    match receive_response(&mut connection) {
+        Err(ChannelError::Closed | ChannelError::Io(_)) => Ok(()),
+        Err(error) => Err(client::lost(&error, false)),
         Ok(Response::Refused(failure)) => Err(failure),
-        _ => Ok(()),
+        Ok(Response::Ok(reply)) => Err(client::unexpected(&reply)),
     }
 }
 
 // the state of the executor as it tells it itself, or as its state directory does where it does not run
 fn executor(instance: &Instance) -> Result<ExecutorView, Failure> {
     match client::exchange_if_it_runs(instance, Request::ShowExecutor)? {
-        Some((Reply::Executor(view), _)) => Ok(view),
+        Some((Reply::Executor { executor }, _)) => Ok(executor),
         Some((reply, _)) => Err(client::unexpected(&reply)),
         None => {
             let state = instance.state().map_err(client::local)?;
@@ -1043,11 +1055,11 @@ fn wait(
             work: work.to_string(),
         };
         let reply = client::send(instance, shown).map_err(|failure| lost(work, failure))?;
-        let Reply::Work(view) = &reply else {
+        let Reply::Work { status, .. } = &reply else {
             return Err(client::unexpected(&reply));
         };
-        if let Some(status) = exit_status(&view.status, ending) {
-            output::reply(&reply, "", json)?;
+        if let Some(status) = exit_status(status, ending) {
+            output::reply(reply, "", json)?;
             return Ok(ExitCode::from(status));
         }
         if interrupt.came_within(Duration::from_millis(20)) {

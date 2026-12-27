@@ -11,8 +11,10 @@ use serde::Deserializer;
 use serde::de::{DeserializeOwned, DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 
-use crate::messages::SentContent;
-use crate::{FieldProblem, Greeting, Hello, ProtocolRange, Request, SelectedVersion};
+use crate::{
+    FieldProblem, Greeting, Hello, ProtocolRange, Reply, Request, Response, SelectedVersion,
+    SentFile,
+};
 
 // The package versions that each program works with in its peers. The lowest one rises by hand, where an older peer no
 // longer fits.
@@ -48,14 +50,21 @@ pub struct Contract {
     // the code of the refusal of a line past the limit
     pub(crate) too_large: &'static str,
     document: Value,
-    // one for each definition and each kind of a request that this program received, made at its first use: all of them
-    // take 260 ms in a debug build
+    // one for each definition and each kind of a message that this program received, made at its first use: all those of
+    // the requests take 260 ms in a debug build
     validators: Mutex<BTreeMap<String, Arc<Validator>>>,
 }
 
 // A type with the definition it was made from, which stands under one name in each contract that has it.
 pub(crate) trait Message: DeserializeOwned {
     const DEFINITION: &'static str;
+    // that of the line which carries the content of one of its files
+    const CONTENT: &'static str = "SentContent";
+
+    // the list of its files, with its place
+    fn files(&mut self) -> Option<(&'static str, &mut Vec<SentFile>)> {
+        None
+    }
 }
 
 impl Message for Hello {
@@ -68,10 +77,30 @@ impl Message for Greeting {
 
 impl Message for Request {
     const DEFINITION: &'static str = "Request";
+
+    fn files(&mut self) -> Option<(&'static str, &mut Vec<SentFile>)> {
+        match self {
+            Request::AddSkill { files, .. } => Some(("files", files)),
+            Request::FileWork { attachments, .. }
+            | Request::Answer { attachments, .. }
+            | Request::Consent { attachments, .. }
+            | Request::Remark { attachments, .. }
+            | Request::Back { attachments, .. } => Some(("attachments", attachments)),
+            _ => None,
+        }
+    }
 }
 
-impl Message for SentContent {
-    const DEFINITION: &'static str = "SentContent";
+impl Message for Response {
+    const DEFINITION: &'static str = "Response";
+    const CONTENT: &'static str = "ExportedContent";
+
+    fn files(&mut self) -> Option<(&'static str, &mut Vec<SentFile>)> {
+        match self {
+            Response::Ok(Reply::Export { files }) => Some(("ok/files", files)),
+            _ => None,
+        }
+    }
 }
 
 fn only(major: u32) -> ProtocolRange {
@@ -97,9 +126,18 @@ impl Contract {
     }
 
     pub(crate) fn read<T: Message>(&self, line: &[u8]) -> Result<T, Vec<FieldProblem>> {
+        self.read_as(T::DEFINITION, line)
+    }
+
+    // the same against a definition that the type does not name
+    pub(crate) fn read_as<T: DeserializeOwned>(
+        &self,
+        definition: &str,
+        line: &[u8],
+    ) -> Result<T, Vec<FieldProblem>> {
         let whole = |description: String| vec![problem("invalid-value", None, description)];
         let value = value(line).map_err(|error| whole(error.to_string()))?;
-        let faults = self.faults(T::DEFINITION, &value, line.len() <= LISTED);
+        let faults = self.faults(definition, &value, line.len() <= LISTED);
         if !faults.is_empty() {
             return Err(faults);
         }
@@ -113,7 +151,6 @@ impl Contract {
     // The faults of a value against a definition. In a message of several kinds the kind is chosen first, by the shared
     // tag or by the one property it has, and only the validator of that kind runs. The one of the whole message tries
     // every kind, copies the value for each and tells one fault for all of them.
-    // shortcut: a message of several kinds inside another is not chosen so, until a message has one
     fn faults(&self, definition: &str, value: &Value, all: bool) -> Vec<FieldProblem> {
         let Some(kinds) = self.document["definitions"][definition]["oneOf"].as_array() else {
             return self.validated(definition, value, all);
@@ -171,12 +208,15 @@ impl Contract {
             ValidationErrorKind::AdditionalProperties { unexpected } => {
                 unexpected.iter().map(|name| unknown(place, name)).collect()
             }
-            // Where a value may be absent, the validator tells that it is neither null nor right. What is wrong with it
-            // is told by the definition of its reference.
+            // The validator tells one fault of a value that may be absent, and of a message of several kinds inside this
+            // one. What is wrong with it is told by its own definition: the one of the reference, or the one that has
+            // the kinds.
             ValidationErrorKind::OneOfNotValid { .. } => {
-                let reference = format!("{}/0", error.schema_path());
-                let inner = self.document.pointer(&reference).and_then(definition);
-                let inner = inner.expect("a choice inside a message is a reference or null");
+                let choice = error.schema_path().as_str();
+                let reference = self.document.pointer(&format!("{choice}/0"));
+                let kinds = || choice.strip_prefix("/definitions/")?.strip_suffix("/oneOf");
+                let inner = reference.and_then(definition).or_else(kinds);
+                let inner = inner.expect("a choice has a reference or is a definition");
                 within(place, self.faults(inner, error.instance(), all))
             }
             _ => {
@@ -334,6 +374,71 @@ fn tag(kind: &Value) -> Option<(&String, &Value)> {
     properties.find_map(|(name, schema)| Some((name, schema.get("const")?)))
 }
 
+// The schema that a value is held to: the one a reference names, also a reference that may be absent, and in a
+// message with a shared tag that of its kind.
+fn resolved<'a>(document: &'a Value, schema: &'a Value, value: &Value) -> &'a Value {
+    if let Some(name) = definition(schema) {
+        return resolved(document, &document["definitions"][name], value);
+    }
+    let kinds = schema["oneOf"].as_array().map_or(&[][..], Vec::as_slice);
+    match kinds {
+        [inner, _] if definition(inner).is_some() => resolved(document, inner, value),
+        kinds => {
+            let meant =
+                |kind: &&Value| tag(kind).is_some_and(|(name, word)| value.get(name) == Some(word));
+            kinds.iter().find(meant).unwrap_or(schema)
+        }
+    }
+}
+
+// the schema of a field, in a message whose one property names its kind that of the kind which has it
+fn property<'a>(schema: &'a Value, name: &str) -> Option<&'a Value> {
+    let kinds = schema["oneOf"].as_array();
+    let kinds = kinds.map_or(std::slice::from_ref(schema), Vec::as_slice);
+    kinds.iter().find_map(|kind| kind["properties"].get(name))
+}
+
+impl Response {
+    // The object that the command line program prints. The message itself leaves out what is absent, and here it is
+    // null.
+    pub fn with_nulls(&self) -> Value {
+        let document = &CLIENT.document;
+        let mut value = serde_json::to_value(self).expect("a response is JSON");
+        fill(
+            document,
+            &document["definitions"][Self::DEFINITION],
+            &mut value,
+        );
+        value
+    }
+}
+
+fn fill(document: &Value, schema: &Value, value: &mut Value) {
+    let schema = resolved(document, schema, value);
+    match value {
+        Value::Object(fields) => {
+            for (name, value) in fields.iter_mut() {
+                if let Some(schema) = property(schema, name) {
+                    fill(document, schema, value);
+                }
+            }
+            for name in schema["properties"]
+                .as_object()
+                .into_iter()
+                .flat_map(Map::keys)
+            {
+                fields.entry(name).or_insert(Value::Null);
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                fill(document, &schema["items"], value);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl ProtocolRange {
     // the highest version that both ranges hold
     pub fn select(&self, other: &ProtocolRange) -> Option<SelectedVersion> {
@@ -373,13 +478,17 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::messages::SentContent;
+    use crate::{Asked, ExecutorView, StatusView, WorkLine};
 
     // the definitions that are messages, and whether one is sent to ask or to answer
-    const MESSAGES: [(&str, bool); 4] = [
+    const MESSAGES: [(&str, bool); 6] = [
         ("Hello", true),
         ("Greeting", false),
         ("Request", true),
         ("SentContent", true),
+        ("Response", false),
+        ("ExportedContent", false),
     ];
 
     // those of a document
@@ -394,18 +503,18 @@ mod tests {
         definition: &str,
         line: &[u8],
     ) -> Result<Value, Vec<FieldProblem>> {
-        fn written<T: Message + Serialize>(
-            contract: &Contract,
-            line: &[u8],
-        ) -> Result<Value, Vec<FieldProblem>> {
-            let message = contract.read::<T>(line)?;
-            Ok(serde_json::to_value(message).unwrap())
+        fn written(message: impl Serialize) -> Value {
+            serde_json::to_value(message).unwrap()
         }
         match definition {
-            "Hello" => written::<Hello>(contract, line),
-            "Greeting" => written::<Greeting>(contract, line),
-            "Request" => written::<Request>(contract, line),
-            "SentContent" => written::<SentContent>(contract, line),
+            "Hello" => contract.read::<Hello>(line).map(written),
+            "Greeting" => contract.read::<Greeting>(line).map(written),
+            "Request" => contract.read::<Request>(line).map(written),
+            "Response" => contract.read::<Response>(line).map(written),
+            Request::CONTENT | Response::CONTENT => {
+                let content = contract.read_as::<SentContent>(definition, line);
+                content.map(written)
+            }
             _ => panic!("no message is read as {definition}"),
         }
     }
@@ -546,6 +655,92 @@ mod tests {
     }
 
     #[test]
+    fn a_fault_deep_inside_a_reply_is_told_by_the_kind_that_it_stands_in() {
+        let line = |status: Value| json!({"work": "w1", "project": "p", "flow": "f", "harness": "h", "status": status});
+        let stop = json!({"state": "stopped", "step": "Build", "stop": "hunter2", "commands": []});
+        let works = [
+            line(json!({"state": "hunter2", "step": "Build"})),
+            line(stop),
+            line(json!("hunter2")),
+            line(json!({"state": "running", "step": "Build", "hunter2": 1})),
+        ];
+        let reply = json!({"ok": {"reply": "works", "works": works}});
+        let faults = CLIENT.read::<Response>(reply.to_string().as_bytes());
+        let faults = faults.unwrap_err();
+        assert_eq!(
+            places(&faults),
+            [
+                ("invalid-value", Some("ok/works/0/status/state")),
+                ("invalid-value", Some("ok/works/1/status/stop")),
+                ("invalid-value", Some("ok/works/2/status")),
+                ("missing-field", Some("ok/works/1/status/reason")),
+            ]
+        );
+        assert!(!format!("{faults:?}").contains("hunter2"), "{faults:?}");
+
+        // the first one alone in a long reply
+        let works = vec![line(json!({"state": "hunter2"})); LISTED / 50];
+        let reply = json!({"ok": {"reply": "works", "works": works}});
+        let faults = CLIENT.read::<Response>(reply.to_string().as_bytes());
+        assert_eq!(
+            places(&faults.unwrap_err()),
+            [("invalid-value", Some("ok/works/0/status/state"))]
+        );
+    }
+
+    #[test]
+    fn a_value_that_a_response_leaves_out_is_filled_in_as_null_wherever_the_document_names_it() {
+        let asked = Asked {
+            question: "Which?".into(),
+            recommendation: None,
+        };
+        let line = WorkLine {
+            work: "w1".into(),
+            project: "bookshop".into(),
+            flow: "build".into(),
+            harness: "codex".into(),
+            parent: None,
+            status: StatusView::WaitingAnswer {
+                step: "Build".into(),
+                questions: vec![asked],
+            },
+        };
+        let works = Response::Ok(Reply::Works { works: vec![line] });
+        let question = json!({"question": "Which?", "recommendation": null});
+        let status = json!({"state": "waiting-answer", "step": "Build", "questions": [question]});
+        let line = json!({"work": "w1", "project": "bookshop", "flow": "build", "harness": "codex",
+            "parent": null, "status": status});
+        assert_eq!(
+            works.with_nulls(),
+            json!({"ok": {"reply": "works", "works": [line]}})
+        );
+
+        let executor = ExecutorView {
+            state: "stopped".into(),
+            version: None,
+            stopped_by_owner: false,
+            sessions: Vec::new(),
+        };
+        let status = Response::Ok(Reply::Status {
+            engine: None,
+            executor: Some(executor),
+            suspended: None,
+            store_bytes: None,
+            last_backup: None,
+            findings: None,
+        });
+        let executor = json!({"state": "stopped", "version": null, "stopped_by_owner": false,
+            "sessions": []});
+        let reply = json!({"reply": "status", "engine": null, "executor": executor,
+            "suspended": null, "store_bytes": null, "last_backup": null, "findings": null});
+        assert_eq!(status.with_nulls(), json!({ "ok": reply }));
+        // the message itself leaves them out
+        let written = serde_json::to_value(&status).unwrap();
+        let fields: Vec<_> = written["ok"].as_object().unwrap().keys().collect();
+        assert_eq!(fields, ["executor", "reply"]);
+    }
+
+    #[test]
     fn a_long_line_gets_its_first_fault_alone_and_a_long_name_is_cut() {
         let mut long = hello();
         for name in 0..20 {
@@ -676,13 +871,8 @@ mod tests {
         }
         if fields.contains_key("$ref") {
             let inner = definition(schema).and_then(|name| document["definitions"].get(name));
-            match inner {
-                None => fault("a reference to no definition of this document"),
-                // shortcut: `faults` chooses no kind there, until a message has one inside another
-                Some(inner) if inner.get("oneOf").is_some() => {
-                    fault("a message of several kinds inside another");
-                }
-                Some(_) => {}
+            if inner.is_none() {
+                fault("a reference to no definition of this document");
             }
             return;
         }
@@ -991,11 +1181,6 @@ mod tests {
                 "Greeting: the keyword required",
             ),
             (
-                "Welcome/properties/version",
-                json!({"$ref": "#/definitions/Greeting"}),
-                "Welcome/version: a message of several kinds inside another",
-            ),
-            (
                 "Request/oneOf/1/properties/command/const",
                 json!("add-project"),
                 "Request/add-project: no word of its own at the shared tag command",
@@ -1026,14 +1211,14 @@ mod tests {
                 "Request: not closed in Request",
             ),
             (
-                "ClassEntry/properties/effort",
-                json!({"oneOf": [{"type": "null"}, {"$ref": "#/definitions/Keep"}]}),
-                "ClassEntry/effort: no definition of its own",
+                "StatusView/oneOf/0/additionalProperties",
+                json!(false),
+                "StatusView: not open in Response",
             ),
             (
                 "ClassEntry/properties/effort",
-                json!({"oneOf": [{"$ref": "#/definitions/Greeting"}, {"type": "null"}]}),
-                "ClassEntry/effort: a message of several kinds inside another",
+                json!({"oneOf": [{"type": "null"}, {"$ref": "#/definitions/Keep"}]}),
+                "ClassEntry/effort: no definition of its own",
             ),
             (
                 "ClassEntry/properties/model",
@@ -1060,31 +1245,6 @@ mod tests {
     }
 
     // --- the examples
-
-    // The schema that a value is held to: the one a reference names, also a reference that may be absent, and in a
-    // message with a shared tag that of its kind.
-    fn resolved<'a>(document: &'a Value, schema: &'a Value, value: &Value) -> &'a Value {
-        if let Some(name) = definition(schema) {
-            return resolved(document, &document["definitions"][name], value);
-        }
-        let kinds = schema["oneOf"].as_array().map_or(&[][..], Vec::as_slice);
-        match kinds {
-            [inner, _] if definition(inner).is_some() => resolved(document, inner, value),
-            kinds => {
-                let meant = |kind: &&Value| {
-                    tag(kind).is_some_and(|(name, word)| value.get(name) == Some(word))
-                };
-                kinds.iter().find(meant).unwrap_or(schema)
-            }
-        }
-    }
-
-    // the schema of a field, in a message whose one property names its kind that of the kind which has it
-    fn property<'a>(schema: &'a Value, name: &str) -> Option<&'a Value> {
-        let kinds = schema["oneOf"].as_array();
-        let kinds = kinds.map_or(std::slice::from_ref(schema), Vec::as_slice);
-        kinds.iter().find_map(|kind| kind["properties"].get(name))
-    }
 
     // A message without its nulls and, where it is not what a type wrote, without what the type drops: the fields that
     // its definition does not name.
@@ -1132,16 +1292,25 @@ mod tests {
         }
     }
 
-    // The forms of a message that differ from it in one place: a property left out, one null and one too many, a number
-    // at and past each of its limits, and another word, which is base64 text too.
+    // The forms of a message that differ from it in one place: a property left out, one null and one too many, which may
+    // have the name of one of another kind, a number at and past each of its limits, and another word, which is base64
+    // text too.
     fn derived(document: &Value, schema: &Value, value: &Value) -> Vec<Value> {
+        let whole = definition(schema).map_or(schema, |name| &document["definitions"][name]);
         let schema = resolved(document, schema, value);
         let mut forms = Vec::new();
         match value {
             Value::Object(fields) => {
-                let mut more = fields.clone();
-                more.insert("one too many".into(), 1.into());
-                forms.push(more.into());
+                let kinds = whole["oneOf"].as_array().into_iter().flatten();
+                let names = kinds.filter_map(|kind| kind["properties"].as_object());
+                let names: BTreeSet<_> = names.flat_map(Map::keys).map(String::as_str).collect();
+                for name in names.into_iter().chain(["one too many"]) {
+                    if !fields.contains_key(name) {
+                        let mut more = fields.clone();
+                        more.insert(name.into(), 1.into());
+                        forms.push(more.into());
+                    }
+                }
                 for (name, inner) in fields {
                     let mut less = fields.clone();
                     less.remove(name);
@@ -1187,11 +1356,70 @@ mod tests {
         assert_eq!(taken, [true, true, false, false], "{forms:?}");
     }
 
-    // the word or the name of a kind, or none where its message has one form
+    // the word or the name of a kind
     fn kind_of(kind: &Value) -> Option<&str> {
         match tag(kind) {
             Some((_, word)) => word.as_str(),
             None => kind["required"][0].as_str(),
+        }
+    }
+
+    // each kind of every definition that the messages of a document are built of, and each message that has one form
+    fn forms(document: &Value) -> BTreeSet<(&str, &str)> {
+        let mut forms = BTreeSet::new();
+        for (message, _) in messages(document) {
+            let mut names = BTreeSet::new();
+            reached(document, message, &mut names);
+            for name in names {
+                match document["definitions"][name]["oneOf"].as_array() {
+                    Some(kinds) => {
+                        forms.extend(kinds.iter().filter_map(kind_of).map(|kind| (name, kind)));
+                    }
+                    None if name == message => _ = forms.insert((name, "")),
+                    None => {}
+                }
+            }
+        }
+        forms
+    }
+
+    // the same of those that a value has, and of a valid one those alone in which it is whole
+    fn met<'a>(
+        document: &'a Value,
+        name: &'a str,
+        value: &Value,
+        valid: bool,
+        found: &mut BTreeSet<(&'a str, &'a str)>,
+    ) {
+        let of = &document["definitions"][name];
+        let schema = resolved(document, of, value);
+        let kind = match (tag(schema), of["oneOf"].as_array()) {
+            (Some((_, word)), _) => word.as_str(),
+            (None, Some(kinds)) => {
+                // a kind of a shared tag may have the name of a field of another kind
+                let mut kinds = kinds.iter().filter(|kind| tag(kind).is_none());
+                kinds.find_map(|kind| kind_of(kind).filter(|kind| value.get(kind).is_some()))
+            }
+            (None, None) => Some(""),
+        };
+        if let Some(kind) = kind
+            && (!valid || is_whole(document, of, value))
+        {
+            found.insert((name, kind));
+        }
+        for (field, value) in value.as_object().into_iter().flatten() {
+            let Some(schema) = property(schema, field) else {
+                continue;
+            };
+            let values = value
+                .as_array()
+                .map_or(std::slice::from_ref(value), Vec::as_slice);
+            let of = schema.get("items").unwrap_or(schema);
+            if let Some(name) = definition(of).or_else(|| definition(&of["oneOf"][0])) {
+                for value in values {
+                    met(document, name, value, valid, found);
+                }
+            }
         }
     }
 
@@ -1208,38 +1436,19 @@ mod tests {
                 contract.protocol.major,
                 contract.protocol.max
             );
-            // the definitions of messages, each with the kinds it has
-            let definitions = &contract.document["definitions"];
-            let kinds = messages(&contract.document).flat_map(|(message, _)| {
-                let kinds = definitions[message]["oneOf"].as_array();
-                let kinds = kinds.map_or(&[][..], Vec::as_slice).iter();
-                let mut kinds: Vec<_> = kinds.map(kind_of).collect();
-                if kinds.is_empty() {
-                    kinds.push(None);
-                }
-                kinds.into_iter().map(|kind| (message.to_string(), kind))
-            });
-            let kinds: BTreeSet<_> = kinds.collect();
+            let document = &contract.document;
+            let definitions = document["definitions"].as_object().unwrap();
+            let forms = forms(document);
             for (part, valid) in [("valid", true), ("invalid", false)] {
-                let mut met = BTreeSet::new();
+                let mut found = BTreeSet::new();
                 for file in fs::read_dir(Path::new(&directory).join(part)).unwrap() {
                     let file = file.unwrap().path();
                     let line = fs::read(&file).unwrap();
                     let example: Value = serde_json::from_slice(&line).unwrap();
                     let name = file.file_name().unwrap().to_str().unwrap();
                     let (message, name) = name.split_once('.').unwrap();
-                    let (document, schema) = (&contract.document, &definitions[message]);
-                    if !valid || is_whole(document, schema, &example) {
-                        let kind = kinds.iter().filter(|(of, _)| of == message);
-                        let named = resolved(document, schema, &example);
-                        met.extend(kind.filter(|(_, kind)| {
-                            // a kind of a shared tag may have the name of a field of another kind
-                            kind.is_none_or(|kind| match tag(named) {
-                                Some((_, word)) => word == kind,
-                                None => example.get(kind).is_some(),
-                            })
-                        }));
-                    }
+                    let (message, schema) = definitions.get_key_value(message).unwrap();
+                    met(document, message, &example, valid, &mut found);
                     if valid {
                         let validator = contract.validator(message);
                         assert!(validator.is_valid(&example), "{file:?}");
@@ -1263,29 +1472,44 @@ mod tests {
                         );
                     }
                 }
-                let met: Vec<_> = met.into_iter().collect();
-                assert_eq!(met, kinds.iter().collect::<Vec<_>>(), "{directory}/{part}");
+                let without: Vec<_> = forms.difference(&found).collect();
+                assert_eq!(without, [&("", ""); 0], "{directory}/{part}");
             }
         }
     }
 
-    // The list of files of a request is found by hand in `Request::files`, and one that it misses would cross without its
-    // contents.
+    // The list of files of a message is found by hand in `Message::files`, and one that it misses would cross without
+    // its contents.
     #[test]
-    fn a_request_gives_the_list_of_files_that_its_document_has() {
-        let kinds = CLIENT.document["definitions"]["Request"]["oneOf"].as_array();
-        for kind in kinds.unwrap() {
+    fn a_message_gives_the_list_of_files_that_its_document_has() {
+        fn given(kind: &Value, place: &str, example: &str, mut message: impl Message) {
             let properties = kind["properties"].as_object().unwrap().iter();
-            let lists = properties.filter(|(_, of)| definition(&of["items"]) == Some("SentFile"));
-            let lists: Vec<_> = lists.map(|(name, _)| name.as_str()).collect();
-            let example = format!(
-                "{}/examples/client/23.0/valid/Request.{}.json",
-                env!("CARGO_MANIFEST_DIR"),
-                kind_of(kind).unwrap()
-            );
-            let mut request: Request = CLIENT.read(&fs::read(example).unwrap()).unwrap();
-            let given: Vec<_> = request.files().map(|(name, _)| name).into_iter().collect();
-            assert_eq!(given, lists, "{request:?}");
+            let lists = properties.filter(|(_, of)| {
+                matches!(definition(&of["items"]), Some("SentFile" | "ExportedFile"))
+            });
+            let lists: Vec<_> = lists.map(|(name, _)| format!("{place}{name}")).collect();
+            let given: Vec<_> = message.files().map(|(name, _)| name).into_iter().collect();
+            assert_eq!(given, lists, "{example}");
+        }
+        for (message, definition) in [("Request", "Request"), ("Response", "Reply")] {
+            let kinds = CLIENT.document["definitions"][definition]["oneOf"].as_array();
+            for kind in kinds.unwrap() {
+                let example = format!(
+                    "{}/examples/client/23.0/valid/{message}.{}.json",
+                    env!("CARGO_MANIFEST_DIR"),
+                    kind_of(kind).unwrap()
+                );
+                let line = fs::read(&example).unwrap();
+                match message {
+                    "Request" => given(kind, "", &example, CLIENT.read::<Request>(&line).unwrap()),
+                    _ => given(
+                        kind,
+                        "ok/",
+                        &example,
+                        CLIENT.read::<Response>(&line).unwrap(),
+                    ),
+                }
+            }
         }
     }
 }

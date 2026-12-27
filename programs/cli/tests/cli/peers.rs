@@ -506,3 +506,101 @@ fn a_command_tells_why_it_was_refused_also_where_its_files_were_still_on_their_w
         "{lost}"
     );
 }
+
+#[test]
+fn a_reply_that_breaks_the_document_is_a_lost_connection_and_a_view_may_be_asked_for_again() {
+    let factory = Factory::without_programs("peers-broken-reply");
+    let engine = ("factory-engine", "engine");
+    let executor = ("factory-executor", "executor-control");
+    // the failure of a command whose program, played here, takes the request and answers with these lines
+    let told = |(program, socket): (&str, &str), command: &[&str], lines: &str| {
+        let channel = factory.path(&format!("run/factory/{socket}.sock"));
+        let listener = contracts::bind_private(&channel).unwrap();
+        let own = CLIENT.hello(program, env!("CARGO_PKG_VERSION"));
+        let run = thread::scope(|scope| {
+            scope.spawn(|| {
+                let (stream, _) = listener.accept().unwrap();
+                let opened = contracts::greet(stream, "factory", &CLIENT, &own);
+                let Ok(Some((mut reader, mut writer))) = opened else {
+                    return;
+                };
+                contracts::receive_request(&mut reader).unwrap();
+                writer.write_all(lines.as_bytes()).unwrap();
+            });
+            let run = factory.run(&[command, &["--json"]].concat());
+            // a connection with no hello ends the program, also where the command never came to it
+            let _ = UnixStream::connect(&channel);
+            run
+        });
+        // a program that another scenario starts in this moment may hold the closed listener a little longer
+        fs::remove_file(&channel).unwrap();
+        assert_eq!(run.status, 1, "{command:?}: {}{}", run.stdout, run.stderr);
+        serde_json::from_str::<Value>(&run.stdout).unwrap()["refused"].take()
+    };
+    let lost = |description: &str, retry_safe: bool| {
+        json!({"code": "connection-lost", "description": description, "retry_safe": retry_safe,
+            "problems": []})
+    };
+    let status = json!({"state": "stopped", "step": "Build", "stop": "tired", "commands": []});
+    let line = json!({"work": "w1", "project": "bookshop", "flow": "one", "harness": "stand-in",
+        "status": status});
+    let works = format!("{}\n", json!({"ok": {"reply": "works", "works": [line]}}));
+    let failure = told(engine, &["work", "list"], &works);
+    let place = "`ok/works/0/status/reason`";
+    let faults = failure["description"].as_str().unwrap();
+    assert_eq!(failure, lost(faults, true));
+    let mut faults: Vec<_> = faults
+        .strip_prefix("invalid message: ")
+        .unwrap()
+        .split("; ")
+        .collect();
+    faults.sort();
+    assert_eq!(faults[0], format!("{place}: the field is required"));
+    let word = "`ok/works/0/status/stop`: the value is not one of \"round-limit\", ";
+    assert!(
+        faults[1].starts_with(word) && !faults[1].contains("tired"),
+        "{faults:?}"
+    );
+
+    assert_eq!(
+        told(engine, &["pending"], ""),
+        lost("the peer closed the channel", true)
+    );
+    factory.note("Of a command that changes something nobody knows whether it was applied.");
+    let either = "the command may or may not have been applied";
+    let kind = "invalid message: `ok/reply`: it names no kind of this message";
+    let unknown = "{\"ok\":{\"reply\":\"ended\"}}\n";
+    assert_eq!(
+        told(engine, &["work", "end", "w1"], unknown),
+        lost(&format!("{kind}; {either}"), false)
+    );
+
+    factory.note("A second answer to a stop that waits is no end of the executor.");
+    let stopping = json!({"ok": {"reply": "stopping", "sessions": 1}});
+    let resumed = json!({"refused": {"code": "executor-resumed", "description": "it goes on",
+        "retry_safe": true}});
+    let missing = "invalid message: `refused/problems`: the field is required";
+    assert_eq!(
+        told(
+            executor,
+            &["executor", "stop", "--wait"],
+            &format!("{stopping}\n{resumed}\n")
+        ),
+        lost(&format!("{missing}; {either}"), false)
+    );
+
+    factory.note("A file of an export that is not the one announced is written nowhere.");
+    let files = json!([{"path": "a.txt", "bytes": 1}, {"path": "b.txt", "bytes": 2}]);
+    let reply = json!({"ok": {"reply": "export", "files": files}});
+    let content = "{\"content\":\"YQ==\"}\n";
+    let wrong = "the content of `b.txt`: its length in bytes is 1 and not 2";
+    assert_eq!(
+        told(
+            engine,
+            &["work", "export", "w1", "out"],
+            &format!("{reply}\n{content}{content}")
+        ),
+        lost(&format!("invalid message: `ok/files/1`: {wrong}"), true)
+    );
+    assert!(!factory.path("out").exists());
+}

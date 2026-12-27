@@ -1,10 +1,9 @@
 use std::io::{self, Write};
 
 use contracts::{
-    ConsentView, EntryView, ExecutorView, ExportedFile, Failure, FlowView, HarnessView, LimitsView,
-    ProjectView, Reply, ReportView, Response, SessionView, Spread, StatusView, WorkView,
+    ConsentView, EntryView, ExecutorView, Failure, FlowView, HarnessView, LimitsView, Reply,
+    ReportView, Response, SessionView, Spread, StatusView, utc,
 };
-use serde_json::json;
 
 use crate::client;
 
@@ -28,41 +27,24 @@ pub fn write(bytes: &[u8]) -> Result<(), Failure> {
 }
 
 pub fn json(response: &Response) -> Result<(), Failure> {
-    let object = serde_json::to_string(response).unwrap_or_default();
+    let object = response.with_nulls();
     print(|out| writeln!(out, "{object}"))
 }
 
-// the files are in the directory, so the object names each with its length alone
-pub fn exported(files: &[ExportedFile]) -> Result<(), Failure> {
-    let files: Vec<_> = files
-        .iter()
-        .map(|file| json!({"path": file.path, "bytes": file.content.len()}))
-        .collect();
-    let object = json!({"ok": {"reply": "export", "files": files}});
-    print(|out| writeln!(out, "{object}"))
-}
-
-// the state of the executor, in the reply `status`, whose other fields only the engine knows
-pub fn executor(view: &ExecutorView, as_json: bool) -> Result<(), Failure> {
-    if !as_json {
-        return write(executor_lines(view).as_bytes());
-    }
-    let object = json!({"ok": {"reply": "status", "engine": null, "executor": view,
-        "suspended": null, "store_bytes": null, "last_backup": null, "findings": null}});
-    print(|out| writeln!(out, "{object}"))
-}
-
-pub fn reply(reply: &Reply, done: &str, as_json: bool) -> Result<(), Failure> {
+pub fn reply(reply: Reply, done: &str, as_json: bool) -> Result<(), Failure> {
     if as_json {
-        return json(&Response::Ok(reply.clone()));
+        return json(&Response::Ok(reply));
     }
-    print(|out| plain(out, reply, done))
+    print(|out| plain(out, &reply, done))
 }
 
 fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
     match reply {
-        // the command that asked for the stop says what it waits for
-        Reply::Done | Reply::Stopping { .. } => writeln!(out, "{done}")?,
+        // the command that asked says what it did, what it waits for or where the files are, and it makes the state of
+        // the executor a reply `status`
+        Reply::Done | Reply::Stopping { .. } | Reply::Export { .. } | Reply::Executor { .. } => {
+            writeln!(out, "{done}")?;
+        }
         Reply::FlowAdded { flow } => writeln!(out, "added flow {flow}")?,
         Reply::Flow { text, .. } => match text.ends_with('\n') {
             true => write!(out, "{text}")?,
@@ -83,7 +65,7 @@ fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
             }
         }
         Reply::WorkFiled { work } => writeln!(out, "filed {work}")?,
-        Reply::Work(view) => write!(out, "{}", work(view))?,
+        Reply::Work { .. } => write!(out, "{}", work(reply))?,
         Reply::Works { works } => {
             for work in works {
                 let status = status(&work.status);
@@ -105,8 +87,7 @@ fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
                 writeln!(out, "{:<width$}  {}", file.path, file.changed_by)?;
             }
         }
-        Reply::Content { content } => out.write_all(content)?,
-        Reply::Export { files } => writeln!(out, "{} files", files.len())?,
+        Reply::Content { content } => out.write_all(&content.0)?,
         Reply::Pending {
             decisions,
             harnesses,
@@ -140,11 +121,14 @@ fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
                 write!(out, "{}", flow_text(flow, harness))?;
             }
         }
-        Reply::Project(view) => write!(out, "{}", project(view))?,
+        Reply::Project { .. } => write!(out, "{}", project(reply))?,
         Reply::HarnessAdded { harness } => writeln!(out, "added harness {harness}")?,
         Reply::Harnesses { harnesses } => write!(out, "{}", harness_lines(harnesses))?,
-        Reply::Harness(view) => write!(out, "{}", harness(view))?,
-        Reply::Executor(view) => write!(out, "{}", executor_lines(view))?,
+        Reply::Harness { .. } => write!(out, "{}", harness(reply))?,
+        Reply::Status { executor, .. } => {
+            let lines = executor.as_ref().map(executor_lines);
+            write!(out, "{}", lines.unwrap_or_default())?;
+        }
         Reply::Readiness { ready, checks } => {
             for check in checks {
                 writeln!(
@@ -192,7 +176,7 @@ fn harness_lines(harnesses: &[HarnessView]) -> String {
                         .windows
                         .iter()
                         .map(|window| format!("{} {} %", window.window, window.used_percent))
-                        .chain([format!("read {}", utc(limits.read_at))])
+                        .chain([format!("read {}", limits.read_at)])
                         .collect();
                     windows.join(", ")
                 }
@@ -223,37 +207,53 @@ fn harness_lines(harnesses: &[HarnessView]) -> String {
         .collect()
 }
 
-fn harness(view: &HarnessView) -> String {
-    let origin = if view.built_in {
+fn harness(reply: &Reply) -> String {
+    let Reply::Harness {
+        harness,
+        built_in,
+        state,
+        reason,
+        program,
+        session_limit,
+        session_limit_default,
+        sessions_running,
+        classes,
+        versions_run_against,
+        version_installed,
+        limits,
+        warnings,
+    } = reply
+    else {
+        return String::new();
+    };
+    let origin = if *built_in {
         "built in"
     } else {
         "added by the owner"
     };
-    let mut text = format!("harness {} ({origin})\n", view.harness);
-    match &view.reason {
+    let mut text = format!("harness {harness} ({origin})\n");
+    match reason {
         Some(reason) => text.push_str(&format!("state: held: {reason}\n")),
-        None => text.push_str(&format!("state: {}\n", view.state)),
+        None => text.push_str(&format!("state: {state}\n")),
     }
-    let program = view.program.as_deref();
+    let program = program.as_deref();
     text.push_str(&format!(
         "program: {}\n",
         program.unwrap_or("none named on this machine")
     ));
     text.push_str(&format!(
-        "sessions: {} of {}\nsession limit: {} (default {})\n",
-        view.sessions_running, view.session_limit, view.session_limit, view.session_limit_default
+        "sessions: {sessions_running} of {session_limit}\nsession limit: {session_limit} (default {session_limit_default})\n",
     ));
-    if view.classes.is_empty() {
+    if classes.is_empty() {
         text.push_str("classes: the default model of the harness\n");
     } else {
         text.push_str("classes:\n");
-        let width = view
-            .classes
+        let width = classes
             .iter()
             .map(|class| class.class.len())
             .max()
             .unwrap_or(0);
-        for class in &view.classes {
+        for class in classes {
             let effort = class
                 .effort
                 .as_ref()
@@ -269,16 +269,16 @@ fn harness(view: &HarnessView) -> String {
             ));
         }
     }
-    let run_against = match view.versions_run_against.is_empty() {
+    let run_against = match versions_run_against.is_empty() {
         true => "none".to_string(),
-        false => view.versions_run_against.join(", "),
+        false => versions_run_against.join(", "),
     };
     text.push_str(&format!(
         "versions: run against {run_against}, installed {}\n",
-        view.version_installed.as_deref().unwrap_or("unknown")
+        version_installed.as_deref().unwrap_or("unknown")
     ));
-    text.push_str(&limits_block(view.limits.as_ref()));
-    for warning in &view.warnings {
+    text.push_str(&limits_block(limits.as_ref()));
+    for warning in warnings {
         text.push_str(&format!("warning: {warning}\n"));
     }
     text
@@ -294,52 +294,38 @@ fn limits_block(limits: Option<&LimitsView>) -> String {
         .map(|window| window.window.len())
         .max()
         .unwrap_or(0);
-    let mut text = format!("limits, read {}:\n", utc(limits.read_at));
+    let mut text = format!("limits, read {}:\n", limits.read_at);
     for window in &limits.windows {
         text.push_str(&format!(
             "  {:width$}  {} % used, resets {}\n",
-            window.window,
-            window.used_percent,
-            utc(window.resets_at)
+            window.window, window.used_percent, window.resets_at
         ));
     }
     text
 }
 
-// seconds since the Unix epoch as `YYYY-MM-DDTHH:MM:SSZ`, by the civil calendar of Howard Hinnant
-fn utc(seconds: u64) -> String {
-    let (days, rest) = (seconds / 86_400, seconds % 86_400);
-    let z = days as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let day_of_era = z.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let shifted_month = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
-    let month = if shifted_month < 10 {
-        shifted_month + 3
-    } else {
-        shifted_month - 9
-    };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rest / 3_600,
-        rest % 3_600 / 60,
-        rest % 60
-    )
-}
-
 // a line whose value is absent says `none`
-fn project(view: &ProjectView) -> String {
+fn project(reply: &Reply) -> String {
+    let Reply::Project {
+        project,
+        repositories,
+        forbidden,
+        toolchains,
+        host_tools,
+        harness,
+        checking_harness,
+        default_flow,
+    } = reply
+    else {
+        return String::new();
+    };
     let list = |words: &[String]| match words.is_empty() {
         true => "none".to_string(),
         false => words.join(", "),
     };
     let one = |word: &Option<String>| word.clone().unwrap_or_else(|| "none".into());
-    let mut text = format!("project {}\nrepositories:\n", view.project);
-    for (at, repository) in view.repositories.iter().enumerate() {
+    let mut text = format!("project {project}\nrepositories:\n");
+    for (at, repository) in repositories.iter().enumerate() {
         text.push_str(&format!(
             "  {}. {} {}, base {}, instructions {}\n",
             at + 1,
@@ -355,12 +341,12 @@ fn project(view: &ProjectView) -> String {
     }
     text.push_str(&format!(
         "forbidden operations: {}\ntoolchains: {}\nhost tools: {}\nharness: {}\nchecking harness: {}\ndefault flow: {}\n",
-        list(&view.forbidden),
-        list(&view.toolchains),
-        list(&view.host_tools),
-        one(&view.harness),
-        one(&view.checking_harness),
-        one(&view.default_flow),
+        list(forbidden),
+        list(toolchains),
+        list(host_tools),
+        one(harness),
+        one(checking_harness),
+        one(default_flow),
     ));
     text
 }
@@ -475,7 +461,7 @@ fn status(status: &StatusView) -> String {
         } => {
             let mut text = format!("waiting for the limit of {harness} to pass at {step}");
             if let Some(resets_at) = resets_at {
-                text.push_str(&format!(", resets {}", utc(*resets_at)));
+                text.push_str(&format!(", resets {resets_at}"));
             }
             text
         }
@@ -580,13 +566,33 @@ fn report(report: &ReportView) -> String {
     format!("{} visit {}: {file}", report.step, report.visit)
 }
 
-fn work(view: &WorkView) -> String {
-    let mut text = format!(
-        "work {} (project {}, flow {}, harness {})\n",
-        view.work, view.project, view.flow, view.harness
-    );
-    let repositories: Vec<String> = view
-        .repositories
+fn work(reply: &Reply) -> String {
+    let Reply::Work {
+        work,
+        project,
+        flow,
+        harness,
+        earlier,
+        repositories,
+        status: state,
+        rounds_used,
+        round_limit,
+        commits,
+        history,
+        consent,
+        cleanup_left,
+        session,
+        usage,
+        outcome,
+        branch,
+        pull_requests,
+        warnings,
+    } = reply
+    else {
+        return String::new();
+    };
+    let mut text = format!("work {work} (project {project}, flow {flow}, harness {harness})\n");
+    let repositories: Vec<String> = repositories
         .iter()
         .map(|repository| {
             format!(
@@ -601,17 +607,17 @@ fn work(view: &WorkView) -> String {
         })
         .collect();
     text.push_str(&format!("repositories: {}\n", repositories.join(", ")));
-    if let Some(earlier) = &view.earlier {
+    if let Some(earlier) = earlier {
         text.push_str(&format!("earlier work: {earlier}\n"));
     }
-    text.push_str(&format!("status: {}\n", status(&view.status)));
-    if let StatusView::Stopped { commands, .. } = &view.status {
+    text.push_str(&format!("status: {}\n", status(state)));
+    if let StatusView::Stopped { commands, .. } = state {
         text.push_str(&format!("takes: {}\n", commands.join(", ")));
     }
-    for left in &view.cleanup_left {
+    for left in cleanup_left {
         text.push_str(&format!("cleanup left: {left}\n"));
     }
-    if let Some(session) = &view.session {
+    if let Some(session) = session {
         let mut line = format!(
             "session: {} visit {}, {}, {}, {} s",
             session.step,
@@ -625,11 +631,7 @@ fn work(view: &WorkView) -> String {
         }
         text.push_str(&format!("{line}\n"));
     }
-    text.push_str(&format!(
-        "rounds used: {} of {}\n",
-        view.rounds_used, view.round_limit
-    ));
-    let usage = &view.usage;
+    text.push_str(&format!("rounds used: {rounds_used} of {round_limit}\n"));
     let total = match usage.unknown_sessions {
         0 => usage.tokens.to_string(),
         1 => format!("at least {} (1 session unknown)", usage.tokens),
@@ -644,7 +646,6 @@ fn work(view: &WorkView) -> String {
     }
     text.push_str(&format!("session time: {} s\n", usage.session_seconds));
     text.push_str(&format!("work time: {} s\n", usage.work_seconds));
-    let outcome = &view.outcome;
     text.push_str(&format!(
         "outcome: {} rounds sent back, {} consents not passed, {} red checks, {} pull requests merged without a fix\n",
         outcome.rounds_back,
@@ -652,37 +653,33 @@ fn work(view: &WorkView) -> String {
         outcome.red_checks,
         outcome.merged_without_fix
     ));
-    let published = published(view);
-    text.extend(published.iter().map(|line| format!("{line}\n")));
-    for recorded in &view.commits {
-        text.push_str(&format!(
-            "recorded commit: {} {}\n",
-            recorded.repository, recorded.commit
-        ));
-    }
-    for warning in &view.warnings {
-        text.push_str(&format!("warning: {warning}\n"));
-    }
-    text.push_str("history:\n");
-    for item in &view.history {
-        text.push_str(&format!("  {}\n", entry(item)));
-    }
-    if let Some(consent) = &view.consent {
-        text.push_str(&consent_text(consent, &published));
-    }
-    text
-}
-
-// the branch of the work and its pull requests, which a consent step shows too
-fn published(view: &WorkView) -> Vec<String> {
-    let branch = view.branch.iter().map(|branch| format!("branch: {branch}"));
-    let pull_requests = view.pull_requests.iter().map(|pull| {
+    // the branch of the work and its pull requests, which a consent step shows too
+    let branch = branch.iter().map(|branch| format!("branch: {branch}"));
+    let pull_requests = pull_requests.iter().map(|pull| {
         format!(
             "pull request: {} {}, checks {}",
             pull.repository, pull.url, pull.checks
         )
     });
-    branch.chain(pull_requests).collect()
+    let published: Vec<String> = branch.chain(pull_requests).collect();
+    text.extend(published.iter().map(|line| format!("{line}\n")));
+    for recorded in commits {
+        text.push_str(&format!(
+            "recorded commit: {} {}\n",
+            recorded.repository, recorded.commit
+        ));
+    }
+    for warning in warnings {
+        text.push_str(&format!("warning: {warning}\n"));
+    }
+    text.push_str("history:\n");
+    for item in history {
+        text.push_str(&format!("  {}\n", entry(item)));
+    }
+    if let Some(consent) = consent {
+        text.push_str(&consent_text(consent, &published));
+    }
+    text
 }
 
 fn consent_text(consent: &ConsentView, published: &[String]) -> String {
@@ -718,16 +715,4 @@ fn consent_text(consent: &ConsentView, published: &[String]) -> String {
         text.push_str(&format!("    {file} deleted\n"));
     }
     text
-}
-
-#[cfg(test)]
-mod tests {
-    use super::utc;
-
-    #[test]
-    fn a_time_is_written_in_utc() {
-        assert_eq!(utc(0), "1970-01-01T00:00:00Z");
-        assert_eq!(utc(951_782_400), "2000-02-29T00:00:00Z");
-        assert_eq!(utc(1_796_114_412), "2026-12-01T08:40:12Z");
-    }
 }

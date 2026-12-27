@@ -1,5 +1,5 @@
 use crate::harnesses::KILO;
-use crate::support::Factory;
+use crate::support::{Factory, passed};
 
 fn refused(factory: &Factory, arguments: &[&str], code: &str) {
     let run = factory.run(arguments);
@@ -145,6 +145,11 @@ checking harness: none
 default flow: quick
 "
     );
+    let built = passed(Vec::new());
+    factory
+        .stand_in
+        .then("Build", built.clone())
+        .then("Build", built);
     // the work takes the default flow and the active harness of the project
     assert_eq!(
         factory.ok(&["work", "file", "bookshop", "A request."]),
@@ -170,13 +175,20 @@ default flow: quick
         ]),
         "filed w2\n"
     );
+    let w2 = factory.stand_in.of("w2");
+    w2.wait_running("Build");
+    let repositories = w2.last_seen("Build").repositories;
+    let bases = repositories
+        .iter()
+        .map(|repository| (repository.name.as_str(), repository.base.as_str()));
+    assert_eq!(
+        bases.collect::<Vec<_>>(),
+        [("api", "hotfix"), ("web", "dev")]
+    );
     let shown = factory.ok(&["--json", "work", "show", "w2"]);
-    for repository in [
-        r#"{"name":"api","writable":true,"base":"hotfix"}"#,
-        r#"{"name":"web","writable":false,"base":"dev"}"#,
-    ] {
-        assert!(shown.contains(repository), "{shown}");
-    }
+    let repositories =
+        r#""repositories":[{"name":"api","writable":true},{"name":"web","writable":false}],"#;
+    assert!(shown.contains(repositories), "{shown}");
     factory.ok(&["project", "flow", "bookshop"]);
     refused(
         &factory,

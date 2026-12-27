@@ -9,7 +9,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use contracts::{
-    CLIENT, Failure, FileView, Instance, Reply, Request, Response, receive_request, write_message,
+    Bytes, CLIENT, Failure, FileView, Instance, Reply, Request, Response, receive_request,
+    send_response,
 };
 use workflow::{Factory, Machine, Problem, Refusal, UnfinishedFiles};
 
@@ -249,7 +250,7 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
             Response::Refused(failure)
         }
     };
-    let written = write_message(&mut writer, &response);
+    let written = send_response(&mut writer, response);
     lock(&shared.core).answering -= 1;
     shared.answered.notify_all();
     if stop {
@@ -302,7 +303,9 @@ fn unfinished_files(shared: &Shared, work: &str, path: Option<&str>) -> Result<R
         let description = format!("the unfinished {step} of `{work}` left no file `{path}`");
         refused("unknown-file", "path", description)
     })?;
-    Ok(Reply::Content { content })
+    Ok(Reply::Content {
+        content: Bytes(content),
+    })
 }
 
 #[cfg(test)]

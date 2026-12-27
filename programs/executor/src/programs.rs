@@ -303,7 +303,9 @@ pub fn serve(options: &Options, drain: &Drain, stream: UnixStream) -> io::Result
             Ok(sessions) => Response::Ok(Reply::Stopping { sessions }),
             Err(failure) => Response::Refused(failure),
         },
-        Ok(Request::ShowExecutor) => Response::Ok(Reply::Executor(drain.view())),
+        Ok(Request::ShowExecutor) => Response::Ok(Reply::Executor {
+            executor: drain.view(),
+        }),
         Ok(Request::ResumeExecutor) => done(drain.resume()),
         Err(failure) => {
             // the sender may still write, and would then not read a refusal that the socket cannot hold

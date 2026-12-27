@@ -265,7 +265,7 @@ fn ending_a_work_stops_its_session_alone_and_cleans_up_beside_the_session_of_ano
     assert!(ended.contains("status: ended by the owner\n"), "{ended}");
     let shown = factory.ok(&["--json", "work", "show", "w1"]);
     assert!(
-        shown.contains(r#""status":{"state":"ended","outcome":"cancelled","cleaned":true}"#),
+        shown.contains(r#""status":{"cleaned":true,"outcome":"cancelled","state":"ended"}"#),
         "end --wait returns once the cleanup is recorded: {shown}"
     );
     assert!(

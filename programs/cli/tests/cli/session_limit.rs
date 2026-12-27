@@ -97,7 +97,7 @@ w3  bookshop  quick  solo  waiting for a free place on solo at Build
     );
     let shown = factory.ok(&["--json", "work", "show", "w2"]);
     assert!(
-        shown.contains(r#""status":{"state":"waiting-for-place","step":"Build","harness":"solo"}"#),
+        shown.contains(r#""status":{"harness":"solo","state":"waiting-for-place","step":"Build"}"#),
         "{shown}"
     );
     let harness = factory.ok(&["harness", "show", "solo"]);

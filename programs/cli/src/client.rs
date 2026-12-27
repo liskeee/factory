@@ -1,3 +1,4 @@
+use std::fmt::Display;
 use std::io::{self, BufReader, ErrorKind};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -5,7 +6,9 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use contracts::{CLIENT, Failure, Instance, Reply, Request, Response, read_message, send_request};
+use contracts::{
+    CLIENT, Failure, Instance, Reply, Request, Response, receive_response, send_request,
+};
 
 pub fn local(description: String) -> Failure {
     Failure {
@@ -46,10 +49,11 @@ pub fn exchange(
     let (peer, channel) = peer(instance, &request)?;
     let own = CLIENT.hello("factory", env!("CARGO_PKG_VERSION"));
     let (mut reader, mut writer) = contracts::connect(&channel, peer, &CLIENT, &own)?;
+    let view = changes_nothing(&request);
     if let Err(error) = send_request(&mut writer, request) {
-        return Err(unsent(&error, &mut reader, &writer));
+        return Err(unsent(&error, view, &mut reader, &writer));
     }
-    match read_message::<Response>(&mut reader).map_err(|error| lost(error.to_string()))? {
+    match receive_response(&mut reader).map_err(|error| lost(&error, view))? {
         Response::Ok(reply) => Ok((reply, reader)),
         Response::Refused(failure) => Err(failure),
     }
@@ -84,32 +88,99 @@ pub fn exchange_if_it_runs(
     Ok(None)
 }
 
-fn lost(error: String) -> Failure {
+// Whether a request is a view, which may be sent again whatever became of it.
+fn changes_nothing(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::ShowProject { .. }
+            | Request::ShowFlow { .. }
+            | Request::ListFlows { .. }
+            | Request::ListSkills { .. }
+            | Request::ListStandingAnswers { .. }
+            | Request::ShowWork { .. }
+            | Request::ListWorks { .. }
+            | Request::ListFiles { .. }
+            | Request::ReadFile { .. }
+            | Request::UnfinishedFiles { .. }
+            | Request::ExportWork { .. }
+            | Request::Pending { .. }
+            | Request::ListHarnesses
+            | Request::ShowHarness { .. }
+            | Request::CheckReadiness
+            | Request::ShowExecutor
+    )
+}
+
+// the answer to a request did not come, or it breaks the document
+pub fn lost(error: &dyn Display, view: bool) -> Failure {
+    let description = match view {
+        true => error.to_string(),
+        false => format!("{error}; the command may or may not have been applied"),
+    };
     Failure {
         code: "connection-lost".into(),
-        description: format!("{error}; the command may or may not have been applied"),
-        retry_safe: false,
+        description,
+        retry_safe: view,
         problems: Vec::new(),
     }
 }
 
 // Why a request did not go out whole.
-fn unsent(error: &io::Error, reader: &mut BufReader<UnixStream>, writer: &UnixStream) -> Failure {
+fn unsent(
+    error: &io::Error,
+    view: bool,
+    reader: &mut BufReader<UnixStream>,
+    writer: &UnixStream,
+) -> Failure {
     if error.kind() == ErrorKind::FileTooLarge {
         return local(error.to_string());
     }
     // A peer that refuses the request does not take the rest of it, and its answer may be here. One that still waits
     // for the rest reads the end and answers too.
     let _ = writer.shutdown(Shutdown::Write);
-    match read_message::<Response>(reader) {
+    match receive_response(reader) {
         Ok(Response::Refused(failure)) => failure,
-        _ => lost(error.to_string()),
+        _ => lost(error, view),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use serde_json::Value;
+
     use super::*;
+
+    #[test]
+    fn the_requests_that_show_something_are_the_views_and_no_other_is() {
+        let examples = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/contracts/examples/client/23.0/valid"
+        );
+        for file in fs::read_dir(examples).unwrap() {
+            let file = file.unwrap().path();
+            let name = file.file_name().unwrap().to_str().unwrap();
+            if !name.starts_with("Request.") {
+                continue;
+            }
+            let example = fs::read(&file).unwrap();
+            let command = serde_json::from_slice::<Value>(&example).unwrap()["command"].take();
+            let command = command.as_str().unwrap();
+            let view = command.starts_with("show-")
+                || command.starts_with("list-")
+                || [
+                    "check-readiness",
+                    "export-work",
+                    "pending",
+                    "read-file",
+                    "unfinished-files",
+                ]
+                .contains(&command);
+            let request = serde_json::from_slice(&example).unwrap();
+            assert_eq!(changes_nothing(&request), view, "{command}");
+        }
+    }
 
     #[test]
     fn a_line_past_the_limit_is_told_by_the_client_itself_and_any_other_failure_by_the_peer() {
@@ -117,15 +188,31 @@ mod tests {
             code: "invalid-request".into(),
             ..local("the refusal of the peer".into())
         };
-        for (kind, told) in [
-            (ErrorKind::FileTooLarge, local("the line".into())),
-            (ErrorKind::BrokenPipe, refusal.clone()),
+        let error = |kind| io::Error::new(kind, "the line");
+        let broken = error(ErrorKind::BrokenPipe);
+        for (kind, answer, view, told) in [
+            (
+                ErrorKind::FileTooLarge,
+                Some(&refusal),
+                false,
+                local("the line".into()),
+            ),
+            (
+                ErrorKind::BrokenPipe,
+                Some(&refusal),
+                false,
+                refusal.clone(),
+            ),
+            (ErrorKind::BrokenPipe, None, false, lost(&broken, false)),
+            (ErrorKind::BrokenPipe, None, true, lost(&broken, true)),
         ] {
             let (writer, mut peer) = UnixStream::pair().unwrap();
-            contracts::write_message(&mut peer, &Response::Refused(refusal.clone())).unwrap();
+            if let Some(answer) = answer {
+                contracts::write_message(&mut peer, &Response::Refused(answer.clone())).unwrap();
+            }
+            drop(peer);
             let mut reader = BufReader::new(writer.try_clone().unwrap());
-            let error = io::Error::new(kind, "the line");
-            assert_eq!(unsent(&error, &mut reader, &writer), told);
+            assert_eq!(unsent(&error(kind), view, &mut reader, &writer), told);
         }
     }
 }

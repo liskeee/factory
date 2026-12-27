@@ -162,12 +162,7 @@
     "SentContent": {
       "description": "The line after a request that carries the content of one file. There is one for each, in the order of the files in the text of the request.",
       "type": "object",
-      "properties": {
-        "content": {
-          "description": "base64 text in the standard alphabet with padding",
-          "type": "string"
-        }
-      },
+      "properties": { "content": { "$ref": "#/definitions/Bytes" } },
       "required": ["content"],
       "additionalProperties": false
     },
@@ -661,6 +656,1161 @@
           "additionalProperties": false
         }
       ]
+    },
+    "Bytes": {
+      "description": "base64 text in the standard alphabet with padding",
+      "type": "string"
+    },
+    "ExportedFile": {
+      "description": "a file of a work folder, by its path inside it",
+      "type": "object",
+      "properties": {
+        "path": { "type": "string" },
+        "bytes": {
+          "description": "the length of the content, which follows the reply on a line of its own",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": ["path", "bytes"]
+    },
+    "ExportedContent": {
+      "description": "The line after the reply `export` that carries the content of one file. There is one for each, in the order of the files in the text of the reply.",
+      "type": "object",
+      "properties": { "content": { "$ref": "#/definitions/Bytes" } },
+      "required": ["content"]
+    },
+    "Failure": {
+      "type": "object",
+      "properties": {
+        "code": { "type": "string" },
+        "description": { "type": "string" },
+        "retry_safe": { "type": "boolean" },
+        "problems": { "type": "array", "items": { "$ref": "#/definitions/FieldProblem" } }
+      },
+      "required": ["code", "description", "retry_safe", "problems"]
+    },
+    "Response": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": { "ok": { "$ref": "#/definitions/Reply" } },
+          "required": ["ok"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": { "refused": { "$ref": "#/definitions/Failure" } },
+          "required": ["refused"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Reply": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": { "reply": { "type": "string", "const": "done" } },
+          "required": ["reply"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "flow-added" },
+            "flow": { "type": "string" }
+          },
+          "required": ["reply", "flow"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "flow" },
+            "flow": { "type": "string" },
+            "project": { "type": ["string", "null"] },
+            "text": { "type": "string" }
+          },
+          "required": ["reply", "flow", "text"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "skill-added" },
+            "skill": { "type": "string" }
+          },
+          "required": ["reply", "skill"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "skills" },
+            "skills": { "type": "array", "items": { "$ref": "#/definitions/SkillView" } }
+          },
+          "required": ["reply", "skills"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "standing-answer-added" },
+            "id": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 }
+          },
+          "required": ["reply", "id"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "standing-answers" },
+            "answers": { "type": "array", "items": { "$ref": "#/definitions/StandingAnswerView" } }
+          },
+          "required": ["reply", "answers"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "work-filed" },
+            "work": { "type": "string" }
+          },
+          "required": ["reply", "work"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "work" },
+            "work": { "type": "string" },
+            "project": { "type": "string" },
+            "flow": { "type": "string" },
+            "harness": { "type": "string" },
+            "earlier": { "type": ["string", "null"] },
+            "repositories": {
+              "type": "array",
+              "items": { "$ref": "#/definitions/WorkRepositoryView" }
+            },
+            "status": { "$ref": "#/definitions/StatusView" },
+            "rounds_used": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "round_limit": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "commits": { "type": "array", "items": { "$ref": "#/definitions/RepositoryCommit" } },
+            "history": { "type": "array", "items": { "$ref": "#/definitions/EntryView" } },
+            "consent": { "oneOf": [{ "$ref": "#/definitions/ConsentView" }, { "type": "null" }] },
+            "cleanup_left": {
+              "description": "what the hosting or the executor did not let the cleanup finish",
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "session": {
+              "oneOf": [{ "$ref": "#/definitions/RunningSessionView" }, { "type": "null" }]
+            },
+            "usage": { "$ref": "#/definitions/UsageView" },
+            "outcome": { "$ref": "#/definitions/OutcomeView" },
+            "branch": {
+              "description": "absent for a work that writes to no repository",
+              "type": ["string", "null"]
+            },
+            "pull_requests": {
+              "type": "array",
+              "items": { "$ref": "#/definitions/PullRequestView" }
+            },
+            "warnings": {
+              "description": "such as a harness of another version than the adapter or the configuration was run against",
+              "type": "array",
+              "items": { "type": "string" }
+            }
+          },
+          "required": [
+            "reply",
+            "work",
+            "project",
+            "flow",
+            "harness",
+            "repositories",
+            "status",
+            "rounds_used",
+            "round_limit",
+            "commits",
+            "history",
+            "cleanup_left",
+            "usage",
+            "outcome",
+            "pull_requests",
+            "warnings"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "works" },
+            "works": { "type": "array", "items": { "$ref": "#/definitions/WorkLine" } }
+          },
+          "required": ["reply", "works"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "files" },
+            "files": { "type": "array", "items": { "$ref": "#/definitions/FileView" } }
+          },
+          "required": ["reply", "files"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "content" },
+            "content": { "$ref": "#/definitions/Bytes" }
+          },
+          "required": ["reply", "content"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "export" },
+            "files": { "type": "array", "items": { "$ref": "#/definitions/ExportedFile" } }
+          },
+          "required": ["reply", "files"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "pending" },
+            "decisions": { "type": "array", "items": { "$ref": "#/definitions/PendingDecision" } },
+            "harnesses": { "type": "array", "items": { "$ref": "#/definitions/HeldHarness" } }
+          },
+          "required": ["reply", "decisions", "harnesses"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "flows" },
+            "project": { "type": ["string", "null"] },
+            "harness": { "type": ["string", "null"] },
+            "flows": { "type": "array", "items": { "$ref": "#/definitions/FlowView" } }
+          },
+          "required": ["reply", "flows"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "project" },
+            "project": { "type": "string" },
+            "repositories": {
+              "type": "array",
+              "items": { "$ref": "#/definitions/ProjectRepositoryView" }
+            },
+            "forbidden": { "type": "array", "items": { "type": "string" } },
+            "toolchains": { "type": "array", "items": { "type": "string" } },
+            "host_tools": { "type": "array", "items": { "type": "string" } },
+            "harness": { "type": ["string", "null"] },
+            "checking_harness": { "type": ["string", "null"] },
+            "default_flow": { "type": ["string", "null"] }
+          },
+          "required": ["reply", "project", "repositories", "forbidden", "toolchains", "host_tools"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "harness-added" },
+            "harness": { "type": "string" }
+          },
+          "required": ["reply", "harness"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "harnesses" },
+            "harnesses": { "type": "array", "items": { "$ref": "#/definitions/HarnessView" } }
+          },
+          "required": ["reply", "harnesses"]
+        },
+        {
+          "description": "the fields of `HarnessView`",
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "harness" },
+            "harness": { "type": "string" },
+            "built_in": { "type": "boolean" },
+            "state": { "$ref": "#/definitions/HarnessState" },
+            "reason": { "description": "that of the hold", "type": ["string", "null"] },
+            "program": {
+              "description": "the location named on the machine of the command line program, which looks it up there",
+              "type": ["string", "null"]
+            },
+            "session_limit": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "session_limit_default": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "sessions_running": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "classes": {
+              "description": "empty where the sessions run on the default model of the harness",
+              "type": "array",
+              "items": { "$ref": "#/definitions/ClassView" }
+            },
+            "versions_run_against": { "type": "array", "items": { "type": "string" } },
+            "version_installed": { "type": ["string", "null"] },
+            "limits": {
+              "description": "absent where the limit state is unknown",
+              "oneOf": [{ "$ref": "#/definitions/LimitsView" }, { "type": "null" }]
+            },
+            "warnings": { "type": "array", "items": { "type": "string" } }
+          },
+          "required": [
+            "reply",
+            "harness",
+            "built_in",
+            "state",
+            "session_limit",
+            "session_limit_default",
+            "sessions_running",
+            "classes",
+            "versions_run_against",
+            "warnings"
+          ]
+        },
+        {
+          "description": "the program was asked to stop",
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "stopping" },
+            "sessions": {
+              "description": "those that the program waits for",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0,
+              "maximum": 4294967295
+            }
+          },
+          "required": ["reply", "sessions"]
+        },
+        {
+          "description": "from the executor to the command line program, which prints it in the reply `status`",
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "executor" },
+            "executor": { "$ref": "#/definitions/ExecutorView" }
+          },
+          "required": ["reply", "executor"]
+        },
+        {
+          "description": "What the command line program prints of the states that the programs tell. What none of them told is absent.",
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "status" },
+            "engine": { "oneOf": [{ "$ref": "#/definitions/EngineView" }, { "type": "null" }] },
+            "executor": { "oneOf": [{ "$ref": "#/definitions/ExecutorView" }, { "type": "null" }] },
+            "suspended": { "type": ["boolean", "null"] },
+            "store_bytes": {
+              "type": ["integer", "null"],
+              "format": "uint64",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            },
+            "last_backup": {
+              "description": "text of RFC 3339 in UTC to the second",
+              "type": ["string", "null"]
+            },
+            "findings": { "type": ["array", "null"], "items": { "type": "string" } }
+          },
+          "required": ["reply"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "readiness" },
+            "ready": { "type": "boolean" },
+            "checks": { "type": "array", "items": { "$ref": "#/definitions/ReadinessCheck" } }
+          },
+          "required": ["reply", "ready", "checks"]
+        }
+      ]
+    },
+    "HarnessState": { "type": "string", "enum": ["ready", "held"] },
+    "EngineState": { "type": "string", "enum": ["running", "stopping", "stopped"] },
+    "ExecutorState": { "type": "string", "enum": ["running", "draining", "stopped"] },
+    "ReadinessOutcome": { "type": "string", "enum": ["ok", "warning", "failed"] },
+    "FlowLevel": { "type": "string", "enum": ["owner", "project"] },
+    "ChecksOutcome": { "type": "string", "enum": ["green", "red", "unknown"] },
+    "WorkOutcome": { "type": "string", "enum": ["walked", "cancelled"] },
+    "ClassName": { "type": "string", "enum": ["strong", "standard", "fast"] },
+    "VerdictName": {
+      "type": "string",
+      "enum": ["passed", "not passed", "question", "flow proposal"]
+    },
+    "StartReason": {
+      "type": "string",
+      "enum": ["first", "round", "fresh-start", "after-limit", "after-answer", "owner-command"]
+    },
+    "CommandName": {
+      "type": "string",
+      "enum": ["retry", "back", "pass", "end", "flow", "harness"]
+    },
+    "StopName": {
+      "type": "string",
+      "enum": [
+        "round-limit",
+        "no-way-back",
+        "unfinished",
+        "conflict-returned",
+        "checks-without-result",
+        "pull-request-closed",
+        "hosting-refused",
+        "merge-incomplete",
+        "no-commit-identity",
+        "toolchain-install-failed",
+        "host-tool-missing",
+        "unreadable-question",
+        "unknown-end",
+        "restored"
+      ]
+    },
+    "SkillView": {
+      "type": "object",
+      "properties": {
+        "skill": { "type": "string" },
+        "project": { "description": "absent for the owner's library", "type": ["string", "null"] }
+      },
+      "required": ["skill"]
+    },
+    "StandingAnswerView": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 },
+        "project": { "type": ["string", "null"] },
+        "text": { "type": "string" }
+      },
+      "required": ["id", "text"]
+    },
+    "WorkRepositoryView": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "writable": { "type": "boolean" }
+      },
+      "required": ["name", "writable"]
+    },
+    "WorkLine": {
+      "type": "object",
+      "properties": {
+        "work": { "type": "string" },
+        "project": { "type": "string" },
+        "flow": { "type": "string" },
+        "harness": { "type": "string" },
+        "parent": { "type": ["string", "null"] },
+        "status": { "$ref": "#/definitions/StatusView" }
+      },
+      "required": ["work", "project", "flow", "harness", "status"]
+    },
+    "StatusView": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": { "type": "string", "const": "running" },
+            "step": { "type": "string" }
+          },
+          "required": ["state", "step"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": { "type": "string", "const": "waiting-for-executor" },
+            "step": { "type": "string" },
+            "reason": { "type": "string" }
+          },
+          "required": ["state", "step", "reason"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": { "type": "string", "const": "waiting-for-budget" },
+            "step": { "type": "string" },
+            "resets_at": {
+              "description": "in seconds since the Unix epoch, as the hosting names it, and no text as every other time",
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            }
+          },
+          "required": ["state", "step", "resets_at"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": { "type": "string", "const": "waiting-for-place" },
+            "step": { "type": "string" },
+            "harness": { "type": "string" }
+          },
+          "required": ["state", "step", "harness"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": { "type": "string", "const": "waiting-for-limit" },
+            "step": { "type": "string" },
+            "harness": { "type": "string" },
+            "resets_at": {
+              "description": "text of RFC 3339 in UTC to the second, absent where the harness did not say when its limit passes",
+              "type": ["string", "null"]
+            }
+          },
+          "required": ["state", "step", "harness"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": { "type": "string", "const": "waiting-for-harness" },
+            "step": { "type": "string" },
+            "harness": { "type": "string" },
+            "reason": { "description": "that of the hold, which the owner ends", "type": "string" }
+          },
+          "required": ["state", "step", "harness", "reason"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": { "type": "string", "const": "waiting-answer" },
+            "step": { "type": "string" },
+            "questions": { "type": "array", "items": { "$ref": "#/definitions/Asked" } }
+          },
+          "required": ["state", "step", "questions"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": { "type": "string", "const": "waiting-consent" },
+            "step": { "type": "string" }
+          },
+          "required": ["state", "step"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": { "type": "string", "const": "waiting-proposal" },
+            "step": { "type": "string" },
+            "proposal": {
+              "description": "the report of the step, in the work folder",
+              "type": "string"
+            }
+          },
+          "required": ["state", "step", "proposal"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": { "type": "string", "const": "stopped" },
+            "step": { "type": "string" },
+            "stop": { "$ref": "#/definitions/StopName" },
+            "reason": { "type": "string" },
+            "commands": { "type": "array", "items": { "$ref": "#/definitions/CommandName" } }
+          },
+          "required": ["state", "step", "stop", "reason", "commands"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": { "type": "string", "const": "ended" },
+            "outcome": { "$ref": "#/definitions/WorkOutcome" },
+            "cleaned": { "description": "true once the built-in cleanup ran", "type": "boolean" }
+          },
+          "required": ["state", "outcome", "cleaned"]
+        }
+      ]
+    },
+    "Asked": {
+      "description": "one question of a question result, with the answer that the session recommends",
+      "type": "object",
+      "properties": {
+        "question": { "type": "string" },
+        "recommendation": { "type": ["string", "null"] }
+      },
+      "required": ["question"]
+    },
+    "RepositoryCommit": {
+      "type": "object",
+      "properties": {
+        "repository": { "type": "string" },
+        "commit": { "type": "string" }
+      },
+      "required": ["repository", "commit"]
+    },
+    "EntryView": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "entry": { "type": "string", "const": "step" },
+            "step": { "type": "string" },
+            "visit": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 },
+            "verdict": { "$ref": "#/definitions/VerdictName" },
+            "report": { "type": ["string", "null"] },
+            "files": { "type": "array", "items": { "type": "string" } },
+            "commits": { "type": "array", "items": { "$ref": "#/definitions/RepositoryCommit" } },
+            "session": { "oneOf": [{ "$ref": "#/definitions/SessionView" }, { "type": "null" }] }
+          },
+          "required": ["entry", "step", "visit", "verdict", "files", "commits"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "entry": { "type": "string", "const": "unfinished" },
+            "step": { "type": "string" },
+            "visit": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 },
+            "description": { "type": "string" },
+            "session": { "oneOf": [{ "$ref": "#/definitions/SessionView" }, { "type": "null" }] }
+          },
+          "required": ["entry", "step", "visit", "description"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "entry": { "type": "string", "const": "consent" },
+            "step": { "type": "string" },
+            "passed": { "type": "boolean" },
+            "remark": { "type": ["string", "null"] }
+          },
+          "required": ["entry", "step", "passed"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "entry": { "type": "string", "const": "answer" },
+            "file": { "type": "string" }
+          },
+          "required": ["entry", "file"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "entry": { "type": "string", "const": "remark" },
+            "file": { "type": "string" }
+          },
+          "required": ["entry", "file"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "entry": { "type": "string", "const": "stop" },
+            "step": { "type": "string" },
+            "stop": { "$ref": "#/definitions/StopName" },
+            "reason": { "type": "string" }
+          },
+          "required": ["entry", "step", "stop", "reason"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "entry": { "type": "string", "const": "command" },
+            "command": { "$ref": "#/definitions/CommandName" },
+            "step": { "type": "string" },
+            "description": { "type": "string" }
+          },
+          "required": ["entry", "command", "step", "description"]
+        }
+      ]
+    },
+    "SessionView": {
+      "description": "the record of an ended session, in which a value that is unknown is absent",
+      "type": "object",
+      "properties": {
+        "harness": { "type": "string" },
+        "harness_version": { "type": ["string", "null"] },
+        "class": { "$ref": "#/definitions/ClassName" },
+        "model": { "type": ["string", "null"] },
+        "reason": { "$ref": "#/definitions/StartReason" },
+        "seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "tokens": {
+          "type": ["integer", "null"],
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "context_at_start": {
+          "type": ["integer", "null"],
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": ["harness", "class", "reason", "seconds"]
+    },
+    "ConsentView": {
+      "type": "object",
+      "properties": {
+        "step": { "type": "string" },
+        "walked": { "type": "array", "items": { "$ref": "#/definitions/EntryView" } },
+        "last_reports": { "type": "array", "items": { "$ref": "#/definitions/ReportView" } },
+        "checking_step_before": { "type": "boolean" },
+        "rounds_used": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "round_limit": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "rounds_used_by": { "type": "array", "items": { "$ref": "#/definitions/ReportView" } },
+        "changed_files": { "type": "array", "items": { "type": "string" } },
+        "deleted_files": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": [
+        "step",
+        "walked",
+        "last_reports",
+        "checking_step_before",
+        "rounds_used",
+        "round_limit",
+        "rounds_used_by",
+        "changed_files",
+        "deleted_files"
+      ]
+    },
+    "ReportView": {
+      "type": "object",
+      "properties": {
+        "step": { "type": "string" },
+        "visit": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 },
+        "report": { "type": ["string", "null"] }
+      },
+      "required": ["step", "visit"]
+    },
+    "RunningSessionView": {
+      "type": "object",
+      "properties": {
+        "step": { "type": "string" },
+        "visit": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 },
+        "harness": { "type": "string" },
+        "class": { "$ref": "#/definitions/ClassName" },
+        "reason": { "$ref": "#/definitions/StartReason" },
+        "seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "tokens": {
+          "description": "the last running total that the engine heard",
+          "type": ["integer", "null"],
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": ["step", "visit", "harness", "class", "reason", "seconds"]
+    },
+    "UsageView": {
+      "type": "object",
+      "properties": {
+        "tokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "unknown_sessions": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "repeated_tokens": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "session_seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "work_seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "tokens_with_children": {
+          "description": "absent for a work with no child works",
+          "type": ["integer", "null"],
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": [
+        "tokens",
+        "unknown_sessions",
+        "repeated_tokens",
+        "session_seconds",
+        "work_seconds"
+      ]
+    },
+    "OutcomeView": {
+      "type": "object",
+      "properties": {
+        "rounds_back": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "consents_not_passed": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "red_checks": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "merged_without_fix": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": ["rounds_back", "consents_not_passed", "red_checks", "merged_without_fix"]
+    },
+    "PullRequestView": {
+      "description": "`checks` is what they gave on the recorded commit of the repository",
+      "type": "object",
+      "properties": {
+        "repository": { "type": "string" },
+        "url": { "type": "string" },
+        "checks": { "$ref": "#/definitions/ChecksOutcome" }
+      },
+      "required": ["repository", "url", "checks"]
+    },
+    "FileView": {
+      "type": "object",
+      "properties": {
+        "path": { "type": "string" },
+        "changed_by": { "type": "string" }
+      },
+      "required": ["path", "changed_by"]
+    },
+    "PendingDecision": {
+      "type": "object",
+      "properties": {
+        "project": { "type": "string" },
+        "work": { "type": "string" },
+        "description": { "type": "string" },
+        "commands": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["project", "work", "description", "commands"]
+    },
+    "HeldHarness": {
+      "description": "a harness that waits for the owner, beside the works and whatever their project",
+      "type": "object",
+      "properties": {
+        "harness": { "type": "string" },
+        "description": { "type": "string" },
+        "commands": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["harness", "description", "commands"]
+    },
+    "FlowView": {
+      "type": "object",
+      "properties": {
+        "flow": { "type": "string" },
+        "level": { "$ref": "#/definitions/FlowLevel" },
+        "default": { "type": "boolean" },
+        "works": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "cost": {
+          "description": "absent below three works, and where no project and harness name whose works count",
+          "oneOf": [{ "$ref": "#/definitions/CostView" }, { "type": "null" }]
+        }
+      },
+      "required": ["flow", "level", "default", "works"]
+    },
+    "CostView": {
+      "type": "object",
+      "properties": {
+        "tokens": { "$ref": "#/definitions/TokensSpread" },
+        "session_seconds": { "$ref": "#/definitions/Spread" },
+        "work_seconds": { "$ref": "#/definitions/Spread" },
+        "rounds_back": { "$ref": "#/definitions/Spread" },
+        "consents_not_passed": { "$ref": "#/definitions/Spread" },
+        "red_checks": { "$ref": "#/definitions/Spread" },
+        "merged_without_fix": { "$ref": "#/definitions/Spread" },
+        "context_at_start": { "$ref": "#/definitions/ContextSpread" }
+      },
+      "required": [
+        "tokens",
+        "session_seconds",
+        "work_seconds",
+        "rounds_back",
+        "consents_not_passed",
+        "red_checks",
+        "merged_without_fix",
+        "context_at_start"
+      ]
+    },
+    "Spread": {
+      "type": "object",
+      "properties": {
+        "median": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "min": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "max": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": ["median", "min", "max"]
+    },
+    "TokensSpread": {
+      "description": "the figures are absent where no work has a known usage",
+      "type": "object",
+      "properties": {
+        "median": {
+          "type": ["integer", "null"],
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "min": {
+          "type": ["integer", "null"],
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "max": {
+          "type": ["integer", "null"],
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "unknown_works": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": ["unknown_works"]
+    },
+    "ContextSpread": {
+      "description": "the figures are absent where no session has a known one",
+      "type": "object",
+      "properties": {
+        "median": {
+          "type": ["integer", "null"],
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "min": {
+          "type": ["integer", "null"],
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "max": {
+          "type": ["integer", "null"],
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "unknown_sessions": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": ["unknown_sessions"]
+    },
+    "ProjectRepositoryView": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "address": { "type": "string" },
+        "base": { "type": "string" },
+        "instructions": {
+          "description": "whether the project has instructions for the repository",
+          "type": "boolean"
+        }
+      },
+      "required": ["name", "address", "base", "instructions"]
+    },
+    "HarnessView": {
+      "type": "object",
+      "properties": {
+        "harness": { "type": "string" },
+        "built_in": { "type": "boolean" },
+        "state": { "$ref": "#/definitions/HarnessState" },
+        "reason": { "description": "that of the hold", "type": ["string", "null"] },
+        "program": {
+          "description": "the location named on the machine of the command line program, which looks it up there",
+          "type": ["string", "null"]
+        },
+        "session_limit": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "session_limit_default": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "sessions_running": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "classes": {
+          "description": "empty where the sessions run on the default model of the harness",
+          "type": "array",
+          "items": { "$ref": "#/definitions/ClassView" }
+        },
+        "versions_run_against": { "type": "array", "items": { "type": "string" } },
+        "version_installed": { "type": ["string", "null"] },
+        "limits": {
+          "description": "absent where the limit state is unknown",
+          "oneOf": [{ "$ref": "#/definitions/LimitsView" }, { "type": "null" }]
+        },
+        "warnings": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": [
+        "harness",
+        "built_in",
+        "state",
+        "session_limit",
+        "session_limit_default",
+        "sessions_running",
+        "classes",
+        "versions_run_against",
+        "warnings"
+      ]
+    },
+    "ClassView": {
+      "type": "object",
+      "properties": {
+        "class": { "$ref": "#/definitions/ClassName" },
+        "model": { "type": "string" },
+        "effort": { "type": ["string", "null"] },
+        "overridden": { "type": "boolean" }
+      },
+      "required": ["class", "model", "overridden"]
+    },
+    "LimitsView": {
+      "type": "object",
+      "properties": {
+        "read_at": { "description": "text of RFC 3339 in UTC to the second", "type": "string" },
+        "windows": { "type": "array", "items": { "$ref": "#/definitions/LimitWindowView" } }
+      },
+      "required": ["read_at", "windows"]
+    },
+    "LimitWindowView": {
+      "type": "object",
+      "properties": {
+        "window": { "type": "string" },
+        "used_percent": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "resets_at": { "description": "text of RFC 3339 in UTC to the second", "type": "string" }
+      },
+      "required": ["window", "used_percent", "resets_at"]
+    },
+    "EngineView": {
+      "type": "object",
+      "properties": {
+        "state": { "$ref": "#/definitions/EngineState" },
+        "version": { "description": "absent where no engine runs", "type": ["string", "null"] }
+      },
+      "required": ["state"]
+    },
+    "ExecutorView": {
+      "type": "object",
+      "properties": {
+        "state": { "$ref": "#/definitions/ExecutorState" },
+        "version": { "description": "absent where no executor runs", "type": ["string", "null"] },
+        "stopped_by_owner": { "type": "boolean" },
+        "sessions": { "type": "array", "items": { "$ref": "#/definitions/ExecutorSession" } }
+      },
+      "required": ["state", "stopped_by_owner", "sessions"]
+    },
+    "ExecutorSession": {
+      "type": "object",
+      "properties": {
+        "work": { "type": "string" },
+        "step": { "type": "string" },
+        "seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": ["work", "step", "seconds"]
+    },
+    "ReadinessCheck": {
+      "type": "object",
+      "properties": {
+        "subject": { "type": "string" },
+        "outcome": { "$ref": "#/definitions/ReadinessOutcome" },
+        "description": { "type": "string" }
+      },
+      "required": ["subject", "outcome", "description"]
     }
   }
 }

@@ -1,0 +1,1 @@
+{"ok": {"reply": "project", "project": "bookshop", "repositories": [{"name": "app", "address": "github:owner/app", "base": "main", "instructions": true}], "forbidden": ["merge"], "toolchains": ["node@22"], "harness": "codex", "checking_harness": "claude-code", "default_flow": "build"}}
