@@ -33,6 +33,8 @@ Entry points:
   factory work retry|back|pass|end <work>   answer a stop, or end a work
   factory work flow|harness <work> ...
 
+  factory engine stop
+
 Every command takes --json. The commands that move a work take --wait.
 ";
     assert_eq!(String::from_utf8_lossy(&output.stdout), help);

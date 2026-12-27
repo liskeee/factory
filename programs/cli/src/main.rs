@@ -4,8 +4,9 @@ mod interrupt;
 mod output;
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::num::NonZeroU32;
+use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -39,6 +40,8 @@ Entry points:
   factory work retry|back|pass|end <work>   answer a stop, or end a work
   factory work flow|harness <work> ...
 
+  factory engine stop
+
 Every command takes --json. The commands that move a work take --wait.
 ";
 
@@ -51,6 +54,9 @@ enum Plan {
     Export {
         work: String,
         directory: String,
+    },
+    StopEngine {
+        wait: bool,
     },
 }
 
@@ -328,6 +334,15 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
             }
         }
         "work" => work_plan(arguments)?,
+        "engine" => {
+            let action = arguments.word("stop")?;
+            match action.as_str() {
+                "stop" => Plan::StopEngine {
+                    wait: arguments.flag("--wait"),
+                },
+                other => return Err(format!("unknown action `engine {other}`").into()),
+            }
+        }
         "check" => send(Request::CheckReadiness, String::new()),
         "pending" => {
             let project = arguments.option("--project");
@@ -774,6 +789,10 @@ fn run(instance: &Instance, plan: Plan, json: bool) -> Result<ExitCode, Failure>
             }
             Ok(ExitCode::SUCCESS)
         }
+        Plan::StopEngine { wait } => {
+            stop_engine(instance, wait, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Plan::Send {
             request,
             done,
@@ -812,6 +831,70 @@ fn run(instance: &Instance, plan: Plan, json: bool) -> Result<ExitCode, Failure>
             wait(instance, &work, ending, &interrupt, json)
         }
     }
+}
+
+// Asks the engine to stop and, with `wait`, waits until its program has exited. An object of JSON is written once, as
+// the command returns.
+fn stop_engine(instance: &Instance, wait: bool, json: bool) -> Result<(), Failure> {
+    let asked = client::exchange(instance, Request::StopEngine);
+    // an engine that another stop ended in this moment closes the connection with no reply
+    if let Err(failure) = &asked
+        && matches!(
+            failure.code.as_str(),
+            "engine-unreachable" | "connection-lost"
+        )
+        && contracts::unserved(&instance.channel_path().map_err(client::local)?)
+    {
+        return output::reply(&Reply::Done, "the engine is not running", json);
+    }
+    let (reply, connection) = asked?;
+    let Reply::Stopping { sessions } = reply else {
+        return Err(client::unexpected(&reply));
+    };
+    let interrupt = Interrupt::block();
+    if !(wait && json) {
+        let ended = match sessions {
+            1 => "1 session has ended".into(),
+            _ => format!("{sessions} sessions have ended"),
+        };
+        output::reply(
+            &Reply::Done,
+            &format!("the engine stops when {ended}"),
+            json,
+        )?;
+    }
+    if wait {
+        until_closed(connection, &interrupt)?;
+        output::reply(&Reply::Done, "stopped the engine", json)?;
+    }
+    Ok(())
+}
+
+// The engine leaves the connection of a stop to the end of its program, so this waits for that very program.
+fn until_closed(
+    mut connection: BufReader<UnixStream>,
+    interrupt: &Interrupt,
+) -> Result<(), Failure> {
+    let look = Duration::from_millis(20);
+    let limited = connection.get_ref().set_read_timeout(Some(look));
+    limited.map_err(|error| client::local(format!("cannot wait for the engine: {error}")))?;
+    while let Err(error) = connection.read(&mut [0])
+        // a command that the owner suspends and brings back is interrupted here, and the engine is there still
+        && matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        )
+    {
+        if interrupt.came_within(Duration::ZERO) {
+            return Err(Failure {
+                code: "wait-interrupted".into(),
+                description: "stopped waiting; the command was accepted and the engine stops once its sessions have ended".into(),
+                retry_safe: false,
+                problems: Vec::new(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn export(directory: &str, path: &str, content: &[u8]) -> Result<(), Failure> {

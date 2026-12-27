@@ -51,7 +51,8 @@ pub fn reply(reply: &Reply, done: &str, as_json: bool) -> Result<(), Failure> {
 
 fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
     match reply {
-        Reply::Done => writeln!(out, "{done}")?,
+        // the command that asked for the stop says what it waits for
+        Reply::Done | Reply::Stopping { .. } => writeln!(out, "{done}")?,
         Reply::FlowAdded { flow } => writeln!(out, "added flow {flow}")?,
         Reply::Flow { text, .. } => match text.ends_with('\n') {
             true => write!(out, "{text}")?,

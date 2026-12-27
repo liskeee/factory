@@ -219,6 +219,9 @@ pub enum Request {
         class: String,
         entry: Option<ClassEntry>,
     },
+    // Asks the engine to stop in its ordinary way. The connection stays open after the reply `stopping` until the program
+    // has exited, so a client that reads on learns of the end.
+    StopEngine,
     // the three requests of the executor's control channel, which the engine refuses
     NameHarnessProgram {
         harness: String,
@@ -327,6 +330,10 @@ pub enum Reply {
     Harness(Box<HarnessView>),
     HarnessProgram {
         program: Option<String>,
+    },
+    // a program that was asked to stop, with the sessions that it waits for
+    Stopping {
+        sessions: u32,
     },
     Readiness {
         ready: bool,

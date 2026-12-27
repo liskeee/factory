@@ -40,11 +40,17 @@ fn an_engine_that_hangs_is_told_by_its_process_and_keeps_its_socket_from_another
     factory.note("The engine hangs, and a command of the owner says so after 10 seconds.");
     let engine = factory.freeze("factory-engine");
     let asked = Instant::now();
+    let stop = factory.begin(&["engine", "stop", "--json"]);
+    let told = json!({"code": "engine-unreachable", "description": hangs("engine", &channel, engine),
+        "retry_safe": true, "problems": []});
+    assert_eq!(refused(&factory, "pending"), told);
+    // it is there, so a stop does not say that it is not running
+    let stop = stop.finish(&factory);
     assert_eq!(
-        refused(&factory, "pending"),
-        json!({"code": "engine-unreachable", "description": hangs("engine", &channel, engine),
-            "retry_safe": true, "problems": []})
+        serde_json::from_str::<Value>(&stop.stdout).unwrap(),
+        json!({"refused": told})
     );
+    assert_eq!(stop.status, 1);
     let took = asked.elapsed();
     assert!(took >= Duration::from_secs(10), "given up after {took:?}");
 

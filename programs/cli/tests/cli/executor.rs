@@ -43,7 +43,7 @@ fn scene(factory: &Factory, session: u32, script: &str) {
 }
 
 // a scene of the sessions of one work, which the stand-in harness counts apart from those of every other work
-fn scene_of(factory: &Factory, work: &str, session: u32, script: &str) {
+pub fn scene_of(factory: &Factory, work: &str, session: u32, script: &str) {
     fs::create_dir_all(factory.path(&format!("scenes/{work}"))).unwrap();
     factory.write(&format!("scenes/{work}/{session}.sh"), script);
 }

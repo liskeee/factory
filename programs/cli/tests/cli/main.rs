@@ -9,6 +9,7 @@ mod hold;
 mod hosting;
 mod instances;
 mod library;
+mod lifecycle;
 mod opencode;
 mod peers;
 mod projects;

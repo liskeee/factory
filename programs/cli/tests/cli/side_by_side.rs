@@ -340,12 +340,13 @@ fn every_work_that_is_ready_as_the_engine_starts_runs_its_step_with_no_command_o
         workspace: factory.path("data/again"),
         channel: factory.path("run/again/engine.sock"),
     };
-    factory_engine::start(options, again.clone()).unwrap();
+    let engine = factory_engine::start(options, again.clone()).unwrap();
     again.of("w1").wait_running("Build");
     again.of("w2").wait_running("Build");
-    // no thread of the scenario runs on
-    stand_in.release();
+    // it writes in the root of the scenario no more
     again.release();
+    engine.stop();
+    engine.wait().unwrap();
 }
 
 #[test]

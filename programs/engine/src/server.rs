@@ -3,9 +3,9 @@ use std::io;
 use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use contracts::{
     CLIENT, Failure, FileView, Instance, Reply, Request, Response, read_message, write_message,
@@ -16,6 +16,9 @@ use crate::core::{Core, Task, failure};
 use crate::executor::lock;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+// how long an engine that ended still waits for a client to take the answer it was given
+const ANSWERS: Duration = Duration::from_secs(10);
 
 pub struct Options {
     // the name of the instance in the branch of every work, `main` for the default one
@@ -37,16 +40,35 @@ impl Options {
 struct Shared {
     core: Mutex<Core>,
     work_arrived: Condvar,
+    answered: Condvar,
+    // the connections of the requests to stop, which the end of the program closes and nothing before it
+    stops: Mutex<Vec<UnixStream>>,
+    // how the engine ended: at a stop, or with a thread that died
+    over: OnceLock<Result<(), String>>,
     unfinished_files: UnfinishedFiles,
 }
 
-pub struct Engine {
-    accepting: JoinHandle<()>,
-}
+#[derive(Clone)]
+pub struct Engine(Arc<Shared>);
 
 impl Engine {
-    pub fn wait(self) {
-        let _ = self.accepting.join();
+    // asks the engine to stop in its ordinary way: it starts nothing more and ends once what runs has ended
+    pub fn stop(&self) {
+        lock(&self.0.core).stopping = true;
+        self.0.work_arrived.notify_all();
+    }
+
+    // Waits for the end of the engine, after which the program is to end. It takes no command any more, so that the
+    // exit cuts no record.
+    pub fn wait(&self) -> Result<(), String> {
+        let over = self.0.over.wait().clone();
+        let core = lock(&self.0.core);
+        let quiet = self
+            .0
+            .answered
+            .wait_timeout_while(core, ANSWERS, |core| core.answering > 0);
+        std::mem::forget(quiet);
+        over
     }
 }
 
@@ -62,26 +84,40 @@ pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<En
     let shared = Arc::new(Shared {
         core: Mutex::new(core),
         work_arrived: Condvar::new(),
+        answered: Condvar::new(),
+        stops: Mutex::default(),
+        over: OnceLock::new(),
         unfinished_files: machine.unfinished_files(),
     });
     let listener = contracts::bind_private(&options.channel)?;
-    let dispatcher = Arc::clone(&shared);
-    thread::spawn(move || dispatch(&dispatcher, &Arc::new(machine)));
-    let accepting = thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let shared = Arc::clone(&shared);
-            // `thread::spawn` would panic where the system refuses a thread, and end this one for every client
-            let served = thread::Builder::new().spawn(move || {
-                if let Err(error) = serve(&shared, stream) {
-                    failed_connection(&error);
-                }
-            });
-            if let Err(error) = served {
-                failed_connection(&error);
-            }
-        }
-    });
-    Ok(Engine { accepting })
+    depend_on(&shared, "starts the steps", |shared| {
+        dispatch(shared, &Arc::new(machine));
+    })?;
+    depend_on(&shared, "takes the clients", move |shared| {
+        let shared = Arc::clone(shared);
+        contracts::serve_each(
+            &listener,
+            move |stream| serve(&shared, stream),
+            failed_connection,
+        )
+    })?;
+    Ok(Engine(shared))
+}
+
+// Starts a thread without which the engine can do nothing: the engine is over as it ends, and has failed where it died.
+fn depend_on(
+    shared: &Arc<Shared>,
+    does: &'static str,
+    run: impl FnOnce(&Arc<Shared>) + Send + 'static,
+) -> io::Result<()> {
+    let shared = Arc::clone(shared);
+    thread::Builder::new().spawn(move || {
+        let ended = catch_unwind(AssertUnwindSafe(|| run(&shared)));
+        let died = |death| format!("the thread that {does} died: {}", said(death));
+        // the first end is the one that counts
+        let _ = shared.over.set(ended.map_err(died));
+    })?;
+    Ok(())
 }
 
 fn failed_connection(error: &io::Error) {
@@ -91,8 +127,8 @@ fn failed_connection(error: &io::Error) {
 }
 
 // Starts every task that can start now on a thread of its own. It looks again at each request of a client but the
-// polled view, at the end of each task, when a work comes back to its step or to the record of its cleanup, when the
-// limit of a harness passes and a while after a look that failed.
+// polled view, at the end of each task, when a work comes back to its step or to a record that the store refused, when
+// the limit of a harness passes and a while after a look that failed. It returns once an engine that stops has ended.
 fn dispatch(shared: &Arc<Shared>, machine: &Arc<impl Machine + 'static>) {
     let mut core = lock(&shared.core);
     loop {
@@ -113,6 +149,9 @@ fn dispatch(shared: &Arc<Shared>, machine: &Arc<impl Machine + 'static>) {
                 core.hand_back(&work);
                 break;
             }
+        }
+        if core.has_ended() {
+            return;
         }
         core = match core.next_wake() {
             Some(at) => {
@@ -172,7 +211,10 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
     let Some((mut reader, mut writer)) = opened else {
         return Ok(());
     };
-    let response = match read_message::<Request>(&mut reader) {
+    let request = read_message::<Request>(&mut reader);
+    lock(&shared.core).answering += 1;
+    let stop = matches!(request, Ok(Request::StopEngine));
+    let response = match request {
         Ok(Request::UnfinishedFiles { work, path }) => {
             match unfinished_files(shared, &work, path.as_deref()) {
                 Ok(reply) => Response::Ok(reply),
@@ -195,7 +237,13 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
             problems: Vec::new(),
         }),
     };
-    write_message(&mut writer, &response)
+    let written = write_message(&mut writer, &response);
+    if stop {
+        lock(&shared.stops).push(writer);
+    }
+    lock(&shared.core).answering -= 1;
+    shared.answered.notify_all();
+    written
 }
 
 // The executor is asked with the core free, so one that does not answer holds no other command.
@@ -246,7 +294,56 @@ fn unfinished_files(shared: &Shared, work: &str, path: Option<&str>) -> Result<R
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+
     use super::*;
+    use crate::LocalExecutor;
+
+    // an engine on a store of its own, which meets no executor
+    fn started(name: &str) -> (PathBuf, Engine) {
+        let root =
+            std::env::temp_dir().join(format!("factory-engine-{name}-{}", std::process::id()));
+        let options = Options {
+            instance: "main".into(),
+            workspace: root.join("workspace"),
+            channel: root.join("run/engine.sock"),
+        };
+        let machine = LocalExecutor::from_env(root.join("run/executor.sock"), "main".into());
+        let engine = start(options, machine.unwrap()).unwrap();
+        (root, engine)
+    }
+
+    #[test]
+    fn an_engine_ends_well_at_a_stop_and_with_a_failure_where_a_thread_it_needs_dies() {
+        let (root, engine) = started("ends-well");
+        engine.stop();
+        assert_eq!(engine.wait(), Ok(()));
+        std::fs::remove_dir_all(root).unwrap();
+
+        let (root, engine) = started("ends-badly");
+        depend_on(&engine.0, "starts the steps", |_| panic!("no page")).unwrap();
+        let died = "the thread that starts the steps died: no page";
+        assert_eq!(engine.wait(), Err(died.into()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_engine_that_ended_waits_until_the_answers_on_their_way_are_sent() {
+        let (root, engine) = started("answers");
+        lock(&engine.0.core).answering = 1;
+        engine.stop();
+        assert_eq!(engine.0.over.wait(), &Ok(()));
+        let (says, heard) = mpsc::channel();
+        let waits = engine.clone();
+        thread::spawn(move || says.send(waits.wait()));
+        let early = heard.recv_timeout(Duration::from_millis(300));
+        assert!(early.is_err(), "the exit cuts an answer");
+        lock(&engine.0.core).answering = 0;
+        engine.0.answered.notify_all();
+        // well before the limit
+        assert_eq!(heard.recv_timeout(ANSWERS / 2), Ok(Ok(())));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn what_a_dead_thread_said_reaches_the_owner_escaped() {

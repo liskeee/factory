@@ -157,6 +157,7 @@ version = "0.3.0"
 dependencies = [
  "base64",
  "jsonschema 0.64.0",
+ "libc",
  "rustix",
  "serde",
  "serde_json",

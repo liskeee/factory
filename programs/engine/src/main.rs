@@ -8,20 +8,25 @@ fn main() -> ExitCode {
         ));
         return ExitCode::from(2);
     }
-    let started = contracts::Instance::from_env().and_then(|instance| {
+    let ended = contracts::Instance::from_env().and_then(|instance| {
+        // before a client can reach the engine, so that the signal never ends one that serves
+        let stop_asked = contracts::end_signal().map_err(|error| error.to_string())?;
         let options = factory_engine::Options::of(&instance)?;
         let executor = factory_engine::LocalExecutor::from_env(
             instance.executor_channel_path()?,
             options.instance.clone(),
         )?;
-        factory_engine::start(options, executor).map_err(|error| error.to_string())
+        let engine = factory_engine::start(options, executor).map_err(|error| error.to_string())?;
+        let stopping = engine.clone();
+        std::thread::spawn(move || {
+            stop_asked();
+            stopping.stop();
+        });
+        engine.wait()
     });
-    match started {
-        Ok(engine) => {
-            // over only where the thread that takes the clients died
-            engine.wait();
-            ExitCode::FAILURE
-        }
+    match ended {
+        // the supervision starts an engine again that ends with any other status
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // an error of the store takes several lines or quotes its log
             let error = contracts::escaped(&error);

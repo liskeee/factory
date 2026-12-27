@@ -14,3 +14,4 @@ base64.workspace = true
 typify.workspace = true
 jsonschema.workspace = true
 rustix.workspace = true
+libc.workspace = true

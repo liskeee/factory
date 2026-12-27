@@ -4,12 +4,13 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
-use rustix::process::Pid;
+use rustix::process::{Pid, PidfdFlags, Signal};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -24,6 +25,12 @@ pub const MESSAGE_LIMIT: u64 = 1 << 30;
 // How long a program that asks waits for its peer to take the connection and greet it. A healthy one does so at once,
 // since a greeting waits for nothing that a command or a session holds. Nothing else on a channel has a limit.
 const GREETING_LIMIT: Duration = Duration::from_secs(10);
+
+// what the system says of a socket that no program serves: there is none, or it refuses the connection
+const UNSERVED: [io::ErrorKind; 2] = [io::ErrorKind::NotFound, io::ErrorKind::ConnectionRefused];
+
+// how long `gh` has for its answer, as in the readiness check of the executor
+const LOGIN_LIMIT: Duration = Duration::from_secs(60);
 
 // the two halves of an open connection
 type Connection = (BufReader<UnixStream>, UnixStream);
@@ -65,12 +72,38 @@ impl From<io::Error> for ChannelError {
 // The token of the hosting login that `gh` keeps on this machine, asked at every use and kept nowhere. The executor
 // starts `gh` itself, under its launch guard, and gives the answer to `login_token`.
 pub fn hosting_token(host: &str) -> Result<String, String> {
-    login_token(
-        Command::new("gh")
-            .args(["auth", "token", "--hostname", host])
-            .stdin(Stdio::null())
-            .output(),
-    )
+    let mut gh = Command::new("gh");
+    gh.args(["auth", "token", "--hostname", host]);
+    login_token(output_within(LOGIN_LIMIT, &mut gh))
+}
+
+// Runs a program to its end, or ends it by force where it runs past the limit.
+fn output_within(limit: Duration, command: &mut Command) -> io::Result<Output> {
+    // the thread that waits for the program is there before it, so that none is left with nobody to wait for its end
+    let (gives, given) = mpsc::channel::<Child>();
+    let (says, heard) = mpsc::channel();
+    thread::Builder::new().spawn(move || {
+        if let Ok(child) = given.recv() {
+            let _ = says.send(child.wait_with_output());
+        }
+    })?;
+    let command = command.stdin(Stdio::null());
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let program = rustix::process::pidfd_open(Pid::from_child(&child), PidfdFlags::empty());
+    if program.is_err() {
+        let _ = child.kill();
+    }
+    let _ = gives.send(child);
+    let program = program?;
+    heard.recv_timeout(limit).unwrap_or_else(|_| {
+        // it may have ended in this moment, which is all the signal is for
+        let _ = rustix::process::pidfd_send_signal(&program, Signal::KILL);
+        let told = format!("no answer within {} s", limit.as_secs());
+        Err(io::Error::new(io::ErrorKind::TimedOut, told))
+    })
 }
 
 // The token in the answer of `gh auth token`.
@@ -137,9 +170,8 @@ fn bind_within(limit: Duration, channel: &Path) -> io::Result<UnixListener> {
         thread::sleep(Duration::from_millis(1));
     }
     let path = channel.display();
-    let unserved = [io::ErrorKind::NotFound, io::ErrorKind::ConnectionRefused];
     match reach(channel, limit) {
-        Err(error) if unserved.contains(&error.kind()) => {}
+        Err(error) if UNSERVED.contains(&error.kind()) => {}
         Err(error) => {
             let told = format!("cannot tell whether a process serves {path}: {error}");
             return Err(io::Error::other(told));
@@ -159,6 +191,11 @@ fn bind_within(limit: Duration, channel: &Path) -> io::Result<UnixListener> {
     let listener = UnixListener::bind(&draft)?;
     fs::rename(&draft, channel)?;
     Ok(listener)
+}
+
+// Whether no program serves the channel. One that hangs does.
+pub fn unserved(channel: &Path) -> bool {
+    reach(channel, GREETING_LIMIT).is_err_and(|error| UNSERVED.contains(&error.kind()))
 }
 
 // Opens a connection to the `engine` or the `executor` that serves the channel, or tells why there is none. The peer has
@@ -498,9 +535,14 @@ fn read_line(limit: u64, reader: &mut impl BufRead) -> Result<Vec<u8>, ChannelEr
 mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
+    use std::sync::Mutex;
 
     use super::*;
     use crate::{CLIENT, MACHINE};
+
+    // One test at a time starts a program or takes a socket for unserved: a program that starts holds every open file
+    // of this process for a moment, and so also a listener that a test has just closed.
+    static ALONE: Mutex<()> = Mutex::new(());
 
     // an empty directory of the test and a socket in a channel directory below it, which is not there yet
     fn place(name: &str) -> (PathBuf, PathBuf) {
@@ -549,10 +591,12 @@ mod tests {
 
     #[test]
     fn a_socket_nobody_serves_is_replaced_and_one_that_is_served_stays_with_its_process() {
+        let _alone = ALONE.lock();
         let (root, channel) = place("channel-served");
         let absent = |error| unreachable(format!("no engine at {}: {error}", channel.display()));
         let missing = absent("No such file or directory (os error 2)");
         assert_eq!(unopened(&channel), missing);
+        assert!(unserved(&channel));
         let serves = bind_private(&channel).unwrap();
         let directory = channel.parent().unwrap();
         let mode = fs::metadata(directory).unwrap().permissions().mode();
@@ -563,7 +607,8 @@ mod tests {
         let own = std::process::id();
         let told = format!("process {own} already serves {}", channel.display());
         assert_eq!(refused, told);
-        UnixStream::connect(&channel).unwrap();
+        // it greets nobody, as one that hangs, and is there all the same
+        assert!(!unserved(&channel));
         // the first took both connections, that of the second program and this one
         for _ in 0..2 {
             serves.accept().unwrap();
@@ -573,6 +618,7 @@ mod tests {
         drop(serves);
         let stale = absent("Connection refused (os error 111)");
         assert_eq!(unopened(&channel), stale);
+        assert!(unserved(&channel));
         fs::write(channel.with_extension("new"), "").unwrap();
         let serves = bind_private(&channel).unwrap();
         assert_eq!(entries(directory), ["engine.sock"]);
@@ -592,6 +638,7 @@ mod tests {
 
     #[test]
     fn of_two_programs_that_start_at_once_one_serves_the_socket() {
+        let _alone = ALONE.lock();
         let (root, channel) = place("channel-at-once");
         let own = std::process::id();
         let told = format!("process {own} already serves {}", channel.display());
@@ -972,5 +1019,40 @@ mod tests {
             said.ends_with(": `gh` gave no answer within 60 s"),
             "{said}"
         );
+    }
+
+    #[test]
+    fn a_program_that_hangs_is_ended_at_its_limit_and_one_that_does_not_gives_its_output() {
+        let _alone = ALONE.lock();
+        let asked = Instant::now();
+        let limit = Duration::from_millis(100);
+        // a time of its own tells this program from every other one
+        let time = format!("60.{}", std::process::id());
+        let hangs = output_within(limit, Command::new("sleep").arg(&time)).unwrap_err();
+        assert_eq!(hangs.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(hangs.to_string(), "no answer within 0 s");
+        let command = format!("sleep\0{time}\0");
+        let runs = || {
+            let processes = fs::read_dir("/proc").unwrap().flatten();
+            let mut commands = processes.map(|process| fs::read(process.path().join("cmdline")));
+            commands.any(|read| read.is_ok_and(|read| read == command.as_bytes()))
+        };
+        while runs() {
+            assert!(asked.elapsed() < Duration::from_secs(20), "it runs on");
+            thread::sleep(Duration::from_millis(10));
+        }
+        // `cat` ends with its input, which is empty
+        let limit = Duration::from_secs(60);
+        let said = output_within(
+            limit,
+            Command::new("sh").args(["-c", "cat; echo a; echo b >&2"]),
+        );
+        let said = said.unwrap();
+        assert_eq!(
+            (said.stdout, said.stderr),
+            (b"a\n".to_vec(), b"b\n".to_vec())
+        );
+        let took = asked.elapsed();
+        assert!(took < Duration::from_secs(30), "ended after {took:?}");
     }
 }

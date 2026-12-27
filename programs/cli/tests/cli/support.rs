@@ -6,7 +6,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex, Once, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -436,6 +436,28 @@ impl Waiting {
         &self.printed
     }
 
+    // Returns once a command that prints nothing takes Ctrl-C as the end of its waiting, for which it blocks SIGINT.
+    pub fn takes_ctrl_c(&self) {
+        let timeout = self.child.id();
+        let blocks = || {
+            let children = format!("/proc/{timeout}/task/{timeout}/children");
+            let command = fs::read_to_string(children).ok()?;
+            let status = fs::read_to_string(format!("/proc/{}/status", command.trim())).ok()?;
+            let status = status.strip_prefix("Name:\tfactory\n")?;
+            let mask = status
+                .lines()
+                .find_map(|line| line.strip_prefix("SigBlk:\t"))?;
+            Some(u64::from_str_radix(mask, 16).unwrap() & (1 << (libc::SIGINT - 1)) != 0)
+        };
+        for _ in 0..500 {
+            if blocks() == Some(true) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the command never waited");
+    }
+
     pub fn interrupt(&self) {
         let pid = self.child.id().to_string();
         let sent = Command::new("kill").args(["-INT", &pid]).status().unwrap();
@@ -467,6 +489,8 @@ pub struct Factory {
     pub stand_in: StandIn,
     transcript: Option<PathBuf>,
     processes: Vec<Process>,
+    // the engine of `start`, which runs in the test process
+    engine: Option<factory_engine::Engine>,
     // the instance the programs and the CLI run as, `None` for the default one
     pub instance: Option<String>,
 }
@@ -489,6 +513,17 @@ impl Drop for Factory {
         if thread::panicking() {
             return;
         }
+        if let Some(engine) = &self.engine {
+            // what the scenario still holds ends first, since the stop waits for it
+            self.stand_in.held.lock().unwrap().clear();
+            self.stand_in.hold_cleanups(false);
+            engine.stop();
+            let (says, heard) = mpsc::channel();
+            let engine = engine.clone();
+            thread::spawn(move || says.send(engine.wait()));
+            let ended = heard.recv_timeout(Duration::from_secs(30));
+            ended.expect("the engine of the scenario runs on").unwrap();
+        }
         // no scenario expects a call yet: one that does takes the file away once it has read it
         let calls = fs::read_to_string(self.root.join("systemctl.log")).unwrap_or_default();
         assert!(calls.is_empty(), "the scenario called systemctl:\n{calls}");
@@ -507,12 +542,8 @@ impl Drop for Factory {
             let state = State::fold(events.iter().map(|event| (0, 0, event)));
             assert_eq!(state.fault, None, "no engine would start on the store");
         }
-        // The engine of `start` runs on in the test process and may record as the scenario ends, as it does the
-        // cleanup of a work that walked its flow. So does the Git of an engine that was killed above. What they
-        // write while the root is removed stays, and once the root is gone they write nothing: the root is removed
-        // until it stays away.
-        // shortcut: a record that is longer on its way than one pause leaves its files; stop the engine first
-        // once an engine can be stopped
+        // The Git of an engine that was killed above may still write a record. What it writes while the root is removed
+        // stays, and once the root is gone it writes nothing: the root is removed until it stays away.
         for _ in 0..100 {
             let _ = fs::remove_dir_all(&self.root);
             thread::sleep(Duration::from_millis(20));
@@ -564,13 +595,14 @@ impl Factory {
     // shortcut: this engine runs in the test process and has the home, the PATH and the bus of the person who runs the
     // tests, start it as a process once an engine calls `systemctl`
     pub fn start(name: &str) -> Factory {
-        let factory = Factory::without_programs(name);
+        let mut factory = Factory::without_programs(name);
         let options = factory_engine::Options {
             instance: "main".into(),
             workspace: factory.path("data/factory/workspace"),
             channel: factory.path("run/factory/engine.sock"),
         };
-        factory_engine::start(options, factory.stand_in.clone()).unwrap();
+        let engine = factory_engine::start(options, factory.stand_in.clone()).unwrap();
+        factory.engine = Some(engine);
         factory
     }
 
@@ -621,6 +653,7 @@ impl Factory {
             stand_in: StandIn::default(),
             transcript: transcript(name),
             processes: Vec::new(),
+            engine: None,
             instance: None,
         }
     }
@@ -647,6 +680,34 @@ impl Factory {
         let process = self.process(name);
         process.child.kill().unwrap();
         process.child.wait().unwrap().code()
+    }
+
+    // sends the program SIGTERM, as the service manager does at a stop
+    pub fn terminate(&mut self, name: &str) {
+        let pid = self.process(name).child.id() as libc::pid_t;
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    }
+
+    // the time the program has had a processor, in ticks of 10 ms
+    pub fn processor_time(&mut self, name: &str) -> u64 {
+        let stat = format!("/proc/{}/stat", self.process(name).child.id());
+        let stat = fs::read_to_string(stat).unwrap();
+        // the fields after the name, which may hold a space: the times are the 14th and the 15th of the line
+        let fields = stat.rsplit_once(')').unwrap().1.split_whitespace();
+        let times = fields.skip(11).take(2);
+        times.map(|time| time.parse::<u64>().unwrap()).sum()
+    }
+
+    // waits until the program has ended by itself and gives the status it ended with
+    pub fn ended(&mut self, name: &str) -> Option<i32> {
+        let child = &mut self.process(name).child;
+        for _ in 0..500 {
+            if let Some(ended) = child.try_wait().unwrap() {
+                return ended.code();
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("{name} runs on");
     }
 
     // the program stands still, as one that hangs, until `thaw`; gives its process id

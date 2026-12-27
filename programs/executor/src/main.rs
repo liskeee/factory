@@ -114,11 +114,10 @@ fn run() -> Result<(), String> {
     let of_control = Arc::clone(&options);
     // the control channel is served beside the engine's
     std::thread::spawn(move || {
-        listen(&control, &of_control, "control channel", programs::serve);
+        listen(&control, of_control, "control channel", programs::serve);
     });
     let listener = contracts::bind_private(&options.channel).map_err(|error| error.to_string())?;
-    listen(&listener, &options, "engine", serve);
-    Ok(())
+    listen(&listener, options, "engine", serve)
 }
 
 // Takes the lock of the state, for which a start waits up to a second, as the engine does for that of its store: an
@@ -147,21 +146,15 @@ fn take(lock: &File, state: &Path) -> Result<(), String> {
 // thread that started it.
 fn listen(
     listener: &UnixListener,
-    options: &Arc<Options>,
+    options: Arc<Options>,
     peer: &'static str,
     serve: fn(&Options, UnixStream) -> io::Result<()>,
-) {
-    for stream in listener.incoming() {
-        let options = Arc::clone(options);
-        let served = std::thread::Builder::new().spawn(move || {
-            if let Err(error) = stream.and_then(|stream| serve(&options, stream)) {
-                failed_connection(peer, &error);
-            }
-        });
-        if let Err(error) = served {
-            failed_connection(peer, &error);
-        }
-    }
+) -> ! {
+    contracts::serve_each(
+        listener,
+        move |stream| serve(&options, stream),
+        move |error| failed_connection(peer, error),
+    )
 }
 
 fn failed_connection(peer: &str, error: &io::Error) {
