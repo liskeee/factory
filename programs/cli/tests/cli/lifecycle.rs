@@ -24,13 +24,15 @@ pub const PASSED: &str = r#"printf '{"verdict":"passed"}' > "$result""#;
 pub const STOPS: &str = "the engine stops when 1 session has ended\n";
 const ABSENT: &str = "the engine is not running\n";
 pub const AT_APPROVE: &str = "status: waiting for the owner's consent at Approve\n";
-const INTERRUPT: [&str; 2] = ["engine", "interrupt"];
-const NO_SESSION: &str = "no session runs\n";
+pub const INTERRUPT: [&str; 2] = ["engine", "interrupt"];
+pub const NO_SESSION: &str = "no session runs\n";
 const W1_ENDED: &str = "ended the session of w1 at Build\n";
 const INTERRUPTED: &str = "  Build visit 1: a session did not finish: the owner interrupted the session; session standard, ";
-const DRAINS: &str = "the executor drains: 1 session runs\n";
-const NO_EXECUTOR: &str = "the executor is not running\n";
-const RESUMED: &str = "resumed the executor\n";
+pub const DRAINS: &str = "the executor drains: 1 session runs\n";
+pub const NO_EXECUTOR: &str = "the executor is not running\n";
+pub const RESUMED: &str = "resumed the executor\n";
+// what a resume says where no executor runs and none is installed that it could start
+const RESUMED_ALONE: &str = "factory: refused (not-installed): the stop of the owner has ended, but the executor is not installed: `factory install --from <directory>` installs the factory from a local build\n";
 pub const OWNER_STOPPED: &str = "status: waiting for an executor at Build: the owner stopped the executor of this machine: let it take work again with `factory executor resume`\n";
 
 // a factory with the project and the flows of `set_up` and a repository that a session can work in
@@ -42,7 +44,7 @@ pub fn started(name: &str) -> Option<Factory> {
 }
 
 // a session that runs until `let_go`, or until its input closes
-fn held() -> String {
+pub fn held() -> String {
     format!(
         "touch \"$scenes/runs\" \"$scenes/$session.runs\"\nwhile [ ! -e \"$scenes/go\" ]; do {LISTENS}; done\n{PASSED}"
     )
@@ -120,7 +122,7 @@ fn assert_takes_the_end_signal(signals: &str) {
 }
 
 // what `factory executor status` prints, with `<n>` for each duration
-fn executor_status(factory: &Factory) -> String {
+pub fn executor_status(factory: &Factory) -> String {
     let status = factory.ok(&["executor", "status"]);
     let lines = status.lines().map(|line| {
         let Some(session) = line.strip_prefix("session ") else {
@@ -135,12 +137,12 @@ fn executor_status(factory: &Factory) -> String {
 }
 
 // the line `executor` of one that runs, with its version after its state
-fn running(state: &str) -> String {
+pub fn running(state: &str) -> String {
     let (state, rest) = state.split_at(state.find(',').unwrap_or(state.len()));
     format!("executor: {state}, version {VERSION}{rest}\n")
 }
 
-fn intent(factory: &Factory) -> bool {
+pub fn intent(factory: &Factory) -> bool {
     factory.path("state/factory/stopped").exists()
 }
 
@@ -561,8 +563,8 @@ fn a_command_that_meets_the_exit_of_the_executor_finds_it_gone() {
     let factory = Factory::without_programs("stop-executor-exits");
     let channel = factory.path("run/factory/executor-control.sock");
     let gone = [
-        ("stop", NO_EXECUTOR.into(), true),
-        ("resume", format!("{RESUMED}{NO_EXECUTOR}"), false),
+        ("stop", (0, NO_EXECUTOR, ""), true),
+        ("resume", (1, "", RESUMED_ALONE), false),
     ];
     for (command, told, kept) in gone {
         // the system closes the connections of a program that exits, and a moment later the socket on which it listens
@@ -574,8 +576,8 @@ fn a_command_that_meets_the_exit_of_the_executor_finds_it_gone() {
         thread::sleep(Duration::from_millis(200));
         drop(listener);
         let run = asks.finish(&factory);
-        assert_eq!((run.stderr.as_str(), run.stdout), ("", told));
-        assert_eq!((run.status, intent(&factory)), (0, kept));
+        let said = (run.status, run.stdout.as_str(), run.stderr.as_str());
+        assert_eq!((said, intent(&factory)), (told, kept));
     }
 }
 
@@ -588,6 +590,8 @@ fn a_stop_with_no_executor_keeps_the_word_of_the_owner_and_the_end_signal_leaves
     factory.kill(EXECUTOR);
     let show = factory.exits(12, &filing("quick", "stand-in", true));
     assert!(show.contains("Build: no executor at "), "{show}");
+    let missing = "; the executor is not installed: `factory install --from <directory>` installs the factory from a local build\n";
+    assert!(show.contains(missing), "{show}");
 
     factory.note(
         "No executor runs, and the owner stops it: the work waits for his word and for no start.",
@@ -597,11 +601,12 @@ fn a_stop_with_no_executor_keeps_the_word_of_the_owner_and_the_end_signal_leaves
     let in_json = factory.ok(&["executor", "stop", "--json"]);
     assert_eq!(parsed(&in_json), done());
     show_work_until(&factory, "w1", OWNER_STOPPED);
-    let not_there = format!("{RESUMED}{NO_EXECUTOR}");
-    assert_eq!(factory.ok(&["executor", "resume"]), not_there);
-    assert!(!intent(&factory));
-    show_work_until(&factory, "w1", "Build: no executor at ");
-    assert_eq!(factory.ok(&["executor", "resume"]), not_there);
+    for _ in 0..2 {
+        let run = factory.run(&["executor", "resume"]);
+        assert_eq!((run.status, run.stderr.as_str()), (1, RESUMED_ALONE));
+        assert!(!intent(&factory));
+        show_work_until(&factory, "w1", "Build: no executor at ");
+    }
     factory.start_again(EXECUTOR);
     assert_built_at_once(&factory, "w1");
 

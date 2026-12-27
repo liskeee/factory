@@ -11,7 +11,7 @@ pub use event::{
 };
 pub use flow::{CAPABILITIES, CLASSES, Flow, FlowError, LIBRARY, Operation, Step, StepKind};
 pub use state::{
-    Cause, Command, DefinedFlow, Entry, FACTORY_PART, FRESH_STARTS, Limit, Origin, Project,
-    REQUEST_FILE, Running, STEPS_PART, Session, StandingAnswer, StartReason, State, Status,
-    StepRun, StopReason, Work, work_number,
+    Cause, Cleanup, Command, DefinedFlow, Entry, FACTORY_PART, FRESH_STARTS, Limit, Origin,
+    Project, REQUEST_FILE, Running, STEPS_PART, Session, StandingAnswer, StartReason, State,
+    Status, StepRun, StopReason, Work, work_number,
 };

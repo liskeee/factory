@@ -71,7 +71,7 @@ pub fn tree(factory: &Factory) -> BTreeMap<String, String> {
 }
 
 // the calls of `systemctl` since the last look
-fn calls(factory: &Factory) -> String {
+pub fn calls(factory: &Factory) -> String {
     let log = factory.path("systemctl.log");
     let calls = fs::read_to_string(&log).unwrap_or_default();
     let _ = fs::remove_file(log);

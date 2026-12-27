@@ -590,12 +590,14 @@ fn a_cleanup_whose_thread_dies_is_recorded_as_one_that_did_not_finish() {
     factory.exits(10, &filing("quick", "Add price alerts.", true));
 
     factory.note("The owner ends the work, and the thread of its cleanup dies.");
-    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
-    assert!(
-        ended.contains(
-            "status: ended by the owner\ncleanup left: the cleanup did not finish: the stand-in died at the cleanup of w1\n"
-        ),
-        "{ended}"
-    );
+    factory.exits(0, &["work", "end", "--wait", "w1"]);
+    let left = "cleanup left: the cleanup did not finish: the stand-in died at the cleanup of w1\n";
+    show_until(&factory, &format!("status: ended by the owner\n{left}"));
+    // nobody knows whether the executor removed the files, so it was asked for them once more
+    let recorded = factory.changes();
+    let cleanups = recorded
+        .lines()
+        .filter(|line| line.contains("work-cleaned-up"));
+    assert_eq!(cleanups.count(), 2, "{recorded}");
     assert_eq!(stand_in.faults(), NO_FAULTS);
 }

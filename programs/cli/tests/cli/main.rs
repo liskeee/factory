@@ -12,6 +12,7 @@ mod install;
 mod instances;
 mod library;
 mod lifecycle;
+mod on_demand;
 mod opencode;
 mod peers;
 mod projects;

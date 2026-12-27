@@ -46,8 +46,8 @@ Entry points:
   factory work retry|back|pass|end <work>   answer a stop, or end a work
   factory work flow|harness <work> ...
 
-  factory engine stop|interrupt|status|autostart
-  factory executor stop|status|resume|autostart
+  factory engine start|stop|status|interrupt|autostart
+  factory executor start|stop|status|resume|autostart
   factory suspend | factory resume
   factory backup <path> | factory restore <file>
   factory update <component>... --from <directory>
@@ -66,7 +66,11 @@ enum Plan {
         work: String,
         directory: String,
     },
-    // stops the `engine` or the `executor`
+    // starts the `engine` or the `executor`
+    Start {
+        program: &'static str,
+    },
+    // stops one of the two
     Stop {
         program: &'static str,
         wait: bool,
@@ -385,24 +389,28 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
         }
         "work" => work_plan(arguments)?,
         "engine" => {
-            let action = arguments.word("stop, interrupt, status or autostart")?;
+            let action = arguments.word("start, stop, status, interrupt or autostart")?;
             match action.as_str() {
+                "start" => Plan::Start { program: "engine" },
                 "stop" => Plan::Stop {
                     program: "engine",
                     wait: arguments.flag("--wait"),
                 },
-                "interrupt" => Plan::Interrupt,
                 "status" => Plan::ShowStatus {
                     of_engine: true,
                     of_executor: false,
                 },
+                "interrupt" => Plan::Interrupt,
                 "autostart" => autostart_plan(arguments, "engine")?,
                 other => return Err(format!("unknown action `engine {other}`").into()),
             }
         }
         "executor" => {
-            let action = arguments.word("stop, status, resume or autostart")?;
+            let action = arguments.word("start, stop, status, resume or autostart")?;
             match action.as_str() {
+                "start" => Plan::Start {
+                    program: "executor",
+                },
                 "stop" => Plan::Stop {
                     program: "executor",
                     wait: arguments.flag("--wait"),
@@ -926,6 +934,10 @@ fn run(
             output::reply(reply, &done, json)?;
             Ok(ExitCode::SUCCESS)
         }
+        Plan::Start { program } => {
+            start(instance, program, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Plan::Stop { program, wait } => {
             stop(instance, program, wait, json)?;
             Ok(ExitCode::SUCCESS)
@@ -949,17 +961,23 @@ fn run(
             Ok(ExitCode::SUCCESS)
         }
         Plan::ResumeExecutor => {
-            let resumed = "resumed the executor";
-            match client::exchange_if_it_runs(instance, Request::ResumeExecutor)? {
-                Some((reply, _)) => {
-                    output::reply(reply, resumed, json)?;
-                }
+            let asked = client::exchange_if_it_runs(instance, Request::ResumeExecutor)?;
+            let reply = match asked {
+                Some((reply, _)) => reply,
                 None => {
                     contracts::end_stop_intent(&instance.state().map_err(client::local)?)?;
-                    let told = format!("{resumed}\nthe executor is not running");
-                    output::reply(Reply::Done, &told, json)?;
+                    let started = client::start(instance, "executor", Request::ShowExecutor);
+                    started.map_err(|refusal| RequestRefusal {
+                        description: format!(
+                            "the stop of the owner has ended, but {}",
+                            refusal.description
+                        ),
+                        ..refusal
+                    })?;
+                    Reply::Done
                 }
-            }
+            };
+            output::reply(reply, "resumed the executor", json)?;
             Ok(ExitCode::SUCCESS)
         }
         Plan::Install { build } => {
@@ -1021,7 +1039,7 @@ fn run(
                     | Request::End { .. }
                     | Request::ChangeFlow { .. }
             );
-            let (reply, _) = client::exchange(instance, request, identity)?;
+            let reply = client::exchange(instance, request, identity)?;
             // a stop has a plan of its own, so this is the suspension
             let (reply, done) = match reply {
                 Reply::Stopping { sessions: 1 } => {
@@ -1086,6 +1104,51 @@ fn tell(
         output::reply_to(identity, reply, done, json)?;
     }
     wait(instance, &work, ending, &interrupt, identity, json)
+}
+
+// Starts the service of the engine or of the executor where its program does not run, and waits until that is ready.
+fn start(instance: &Instance, program: &'static str, json: bool) -> Result<(), RequestRefusal> {
+    let request = match program {
+        "engine" => Request::ShowEngine,
+        _ => Request::ShowExecutor,
+    };
+    let state = match client::exchange_if_it_runs(instance, request.clone())? {
+        Some((
+            Reply::Status {
+                engine: Some(engine),
+                ..
+            },
+            _,
+        )) => Some(engine.state),
+        Some((Reply::Executor { executor }, _)) => Some(executor.state),
+        Some((reply, _)) => return Err(client::unexpected(&reply).into()),
+        None => None,
+    };
+    let ends = match state.as_deref() {
+        Some("stopping") => Some("engine-stopping"),
+        Some("draining") => Some(contracts::EXECUTOR_DRAINING),
+        _ => None,
+    };
+    if let Some(code) = ends {
+        let ends = Failure {
+            code: code.into(),
+            description: format!(
+                "the {program} ends once its sessions have ended: `factory engine interrupt` ends them at once, and `factory {program} start` starts it again after that"
+            ),
+            retry_safe: true,
+            problems: Vec::new(),
+        };
+        return Err(ends.into());
+    }
+    let told = match state {
+        Some(_) => format!("the {program} already runs"),
+        None => {
+            client::start(instance, program, request)?;
+            format!("started the {program}")
+        }
+    };
+    output::reply(Reply::Done, &told, json)?;
+    Ok(())
 }
 
 // Asks the engine or the executor to stop and, with `wait`, waits until its program has exited. An object of JSON is
@@ -1286,7 +1349,8 @@ fn wait(
         let shown = Request::ShowWork {
             work: work.to_string(),
         };
-        let reply = client::send(instance, shown).map_err(|refusal| lost(work, &refusal))?;
+        // a stop of the engine is the word of the owner, and this command does not undo it
+        let reply = client::look(instance, shown).map_err(|refusal| lost(work, &refusal))?;
         let Reply::Work { status, .. } = &reply else {
             return Err(client::unexpected(&reply).into());
         };

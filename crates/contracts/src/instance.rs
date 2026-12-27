@@ -3,6 +3,8 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
+use crate::Service;
+
 // An installation of the factory on this machine, by the environment that a program started with. Every program takes
 // the places and the names of an installation from here alone, so that all of them mean the same one.
 pub struct Instance {
@@ -92,12 +94,16 @@ impl Instance {
         Ok(self.channels()?.join("executor-control.sock"))
     }
 
-    pub fn engine_unit(&self) -> String {
-        format!("{}-engine.service", self.stem())
+    // the unit of the `engine` or of the `executor`
+    pub fn unit(&self, program: &str) -> String {
+        format!("{}-{program}.service", self.stem())
     }
 
-    pub fn executor_unit(&self) -> String {
-        format!("{}-executor.service", self.stem())
+    pub fn service(&self, program: &'static str) -> Result<Service, String> {
+        Ok(Service::new(
+            program,
+            self.units()?.join(self.unit(program)),
+        ))
     }
 
     // the name of each directory of the instance, with which its units begin
@@ -204,7 +210,7 @@ mod tests {
             ];
             let mut places =
                 Vec::from(paths.map(|path| path.unwrap().into_os_string().into_string().unwrap()));
-            places.extend([instance.engine_unit(), instance.executor_unit()]);
+            places.extend(["engine", "executor"].map(|program| instance.unit(program)));
             places
         };
         let in_home = |stem: &str| {

@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 
-use contracts::{Failure, Instance};
+use contracts::{Failure, Instance, not_installed};
 
 use crate::client::local;
 
@@ -27,7 +27,7 @@ pub fn install(instance: &Instance, build: &str) -> Result<(), Failure> {
     let mut files = programs(&components, &COMPONENTS, build)?;
     for component in ["engine", "executor"] {
         files.push(New {
-            place: units.join(unit_name(instance, component)),
+            place: units.join(instance.unit(component)),
             content: Box::new(io::Cursor::new(unit(instance, component)?)),
             mode: 0o644,
         });
@@ -92,11 +92,11 @@ pub fn update(instance: &Instance, named: &[&str], build: &str) -> Result<(), Fa
     put(files, || Ok(()))
 }
 
-pub fn autostart(instance: &Instance, component: &str, on: bool) -> Result<(), Failure> {
-    let unit = unit_name(instance, component);
-    if !instance.units().map_err(local)?.join(&unit).exists() {
+pub fn autostart(instance: &Instance, component: &'static str, on: bool) -> Result<(), Failure> {
+    if !instance.service(component).map_err(local)?.is_installed() {
         return Err(not_installed(component));
     }
+    let unit = instance.unit(component);
     let action = if on { "enable" } else { "disable" };
     contracts::systemctl(&[action, &unit]).map_err(local)
 }
@@ -112,27 +112,11 @@ pub fn failed(path: &Path, error: &io::Error) -> Failure {
     local(format!("{}: {error}", path.display()))
 }
 
-pub fn not_installed(component: &str) -> Failure {
-    refused(
-        "not-installed",
-        format!(
-            "the {component} is not installed: `factory install --from <directory>` installs the factory from a local build"
-        ),
-    )
-}
-
 fn program(component: &str) -> &'static str {
     match component {
         "engine" => "factory-engine",
         "executor" => "factory-executor",
         _ => "factory",
-    }
-}
-
-fn unit_name(instance: &Instance, component: &str) -> String {
-    match component {
-        "engine" => instance.engine_unit(),
-        _ => instance.executor_unit(),
     }
 }
 

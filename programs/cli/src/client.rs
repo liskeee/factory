@@ -3,7 +3,7 @@ use std::io::{self, BufReader, ErrorKind};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::thread;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use contracts::{
@@ -44,19 +44,93 @@ fn own() -> Hello {
     CLIENT.hello("factory", env!("CARGO_PKG_VERSION"))
 }
 
+type Connection = (BufReader<UnixStream>, UnixStream);
+
 pub fn send(instance: &Instance, request: Request) -> Result<Reply, RequestRefusal> {
-    exchange(instance, request, &mut None).map(|(reply, _)| reply)
+    exchange(instance, request, &mut None)
 }
 
-// The same with the connection, on which nothing comes after the reply but its end. `identity` becomes that of a command
-// that changes the store as the command leaves this program.
+// Asks the program that takes the request. An engine that does not run is started for it, and the request leaves only
+// once that has greeted this program. `identity` becomes that of a command that changes the store as the command leaves
+// this program.
 pub fn exchange(
     instance: &Instance,
     request: Request,
     identity: &mut Option<String>,
+) -> Result<Reply, RequestRefusal> {
+    let connection = connect_on_demand(instance, &request)?;
+    ask(instance, connection, request, identity).map(|(reply, _)| reply)
+}
+
+// The same for a request that starts nothing.
+pub fn look(instance: &Instance, request: Request) -> Result<Reply, RequestRefusal> {
+    let connection = connect(instance, &request)?;
+    ask(instance, connection, request, &mut None).map(|(reply, _)| reply)
+}
+
+fn connect(instance: &Instance, request: &Request) -> Result<Connection, Failure> {
+    let (peer, channel) = peer(instance, request)?;
+    contracts::connect(&channel, peer, &CLIENT, &own())
+}
+
+fn connect_on_demand(instance: &Instance, request: &Request) -> Result<Connection, Failure> {
+    let (peer, channel) = peer(instance, request)?;
+    let asked = Instant::now();
+    let absent = match connect(instance, request) {
+        Err(failure)
+            if failure.code.ends_with("-unreachable") && contracts::gone(&channel, asked) =>
+        {
+            failure
+        }
+        connected => return connected,
+    };
+    let told = if !instance.service(peer).map_err(local)?.is_installed() {
+        contracts::not_installed(peer).description
+    } else if peer == "engine" {
+        return started(instance, peer, request);
+    } else {
+        "`factory executor start` starts it".into()
+    };
+    Err(Failure {
+        description: format!("{}; {told}", absent.description),
+        ..absent
+    })
+}
+
+// Starts the service of a program that does not run, and gives the connection for the request once the program is ready.
+fn started(
+    instance: &Instance,
+    program: &'static str,
+    request: &Request,
+) -> Result<Connection, Failure> {
+    let service = instance.service(program).map_err(local)?;
+    let open = || connect(instance, request);
+    service.start(&Mutex::default(), Duration::ZERO, true, open, || None)
+}
+
+// The start of a program that does not run by the word of the owner, also of one whose service has failed. `request` is
+// one that the program takes: it logs a connection on which none comes as a failure.
+pub fn start(
+    instance: &Instance,
+    program: &'static str,
+    request: Request,
+) -> Result<(), RequestRefusal> {
+    let service = instance.service(program).map_err(local)?;
+    if !service.is_installed() {
+        return Err(contracts::not_installed(program).into());
+    }
+    service.reset()?;
+    let connection = started(instance, program, &request)?;
+    ask(instance, connection, request, &mut None).map(|_| ())
+}
+
+// Gives the reply with the connection, on which nothing comes after it but its end.
+fn ask(
+    instance: &Instance,
+    (mut reader, mut writer): Connection,
+    request: Request,
+    identity: &mut Option<String>,
 ) -> Result<(Reply, BufReader<UnixStream>), RequestRefusal> {
-    let (peer, channel) = peer(instance, &request)?;
-    let (mut reader, mut writer) = contracts::connect(&channel, peer, &CLIENT, &own())?;
     let view = changes_nothing(&request);
     let sent = SentRequest::new(request)
         .map_err(|error| local(format!("cannot make the identity of the command: {error}")))?;
@@ -87,36 +161,29 @@ pub fn exchange(
     answer.map(|reply| (reply, reader))
 }
 
-// The same, or `None` where the program does not run.
+// The same for a request that starts nothing, or `None` where the program does not run.
 pub fn exchange_if_it_runs(
     instance: &Instance,
     request: Request,
 ) -> Result<Option<(Reply, BufReader<UnixStream>)>, RequestRefusal> {
     let (_, channel) = peer(instance, &request)?;
-    let start = Instant::now();
+    let asked = Instant::now();
     // an engine that goes away while it interrupts its sessions has confirmed no end
     let may_be_lost = !matches!(request, Request::InterruptSessions);
-    let failure = match exchange(instance, request, &mut None) {
+    let connection = connect(instance, &request).map_err(RequestRefusal::from);
+    let answer = connection.and_then(|open| ask(instance, open, request, &mut None));
+    match answer {
         Err(failure)
             if match failure.code.as_str() {
                 "engine-unreachable" | "executor-unreachable" => true,
                 "connection-lost" => may_be_lost,
                 _ => false,
-            } =>
+            } && contracts::gone(&channel, asked) =>
         {
-            failure
+            Ok(None)
         }
-        asked => return asked.map(Some),
-    };
-    // One that ends in this moment closes the connection with no reply, and the socket on which it listens a moment
-    // later. One that hangs has used up the second already.
-    while !contracts::unserved(&channel) {
-        if start.elapsed() > Duration::from_secs(1) {
-            return Err(failure);
-        }
-        thread::sleep(Duration::from_millis(20));
+        answer => answer.map(Some),
     }
-    Ok(None)
 }
 
 // the version that the program which takes the request tells, also where the two do not work together

@@ -1,8 +1,13 @@
 #!/bin/sh
 # The service manager of a scenario, in place of that of the person who runs the tests: it writes each call down in the
-# root of the scenario, starts nothing and finds the units that an installation left in the home of the scenario. Where
-# `systemctl.says` stands in the root, the call fails with its line, and it hangs where that is a pipe with no writer.
-# It needs no other program, as the PATH of a scenario may hold none.
+# root of the scenario and finds the units in the home of the scenario. Where `systemctl.says` stands in the root, the
+# call fails with its line, and it hangs where that is a pipe with no writer. Up to there it needs no other program, as
+# the PATH of a scenario may hold none.
+# A start runs `services/<unit>` of the root where the scenario has put that there, and nothing otherwise. A unit is
+# active while the process in `services/<unit>.pid` lives, and failed while `services/<unit>.failed` holds something: a
+# program that ends with a status of its own but 0 fails at once, with no restart, and gets no start before
+# `reset-failed`, as after too many starts. A scenario puts any other state into `services/<unit>.state`,
+# which holds until the program is started.
 root=${0%/bin/systemctl}
 echo "$*" >> "$root/systemctl.log"
 if [ -e "$root/systemctl.says" ]; then
@@ -11,6 +16,52 @@ if [ -e "$root/systemctl.says" ]; then
     exit 1
 fi
 for unit; do :; done
-[ "$unit" = daemon-reload ] || [ -e "$root/home/.config/systemd/user/$unit" ] && exit
-echo "Unit $unit not found." >&2
-exit 5
+[ "$unit" = daemon-reload ] && exit
+if ! [ -e "$root/home/.config/systemd/user/$unit" ]; then
+    echo "Unit $unit not found." >&2
+    exit 5
+fi
+service=$root/services/$unit
+case "$2" in
+is-failed)
+    state=inactive
+    pid=
+    [ -e "$service.pid" ] && read -r pid < "$service.pid"
+    [ -n "$pid" ] && kill -0 "$pid" 2> /dev/null && state=active
+    [ -s "$service.failed" ] && state=failed
+    [ -e "$service.state" ] && read -r state < "$service.state"
+    echo "$state"
+    [ "$state" = failed ]
+    exit
+    ;;
+reset-failed)
+    if [ -s "$service.failed" ]; then
+        : > "$service.failed"
+        exit
+    fi
+    echo "Failed to reset failed state of unit $unit: Unit $unit not loaded." >&2
+    exit 1
+    ;;
+start) ;;
+*) exit 0 ;;
+esac
+# one start at a time, and none once the scenario has ended and taken the service away
+[ -e "$service" ] || exit 0
+exec 9> "$root/systemctl.lock"
+/usr/bin/flock 9
+[ -e "$service" ] || exit 0
+[ -s "$service.failed" ] && exit
+pid=
+[ -e "$service.pid" ] && read -r pid < "$service.pid"
+[ -n "$pid" ] && kill -0 "$pid" 2> /dev/null && exit
+echo "$unit" >> "$root/services.log"
+/usr/bin/rm -f "$service.state"
+: > "$service.pid"
+{
+    (. "$service") &
+    echo $! > "$service.pid"
+    wait $!
+    status=$?
+    [ $status -eq 0 ] || [ $status -gt 128 ] || echo $status > "$service.failed"
+} < /dev/null > /dev/null 2>&1 9>&- &
+until [ -s "$service.pid" ]; do :; done

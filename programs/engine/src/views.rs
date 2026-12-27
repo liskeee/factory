@@ -8,8 +8,8 @@ use contracts::{
     WorkRepositoryView, utc,
 };
 use domain::{
-    Asked, CLASSES, Command, Cost, Entry, Origin, Project, Receipt, Session, StartReason, State,
-    Status, StepKind, StopReason, Verdict, Work,
+    Asked, CLASSES, Cleanup, Command, Cost, Entry, Origin, Project, Receipt, Session, StartReason,
+    State, Status, StepKind, StopReason, Verdict, Work,
 };
 use workflow::Wait;
 
@@ -119,6 +119,14 @@ pub fn status_view(
     }
 }
 
+fn cleanup_left(cleanup: &Cleanup, asked_again: Option<&str>) -> Vec<String> {
+    let files = cleanup.files_stayed.iter().map(|recorded| {
+        let reason = asked_again.unwrap_or(recorded);
+        format!("the files of the work stayed on the executor, which is asked again: {reason}")
+    });
+    files.chain(cleanup.left.iter().cloned()).collect()
+}
+
 pub fn receipt_view(at: u64, receipt: &Receipt) -> Reply {
     let failure = receipt.failure.clone();
     Reply::Receipt {
@@ -159,11 +167,13 @@ pub fn receipt_state(receipt: &Receipt) -> &'static str {
     }
 }
 
-// `tokens` is the running total of the running session, `now` the engine's time in seconds
+// `asked_again` is why the last try left the files of the ended work on the executor, `tokens` the running total of the
+// running session, `now` the engine's time in seconds
 pub fn work_view(
     work: &Work,
     branch: String,
     status: StatusView,
+    asked_again: Option<&str>,
     tokens: Option<u64>,
     now: u64,
     harnesses: &[sessions::Description],
@@ -203,7 +213,11 @@ pub fn work_view(
             .map(|entry| entry_view(work, entry))
             .collect(),
         consent,
-        cleanup_left: work.cleanup.clone().unwrap_or_default(),
+        cleanup_left: work
+            .cleanup
+            .as_ref()
+            .map(|cleanup| cleanup_left(cleanup, asked_again))
+            .unwrap_or_default(),
         session: running_session(work, tokens, now),
         usage: {
             let usage = work.usage(now);

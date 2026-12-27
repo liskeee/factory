@@ -197,6 +197,21 @@ pub fn unserved(channel: &Path) -> bool {
     reach(channel, GREETING_LIMIT).is_err_and(|error| UNSERVED.contains(&error.kind()))
 }
 
+// The same for the program that gave no answer to what was asked at this time. One that ends in this moment closes the
+// connection with no reply, and the socket on which it listens a moment later. One that hangs has used up the second
+// already.
+pub fn gone(channel: &Path, asked: Instant) -> bool {
+    loop {
+        if unserved(channel) {
+            return true;
+        }
+        if asked.elapsed() > Duration::from_secs(1) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 // Opens a connection to the `engine` or the `executor` that serves the channel, or tells why there is none. The peer has
 // got the hello alone, so nothing was asked of it yet.
 pub fn connect(

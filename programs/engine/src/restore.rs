@@ -456,7 +456,9 @@ mod tests {
                 channel: self.root.join("run/engine.sock"),
             };
             let executor = self.root.join("run/executor.sock");
-            let machine = LocalExecutor::from_env(executor, self.root.join("state"), "main".into());
+            let service = contracts::Service::new("executor", PathBuf::from("/nonexistent"));
+            let state = self.root.join("state");
+            let machine = LocalExecutor::from_env(executor, state, service, "main".into());
             let engine = start(options, machine.unwrap())?;
             engine.stop();
             engine.wait().map_err(io::Error::other)

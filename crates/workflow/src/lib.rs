@@ -7,13 +7,14 @@ pub use operations::{
 
 use std::cell::RefCell;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sessions::AcpConfiguration;
 
 use domain::{
-    CLASSES, Cause, ClassEntry, Command, CommandFailure, CommandProblem, Conflict, Entry, Event,
-    FACTORY_PART, Flow, OUTCOME_UNKNOWN, Operation, Project, ProjectData, ProjectRepository,
+    CLASSES, Cause, ClassEntry, Cleanup, Command, CommandFailure, CommandProblem, Conflict, Entry,
+    Event, FACTORY_PART, Flow, OUTCOME_UNKNOWN, Operation, Project, ProjectData, ProjectRepository,
     REQUEST_FILE, Receipt, RecordedCommit, RecordedPullRequest, STEPS_PART, StartReason, State,
     Status, Step, StepKind, StopReason, Usage, Verdict, Work, WorkRepository,
 };
@@ -157,8 +158,18 @@ pub trait Machine: Send + Sync {
         _repositories: &[StepRepository],
         _cancelled: bool,
         _before_restore: bool,
-    ) -> Vec<String> {
-        Vec::new()
+    ) -> Cleanup {
+        Cleanup::default()
+    }
+
+    // the part of a cleanup that the executor did not do, once more, or why it did not again
+    fn remove_files(&self, _work: &str, _filed_at: u64) -> Result<(), String> {
+        Ok(())
+    }
+
+    // The engine sets this as it is asked to stop. From then on the machine starts no program and waits for none.
+    fn stopping(&self) -> Arc<AtomicBool> {
+        Arc::default()
     }
 
     // stops the running session of a work the owner ended, from another thread; that step then returns once the session
@@ -1019,12 +1030,24 @@ impl<S: Store> Factory<S> {
         )
     }
 
-    pub fn record_cleanup(&self, work_id: &str, left: Vec<String>) -> Result<(), Refusal> {
+    pub fn record_cleanup(&self, work_id: &str, cleanup: Cleanup) -> Result<(), Refusal> {
         let event = Event::WorkCleanedUp {
             work: work_id.to_string(),
-            left,
+            left: cleanup.left,
+            files_stayed: cleanup.files_stayed,
         };
         self.record(&[], &[event], &format!("{work_id} cleaned up"))
+    }
+
+    // the executor removed the files that stayed there when the work was cleaned up
+    pub fn record_files_removed(&self, work_id: &str) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let cleanup = known_work(&state, work_id)?.cleanup.clone();
+        let cleanup = Cleanup {
+            files_stayed: None,
+            ..cleanup.unwrap_or_default()
+        };
+        self.record_cleanup(work_id, cleanup)
     }
 
     pub fn end(&self, work_id: &str) -> Result<(), Refusal> {

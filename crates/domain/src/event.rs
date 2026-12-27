@@ -307,10 +307,13 @@ pub enum Event {
     WorkEnded {
         work: String,
     },
-    // the built-in cleanup of an ended work ran; `left` says what stayed and why
+    // The built-in cleanup of an ended work ran; `left` says what stayed and why. The files of the work are apart: while
+    // `files_stayed` says why the executor has not removed them, it is asked again, and the event comes once more.
     WorkCleanedUp {
         work: String,
         left: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        files_stayed: Option<String>,
     },
     // the owner changed the flow of a waiting work; it goes on at `at` of the new flow
     FlowChanged {

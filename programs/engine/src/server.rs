@@ -12,6 +12,7 @@ use contracts::{
     Bytes, CLIENT, Failure, FileView, Instance, InterruptedSession, Reply, Request, Response,
     SentRequest, receive_request, send_message,
 };
+use domain::Cleanup;
 use workflow::{Factory, Machine, Problem, Refusal, UnfinishedFiles};
 use workspace::{Backup, Fault, Sha256};
 
@@ -69,7 +70,7 @@ pub struct Engine(Arc<Shared>);
 impl Engine {
     // asks the engine to stop in its ordinary way: it starts nothing more and ends once what runs has ended
     pub fn stop(&self) {
-        lock(&self.0.core).stopping = true;
+        lock(&self.0.core).stop();
         self.0.work_arrived.notify_all();
     }
 
@@ -107,6 +108,7 @@ pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<En
         machine.stopper(),
         machine.running_total(),
         machine.budget(),
+        machine.stopping(),
     )?;
     let listener = contracts::bind_private(&options.channel)?;
     let shared = Arc::new(Shared {
@@ -162,7 +164,7 @@ fn dispatch(shared: &Arc<Shared>, machine: &Arc<impl Machine + 'static>) {
         while let Some(task) = core.next_task() {
             let work = match &task {
                 Task::Step(request) => &request.work,
-                Task::CleanUp { work, .. } => work,
+                Task::CleanUp { work, .. } | Task::RemoveFiles { work, .. } => work,
             }
             .clone();
             let (shared, machine) = (Arc::clone(shared), Arc::clone(machine));
@@ -215,11 +217,24 @@ fn carry_out(shared: &Shared, machine: &impl Machine, task: Task) {
             cancelled,
             before_restore,
         } => {
-            let left = catch_unwind(AssertUnwindSafe(|| {
+            let cleanup = catch_unwind(AssertUnwindSafe(|| {
                 machine.end_work(&work, filed_at, &repositories, cancelled, before_restore)
             }))
-            .unwrap_or_else(|death| vec![format!("the cleanup did not finish: {}", said(death))]);
-            lock(&shared.core).cleaned(&work, left);
+            .unwrap_or_else(|death| {
+                let died = format!("the cleanup did not finish: {}", said(death));
+                // the executor may not have been asked yet
+                Cleanup {
+                    left: vec![died.clone()],
+                    files_stayed: Some(died),
+                }
+            });
+            lock(&shared.core).cleaned(&work, cleanup);
+        }
+        Task::RemoveFiles { work, filed_at } => {
+            let remove = || machine.remove_files(&work, filed_at);
+            let removed = catch_unwind(AssertUnwindSafe(remove))
+                .unwrap_or_else(|death| Err(format!("its thread died: {}", said(death))));
+            lock(&shared.core).files_removed(&work, removed);
         }
     }
     shared.work_arrived.notify_all();
@@ -438,7 +453,8 @@ mod tests {
     // an engine on a store of its own, which meets no executor
     fn started(name: &str) -> (PathBuf, Engine) {
         let channel = PathBuf::from("/nonexistent/executor.sock");
-        let machine = LocalExecutor::from_env(channel, PathBuf::new(), "main".into());
+        let service = contracts::Service::new("executor", PathBuf::from("/nonexistent"));
+        let machine = LocalExecutor::from_env(channel, PathBuf::new(), service, "main".into());
         started_on(name, machine.unwrap())
     }
 

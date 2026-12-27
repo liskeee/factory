@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -9,8 +10,8 @@ use contracts::{
     SkillView, StandingAnswerView, StatusView,
 };
 use domain::{
-    ClassEntry, CommandFailure, CommandProblem, ProjectData, ProjectRepository, Receipt, State,
-    Status, StepKind, Work,
+    ClassEntry, Cleanup, CommandFailure, CommandProblem, ProjectData, ProjectRepository, Receipt,
+    State, Status, StepKind, Work,
 };
 use workflow::{
     Budget, ChosenRepository, Factory, FileEntry, Filing, Keep, Problem, ProjectChange, Refusal,
@@ -24,7 +25,7 @@ use crate::views;
 // how long the engine waits where it could not read its state, or the system refused a thread for a task
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
 // how long a work whose step failed with no session started, or whose cleanup the store refused to record, waits at
-// most for the next try: doubled at each failure in a row
+// most for the next try, as one does whose files the executor has not removed: doubled at each failure in a row
 const FIRST_WAIT: Duration = Duration::from_secs(1);
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
 // how long the engine waits at most before it reads the clock again while a harness is limited: the limit passes at a time
@@ -39,7 +40,8 @@ const FULL_DISK: [&str; 5] = [
     "Disk quota exceeded (os error 122)",
 ];
 
-// What a thread of the engine carries out: a step of a work, or the built-in cleanup of a work that ended.
+// What a thread of the engine carries out: a step of a work, the built-in cleanup of a work that ended, or the part of it
+// that the executor did not do then.
 pub enum Task {
     Step(Box<StepRequest>),
     CleanUp {
@@ -49,6 +51,10 @@ pub enum Task {
         cancelled: bool,
         before_restore: bool,
     },
+    RemoveFiles {
+        work: String,
+        filed_at: u64,
+    },
 }
 
 // What a task that ended left and the store refused to record. The record alone is tried again.
@@ -56,7 +62,7 @@ enum Unrecorded {
     // the end of a session of a step: its work gets no other start before the record
     Session(Box<(StepRequest, Result<StepEnd, String>)>),
     // what the cleanup of a work left; it runs once more only where the engine starts again before the record
-    CleanUp(Vec<String>),
+    CleanUp(Cleanup),
 }
 
 // The place on a harness that a step has until its thread returns.
@@ -104,8 +110,9 @@ pub struct Core {
     // the works whose operation had a turn in this visit, which goes on to its end while factory work is suspended; an
     // engine that starts again does not know of it, and waits there as between two steps
     begun: BTreeSet<String>,
-    // whether the engine was asked to stop: it hands out no task and records no start any more
-    pub stopping: bool,
+    // whether the engine was asked to stop: it hands out no task and records no start any more, and the machine starts no
+    // program
+    stopping: Arc<AtomicBool>,
     // the clients whose request the server took and whose answer it has not sent yet
     pub answering: u32,
     // the backups that are being made, which the end of an engine that stops waits for
@@ -126,6 +133,7 @@ impl Core {
         stop_session: Stopper,
         running_total: RunningTotal,
         budget: Arc<Budget>,
+        stopping: Arc<AtomicBool>,
     ) -> io::Result<Core> {
         // a work whose session has no recorded end gets no step, so an engine that cannot record it does not start
         factory.close_lost_sessions().map_err(|refusal| {
@@ -144,7 +152,7 @@ impl Core {
             in_flight: BTreeMap::new(),
             limited: BTreeSet::new(),
             begun: BTreeSet::new(),
-            stopping: false,
+            stopping,
             answering: 0,
             backups: 0,
             stop_session,
@@ -154,13 +162,21 @@ impl Core {
         })
     }
 
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+    }
+
+    fn stops(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst)
+    }
+
     pub fn record_start(
         &mut self,
         request: &StepRequest,
         starts: &[domain::RecordedCommit],
     ) -> Result<StepRequest, String> {
         // the next engine starts the step, and this refusal is no failed try, as that of a held harness is none
-        if self.stopping {
+        if self.stops() {
             self.limited.insert(request.work.clone());
         }
         if self.limited.contains(&request.work) {
@@ -336,12 +352,14 @@ impl Core {
                     let (request, end) = *ended;
                     self.finish(&request, end);
                 }
-                Unrecorded::CleanUp(left) => self.cleaned(&work, left),
+                Unrecorded::CleanUp(cleanup) => self.cleaned(&work, cleanup),
             }
         }
         // the signal counts from its coming, also while the engine starts or hands out what is ready
-        self.stopping |= contracts::end_asked();
-        if self.stopping {
+        if contracts::end_asked() {
+            self.stop();
+        }
+        if self.stops() {
             self.look_again = None;
             return None;
         }
@@ -368,6 +386,18 @@ impl Core {
                     })
                     .map(|repository| StepRepository::of(work, repository))
                     .collect(),
+            });
+        }
+        // after every whole cleanup, since most of these find no executor again
+        if let Ok(state) = &state
+            && let Some(work) = state.owed_files().find(|work| {
+                !self.later.contains_key(&work.id) && !self.in_flight.contains_key(&work.id)
+            })
+        {
+            self.in_flight.insert(work.id.clone(), None);
+            return Some(Task::RemoveFiles {
+                work: work.id.clone(),
+                filed_at: work.filed_at,
             });
         }
         let state = match state {
@@ -427,7 +457,7 @@ impl Core {
     // for its next turn and a cleanup that did not start are for the next engine.
     pub fn has_ended(&self) -> bool {
         let idle = self.in_flight.is_empty() && self.unrecorded.is_empty() && self.backups == 0;
-        self.stopping && idle
+        self.stops() && idle
     }
 
     // The sessions that a stop of this engine waits for and that a suspension lets end: those whose start has no end in
@@ -638,9 +668,9 @@ impl Core {
         )
     }
 
-    pub fn cleaned(&mut self, work: &str, left: Vec<String>) {
+    pub fn cleaned(&mut self, work: &str, cleanup: Cleanup) {
         self.in_flight.remove(work);
-        match self.factory.record_cleanup(work, left.clone()) {
+        match self.factory.record_cleanup(work, cleanup.clone()) {
             Ok(()) => {
                 self.waiting.remove(work);
             }
@@ -649,10 +679,31 @@ impl Core {
                 contracts::log(&format!(
                     "factory-engine: cannot record the cleanup of {work}: {reason}"
                 ));
-                let left = Unrecorded::CleanUp(left);
-                self.unrecorded.insert(work.to_string(), left);
+                let cleanup = Unrecorded::CleanUp(cleanup);
+                self.unrecorded.insert(work.to_string(), cleanup);
                 self.try_later(work, reason);
             }
+        }
+    }
+
+    // Ends the task `RemoveFiles`. Until its record stands the files are asked for again, which finds none.
+    pub fn files_removed(&mut self, work: &str, removed: Result<(), String>) {
+        self.in_flight.remove(work);
+        let recorded = removed.and_then(|()| {
+            let recorded = self.factory.record_files_removed(work);
+            recorded.map_err(|refusal| {
+                let reason = failure(refusal).description;
+                contracts::log(&format!(
+                    "factory-engine: cannot record that the files of {work} are gone: {reason}"
+                ));
+                reason
+            })
+        });
+        match recorded {
+            Ok(()) => {
+                self.waiting.remove(work);
+            }
+            Err(reason) => self.try_later(work, reason),
         }
     }
 
@@ -849,11 +900,13 @@ impl Core {
             Request::ShowWork { work } => {
                 let state = factory.state()?;
                 let work = state.work(&work).ok_or_else(|| unknown_work(&work))?;
+                let asked_again = self.waiting.get(&work.id);
                 let tokens = (self.running_total)(&work.id);
                 views::work_view(
                     work,
                     workflow::work_branch(&self.instance, &work.id),
                     self.status(&state, work),
+                    asked_again.map(|(reason, _)| reason.as_str()),
                     tokens,
                     now(),
                     &workflow::harness_descriptions(&state),
@@ -1076,7 +1129,7 @@ impl Core {
                 let state = factory.state()?;
                 Reply::Status {
                     engine: Some(EngineView {
-                        state: if self.stopping { "stopping" } else { "running" }.into(),
+                        state: if self.stops() { "stopping" } else { "running" }.into(),
                         version: Some(crate::VERSION.into()),
                     }),
                     executor: None,
@@ -1088,7 +1141,7 @@ impl Core {
             }
             // The server makes the file once this record stands, with the core free, and `end_backup` ends the command.
             Request::Backup { .. } => {
-                if self.stopping {
+                if self.stops() {
                     return Err(Refusal::Problems(vec![Problem {
                         code: "engine-stopping",
                         field: None,
@@ -1101,7 +1154,7 @@ impl Core {
                 Reply::Done
             }
             Request::StopEngine => {
-                self.stopping = true;
+                self.stop();
                 Reply::Stopping {
                     sessions: self.sessions(),
                 }
@@ -1332,6 +1385,7 @@ mod tests {
             Arc::new(|_| {}),
             total,
             Arc::default(),
+            Arc::default(),
         )
     }
 
@@ -1367,7 +1421,9 @@ mod tests {
     fn step(core: &mut Core) -> Option<Box<StepRequest>> {
         match core.next_task() {
             Some(Task::Step(request)) => Some(request),
-            Some(Task::CleanUp { work, .. }) => panic!("the cleanup of {work} came first"),
+            Some(Task::CleanUp { work, .. } | Task::RemoveFiles { work, .. }) => {
+                panic!("the cleanup of {work} came first")
+            }
             None => None,
         }
     }
@@ -2661,7 +2717,7 @@ exit 1"
 
         assert_eq!(suspend(&mut core), 1, "the step of w2 is only prepared");
         assert!(matches!(core.next_task(), Some(Task::CleanUp { work, .. }) if work == "w4"));
-        core.cleaned("w4", Vec::new());
+        core.cleaned("w4", Cleanup::default());
         assert!(core.next_task().is_none(), "a step starts");
         assert_eq!(w1(&mut core).status, runs("Build"));
         for work in ["w2", "w3"] {
@@ -2918,7 +2974,7 @@ exit 1"
         core.finish(&ended, Ok(passed()));
         // the end of the one has no record yet, and the other runs
         assert_eq!(stop(&mut core), 2);
-        assert!(core.stopping);
+        assert!(core.stops());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3054,7 +3110,8 @@ exit 1"
             assert!(!core.has_ended(), "the engine ends within an effect");
             match task {
                 Task::Step(request) => core.finish(&request, Ok(passed())),
-                Task::CleanUp { work, .. } => core.cleaned(&work, Vec::new()),
+                Task::CleanUp { work, .. } => core.cleaned(&work, Cleanup::default()),
+                Task::RemoveFiles { .. } => unreachable!("no files stayed"),
             }
             assert!(core.has_ended());
             fs::remove_dir_all(root).unwrap();
@@ -3072,7 +3129,7 @@ exit 1"
         assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
         refuse_records(&root, 8);
         core.finish(&request, Ok(passed()));
-        core.cleaned("w2", Vec::new());
+        core.cleaned("w2", Cleanup::default());
 
         assert_eq!(
             stop(&mut core),
@@ -3140,7 +3197,11 @@ exit 1"
         assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
         let left = ["the branch factory/main/w1 of api stayed: refused".to_string()];
         refuse_records(&root, 2);
-        core.cleaned("w1", left.to_vec());
+        let cleanup = Cleanup {
+            left: left.to_vec(),
+            files_stayed: None,
+        };
+        core.cleaned("w1", cleanup);
         for _ in 0..2 {
             assert!(core.next_task().is_none(), "the cleanup of w1 runs again");
             assert_eq!(w1(&mut core).cleanup_left, [""; 0]);
@@ -3157,6 +3218,61 @@ exit 1"
         );
         assert_eq!(shown.cleanup_left, left);
         assert_eq!(core.next_wake(), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_files_that_a_cleanup_left_on_the_executor_are_asked_for_again_until_they_are_gone() {
+        let (root, mut core) = core_with_w1("files-stayed");
+        core.handle(Request::End { work: "w1".into() });
+        assert!(matches!(core.next_task(), Some(Task::CleanUp { .. })));
+        let refused = "the branch factory/main/w1 of api stayed: refused";
+        let stayed = |reason: &str| {
+            format!("the files of the work stayed on the executor, which is asked again: {reason}")
+        };
+        core.cleaned(
+            "w1",
+            Cleanup {
+                left: vec![refused.into()],
+                files_stayed: Some("no executor".into()),
+            },
+        );
+        for _ in 0..2 {
+            let shown = w1(&mut core);
+            let ended = StatusView::Ended {
+                outcome: "cancelled".into(),
+                cleaned: true,
+            };
+            assert_eq!(shown.status, ended, "the end waits for no executor");
+            assert_eq!(shown.cleanup_left, [stayed("no executor"), refused.into()]);
+            for _ in 0..2 {
+                let Some(Task::RemoveFiles { work, filed_at }) = core.next_task() else {
+                    panic!("nobody asks for the files");
+                };
+                assert!(work == "w1" && filed_at > 0);
+                assert!(core.next_task().is_none(), "it is asked twice at once");
+                core.files_removed("w1", Err("a file cannot be read".into()));
+                let last = stayed("a file cannot be read");
+                assert_eq!(w1(&mut core).cleanup_left, [last, refused.into()]);
+                assert!(core.next_task().is_none(), "it is asked with no wait");
+                assert!(core.next_wake().is_some());
+                assert_eq!(w1(&mut core).status, ended, "a work that ended waits");
+                // the wait is over
+                core.later.clear();
+            }
+            // the next engine knows of them too
+            drop(core);
+            core = started(&root).unwrap();
+        }
+        assert!(matches!(core.next_task(), Some(Task::RemoveFiles { .. })));
+        // the record is refused for a moment, and the executor finds no files the next time
+        refuse_records(&root, 1);
+        core.files_removed("w1", Ok(()));
+        core.later.clear();
+        assert!(matches!(core.next_task(), Some(Task::RemoveFiles { .. })));
+        core.files_removed("w1", Ok(()));
+        assert_eq!(w1(&mut core).cleanup_left, [refused]);
+        assert!(core.next_task().is_none() && core.next_wake().is_none());
         fs::remove_dir_all(root).unwrap();
     }
 

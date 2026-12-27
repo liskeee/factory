@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use contracts::{CLIENT, Request, Response, SentRequest};
-use domain::{Asked, Event, State, StepKind, Usage, Verdict};
+use domain::{Asked, Cleanup, Event, State, StepKind, Usage, Verdict};
 use serde_json::Value;
 use workflow::{
     Budget, FileEntry, Machine, RunningTotal, StepEnd, StepOutcome, StepRepository, StepRequest,
@@ -291,7 +291,7 @@ impl Machine for StandIn {
         _: &[StepRepository],
         cancelled: bool,
         _: bool,
-    ) -> Vec<String> {
+    ) -> Cleanup {
         if self.running.lock().unwrap().contains(work) {
             self.fault(format!(
                 "the engine cleaned {work} up while a step of it ran"
@@ -309,7 +309,10 @@ impl Machine for StandIn {
         if self.dies_at_cleanup.load(Ordering::SeqCst) {
             panic!("the stand-in died at the cleanup of {work}");
         }
-        self.left.lock().unwrap().clone()
+        Cleanup {
+            left: self.left.lock().unwrap().clone(),
+            files_stayed: None,
+        }
     }
 
     fn running_total(&self) -> RunningTotal {
@@ -516,6 +519,11 @@ impl Drop for Factory {
             let _ = process.child.kill();
             let _ = process.child.wait();
         }
+        // the engine of a scenario with services calls `systemctl` up to its end
+        let expects_calls = self.path("services").exists();
+        if expects_calls {
+            self.end_services();
+        }
         // a failed scenario keeps its root with the logs of its programs
         if thread::panicking() {
             return;
@@ -533,7 +541,10 @@ impl Drop for Factory {
         }
         // a scenario that expects calls takes the file away once it has read them
         let calls = fs::read_to_string(self.root.join("systemctl.log")).unwrap_or_default();
-        assert!(calls.is_empty(), "the scenario called systemctl:\n{calls}");
+        assert!(
+            calls.is_empty() || expects_calls,
+            "the scenario called systemctl:\n{calls}"
+        );
         // an engine starts on no log with an event that does not apply, so one that recorded such an event would shut
         // the owner out of his store
         let store = self.path(&format!("data/{}/workspace", self.directory()));
@@ -606,8 +617,8 @@ fn wait_for(channel: &Path, before: Option<u64>, log: &Path) {
 }
 
 impl Factory {
-    // shortcut: this engine runs in the test process and has the home, the PATH and the bus of the person who runs the
-    // tests, start it as a process once an engine calls `systemctl`
+    // This engine runs in the test process and has the home, the PATH and the bus of the person who runs the tests. It
+    // calls no `systemctl`: that is for the machine of an engine to do, and here the stand-in is the machine.
     pub fn start(name: &str) -> Factory {
         let mut factory = Factory::without_programs(name);
         let options = factory_engine::Options {
@@ -808,6 +819,111 @@ impl Factory {
             .unwrap()
     }
 
+    // Gives the scenario the service of the engine or of the executor, which runs the built program with these variables
+    // too once `systemctl` starts it.
+    pub fn serve(&self, name: &str, variables: &[(&str, &str)]) {
+        let mut command = Command::new(program(name));
+        self.on_machine(&mut command);
+        command.envs(variables.iter().copied());
+        let mut script = String::new();
+        for (variable, value) in command.get_envs() {
+            let variable = variable.to_str().unwrap();
+            script += &match value {
+                Some(value) => format!("export {variable}={}\n", quoted(value.to_str().unwrap())),
+                None => format!("unset {variable}\n"),
+            };
+        }
+        let program = command.get_program().to_str().unwrap();
+        script += &format!("exec {} 2>> {name}.log\n", quoted(program));
+        self.serve_with(name, &script);
+    }
+
+    // the same service with a script of the scenario, which a shell reads
+    pub fn serve_with(&self, name: &str, script: &str) {
+        let unit = self.unit(name);
+        fs::create_dir_all(self.path("services")).unwrap();
+        let root = quoted(self.root.to_str().unwrap());
+        let script = format!("cd {root}\n{script}");
+        self.write(&format!("services/{unit}"), &script);
+        self.write_unit(name);
+    }
+
+    // the unit alone, which is all that the factory itself looks at, and which starts nothing
+    pub fn write_unit(&self, name: &str) {
+        let units = "home/.config/systemd/user";
+        fs::create_dir_all(self.path(units)).unwrap();
+        self.write(&format!("{units}/{}", self.unit(name)), "");
+    }
+
+    pub fn unit(&self, name: &str) -> String {
+        let program = name.strip_prefix("factory").unwrap();
+        format!("{}{program}.service", self.directory())
+    }
+
+    // the process of the service, if it runs
+    pub fn served(&self, name: &str) -> Option<libc::pid_t> {
+        self.service_process(&format!("{}.pid", self.unit(name)))
+    }
+
+    // Every service runs in the root, so a process with the same id that stands elsewhere is another one.
+    fn service_process(&self, file: &str) -> Option<libc::pid_t> {
+        let pid = fs::read_to_string(self.path(&format!("services/{file}"))).ok()?;
+        let runs = fs::read_link(format!("/proc/{}/cwd", pid.trim())).ok()? == self.root;
+        runs.then(|| pid.trim().parse().unwrap())
+    }
+
+    // waits until the service has ended by itself, or by a signal of the scenario
+    pub fn service_ended(&self, name: &str) {
+        for _ in 0..500 {
+            if self.served(name).is_none() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the service of {name} runs on");
+    }
+
+    // ends the service as a crash would, after which the stand-in starts it at the next call alone
+    pub fn kill_service(&self, name: &str) {
+        let pid = self.served(name).unwrap();
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+        self.service_ended(name);
+    }
+
+    // how often the stand-in for `systemctl` has started the program
+    pub fn starts(&self, name: &str) -> usize {
+        let started = fs::read_to_string(self.path("services.log")).unwrap_or_default();
+        started
+            .lines()
+            .filter(|unit| *unit == self.unit(name))
+            .count()
+    }
+
+    // Ends what the stand-in for `systemctl` started, by the process ids it wrote down, and lets it start nothing more:
+    // an engine that is ended here may just have called it.
+    fn end_services(&self) {
+        let lock = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path("systemctl.lock"));
+        let lock = lock.unwrap();
+        lock.lock().unwrap();
+        for entry in fs::read_dir(self.path("services")).unwrap() {
+            let file = entry.unwrap().file_name().into_string().unwrap();
+            if !file.ends_with(".pid") {
+                continue;
+            }
+            for _ in 0..500 {
+                let Some(pid) = self.service_process(&file) else {
+                    break;
+                };
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        fs::remove_dir_all(self.path("services")).unwrap();
+    }
+
     fn launch(
         &self,
         front: &[&str],
@@ -816,29 +932,12 @@ impl Factory {
         channel: &str,
     ) -> Child {
         let log = self.root.join(format!("{name}.log"));
-        // the Git identity of the machine, which the commits of a session carry
-        let identity = self.root.join("gitconfig");
-        fs::write(
-            &identity,
-            "[user]\n\tname = owner\n\temail = owner@localhost\n",
-        )
-        .unwrap();
         let program = program(name);
         let mut words = front.iter().map(Path::new).chain([program.as_path()]);
         let mut command = Command::new(words.next().unwrap());
-        self.apart(&mut command);
+        self.on_machine(&mut command);
         command
             .args(words)
-            .env("GIT_CONFIG_GLOBAL", identity)
-            .env(
-                "FACTORY_STAND_IN_HARNESS",
-                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stand-in-harness"),
-            )
-            .env("FACTORY_STAND_IN_SCENES", self.root.join("scenes"))
-            // no login of `gh` unless a scenario names the machine's own: no scenario reaches the hosting by chance
-            .env("GH_CONFIG_DIR", self.root.join("gh"))
-            .env_remove("GH_TOKEN")
-            .env_remove("GITHUB_TOKEN")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(
@@ -854,6 +953,29 @@ impl Factory {
         let child = command.spawn().unwrap();
         wait_for(&channel, before, &log);
         child
+    }
+
+    // what the engine and the executor of a scenario find on their machine
+    fn on_machine(&self, command: &mut Command) {
+        // the Git identity of the machine, which the commits of a session carry
+        let identity = self.root.join("gitconfig");
+        fs::write(
+            &identity,
+            "[user]\n\tname = owner\n\temail = owner@localhost\n",
+        )
+        .unwrap();
+        self.apart(command);
+        command
+            .env("GIT_CONFIG_GLOBAL", identity)
+            .env(
+                "FACTORY_STAND_IN_HARNESS",
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stand-in-harness"),
+            )
+            .env("FACTORY_STAND_IN_SCENES", self.root.join("scenes"))
+            // no login of `gh` unless a scenario names the machine's own: no scenario reaches the hosting by chance
+            .env("GH_CONFIG_DIR", self.root.join("gh"))
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN");
     }
 
     pub fn git(&self, directory: &str, arguments: &[&str]) -> String {

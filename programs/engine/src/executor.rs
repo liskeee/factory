@@ -3,20 +3,21 @@ use std::io::{self, BufReader};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use contracts::{
     ChannelError, EXECUTOR_STOPPED, EndRefused, EndReport, EndWork, EndWorkOrder, FILE_LIMIT,
     Failure, MACHINE, MachineStop, Message, Order, PrepareReport, PrepareWork, PrepareWorkOrder,
     PushBranch, PushBranchOrder, PushReport, ReadUnfinished, ReadUnfinishedOrder, RepositoryAtStep,
-    RepositoryCommit, RepositoryToPrepare, RunSession, RunSessionOrder, SentFile, SessionCause,
-    SessionReport, SessionStart, SessionUsage, StepResult, UnfinishedReport, receive_message,
-    send_message,
+    RepositoryCommit, RepositoryToPrepare, RunSession, RunSessionOrder, SentFile, Service,
+    SessionCause, SessionReport, SessionStart, SessionUsage, StepResult, UnfinishedReport,
+    receive_message, send_message,
 };
 use domain::{
-    Asked, Cause, LimitWindow, Operation, REQUEST_FILE, RecordedCommit, STEPS_PART, StepKind,
-    StopReason, Usage, Verdict,
+    Asked, Cause, Cleanup, LimitWindow, Operation, REQUEST_FILE, RecordedCommit, STEPS_PART,
+    StepKind, StopReason, Usage, Verdict,
 };
 use integrations::GitHub;
 use workflow::{
@@ -29,14 +30,17 @@ use crate::core::now;
 use crate::server::VERSION;
 
 const HOSTING_HOST: &str = "github.com";
+// How long no other start of the executor follows one: each counts in the limit of its unit, which is there for the
+// restarts after a crash.
+const START_AGAIN: Duration = Duration::from_secs(30);
 
 pub struct LocalExecutor {
     place: Place,
     // the name of the instance in the branch of every work, `main` for the default one
     instance: String,
     waiting: Waiting,
-    // Each work whose step is being prepared, with the connection of its order once the executor has welcomed the engine.
-    // A stop takes the work out.
+    // Each work whose step waits for the executor or is being prepared, with its connection once the executor has
+    // welcomed the engine. A stop takes the work out.
     preparing: Arc<Mutex<BTreeMap<String, Option<UnixStream>>>>,
     // the running session of each work
     running: Arc<Mutex<BTreeMap<String, RunningSession>>>,
@@ -46,11 +50,16 @@ pub struct LocalExecutor {
     remembered: Mutex<BTreeMap<(String, String, u32), Remembered>>,
 }
 
-// where the executor of this machine is asked, and its state directory, which holds the stop of the owner
+// where the executor of this machine is asked, its state directory, which holds the stop of the owner, and its service
 #[derive(Clone)]
 struct Place {
     channel: PathBuf,
     state: PathBuf,
+    service: Service,
+    // when this engine last started the service
+    started: Arc<Mutex<Option<Instant>>>,
+    // whether this engine stops
+    stopping: Arc<AtomicBool>,
 }
 
 // A running session: the connection, which stops it once the engine closes its writing half, and its last running total.
@@ -106,10 +115,17 @@ impl LocalExecutor {
     pub fn from_env(
         channel: PathBuf,
         state: PathBuf,
+        service: Service,
         instance: String,
     ) -> Result<LocalExecutor, String> {
         Ok(LocalExecutor {
-            place: Place { channel, state },
+            place: Place {
+                channel,
+                state,
+                service,
+                started: Arc::default(),
+                stopping: Arc::default(),
+            },
             instance,
             waiting: Waiting {
                 interval: setting("FACTORY_POLL_SECONDS", 30)?,
@@ -167,6 +183,23 @@ impl LocalExecutor {
         end
     }
 
+    // Connects for new work of a step, unless a stop takes its work out of `preparing` meanwhile.
+    fn connect(&self, work: &str) -> Result<Connection, String> {
+        lock(&self.preparing).insert(work.into(), None);
+        let given_up = || !lock(&self.preparing).contains_key(work);
+        let connection = self
+            .place
+            .connect(true, given_up)
+            .map_err(|failure| failure.description)?;
+        let stream = connection.writer.try_clone();
+        let stream = stream.map_err(|error| error.to_string())?;
+        match lock(&self.preparing).get_mut(work) {
+            Some(place) => *place = Some(stream),
+            None => return Err("the preparation was given up".into()),
+        }
+        Ok(connection)
+    }
+
     // The checks of the harness and of the machine and the refresh of the mirrors before a session,
     // with the heads of the base branches, or the end of the turn before the session.
     fn prepare(
@@ -191,21 +224,8 @@ impl LocalExecutor {
             toolchains: request.toolchains.clone(),
             host_tools: request.host_tools.clone(),
         });
-        lock(&self.preparing).insert(request.work.clone(), None);
-        let prepared = || {
-            let mut connection = self
-                .place
-                .connect(true)
-                .map_err(|failure| failure.description)?;
-            let stream = connection.writer.try_clone();
-            let stream = stream.map_err(|error| error.to_string())?;
-            match lock(&self.preparing).get_mut(&request.work) {
-                Some(place) => *place = Some(stream),
-                None => return Err("the preparation was given up".into()),
-            }
-            connection.send(order, || ()).map_err(lost_order)
-        };
-        let report = prepared();
+        let connection = self.connect(&request.work);
+        let report = connection.and_then(|mut open| open.send(order, || ()).map_err(lost_order));
         lock(&self.preparing).remove(&request.work);
         Ok(match report? {
             PrepareReport::Prepared { heads } => Ok(heads),
@@ -249,14 +269,49 @@ struct Connection {
 impl Place {
     fn exchange<T: Message>(&self, order: Order) -> Result<T, String> {
         let mut connection = self
-            .connect(order.is_new_work())
+            .connect(order.is_new_work(), || false)
             .map_err(|failure| failure.description)?;
         connection.send(order, || ()).map_err(lost_order)
     }
 
+    // An executor that does not run is started, and the order waits for it. The owner, whose stop holds, the service
+    // that failed and an engine that stops keep it from starting, and `given_up` ends the wait.
+    fn connect(&self, new_work: bool, given_up: impl Fn() -> bool) -> Result<Connection, Failure> {
+        let asked = Instant::now();
+        let absent = match self.reach(new_work) {
+            Err(failure)
+                if failure.code == "executor-unreachable"
+                    && contracts::gone(&self.channel, asked) =>
+            {
+                failure
+            }
+            reached => return reached,
+        };
+        let not_started = |why: &str| Failure {
+            description: format!("{}; {why}", absent.description),
+            ..absent.clone()
+        };
+        let blocked = || {
+            if self.stopping.load(Ordering::SeqCst) {
+                return Some(not_started("the engine stops and starts none"));
+            }
+            given_up().then(|| not_started("the wait for one was given up"))
+        };
+        if let Some(why) = blocked() {
+            return Err(why);
+        }
+        if !self.service.is_installed() {
+            let told = contracts::not_installed("executor").description;
+            return Err(not_started(&told));
+        }
+        let reach = || self.reach(new_work);
+        self.service
+            .start(&self.started, START_AGAIN, false, reach, blocked)
+    }
+
     // Nothing is ordered until the executor has welcomed the engine. One that drains or that the owner stopped welcomes
     // it, and takes no new work. The code tells each fault apart from an executor that is not there.
-    fn connect(&self, new_work: bool) -> Result<Connection, Failure> {
+    fn reach(&self, new_work: bool) -> Result<Connection, Failure> {
         let own = MACHINE.hello("factory-engine", VERSION);
         let opened = match new_work {
             true => contracts::connect_for_work(&self.channel, "executor", &MACHINE, &own),
@@ -358,7 +413,29 @@ impl Publisher for ExecutorPublisher<'_> {
     }
 }
 
+// Has the executor remove the files of an ended work, or tells why they stayed.
+fn remove_files(
+    connected: Result<Connection, Failure>,
+    work: &str,
+    filed_at: u64,
+) -> Result<(), String> {
+    let mut connection = connected.map_err(|failure| failure.description)?;
+    let order = Order::EndWork(EndWork {
+        order: EndWorkOrder::EndWork,
+        work: work.into(),
+        filed_at,
+    });
+    match connection.send(order, || ()).map_err(lost_order)? {
+        EndReport::Removed(_) => Ok(()),
+        EndReport::Refused(EndRefused { failure, .. }) => Err(failure.description),
+    }
+}
+
 impl Machine for LocalExecutor {
+    fn stopping(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.place.stopping)
+    }
+
     fn stopper(&self) -> Stopper {
         let (preparing, running) = (Arc::clone(&self.preparing), Arc::clone(&self.running));
         Arc::new(move |work| {
@@ -408,43 +485,35 @@ impl Machine for LocalExecutor {
         repositories: &[StepRepository],
         cancelled: bool,
         before_restore: bool,
-    ) -> Vec<String> {
+    ) -> Cleanup {
         lock(&self.remembered).retain(|(of, ..), _| of != work);
-        let mut left = Vec::new();
-        let order = Order::EndWork(EndWork {
-            order: EndWorkOrder::EndWork,
-            work: work.into(),
-            filed_at,
-        });
-        match self.place.exchange::<EndReport>(order) {
-            Ok(EndReport::Removed(_)) => {}
-            Ok(EndReport::Refused(EndRefused {
-                failure: Failure { description, .. },
-                ..
-            }))
-            | Err(description) => left.push(format!(
-                "the files of the work stayed on the executor: {description}"
-            )),
-        }
+        let removed = remove_files(self.place.connect(false, || false), work, filed_at);
         let branch = self.branch(work);
-        left.extend(
-            Operations {
-                hosting: &hosting(),
-                publisher: &mut ExecutorPublisher(&self.place),
-                budget: &self.budget,
-                now: &now,
-                remembered: &mut Remembered::default(),
-                waiting: self.waiting,
-                branch: &branch,
-                // what the cleanup could not do stands in the view of the work
-                log: &|_, _| {},
-            }
-            .clean_up(work, repositories, cancelled, before_restore)
-            .iter()
+        let left = Operations {
+            hosting: &hosting(),
+            publisher: &mut ExecutorPublisher(&self.place),
+            budget: &self.budget,
+            now: &now,
+            remembered: &mut Remembered::default(),
+            waiting: self.waiting,
+            branch: &branch,
+            // what the cleanup could not do stands in the view of the work
+            log: &|_, _| {},
+        }
+        .clean_up(work, repositories, cancelled, before_restore);
+        Cleanup {
             // the hosting's answers reach the owner's terminal
-            .map(|sentence| contracts::escaped(sentence)),
-        );
-        left
+            left: left
+                .iter()
+                .map(|sentence| contracts::escaped(sentence))
+                .collect(),
+            files_stayed: removed.err(),
+        }
+    }
+
+    // no executor is started for files alone, which harm nobody until one runs
+    fn remove_files(&self, work: &str, filed_at: u64) -> Result<(), String> {
+        remove_files(self.place.reach(false), work, filed_at)
     }
 
     fn run_step(
@@ -489,14 +558,10 @@ impl Machine for LocalExecutor {
             });
         }
         // a session whose start is recorded is one that the executor waits for, also where it drains from here on
-        let connection = self
-            .place
-            .connect(true)
-            .map_err(|failure| failure.description)?;
-        let stream = connection
-            .writer
-            .try_clone()
-            .map_err(|error| error.to_string())?;
+        let connection = self.connect(&request.work);
+        let stream = lock(&self.preparing).remove(&request.work).flatten();
+        let connection = connection?;
+        let stream = stream.ok_or("the step was given up before its session")?;
         let session = RunningSession {
             connection: stream,
             tokens: None,
@@ -843,9 +908,8 @@ mod tests {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixListener;
     use std::process::Command;
-    use std::time::Instant;
 
-    use contracts::{Bytes, EndRemoved, EndRemovedEnd};
+    use contracts::{Bytes, EndRefusedEnd, EndRemoved, EndRemovedEnd};
     use domain::RecordedPullRequest;
 
     use super::*;
@@ -940,10 +1004,53 @@ mod tests {
             assert!(told.contains("test result: ok. 1 passed"), "{told}");
             return;
         }
-        let executor =
-            LocalExecutor::from_env(PathBuf::new(), PathBuf::new(), "main".into()).unwrap();
+        let executor = machine(PathBuf::new(), PathBuf::new());
         assert_eq!(executor.waiting.interval, Duration::from_secs(30));
         assert_eq!(executor.waiting.limit, Duration::from_secs(3600));
+    }
+
+    // a machine whose executor has no service, so that nothing starts one
+    fn machine(channel: PathBuf, state: PathBuf) -> LocalExecutor {
+        let service = Service::new("executor", PathBuf::from("/nonexistent"));
+        LocalExecutor::from_env(channel, state, service, "main".into()).unwrap()
+    }
+
+    #[test]
+    fn an_absent_executor_is_not_started_by_an_engine_that_stops_nor_against_the_owner() {
+        let (root, listener, executor) = played("not-started");
+        drop(listener);
+        let place = &executor.place;
+        let refused = |new_work, given_up| {
+            let refusal = place.connect(new_work, || given_up).err().unwrap();
+            assert_eq!(
+                refusal.code == EXECUTOR_STOPPED,
+                refusal.code != "executor-unreachable"
+            );
+            refusal.description
+        };
+        // each is told before anybody looks for the service, which this machine does not have
+        let told = refused(true, false);
+        let missing = contracts::not_installed("executor").description;
+        assert!(
+            told.starts_with("no executor at ") && told.ends_with(&missing),
+            "{told}"
+        );
+        let told = refused(true, true);
+        assert!(told.ends_with("; the wait for one was given up"), "{told}");
+        place.stopping.store(true, Ordering::SeqCst);
+        for new_work in [true, false] {
+            let told = refused(new_work, false);
+            assert!(
+                told.ends_with("; the engine stops and starts none"),
+                "{told}"
+            );
+        }
+        contracts::keep_stop_intent(&place.state).unwrap();
+        for new_work in [true, false] {
+            let told = refused(new_work, false);
+            assert_eq!(told, contracts::no_new_work(EXECUTOR_STOPPED).description);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     // a machine whose executor the test plays: the root of its channel and the listener there
@@ -957,7 +1064,7 @@ mod tests {
         let limit = Some(Duration::from_secs(5));
         socket.set_read_timeout(limit).unwrap();
         let state = root.join("state");
-        let executor = LocalExecutor::from_env(channel, state, "main".into()).unwrap();
+        let executor = machine(channel, state);
         (root, listener, executor)
     }
 
@@ -1264,7 +1371,7 @@ mod tests {
             let end = EndRemovedEnd::Removed;
             let removed = EndReport::Removed(EndRemoved { end });
             send_message(&mut writer, removed).unwrap();
-            assert_eq!(ended.join().unwrap(), [""; 0]);
+            assert_eq!(ended.join().unwrap(), Cleanup::default());
             let read = scope.spawn(|| Machine::unfinished_files(&executor)("w1", 7, &[7], None));
             let (mut reader, mut writer) = refusing();
             let order = received(&mut reader).unwrap();
@@ -1278,12 +1385,47 @@ mod tests {
     }
 
     #[test]
+    fn files_that_the_executor_did_not_remove_stayed_with_its_reason() {
+        let (root, listener, executor) = played("files-stayed");
+        let failure = Failure {
+            code: "executor-failed".into(),
+            description: "a mount holds the folder".into(),
+            retry_safe: true,
+            problems: Vec::new(),
+        };
+        let end = EndRefusedEnd::Refused;
+        let refused = || {
+            EndReport::Refused(EndRefused {
+                end,
+                failure: failure.clone(),
+            })
+        };
+        std::thread::scope(|scope| {
+            let ends = || scope.spawn(|| executor.end_work("w1", 7, &[], false, false));
+            let ended = ends();
+            send_message(&mut ordered(&listener), refused()).unwrap();
+            let stayed = ended.join().unwrap();
+            assert_eq!(stayed.files_stayed.as_ref(), Some(&failure.description));
+            assert!(stayed.left.is_empty());
+            let ended = ends();
+            drop(ordered(&listener));
+            let stayed = ended.join().unwrap().files_stayed.unwrap();
+            let lost = "the connection to the executor was lost, the order may still run: ";
+            assert!(stayed.starts_with(lost), "{stayed}");
+            let again = scope.spawn(|| Machine::remove_files(&executor, "w1", 7));
+            send_message(&mut ordered(&listener), refused()).unwrap();
+            assert_eq!(again.join().unwrap(), Err(failure.description.clone()));
+        });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn an_executor_that_is_not_there_is_told_apart_from_one_that_the_owner_stopped() {
         let (root, listener, executor) = played("not-there");
         let code = || {
             executor
                 .place
-                .connect(false)
+                .connect(false, || false)
                 .err()
                 .map(|failure| failure.code)
         };
@@ -1660,7 +1802,7 @@ mod tests {
     #[test]
     fn what_a_turn_leaves_is_that_of_its_work_step_and_visit_until_the_cleanup_of_the_work() {
         let channel = PathBuf::from("/nonexistent/executor.sock");
-        let executor = LocalExecutor::from_env(channel, PathBuf::new(), "main".into()).unwrap();
+        let executor = machine(channel, PathBuf::new());
         let visits = [
             ("w1", "wait-for-checks", 1),
             ("w1", "wait-for-checks", 2),

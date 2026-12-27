@@ -2,10 +2,10 @@
 
 use std::process::{Command, Stdio};
 
-use contracts::{Failure, Instance, escaped};
+use contracts::{Failure, Instance, escaped, not_installed};
 
 use crate::client::local;
-use crate::install::{failed, not_installed, take_turn};
+use crate::install::{failed, take_turn};
 
 // Gives where the data is that the backup replaced.
 pub fn restore(instance: &Instance, file: &str) -> Result<Vec<String>, Failure> {

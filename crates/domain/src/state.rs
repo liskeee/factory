@@ -317,6 +317,15 @@ pub enum Origin {
     Remark,
 }
 
+// What the cleanup of an ended work left.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cleanup {
+    // what stayed for good, and why
+    pub left: Vec<String>,
+    // why the files of the work are still on the executor, which removes them once it runs again
+    pub files_stayed: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Work {
     pub id: String,
@@ -350,7 +359,7 @@ pub struct Work {
     pub pull_requests: BTreeMap<String, RecordedPullRequest>,
     pub status: Status,
     // what the cleanup of the ended work left, once it ran
-    pub cleanup: Option<Vec<String>>,
+    pub cleanup: Option<Cleanup>,
     // the checks of a pull request that came back red
     pub red_checks: u32,
     pub filed_at: u64,
@@ -813,6 +822,14 @@ impl State {
             .filter(|work| work.status.is_ended() && work.cleanup.is_none())
     }
 
+    // ended works whose files the executor has not removed, though the rest of their cleanup ran
+    pub fn owed_files(&self) -> impl Iterator<Item = &Work> {
+        self.works.iter().filter(|work| {
+            let cleanup = work.cleanup.as_ref();
+            cleanup.is_some_and(|cleanup| cleanup.files_stayed.is_some())
+        })
+    }
+
     // whether the work had ended in the backup that the store was last restored from
     pub fn ended_before_restore(&self, work: &Work) -> bool {
         work.status.is_ended() && work.last_record < self.restore_record
@@ -1210,12 +1227,16 @@ impl State {
                 // a session that runs stays open for the record of its end
                 work.status = Status::Ended { by_owner: true };
             }
-            Event::WorkCleanedUp { work, left } => {
+            Event::WorkCleanedUp {
+                work,
+                left,
+                files_stayed,
+            } => {
                 let work = self.work_mut(&work)?;
                 if !work.status.is_ended() {
                     return Err(format!("work `{}` has not ended", work.id));
                 }
-                work.cleanup = Some(left);
+                work.cleanup = Some(Cleanup { left, files_stayed });
             }
             Event::FlowChanged { work, flow, at } => {
                 let work = self.work_mut(&work)?;
@@ -1712,16 +1733,23 @@ mod tests {
         let state = folded(events.iter().enumerate().map(|(i, e)| (i as u64, 0, e)));
         let owed: Vec<&str> = state.owed_cleanups().map(|work| work.id.as_str()).collect();
         assert_eq!(owed, ["w1"]);
-        events.push(Event::WorkCleanedUp {
-            work: "w1".into(),
-            left: vec!["the branch factory/w1 of api stayed: refused".into()],
-        });
-        let state = folded(events.iter().enumerate().map(|(i, e)| (i as u64, 0, e)));
-        assert_eq!(state.owed_cleanups().count(), 0);
-        assert_eq!(
-            state.work("w1").unwrap().cleanup.as_deref(),
-            Some(&["the branch factory/w1 of api stayed: refused".to_string()][..])
-        );
+        let left = vec!["the branch factory/w1 of api stayed: refused".to_string()];
+        // the executor was not there, and removes the files of the work later
+        for files_stayed in [Some("no executor".to_string()), None] {
+            events.push(Event::WorkCleanedUp {
+                work: "w1".into(),
+                left: left.clone(),
+                files_stayed: files_stayed.clone(),
+            });
+            let state = folded(events.iter().enumerate().map(|(i, e)| (i as u64, 0, e)));
+            assert_eq!(state.owed_cleanups().count(), 0);
+            let owed = state.owed_files().map(|work| work.id.as_str());
+            let expected = files_stayed.as_ref().map(|_| "w1");
+            assert_eq!(owed.collect::<Vec<_>>(), Vec::from_iter(expected));
+            let left = left.clone();
+            let cleanup = Cleanup { left, files_stayed };
+            assert_eq!(state.work("w1").unwrap().cleanup, Some(cleanup));
+        }
     }
 
     #[test]
@@ -3266,6 +3294,7 @@ mod tests {
         let cleaned = || Event::WorkCleanedUp {
             work: w1(),
             left: Vec::new(),
+            files_stayed: None,
         };
         let stopped_at = |step| Event::StepStopped {
             work: w1(),
