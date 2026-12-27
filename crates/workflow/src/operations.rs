@@ -95,6 +95,9 @@ impl std::fmt::Display for HostingError {
     }
 }
 
+// why the cleanup of a work that had ended in a restored backup leaves the hosting as it is
+const NOT_AGAIN: &str = "the backup that was restored does not say whether this cleanup ran, and it runs no second time";
+
 pub trait Hosting {
     fn find_pull_request(
         &self,
@@ -239,6 +242,7 @@ impl<H: Hosting, P: Publisher> Operations<'_, H, P> {
         work: &str,
         repositories: &[StepRepository],
         cancelled: bool,
+        before_restore: bool,
     ) -> Vec<String> {
         let mut left = Vec::new();
         for repository in repositories {
@@ -253,7 +257,12 @@ impl<H: Hosting, P: Publisher> Operations<'_, H, P> {
                     hosted.branch, hosted.name
                 )
             };
-            let pull = match self.answered(|hosting| own(hosting, &target)) {
+            let found = match before_restore {
+                // what stands there now may be what the owner made since
+                true => Err(HostingError::Refused(NOT_AGAIN.into())),
+                false => self.answered(|hosting| own(hosting, &target)),
+            };
+            let pull = match found {
                 Ok(pull) => pull,
                 Err(error) => {
                     // one may be open that no step recorded, and a step that ended before its push left no branch
@@ -1224,6 +1233,7 @@ mod tests {
             visit: 2,
             start: Start::First,
             start_reason: StartReason::Round,
+            sessions: Vec::new(),
             waited: Duration::ZERO,
             reason: None,
             answered: Vec::new(),
@@ -3265,7 +3275,7 @@ mod tests {
             branch: BRANCH,
             log: &|_, _| {},
         }
-        .clean_up(&request.work, &request.repositories, cancelled)
+        .clean_up(&request.work, &request.repositories, cancelled, false)
     }
 
     #[test]

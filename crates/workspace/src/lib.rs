@@ -135,8 +135,12 @@ impl Store {
         // and with it a record the engine has answered for
         references.sync_all()?;
         // asked once the record is made: a failure here refuses nothing and leaves the revision untold
-        let revision = self.git(&["rev-parse", "HEAD"]).ok();
-        Ok(revision.map(|revision| revision.trim().to_string()))
+        Ok(self.head().ok())
+    }
+
+    // the commit of the last record
+    pub fn head(&self) -> io::Result<String> {
+        Ok(self.git(&["rev-parse", "HEAD"])?.trim().to_string())
     }
 
     // Until Git can put the tree back after a refused record, the store takes no record and reads no file: the next

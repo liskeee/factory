@@ -29,6 +29,8 @@ pub struct FirstMessage<'a> {
     pub repositories: &'a [SessionRepository],
     pub result_file: &'a Path,
     pub interrupted: Option<&'a str>,
+    // whether what the session before left is still there
+    pub kept: bool,
     pub reason: Option<&'a str>,
     pub answered: &'a [String],
 }
@@ -40,9 +42,11 @@ impl FirstMessage<'_> {
             self.step, self.work, self.visit
         );
         if let Some(reason) = self.interrupted {
-            text.push_str(&format!(
-                "This step was interrupted: {reason}. The files under steps/ in the work folder and the repositories are as the interrupted session left them.\n"
-            ));
+            text.push_str(&format!("This step was interrupted: {reason}."));
+            text.push_str(match self.kept {
+                true => " The files under steps/ in the work folder and the repositories are as the interrupted session left them.\n",
+                false => "\n",
+            });
         }
         if let Some(reason) = self.reason {
             text.push_str(&format!(
@@ -56,7 +60,7 @@ impl FirstMessage<'_> {
                 text.push_str(&format!("{}\n", answered.trim_end()));
             }
             // a fresh start says above which session left them
-            if self.interrupted.is_none() {
+            if self.interrupted.is_none() && self.kept {
                 text.push_str("The work folder and the repositories are as the session that asked left them, with its unfinished work.\n");
             }
         }
@@ -148,6 +152,7 @@ mod tests {
             repositories: &repositories,
             result_file: Path::new("/state/works/w1/result.json"),
             interrupted: Some("the session exited with status 3"),
+            kept: true,
             reason: Some(
                 "The owner did not pass the consent step Approve and remarked:\nNo emoji.\n",
             ),
@@ -182,5 +187,14 @@ mod tests {
             message.contains(&format!("Answer: hi\n{as_asked}")),
             "{message}"
         );
+
+        start.kept = false;
+        assert!(!start.text().contains(as_asked));
+        start.interrupted = Some("the session exited with status 3");
+        let message = start.text();
+        let interrupted =
+            "This step was interrupted: the session exited with status 3.\nWhy this run";
+        assert!(message.contains(interrupted), "{message}");
+        assert!(!message.contains(as_asked), "{message}");
     }
 }

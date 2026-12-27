@@ -338,6 +338,9 @@ pub struct Work {
     // the fresh starts of the current visit, counted from the starts of its sessions
     pub fresh_starts: u32,
     pub session: Option<Running>,
+    // the time of each start of a session in seconds since the Unix epoch, in order; the number of its record names no
+    // start, since the records after a restore take the numbers of those that are newer than the backup
+    pub sessions: Vec<u64>,
     pub commits: BTreeMap<String, String>,
     // the head of the base branch of each repository when the first session started
     pub starts: BTreeMap<String, String>,
@@ -709,8 +712,9 @@ pub struct State {
     pub works: Vec<Work>,
     // the highest number that a work has or had, also in a store that a restore replaced
     last_work: u64,
-    // the time and the file of the last restore
+    // the time and the file of the last restore, and the number of its record
     pub restored: Option<(u64, String)>,
+    restore_record: u64,
     // the first event that does not apply, by the number of its record; no engine starts on a log with one
     pub fault: Option<(u64, String)>,
     // the number and the time of the record being folded
@@ -792,6 +796,11 @@ impl State {
             .filter(|work| work.status.is_ended() && work.cleanup.is_none())
     }
 
+    // whether the work had ended in the backup that the store was last restored from
+    pub fn ended_before_restore(&self, work: &Work) -> bool {
+        work.status.is_ended() && work.last_record < self.restore_record
+    }
+
     // The limit of the harness cut a session: the reset `named` with the cut holds where it is still ahead, or else the
     // latest one ahead among its `spent` windows, since the harness is free again once the last of them resets.
     // One further ahead than the longest window counts as unknown: a session may write any number where its adapter
@@ -839,6 +848,7 @@ impl State {
                 last_work,
             } => {
                 self.restored = Some((at, file));
+                self.restore_record = self.record;
                 self.last_work = self.last_work.max(last_work);
             }
             Event::ProjectSet(data) => {
@@ -958,6 +968,7 @@ impl State {
                     rounds_used: 0,
                     fresh_starts: 0,
                     session: None,
+                    sessions: Vec::new(),
                     commits: BTreeMap::new(),
                     starts: BTreeMap::new(),
                     conflicts: BTreeMap::new(),
@@ -1022,6 +1033,7 @@ impl State {
                     work.starts.entry(start.repository).or_insert(start.commit);
                 }
                 work.session = Some(Running { reason, at, record });
+                work.sessions.push(at);
                 // a fresh start that met no working login is counted already
                 let again = matches!(
                     work.moves().last(),
@@ -1846,6 +1858,7 @@ mod tests {
         assert_eq!(work.status, stopped(0, StopReason::Unfinished));
         assert_eq!(work.rounds_used, 0);
         assert_eq!(work.visit(0), 1, "fresh starts belong to the visit");
+        assert_eq!(work.sessions, [10, 30, 50], "each start by its time");
 
         events.push(retried(None));
         let work = fold(&events);
@@ -1890,6 +1903,14 @@ mod tests {
             StopReason::UnreadableQuestion.takes(),
             [Command::Retry, Command::Back, Command::End]
         );
+    }
+
+    fn filed_as(work: &str) -> Event {
+        let mut event = filed().remove(0);
+        if let Event::WorkFiled { work: id, .. } = &mut event {
+            *id = work.into();
+        }
+        event
     }
 
     fn restored(last_work: u64) -> Event {
@@ -1937,20 +1958,29 @@ mod tests {
     }
 
     #[test]
+    fn a_work_had_ended_in_the_backup_where_its_end_stands_before_the_last_restore() {
+        let ended = |work: &str| Event::WorkEnded { work: work.into() };
+        let mut events = vec![filed_as("w1"), filed_as("w2"), ended("w1")];
+        for (event, before) in [
+            (restored(0), [true, false]),
+            (ended("w2"), [true, false]),
+            (restored(0), [true, true]),
+        ] {
+            events.push(event);
+            let state = folded(events.iter().enumerate().map(|(i, e)| (i as u64, 0, e)));
+            let found = ["w1", "w2"].map(|id| state.ended_before_restore(state.work(id).unwrap()));
+            assert_eq!(found, before, "after {:?}", events.last());
+        }
+    }
+
+    #[test]
     fn a_new_work_gets_the_number_above_the_highest_there_is_or_was_before_a_restore() {
-        let numbered = |work: &str| {
-            let mut events = filed();
-            if let Event::WorkFiled { work: id, .. } = &mut events[0] {
-                *id = work.into();
-            }
-            events.remove(0)
-        };
         let mut events: Vec<Event> = Vec::new();
         for (event, next) in [
-            (numbered("w1"), "w2"),
-            (numbered("w2"), "w3"),
+            (filed_as("w1"), "w2"),
+            (filed_as("w2"), "w3"),
             (restored(7), "w8"),
-            (numbered("w8"), "w9"),
+            (filed_as("w8"), "w9"),
             // a later restore that knows no higher one
             (restored(3), "w9"),
         ] {

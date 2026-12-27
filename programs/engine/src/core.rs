@@ -42,6 +42,7 @@ pub enum Task {
         work: String,
         repositories: Vec<StepRepository>,
         cancelled: bool,
+        before_restore: bool,
     },
 }
 
@@ -189,6 +190,7 @@ impl Core {
             return Some(Task::CleanUp {
                 work: work.id.clone(),
                 cancelled: work.status == Status::Ended { by_owner: true },
+                before_restore: state.ended_before_restore(work),
                 repositories: work
                     .repositories
                     .iter()
@@ -445,13 +447,13 @@ impl Core {
         Some(state.work(work).is_some_and(holds))
     }
 
-    // the step and the visit whose files rest on the executor, if any
-    pub fn unfinished_step(&self, work: &str) -> Result<Option<(String, u32)>, Refusal> {
+    // the step and the visit whose files rest on the executor, if any, and the starts of the sessions of the work
+    pub fn unfinished_step(&self, work: &str) -> Result<Option<(String, u32, Vec<u64>)>, Refusal> {
         let state = self.factory.state()?;
         let known = state.work(work).ok_or_else(|| unknown_work(work))?;
         Ok(known
             .unfinished_step()
-            .map(|(step, visit)| (step.to_string(), visit)))
+            .map(|(step, visit)| (step.to_string(), visit, known.sessions.clone())))
     }
 
     fn reply(&mut self, request: Request) -> Result<Reply, Refusal> {

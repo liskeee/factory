@@ -77,6 +77,9 @@ pub struct StepRequest {
     pub visit: u32,
     pub start: Start,
     pub start_reason: StartReason,
+    // the time of each start of a session of the work, in order; in the request that `started` gives back the last one
+    // is that of this start
+    pub sessions: Vec<u64>,
     // how long the work has waited at the step since the event in the store that set it there
     pub waited: Duration,
     pub reason: Option<String>,
@@ -142,12 +145,14 @@ pub trait Machine: Send + Sync {
         started: &mut dyn FnMut(&[RecordedCommit]) -> Result<StepRequest, String>,
     ) -> Result<StepEnd, String>;
 
-    // the built-in cleanup of a work that ended, either way; gives what stayed and why
+    // the built-in cleanup of a work that ended, either way; gives what stayed and why; that of a work which had ended
+    // `before_restore` asks the hosting for nothing
     fn end_work(
         &self,
         _work: &str,
         _repositories: &[StepRepository],
         _cancelled: bool,
+        _before_restore: bool,
     ) -> Vec<String> {
         Vec::new()
     }
@@ -167,7 +172,7 @@ pub trait Machine: Send + Sync {
     }
 
     fn unfinished_files(&self) -> UnfinishedFiles {
-        Arc::new(|_, _| Err("this machine keeps no files of an unfinished step".into()))
+        Arc::new(|_, _, _| Err("this machine keeps no files of an unfinished step".into()))
     }
 }
 
@@ -175,10 +180,14 @@ pub type Stopper = Arc<dyn Fn(&str) + Send + Sync>;
 // the last running total of tokens of the running session of a work, as the machine last heard it
 pub type RunningTotal = Arc<dyn Fn(&str) -> Option<u64> + Send + Sync>;
 
-// the files of steps an unfinished step of a work left on the machine, and the content of the one
-// named, if it is there; the outer error is a machine that cannot be reached
+// the files of steps an unfinished step of a work left on the machine, where the last session there is one of these
+// starts, and the content of the one named, if it is there; the outer error is a machine that cannot be reached
 pub type UnfinishedFiles = Arc<
-    dyn Fn(&str, Option<&str>) -> Result<Result<(Vec<String>, Option<Vec<u8>>), String>, String>
+    dyn Fn(
+            &str,
+            &[u64],
+            Option<&str>,
+        ) -> Result<Result<(Vec<String>, Option<Vec<u8>>), String>, String>
         + Send
         + Sync,
 >;
@@ -1311,6 +1320,7 @@ impl<S: Store> Factory<S> {
             visit: work.visit(step),
             start,
             start_reason: work.start_reason(step),
+            sessions: work.sessions.clone(),
             waited: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1486,7 +1496,12 @@ impl<S: Store> Factory<S> {
             request.work, request.step, request.visit
         );
         self.record(&[], &[event], &message)?;
-        Ok(request)
+        // the record gave this start its time
+        let sessions = known_work(&self.state()?, &request.work)?.sessions.clone();
+        Ok(StepRequest {
+            sessions,
+            ..request
+        })
     }
 
     pub fn record_unfinished(
@@ -1568,13 +1583,10 @@ impl<S: Store> Factory<S> {
     }
 
     // Records that the store is the backup `file`, restored at `at`, and stops each step it holds as in progress: every
-    // session with no recorded end, and every operation, since the log does not tell whether one ran after the backup.
-    // A restore that is recorded already is not recorded again.
+    // one that a work is at or ready for, since the log does not tell whether it ran after the backup. A session that
+    // started by itself would also take away what a newer one left.
     pub fn record_restore(&self, at: u64, file: &str, last_work: u64) -> Result<(), Refusal> {
         let state = self.state()?;
-        if state.restored == Some((at, file.to_string())) {
-            return Ok(());
-        }
         let mut events = vec![Event::Restored {
             at,
             file: file.into(),
@@ -1584,10 +1596,9 @@ impl<S: Store> Factory<S> {
             let Status::Ready { step } = work.status else {
                 return None;
             };
-            let operation = matches!(work.flow.steps[step].kind, StepKind::Operation(_));
             let (work, session) = (work.id.clone(), work.session.is_some());
-            if session {
-                Some(Event::StepUnfinished {
+            Some(if session {
+                Event::StepUnfinished {
                     work,
                     step,
                     reason: "the backup was made during the session".into(),
@@ -1596,14 +1607,14 @@ impl<S: Store> Factory<S> {
                     stop: Some(StopReason::Restored),
                     cause: None,
                     lost: true,
-                })
+                }
             } else {
-                operation.then_some(Event::StepStopped {
+                Event::StepStopped {
                     work,
                     step,
                     reason: StopReason::Restored,
-                })
-            }
+                }
+            })
         }));
         self.record(&[], &events, "the store was restored from a backup")
     }

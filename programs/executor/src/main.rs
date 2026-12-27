@@ -335,7 +335,8 @@ mod tests {
 
     pub fn session_order(repositories: serde_json::Value) -> SessionOrder {
         serde_json::from_value(serde_json::json!({
-            "work": "w1", "step": "Build", "visit": 1, "harness": session::STAND_IN, "configuration": null,
+            "work": "w1", "step": "Build", "visit": 1, "sessions": [1],
+            "harness": session::STAND_IN, "configuration": null,
             "skill": null, "skills": [], "request": "", "start": {"start": "first"},
             "branch": "factory/main/w1", "toolchains": [], "reason": null, "answered": [],
             "repositories": repositories,
@@ -777,7 +778,7 @@ mod tests {
             let report = report(order);
             assert!(report.contains(missing), "{report}");
         }
-        let read = serde_json::json!({"order": "read-unfinished", "work": "w1", "path": null});
+        let read = serde_json::json!({"order": "read-unfinished", "work": "w1", "sessions": [], "path": null});
         let found = "{\"unfinished\":\"found\",\"files\":[],\"asked\":null}\n";
         assert_eq!(report(read), found);
         let ended = report(serde_json::json!({"order": "end-work", "work": "w1"}));

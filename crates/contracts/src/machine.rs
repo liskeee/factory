@@ -121,6 +121,8 @@ impl Order {
 #[serde(deny_unknown_fields)]
 pub struct UnfinishedOrder {
     pub work: String,
+    // as in the order of a session: files that another session left are not those of the unfinished step
+    pub sessions: Vec<u64>,
     // the one file whose content is asked for
     pub path: Option<String>,
 }
@@ -221,6 +223,9 @@ pub struct SessionOrder {
     pub work: String,
     pub step: String,
     pub visit: u32,
+    // the time of each start of a session of the work in seconds since the Unix epoch, this one last: after a restore
+    // the machine may hold what a session left that the store does not know
+    pub sessions: Vec<u64>,
     pub harness: String,
     // the text of a configuration the owner added; none for a harness built into the factory
     pub configuration: Option<String>,
@@ -356,7 +361,7 @@ pub enum SessionReport {
 mod tests {
     use super::*;
 
-    const SESSION_ORDER: &str = r#"{"order":"run-session","work":"w1","step":"Build","visit":1,"harness":"codex","configuration":null,"model":"gpt-6-luna","effort":"low","note":null,"skill":null,"skills":[],"request":"","start":{"start":"first"},"branch":"factory/main/w1","toolchains":[],"reason":null,"answered":[],"repositories":[],"folder":[],"standing_answers":"","instructions":[],"earlier":[]}"#;
+    const SESSION_ORDER: &str = r#"{"order":"run-session","work":"w1","step":"Build","visit":1,"sessions":[7],"harness":"codex","configuration":null,"model":"gpt-6-luna","effort":"low","note":null,"skill":null,"skills":[],"request":"","start":{"start":"first"},"branch":"factory/main/w1","toolchains":[],"reason":null,"answered":[],"repositories":[],"folder":[],"standing_answers":"","instructions":[],"earlier":[]}"#;
 
     #[test]
     fn an_order_with_an_unknown_field_is_rejected() {

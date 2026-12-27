@@ -1,4 +1,5 @@
 use std::fs::{self, File};
+use std::process::{Child, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -28,11 +29,45 @@ fn back_up(factory: &Factory) {
     factory.git("data", &["clone", "--quiet", "factory/workspace", "copy"]);
 }
 
+// leaves the marker of a restore of the backup, which names its last commit
+fn mark(factory: &Factory, marker: &str) -> String {
+    let commit = factory.git(COPY, &["rev-parse", "HEAD"]);
+    let commit = format!(r#"{{"commit":"{}","#, commit.trim());
+    let marker = marker.replacen('{', &commit, 1);
+    factory.write(MARKER, &marker);
+    marker
+}
+
 // puts the backup in the place of the store, with the marker that a restore leaves
-fn restore(factory: &Factory, marker: &str) {
+fn restore(factory: &Factory, marker: &str) -> String {
+    let marker = mark(factory, marker);
     fs::remove_dir_all(factory.path(STORE)).unwrap();
     fs::rename(factory.path(COPY), factory.path(STORE)).unwrap();
-    factory.write(MARKER, marker);
+    marker
+}
+
+// a session is known by the second of its start: no owner is as fast as a scenario, which could start two in one
+fn next_second() {
+    thread::sleep(Duration::from_secs(1));
+}
+
+// starts an engine that waits for the lock of the store, which the test holds
+fn waiting_engine(factory: &Factory) -> Child {
+    let mut engine = factory.program("factory-engine");
+    let started = engine.stderr(Stdio::piped()).spawn().unwrap();
+    // the engine has read the marker once as it opens the lock; it is the child of `timeout`
+    let children = format!("/proc/{0}/task/{0}/children", started.id());
+    let waits = (0..500).any(|_| {
+        thread::sleep(Duration::from_millis(10));
+        let engine = fs::read_to_string(&children).unwrap();
+        fs::read_dir(format!("/proc/{}/fd", engine.trim())).is_ok_and(|open| {
+            open.flatten().any(|file| {
+                fs::read_link(file.path()).is_ok_and(|file| file.ends_with("factory.lock"))
+            })
+        })
+    });
+    assert!(waits, "the engine never came to the lock of the store");
+    started
 }
 
 // the lines of the log that hold a restore
@@ -79,9 +114,20 @@ sleep 60
         2,
         &format!("[ ! -e \"$folder/steps/half.md\" ]\n{PASSED}\n"),
     );
-    for work in ["w3", "w4", "w5"] {
+    // the session of w3 after the backup, and one that finds nothing of it
+    let newer = r#"cd "$(repository api)"
+git commit --quiet --allow-empty --message newer
+touch draft.rs "$folder/steps/newer.md"
+"#;
+    scene_of(&factory, "w3", 1, &format!("{newer}{PASSED}\n"));
+    let anew = r#"[ ! -e "$folder/steps/newer.md" ]
+cd "$(repository api)"
+[ ! -e draft.rs ]
+[ "$(git log --format=%s)" = base ]
+"#;
+    scene_of(&factory, "w3", 2, &format!("{anew}{PASSED}\n"));
+    for work in ["w4", "w5"] {
         scene_of(&factory, work, 1, PASSED);
-        scene_of(&factory, work, 2, PASSED);
     }
     let consent = "status: waiting for the owner's consent at Approve\n";
 
@@ -104,23 +150,30 @@ sleep 60
     factory.kill("factory-executor");
     let marker = r#"{"at":1798365300,"file":"/backups/factory.tar"}"#;
     restore(&factory, marker);
-    // a request that was on its way as the engine was killed is written down by now
-    thread::sleep(Duration::from_millis(500));
+    // a request that was on its way as the engine was killed is written down by then
+    next_second();
     let asked = read(&factory.path("asked"));
     factory.start_again("factory-executor");
     factory.start_again("factory-engine");
     assert!(!factory.path(MARKER).exists());
 
-    factory
-        .note("w3 goes on by itself. w1 and w2 are stopped, and each says why and what it takes.");
-    show_work_until(&factory, "w3", consent);
+    factory.note("All three are stopped, and each says why and what it takes: the log does not tell whether w3 went on after the backup, and what its session left stays until the owner answers.");
     let reason = "the step was in progress in the restored backup";
     let takes = "takes: retry, end\n";
     let shown = factory.ok(&["work", "show", "w1"]);
     let stopped = format!("status: stopped at wait-for-checks: {reason}\n{takes}");
     assert!(shown.contains(&stopped), "{shown}");
-    let shown = factory.ok(&["work", "show", "w2"]);
     let stopped = format!("status: stopped at Build: {reason}\n{takes}");
+    let shown = factory.ok(&["work", "show", "w3"]);
+    assert!(shown.contains(&stopped), "{shown}");
+    for left in ["folder/steps/newer.md", "repositories/api/draft.rs"] {
+        assert!(
+            factory
+                .path(&format!("state/factory/works/w3/{left}"))
+                .exists()
+        );
+    }
+    let shown = factory.ok(&["work", "show", "w2"]);
     assert!(shown.contains(&stopped), "{shown}");
     let lost = "  Build visit 1: a session did not finish: the backup was made during the session; session standard, first, 0 s, tokens unknown\n";
     assert!(shown.contains(lost), "{shown}");
@@ -130,7 +183,7 @@ sleep 60
     );
     assert!(json.contains(&status), "{json}");
     let pending = factory.ok(&["pending"]);
-    for (work, step) in [("w1", "wait-for-checks"), ("w2", "Build")] {
+    for (work, step) in [("w1", "wait-for-checks"), ("w2", "Build"), ("w3", "Build")] {
         assert!(
             pending.contains(&format!("stopped at {step}: {reason}")),
             "{pending}"
@@ -172,8 +225,10 @@ sleep 60
     assert!(restored.contains(event), "{restored}");
     assert_eq!(read(&factory.path("asked")), asked);
 
-    factory.note("The owner runs both steps again. The next work is w5: the executor holds the files of a w4 that the backup does not know.");
+    factory.note("The owner runs the steps again. The next work is w5: the executor holds the files of a w4 that the backup does not know.");
     let run = factory.exits(10, &["work", "retry", "w2", "--wait"]);
+    assert!(run.contains("  Build visit 2: passed"), "{run}");
+    let run = factory.exits(10, &["work", "retry", "w3", "--wait"]);
     assert!(run.contains("  Build visit 2: passed"), "{run}");
     factory.write("scenes/check", "completed\n");
     let run = factory.exits(0, &["work", "retry", "w1", "--wait"]);
@@ -262,19 +317,7 @@ fn an_engine_that_waited_for_the_store_while_it_was_replaced_finds_the_marker_to
     factory.note("The restore holds the store as the engine starts, and puts the backup there before it lets go.");
     let lock = File::open(factory.path(&format!("{STORE}/.git/factory.lock"))).unwrap();
     lock.lock().unwrap();
-    let mut started = factory.program("factory-engine").spawn().unwrap();
-    // the engine has read the marker once as it opens the lock; it is the child of `timeout`
-    let children = format!("/proc/{0}/task/{0}/children", started.id());
-    let waits = (0..500).any(|_| {
-        thread::sleep(Duration::from_millis(10));
-        let engine = fs::read_to_string(&children).unwrap();
-        fs::read_dir(format!("/proc/{}/fd", engine.trim())).is_ok_and(|open| {
-            open.flatten().any(|file| {
-                fs::read_link(file.path()).is_ok_and(|file| file.ends_with("factory.lock"))
-            })
-        })
-    });
-    assert!(waits, "the engine never came to the lock of the store");
+    let mut started = waiting_engine(&factory);
     restore(&factory, r#"{"at":1798365300,"file":"/backups/1.tar"}"#);
     lock.unlock().unwrap();
     for _ in 0..500 {
@@ -297,8 +340,7 @@ fn an_engine_that_cannot_record_the_restore_or_remove_its_marker_does_not_start(
     session_limit::set_up(&factory);
     back_up(&factory);
     factory.kill("factory-engine");
-    let marker = r#"{"at":1798365300,"file":"/backups/1.tar"}"#;
-    restore(&factory, marker);
+    let marker = restore(&factory, r#"{"at":1798365300,"file":"/backups/1.tar"}"#);
     let refused = |reason: &str, recorded: usize| {
         let output = factory.program("factory-engine").output().unwrap();
         let told = String::from_utf8(output.stderr).unwrap();
@@ -337,7 +379,7 @@ fn an_engine_that_cannot_record_the_restore_or_remove_its_marker_does_not_start(
         1,
     );
     fs::remove_dir(factory.path(MARKER)).unwrap();
-    factory.write(MARKER, marker);
+    factory.write(MARKER, &marker);
     factory.start_again("factory-engine");
     assert!(!factory.path(MARKER).exists());
     assert_eq!(restores(&factory).len(), 1);
@@ -359,7 +401,10 @@ fn an_engine_starts_on_no_marker_it_cannot_read_and_on_none_without_a_store() {
 
     factory.note("A restore was cut short between its marker and its store.");
     fs::create_dir_all(factory.path("data/factory")).unwrap();
-    factory.write(MARKER, r#"{"at":1798365300,"file":"/backups/1.tar"}"#);
+    factory.write(
+        MARKER,
+        r#"{"at":1798365300,"file":"/backups/1.tar","commit":"1f0c"}"#,
+    );
     let again = "; restore the backup again with `factory restore /backups/1.tar`\n";
     let told = refused("has no store beside it; ");
     assert!(told.ends_with(again), "{told}");
@@ -370,7 +415,9 @@ fn an_engine_starts_on_no_marker_it_cannot_read_and_on_none_without_a_store() {
     fs::remove_dir(factory.path(STORE)).unwrap();
 
     factory.note("The marker does not read.");
-    for text in ["", "yesterday\n", r#"{"at":1798365300}"#] {
+    // the last one names no store
+    let nameless = r#"{"at":1798365300,"file":"/backups/1.tar"}"#;
+    for text in ["", "yesterday\n", r#"{"at":1798365300}"#, nameless] {
         factory.write(MARKER, text);
         let told = refused("cannot be read: ");
         let again = "; restore the backup again with `factory restore <file>`\n";
@@ -379,4 +426,191 @@ fn an_engine_starts_on_no_marker_it_cannot_read_and_on_none_without_a_store() {
     }
     fs::remove_file(factory.path(MARKER)).unwrap();
     factory.spawn("factory-engine", &[], ENGINE_CHANNEL);
+}
+
+#[test]
+fn a_session_that_goes_on_takes_over_nothing_that_is_newer_than_the_backup() {
+    let Some(mut factory) = Factory::start_processes("restored-answer") else {
+        return;
+    };
+    set_up(&factory);
+    let (file, flow) = FLOWS[1];
+    factory.write(file, flow);
+    factory.ok(&["flow", "add", file]);
+    let asks = r#"cd "$(repository api)"
+echo half > draft.rs
+printf '{"verdict":"question","questions":[{"question":"By mail or by SMS?"}]}' > "$result"
+"#;
+    let commits = r#"cd "$(repository api)"
+git add --all
+git commit --quiet --message mail
+"#;
+    let looks = r#"cd "$(repository api)"
+{ git log --format=%s; git status --short; ls "$folder/steps"; } > "$scenes/found"
+"#;
+    let mut filing = session_limit::filing("quick", "stand-in", true);
+    filing.extend(["--repository", "api"]);
+    for work in ["w1", "w2"] {
+        scene_of(&factory, work, 1, asks);
+        factory.exits(10, &filing);
+    }
+    scene_of(&factory, "w1", 2, &format!("{commits}{PASSED}\n"));
+    let cut = "echo no-login The token was refused. >&3\n";
+    scene_of(&factory, "w3", 1, cut);
+    let writes = "touch \"$folder/steps/newer.md\"\n";
+    scene_of(&factory, "w3", 2, &format!("{writes}{PASSED}\n"));
+    for (work, session) in [("w1", 3), ("w2", 2), ("w3", 3)] {
+        scene_of(&factory, work, session, &format!("{looks}{PASSED}\n"));
+    }
+    let host_tools = |tool| ["project", "host-tools", "bookshop", tool];
+
+    factory.note("At the backup w1 and w2 wait for an answer, and w3 is stopped before the session that starts its step fresh.");
+    filing.retain(|argument| *argument != "--wait");
+    factory.ok(&filing);
+    show_work_until(&factory, "w3", "status: waiting for stand-in to be resumed");
+    factory.ok(&host_tools("no-such-tool"));
+    factory.ok(&["harness", "resume", "stand-in"]);
+    show_work_until(
+        &factory,
+        "w3",
+        "status: stopped at Build: the machine has no",
+    );
+    back_up(&factory);
+    next_second();
+
+    factory.note("After it the owner answers w1, whose session commits, and retries w3, whose session writes a file of the step.");
+    factory.ok(&host_tools("sh"));
+    // one record more, so that the start of w1 has the number that its start after the restore gets
+    factory.ok(&["harness", "limit", "stand-in", "3"]);
+    factory.exits(10, &["answer", "w1", "By mail.", "--wait"]);
+    factory.exits(10, &["work", "retry", "w3", "--wait"]);
+    factory.kill("factory-engine");
+    factory.kill("factory-executor");
+    next_second();
+    restore(
+        &factory,
+        r#"{"at":1798365300,"file":"/backups/factory.tar"}"#,
+    );
+    factory.start_again("factory-executor");
+    factory.start_again("factory-engine");
+
+    factory.note("The sessions of w1 and w3 start from the recorded commit and are told of nothing that was left. That of w2 gets what the one that asked left.");
+    factory.ok(&host_tools("sh"));
+    let answer = |work| ["answer", work, "By SMS.", "--wait"];
+    let told = "are as the session that asked left them, with its unfinished work.\n";
+    for (work, command, found, holds, left) in [
+        ("w1", answer("w1"), "base\n", "Answer: By SMS.\n", false),
+        (
+            "w2",
+            answer("w2"),
+            "base\n?? draft.rs\n",
+            "Answer: By SMS.\n",
+            true,
+        ),
+        (
+            "w3",
+            ["work", "retry", "w3", "--wait"],
+            "base\n",
+            "The token was refused; log in with the stand-in harness itself.\n",
+            false,
+        ),
+    ] {
+        factory.exits(10, &command);
+        assert_eq!(
+            read(&factory.path(&format!("scenes/{work}/found"))),
+            found,
+            "{work}"
+        );
+        let message = format!("state/factory/works/{work}/session/first-message.md");
+        let message = read(&factory.path(&message));
+        assert!(message.contains(holds), "{message}");
+        assert_eq!(message.contains(told), left, "{message}");
+    }
+}
+
+#[test]
+fn the_cleanup_of_a_work_that_had_ended_in_the_backup_asks_the_hosting_for_nothing() {
+    let Some(mut factory) = Factory::start_processes("restored-ended") else {
+        return;
+    };
+    program(&factory, "gh", "exit 1");
+    set_up(&factory);
+    factory.write(
+        "opened.flow",
+        "flow opened\nrounds 1\nsession Build class=standard\noperation open-pull-request\n",
+    );
+    factory.ok(&["flow", "add", "opened.flow"]);
+    scene_of(&factory, "w1", 1, COMMITTED);
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "opened", "--wait"];
+    filing.extend(["--harness", "stand-in", "--repository", "api"]);
+    filing.push("Fix the alert.");
+    factory.exits(11, &filing);
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    let left = "cleanup left: the branch factory/main/w1 of api may still be there: ";
+    let refused = format!("{left}the hosting login");
+    assert!(ended.contains(&refused), "{ended}");
+
+    factory.note("The backup holds the work as ended and does not hold its cleanup.");
+    back_up(&factory);
+    factory.git(COPY, &["reset", "--quiet", "--hard", "HEAD~1"]);
+    factory.kill("factory-engine");
+    factory.kill("factory-executor");
+    restore(
+        &factory,
+        r#"{"at":1798365300,"file":"/backups/factory.tar"}"#,
+    );
+    let ran = read(&factory.path("ran"));
+    let files = factory.path("state/factory/works/w1/repositories");
+    fs::create_dir_all(&files).unwrap();
+    factory.start_again("factory-executor");
+    factory.start_again("factory-engine");
+    let why = "the backup that was restored does not say whether this cleanup ran, and it runs no second time\n";
+    let shown = show_work_until(&factory, "w1", &format!("{left}{why}"));
+    let open = "cleanup left: a pull request of api from factory/main/w1 may still be open: ";
+    assert!(shown.contains(&format!("{open}{why}")), "{shown}");
+    assert_eq!(read(&factory.path("ran")), ran);
+    assert!(!files.exists(), "the files of the work on this machine go");
+}
+
+#[test]
+fn an_engine_takes_no_other_store_for_the_restored_one() {
+    let mut factory = Factory::without_programs("restored-other");
+    factory.spawn("factory-engine", &[], ENGINE_CHANNEL);
+    session_limit::set_up(&factory);
+    back_up(&factory);
+    let filing = session_limit::filing("quick", "stand-in", false);
+    factory.ok(&filing);
+    factory.kill("factory-engine");
+    let refused = |engine: Child| {
+        let output = engine.wait_with_output().unwrap();
+        let told = String::from_utf8(output.stderr).unwrap();
+        let marker = factory.path(MARKER).display().to_string();
+        assert_eq!(output.status.code(), Some(1), "{told}");
+        assert_eq!(
+            told,
+            format!(
+                "factory-engine: the marker of a restore at {marker} has another store beside it; restore the backup again with `factory restore /backups/1.tar`\n"
+            )
+        );
+        assert!(factory.path(MARKER).exists());
+    };
+
+    factory.note("A restore was cut short between its marker and the exchange of the stores.");
+    mark(&factory, r#"{"at":1798365300,"file":"/backups/1.tar"}"#);
+    let log = factory.path(&format!("{STORE}/events.jsonl"));
+    let before = read(&log);
+    let mut engine = factory.program("factory-engine");
+    refused(engine.stderr(Stdio::piped()).spawn().unwrap());
+    assert_eq!(read(&log), before);
+
+    factory.note("An engine waits for the old store, and the restore is cut short once that is out of the way.");
+    fs::remove_file(factory.path(MARKER)).unwrap();
+    let lock = File::open(factory.path(&format!("{STORE}/.git/factory.lock"))).unwrap();
+    lock.lock().unwrap();
+    let engine = waiting_engine(&factory);
+    mark(&factory, r#"{"at":1798365300,"file":"/backups/1.tar"}"#);
+    fs::rename(factory.path(STORE), factory.path("data/replaced")).unwrap();
+    lock.unlock().unwrap();
+    refused(engine);
+    assert!(!log.exists(), "the empty store is no restored one");
 }

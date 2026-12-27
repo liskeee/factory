@@ -279,9 +279,13 @@ pub fn end(options: &Options, order: &EndOrder) -> EndReport {
 // unfinished for exactly that.
 pub fn unfinished(options: &Options, order: &UnfinishedOrder) -> UnfinishedReport {
     let read = single(&order.work).and_then(|work| {
-        let folder = options.state.join("works").join(work).join("folder");
-        let (files, _) = session::files_of_steps(&folder)
-            .map_err(|error| format!("the files of {work}: {error}"))?;
+        let root = options.state.join("works").join(work);
+        let folder = root.join("folder");
+        let (files, _) = match session::left_by(&root, &order.sessions) {
+            true => session::files_of_steps(&folder)
+                .map_err(|error| format!("the files of {work}: {error}"))?,
+            false => Default::default(),
+        };
         let asked = match &order.path {
             Some(path) => files
                 .iter()
@@ -404,6 +408,31 @@ mod tests {
     use contracts::RepositoryToPrepare;
 
     use super::*;
+
+    #[test]
+    fn the_files_of_an_unfinished_step_are_those_of_a_session_that_the_store_knows() {
+        let options = crate::tests::options("unfinished-known");
+        let work = options.state.join("works/w1");
+        fs::create_dir_all(work.join("folder/steps")).unwrap();
+        fs::write(work.join("folder/steps/half.md"), "half\n").unwrap();
+        let files = |sessions: &[u64]| {
+            let order = UnfinishedOrder {
+                work: "w1".into(),
+                sessions: sessions.into(),
+                path: None,
+            };
+            match unfinished(&options, &order) {
+                UnfinishedReport::Found { files, .. } => files,
+                refused => panic!("{refused:?}"),
+            }
+        };
+        let left = ["steps/half.md"];
+        assert_eq!(files(&[7]), left, "no start is told");
+        fs::write(work.join("started"), "9").unwrap();
+        assert_eq!(files(&[7, 9]), left);
+        assert_eq!(files(&[7]), [""; 0], "of a session newer than a backup");
+        fs::remove_dir_all(&options.state).unwrap();
+    }
 
     #[test]
     fn a_work_holds_a_mirror_while_its_git_is_in_it_and_no_mirror_while_it_waits_for_another() {

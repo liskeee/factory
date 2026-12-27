@@ -79,10 +79,12 @@ impl Engine {
 pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<Engine> {
     // before the store is opened, since that would make an empty one beside the marker of a restore that was cut short
     restore::marker(&options.workspace)?;
-    let factory = Factory::new(GitStore(workspace::Store::open(&options.workspace)?));
+    let store = workspace::Store::open(&options.workspace)?;
+    let head = store.head()?;
+    let factory = Factory::new(GitStore(store));
     // once more behind the lock of the store, as a restore may have put this one here meanwhile
     if let Some(marker) = restore::marker(&options.workspace)? {
-        restore::take_over(marker, &options, &factory)?;
+        restore::take_over(marker, &head, &options, &factory)?;
     }
     let core = Core::new(
         options.instance,
@@ -194,9 +196,10 @@ fn carry_out(shared: &Shared, machine: &impl Machine, task: Task) {
             work,
             repositories,
             cancelled,
+            before_restore,
         } => {
             let left = catch_unwind(AssertUnwindSafe(|| {
-                machine.end_work(&work, &repositories, cancelled)
+                machine.end_work(&work, &repositories, cancelled, before_restore)
             }))
             .unwrap_or_else(|death| vec![format!("the cleanup did not finish: {}", said(death))]);
             lock(&shared.core).cleaned(&work, left);
@@ -275,8 +278,8 @@ fn unfinished_files(shared: &Shared, work: &str, path: Option<&str>) -> Result<R
         refused("no-unfinished-step", "work", description)
     };
     let left = lock(&shared.core).unfinished_step(work).map_err(failure)?;
-    let (step, visit) = left.ok_or_else(none)?;
-    let (files, content) = (shared.unfinished_files)(work, path)
+    let (step, visit, sessions) = left.ok_or_else(none)?;
+    let (files, content) = (shared.unfinished_files)(work, &sessions, path)
         .map_err(|description| failed("executor-unreachable", true, description))?
         .map_err(|description| failed("executor-failed", false, description))?;
     if files.is_empty() {

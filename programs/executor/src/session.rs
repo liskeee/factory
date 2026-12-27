@@ -31,6 +31,8 @@ const LOGIN_REPLACED: &str = "the login of the harness on this machine was repla
 const STEPS: &str = "steps";
 const FACTORY_FILES: &str = "factory";
 const REQUEST: &str = "factory/request.md";
+// of the files of a work, the one that holds the number of the last start of a session
+const STARTED: &str = "started";
 const RESULT_LIMIT: u64 = 1_000_000;
 // of a path of steps, in bytes: it also bounds how deep they go, and the store takes any such path; a clone in which Git
 // failed is cut to it too, since Git holds each level open and may as a rule hold no more than 1024 files
@@ -476,6 +478,16 @@ pub fn toolchains(
     Ok(installed)
 }
 
+// Whether the session that was last here is one of these starts, all that the store knows; after a restore it may be one
+// that is newer than the backup. Where no start is told there is nothing to keep out.
+// shortcut: a newer start in the same second as one that the store knows counts as known; compare the number of
+// its record too once that is met
+pub fn left_by(root: &Path, sessions: &[u64]) -> bool {
+    let started = fs::read_to_string(root.join(STARTED)).ok();
+    let started = started.and_then(|started| started.trim().parse().ok());
+    started.is_none_or(|started| sessions.contains(&started))
+}
+
 fn run_session(
     options: &Options,
     order: &SessionOrder,
@@ -515,8 +527,12 @@ fn run_session(
     // was refused or its preparation cut, there is none, and it is prepared like a first start
     let prepared = root.join("prepared");
     let visit = format!("{} {}\n", order.step, order.visit);
+    let known = left_by(&root, &order.sessions);
     let first = order.start == SessionStart::First
+        || !known
         || fs::read_to_string(&prepared).ok().as_deref() != Some(visit.as_str());
+    // after an unfinished step and after a question the clone stays as the session left it
+    let kept = known && (!first || !order.answered.is_empty());
     if first {
         remove_file(&prepared)?;
         replace(
@@ -568,9 +584,15 @@ fn run_session(
                 .map(|file| (Path::new(FOLDER).join(&file.path), factory_kind(&file.path))),
         )
         .collect();
-    let clones = prepare_clones(options, order, &layout.repositories, first)?;
+    let clones = prepare_clones(options, order, &layout.repositories, kept)?;
     if first {
         fs::write(&prepared, &visit).map_err(|error| format!("{}: {error}", prepared.display()))?;
+    }
+    // only now that nothing here is left of a session the store does not know
+    if let Some(session) = order.sessions.last() {
+        let started = root.join(STARTED);
+        fs::write(&started, session.to_string())
+            .map_err(|error| format!("{}: {error}", started.display()))?;
     }
     let repositories: Vec<SessionRepository> = clones
         .iter()
@@ -622,6 +644,7 @@ fn run_session(
         repositories: &repositories,
         result_file: Path::new(RESULT_FILE),
         interrupted,
+        kept,
         reason: order.reason.as_deref(),
         answered: &order.answered,
     }
@@ -1171,7 +1194,7 @@ fn prepare_clones(
     options: &Options,
     order: &SessionOrder,
     places: &Path,
-    first: bool,
+    kept: bool,
 ) -> Result<Vec<HeldClone>, Failed> {
     let mut clones = Vec::new();
     for repository in &order.repositories {
@@ -1197,8 +1220,6 @@ fn prepare_clones(
                 clone.put_back_read_only(&start)
             }
         };
-        // after an unfinished step and after a question the clone stays as the session left it
-        let kept = !first || !order.answered.is_empty();
         let make_anew = || {
             let draft = {
                 let _mirror = locks::lock(&mirror);
@@ -1642,7 +1663,7 @@ exit 1
             "address": "github:owner/api", "start": start, "commit": null}]));
         let places = options.state.join("works/w1/repositories");
         let clone = places.join("api");
-        let prepare = || prepare_clones(&options, &order, &places, true).is_ok();
+        let prepare = || prepare_clones(&options, &order, &places, false).is_ok();
         thread::scope(|scope| {
             let let_go = crate::tests::hold_next_git(&mirror);
             let first = scope.spawn(prepare);
@@ -1697,7 +1718,7 @@ exit 1
             crate::tests::session_order(serde_json::json!([{"name": "api", "writable": true,
             "address": "github:owner/api", "start": start, "commit": null}]));
         let places = options.state.join("works/w1/repositories");
-        let passes = || prepare_clones(&options, &order, &places, true).unwrap();
+        let passes = || prepare_clones(&options, &order, &places, false).unwrap();
         let short = Options {
             state: options.state.clone(),
             // a clone is made within it too, on a machine under load
@@ -1707,7 +1728,7 @@ exit 1
         // only the first Git in the repository waits, so a second one after its limit would pass
         let held = |repository: &Path| {
             let first = thread::spawn(crate::tests::hold_git(repository));
-            let prepared = prepare_clones(&short, &order, &places, true);
+            let prepared = prepare_clones(&short, &order, &places, false);
             drop(first.join().unwrap());
             prepared
         };
@@ -1742,7 +1763,7 @@ exit 1
             crate::tests::session_order(serde_json::json!([{"name": "api", "writable": true,
             "address": "github:owner/api", "start": start, "commit": null}]));
         let places = options.state.join("works/w1/repositories");
-        let prepare = || prepare_clones(&options, &order, &places, true).unwrap();
+        let prepare = || prepare_clones(&options, &order, &places, false).unwrap();
         let release = mirror.join(".git/refs/heads/release");
         fs::write(&release, &start).unwrap();
         prepare();
@@ -1780,8 +1801,8 @@ exit 1
             work.join("repositories/api"),
             work.join("verification/api.git"),
         );
-        let prepare = |order: &SessionOrder, first| {
-            prepare_clones(&options, order, &work.join("repositories"), first)
+        let prepare = |order: &SessionOrder, kept| {
+            prepare_clones(&options, order, &work.join("repositories"), kept)
         };
         let commit = |content: &str| {
             fs::write(api.join("notes.md"), content).unwrap();
@@ -1793,7 +1814,7 @@ exit 1
             .to_string()
         };
         // a session commits and hands over, so the verification repository holds a commit that the mirror does not
-        let clones = prepare(&order, true).unwrap();
+        let clones = prepare(&order, false).unwrap();
         commit("half built\n");
         let built = commit("built\n");
         let handed = clones[0].clone.handed_back(&order.branch, &start);
@@ -1848,7 +1869,7 @@ exit 1
             // Git syncs the objects of the verification repository alone, so the same loss may empty the rest of it
             fs::write(verification.join("HEAD"), "").unwrap();
             let clones =
-                prepare(&order, true).unwrap_or_else(|error| panic!("{broken}: {error:?}"));
+                prepare(&order, false).unwrap_or_else(|error| panic!("{broken}: {error:?}"));
             is_put_back(broken);
             let merged = shell(
                 &api,
@@ -1863,32 +1884,26 @@ exit 1
         assert!(outside.exists(), "a link out of the clone was followed");
 
         // a clone that is to be kept stays as the session left it, also around a new repository where it holds none
-        let answered = SessionOrder {
-            answered: vec!["Email.".into()],
-            ..order.clone()
-        };
-        for (order, first) in [(&order, false), (&answered, true)] {
-            shell(&api, "echo left > left.txt; git config core.bare true");
-            prepare(order, first).unwrap();
-            assert!(api.join("left.txt").exists());
-            shell(&api, "rm -rf .git; chmod a-w .");
-            prepare(order, first).unwrap();
-            let state = "git status --porcelain --branch; git rev-parse HEAD";
-            let kept = format!("## factory/main/w1\n?? left.txt\n{built}\n");
-            assert_eq!(shell(&api, state), kept);
-            // a session can take away all that is in the directory of its clone, and another executor has no directory
-            for gone in ["find . -mindepth 1 -delete", "rm -rf ../api"] {
-                shell(&api, gone);
-                prepare(order, first).unwrap();
-                is_put_back(gone);
-            }
+        shell(&api, "echo left > left.txt; git config core.bare true");
+        prepare(&order, true).unwrap();
+        assert!(api.join("left.txt").exists());
+        shell(&api, "rm -rf .git; chmod a-w .");
+        prepare(&order, true).unwrap();
+        let state = "git status --porcelain --branch; git rev-parse HEAD";
+        let kept = format!("## factory/main/w1\n?? left.txt\n{built}\n");
+        assert_eq!(shell(&api, state), kept);
+        // a session can take away all that is in the directory of its clone, and another executor has no directory
+        for gone in ["find . -mindepth 1 -delete", "rm -rf ../api"] {
+            shell(&api, gone);
+            prepare(&order, true).unwrap();
+            is_put_back(gone);
         }
 
         // a commit that nothing but the clone holds leaves both where they are
         let alone = commit("alone\n");
         order.repositories[0].commit = Some(alone.clone());
         shell(&api, "git config core.bare true");
-        let Err(Failed::Other(told)) = prepare(&order, true) else {
+        let Err(Failed::Other(told)) = prepare(&order, false) else {
             panic!("a clone was taken without its recorded commit");
         };
         for part in [

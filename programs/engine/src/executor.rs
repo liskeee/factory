@@ -326,9 +326,10 @@ impl Machine for LocalExecutor {
 
     fn unfinished_files(&self) -> UnfinishedFiles {
         let place = self.place.clone();
-        Arc::new(move |work, path| {
+        Arc::new(move |work, sessions, path| {
             let order = Order::ReadUnfinished(UnfinishedOrder {
                 work: work.into(),
+                sessions: sessions.into(),
                 path: path.map(str::to_string),
             });
             Ok(match place.exchange::<UnfinishedReport>(&order)? {
@@ -350,6 +351,7 @@ impl Machine for LocalExecutor {
         work: &str,
         repositories: &[StepRepository],
         cancelled: bool,
+        before_restore: bool,
     ) -> Vec<String> {
         lock(&self.remembered).retain(|(of, ..), _| of != work);
         let mut left = Vec::new();
@@ -376,7 +378,7 @@ impl Machine for LocalExecutor {
                 // what the cleanup could not do stands in the view of the work
                 log: &|_, _| {},
             }
-            .clean_up(work, repositories, cancelled)
+            .clean_up(work, repositories, cancelled, before_restore)
             .iter()
             // the hosting's answers reach the owner's terminal
             .map(|sentence| contracts::escaped(sentence)),
@@ -446,6 +448,7 @@ impl Machine for LocalExecutor {
                 work: request.work.clone(),
                 step: request.step.clone(),
                 visit: request.visit,
+                sessions: request.sessions.clone(),
                 harness: request.harness.clone(),
                 configuration: request.configuration.clone(),
                 model: request.model.clone(),
@@ -923,6 +926,7 @@ mod tests {
             visit: 1,
             start: Start::First,
             start_reason: domain::StartReason::FirstRun,
+            sessions: vec![1],
             waited: Duration::ZERO,
             reason: None,
             answered: Vec::new(),
@@ -1015,13 +1019,13 @@ mod tests {
             assert!(closed(&mut refusing().1), "a session was ordered");
             assert_eq!(refused.join().unwrap(), Err(drains.clone()));
 
-            let ended = scope.spawn(|| executor.end_work("w1", &[], false));
+            let ended = scope.spawn(|| executor.end_work("w1", &[], false, false));
             let (mut reader, mut writer) = refusing();
             let order = read_message::<Order>(&mut reader).unwrap();
             assert!(matches!(order, Order::EndWork(_)), "{order:?}");
             write_message(&mut writer, &EndReport::Removed).unwrap();
             assert_eq!(ended.join().unwrap(), [""; 0]);
-            let read = scope.spawn(|| Machine::unfinished_files(&executor)("w1", None));
+            let read = scope.spawn(|| Machine::unfinished_files(&executor)("w1", &[7], None));
             let (mut reader, mut writer) = refusing();
             let order = read_message::<Order>(&mut reader).unwrap();
             assert!(matches!(order, Order::ReadUnfinished(_)), "{order:?}");
@@ -1355,7 +1359,7 @@ mod tests {
         }
         assert!(lock(&executor.remembered).keys().eq(&visits));
 
-        executor.end_work("w1", &[], false);
+        executor.end_work("w1", &[], false, false);
         assert!(lock(&executor.remembered).keys().eq(&visits[3..]));
     }
 }
