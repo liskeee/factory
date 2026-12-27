@@ -1983,8 +1983,8 @@ fn attachment_problems(attached: &[FileEntry]) -> Vec<Problem> {
     };
     for (at, file) in attached.iter().enumerate() {
         let name = &file.path;
-        // Git keeps no file named `.git`
-        if !component(name) || name == ".git" {
+        // Git keeps no file named `.git`, in any case of its letters
+        if !component(name) || name.eq_ignore_ascii_case(".git") {
             problem(
                 "attachment-invalid",
                 format!("`{}` is no name of an attachment", name.escape_debug()),

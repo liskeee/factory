@@ -301,6 +301,7 @@ fn a_command_with_an_attachment_that_cannot_enter_is_refused_as_a_whole() {
     std::fs::create_dir(factory.path("other")).unwrap();
     factory.write("other/notes.txt", "another note\n");
     factory.write("other/.git", "a note\n");
+    factory.write("other/.GIT", "a note\n");
     std::fs::File::create(factory.path("large.bin"))
         .unwrap()
         .set_len(20_000_001)
@@ -330,6 +331,7 @@ fn a_command_with_an_attachment_that_cannot_enter_is_refused_as_a_whole() {
         (&["other"], 1, "(client-failed): other"),
         (&["two\nlines.txt"], 1, "(attachment-invalid)"),
         (&["other/.git"], 1, "(attachment-invalid)"),
+        (&["other/.GIT"], 1, "(attachment-invalid)"),
     ] {
         let arguments = filing(attached);
         let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
