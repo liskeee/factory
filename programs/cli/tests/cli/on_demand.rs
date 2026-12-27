@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use contracts::CLIENT;
 use serde_json::{Value, json};
 
-use crate::executor::{origin, scene_of, show_work_until, wait_for_file};
+use crate::backup::status_until;
+use crate::executor::{origin, program, scene_of, show_work_until, wait_for_file};
 use crate::install::calls;
 use crate::lifecycle::{
     AT_APPROVE, DRAINS, ENGINE, EXECUTOR, INTERRUPT, NO_EXECUTOR, NO_SESSION, OWNER_STOPPED,
@@ -568,6 +569,41 @@ fn a_look_at_unfinished_files_and_a_cleanup_start_an_executor_that_is_gone_too()
     assert!(!ended.contains("cleanup left"), "{ended}");
     assert_eq!(factory.starts(EXECUTOR), 3);
     assert!(!factory.path("state/factory/works/w1").exists());
+}
+
+#[test]
+fn the_look_for_what_is_newer_after_a_restore_starts_the_executor_unless_the_owner_stopped_it() {
+    let Some(factory) = installed("demand-newer") else {
+        return;
+    };
+    let ended = |program: &str| {
+        factory.ok(&[program, "stop", "--wait"]);
+        factory.service_ended(&format!("factory-{program}"));
+    };
+    // the look asks the hosting too, which this machine has no login of
+    program(&factory, "gh", "exit 1");
+    factory.ok(&["backup", "copy.tar"]);
+    scene_of(&factory, "w1", 1, PASSED);
+    factory.exits(10, &filing("quick", "stand-in", true));
+
+    factory.note("Both programs are gone, and the owner restores the backup, which holds no work that needs an executor.");
+    ended("engine");
+    factory.kill_service(EXECUTOR);
+    factory.ok(&["restore", "copy.tar"]);
+    factory.ok(&["pending"]);
+    let holds =
+        "finding: the executor holds files of w1, a work the restored store does not know\n";
+    status_until(&factory, |status| status.contains(holds));
+    assert_eq!(factory.starts(EXECUTOR), 2);
+
+    factory.note("The owner stops both, and the next engine looks again.");
+    ended("engine");
+    ended("executor");
+    factory.ok(&["pending"]);
+    let stopped = contracts::no_new_work(contracts::EXECUTOR_STOPPED).description;
+    let unknown = format!("finding: what the executor holds is not known: {stopped}\n");
+    status_until(&factory, |status| status.contains(&unknown));
+    assert_eq!(factory.starts(EXECUTOR), 2);
 }
 
 #[test]

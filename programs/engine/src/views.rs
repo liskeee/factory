@@ -130,7 +130,10 @@ fn cleanup_left(cleanup: &Cleanup, asked_again: Option<&str>) -> Vec<String> {
 // The time of the restore of this store, where a command of this time was made before it, or where none tells when it was
 // made: the replaced store may have carried it out.
 // shortcut: where the clock was ahead at the restore and was put right since, every new command counts as one from before
-// it until that time has passed, or the backup is restored again; keep the clock of the restore apart once an owner meets it
+// it until that time has passed, or the backup is restored again; keep the clock of the restore apart once an owner meets
+// it. Where the clock was set back between a command and the restore, that command counts as one made since, and is
+// carried out once more where its reply was lost and the owner sends it again; carry the identities of the replaced store
+// over the restore once an owner meets that
 pub fn restored_after(state: &State, sent_at: Option<&str>) -> Option<String> {
     let (at, _) = state.restored.as_ref()?;
     let restored = utc(*at);

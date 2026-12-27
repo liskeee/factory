@@ -1281,7 +1281,7 @@ case $request in
 esac
 printf 'HTTP/1.1 200 OK\r\n%b\r\n%s' "$next" "$found""#;
 
-fn status_until(factory: &Factory, wanted: impl Fn(&str) -> bool) -> String {
+pub fn status_until(factory: &Factory, wanted: impl Fn(&str) -> bool) -> String {
     let mut status = String::new();
     for _ in 0..1500 {
         status = factory.ok(&["status"]);

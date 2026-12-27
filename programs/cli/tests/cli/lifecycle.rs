@@ -1266,14 +1266,16 @@ fn an_interrupted_harness_that_does_not_listen_is_forced_and_only_what_was_hande
     scene_of(&factory, "w1", 1, "touch \"$scenes/runs\"\nsleep 60\n");
     let wrote_early = format!("{PASSED}\n{}", held());
     scene_of(&factory, "w2", 1, &wrote_early);
-    let ends_slowly = format!("{PASSED}\necho turn-ended >&3\ntouch \"$scenes/runs\"\nsleep 60\n");
+    // its input closes only once what it hands over is checked
+    let ends_slowly = format!(
+        "{PASSED}\necho turn-ended >&3\ntouch \"$scenes/runs\"\nread -r _ || touch \"$scenes/asked\"\nsleep 60\n"
+    );
     scene_of(&factory, "w3", 1, &ends_slowly);
     for work in ["w1", "w2", "w3"] {
         factory.ok(&filing("quick", "stand-in", false));
         wait_for_file(&factory, &format!("{work}/runs"));
     }
-    // the end of the turn of w3 is read by then, and its harness is waited for
-    thread::sleep(Duration::from_millis(500));
+    wait_for_file(&factory, "w3/asked");
 
     factory.note(
         "w1 does not listen, w2 has a result and works on, and w3 has ended its turn with one.",

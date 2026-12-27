@@ -285,12 +285,13 @@ impl Store {
         let Some(commit) = commits.lines().nth(record as usize) else {
             return Ok(None);
         };
-        let output = git_command(
-            &self.root,
-            &["cat-file", "blob", &format!("{commit}:{path}")],
-        )
-        .output()?;
-        Ok(output.status.success().then_some(output.stdout))
+        // Git ends in one way for a file that is not there and for one that it cannot read, so the list tells which it is
+        let listed = self.git(&["ls-tree", "-r", "-z", "--name-only", commit, "--", path])?;
+        if listed.trim_end_matches('\0') != path {
+            return Ok(None);
+        }
+        let blob = format!("{commit}:{path}");
+        git_output(&self.root, Stdio::null(), &["cat-file", "blob", &blob]).map(Some)
     }
 
     pub fn list(&self, directory: &str) -> io::Result<Vec<String>> {
@@ -887,6 +888,35 @@ mod tests {
         ] {
             assert_eq!(store.read(path).unwrap(), None, "{path}");
             assert_eq!(store.read_at(1, path).unwrap(), None, "{path}");
+        }
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_older_version_that_git_cannot_read_is_told_as_that_and_not_as_no_file() {
+        let root = temporary("unreadable");
+        let store = Store::open(&root).unwrap();
+        let path = "works/w1/steps/plan.md";
+        for (id, content) in [(1, "one"), (2, "two")] {
+            let plan = [(path.to_string(), content.as_bytes().to_vec())];
+            store.record(&plan, &[], &[removed(id)], "a plan").unwrap();
+        }
+        let object = |what: &str| {
+            let object = git(&root, &["rev-parse", what]).unwrap();
+            let (directory, name) = object.trim().split_at(2);
+            root.join(".git/objects").join(directory).join(name)
+        };
+        // the content of the file, and the directory that lists it
+        for (lost, reader) in [(path, "cat-file"), ("works/w1/steps", "ls-tree")] {
+            let object = object(&format!("HEAD~1:{lost}"));
+            let kept = fs::read(&object).unwrap();
+            fs::remove_file(&object).unwrap();
+            let told = store.read_at(1, path).unwrap_err().to_string();
+            assert!(told.starts_with(&format!("git {reader} ")), "{told}");
+            assert_eq!(store.read_at(2, path).unwrap().unwrap(), b"two");
+            fs::write(&object, kept).unwrap();
+            assert_eq!(store.read_at(1, path).unwrap().unwrap(), b"one");
         }
         drop(store);
         fs::remove_dir_all(root).unwrap();

@@ -1419,8 +1419,7 @@ mod tests {
 
     // the core of an engine on a store of its own, which holds the work w1 at the first step of its flow
     fn core_with_w1(name: &str) -> (PathBuf, Core) {
-        let root =
-            std::env::temp_dir().join(format!("factory-engine-{name}-{}", std::process::id()));
+        let root = crate::tests::root(name);
         let mut core = started(&root).unwrap();
         for request in [
             Request::AddProject {

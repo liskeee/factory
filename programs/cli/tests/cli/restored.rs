@@ -52,23 +52,27 @@ pub fn next_second() {
     thread::sleep(Duration::from_secs(1));
 }
 
-// starts an engine that waits for the lock of the store, which the test holds
-fn waiting_engine(factory: &Factory) -> Child {
+// Starts an engine that waits for the lock of the store, which the test holds, and gives its process id too. It stands
+// still there until it gets `-CONT`: it waits for one second alone, and the test may need more on a machine under load.
+fn waiting_engine(factory: &Factory) -> (Child, u32) {
     let mut engine = factory.program("factory-engine");
     let started = engine.stderr(Stdio::piped()).spawn().unwrap();
     // the engine has read the marker once as it opens the lock; it is the child of `timeout`
     let children = format!("/proc/{0}/task/{0}/children", started.id());
+    let mut id = String::new();
     let waits = (0..500).any(|_| {
         thread::sleep(Duration::from_millis(10));
-        let engine = fs::read_to_string(&children).unwrap();
-        fs::read_dir(format!("/proc/{}/fd", engine.trim())).is_ok_and(|open| {
+        id = fs::read_to_string(&children).unwrap();
+        fs::read_dir(format!("/proc/{}/fd", id.trim())).is_ok_and(|open| {
             open.flatten().any(|file| {
                 fs::read_link(file.path()).is_ok_and(|file| file.ends_with("factory.lock"))
             })
         })
     });
     assert!(waits, "the engine never came to the lock of the store");
-    started
+    let id = id.trim().parse().unwrap();
+    signal(id, "-STOP");
+    (started, id)
 }
 
 // The addresses of the requests to the hosting so far, without the two lists that the look for what is newer than the
@@ -327,7 +331,7 @@ fn an_engine_that_waited_for_the_store_while_it_was_replaced_finds_the_marker_to
     factory.note("The restore holds the store as the engine starts, and puts the backup there before it lets go.");
     let lock = File::open(factory.path(&format!("{STORE}/.git/factory.lock"))).unwrap();
     lock.lock().unwrap();
-    let mut started = waiting_engine(&factory);
+    let (mut started, engine) = waiting_engine(&factory);
     let data = File::open(factory.path("data/factory")).unwrap();
     assert!(
         data.try_lock().is_err(),
@@ -335,6 +339,7 @@ fn an_engine_that_waited_for_the_store_while_it_was_replaced_finds_the_marker_to
     );
     restore(&factory, r#"{"at":1798005300,"file":"/backups/1.tar"}"#);
     lock.unlock().unwrap();
+    signal(engine, "-CONT");
     for _ in 0..500 {
         if factory.run(&["work", "list"]).status == 0 {
             break;
@@ -746,10 +751,11 @@ fn an_engine_takes_no_other_store_for_the_restored_one() {
     fs::remove_file(factory.path(MARKER)).unwrap();
     let lock = File::open(factory.path(&format!("{STORE}/.git/factory.lock"))).unwrap();
     lock.lock().unwrap();
-    let engine = waiting_engine(&factory);
+    let (started, engine) = waiting_engine(&factory);
     mark(&factory, r#"{"at":1798005300,"file":"/backups/1.tar"}"#);
     fs::rename(factory.path(STORE), factory.path("data/replaced")).unwrap();
     lock.unlock().unwrap();
-    refused(engine);
+    signal(engine, "-CONT");
+    refused(started);
     assert!(!log.exists(), "the empty store is no restored one");
 }

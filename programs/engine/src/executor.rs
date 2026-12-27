@@ -1088,8 +1088,7 @@ mod tests {
 
     // a machine whose executor the test plays: the root of its channel and the listener there
     fn played(name: &str) -> (PathBuf, UnixListener, LocalExecutor) {
-        let root =
-            std::env::temp_dir().join(format!("factory-engine-{name}-{}", std::process::id()));
+        let root = crate::tests::root(name);
         let channel = root.join("executor.sock");
         let listener = contracts::bind_private(&channel).unwrap();
         // the limit of the socket holds for `accept` too: an order that never comes fails the test
@@ -1420,7 +1419,7 @@ mod tests {
 
     #[test]
     fn files_that_the_executor_did_not_remove_stayed_with_its_reason() {
-        let (root, listener, executor) = played("files-stayed");
+        let (root, listener, executor) = played("files-not-removed");
         let failure = Failure {
             code: "executor-failed".into(),
             description: "a mount holds the folder".into(),

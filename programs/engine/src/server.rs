@@ -511,8 +511,7 @@ mod tests {
     }
 
     fn started_on(name: &str, machine: impl Machine + 'static) -> (PathBuf, Engine) {
-        let root =
-            std::env::temp_dir().join(format!("factory-engine-{name}-{}", std::process::id()));
+        let root = crate::tests::root(name);
         let options = Options {
             instance: "main".into(),
             workspace: root.join("workspace"),

@@ -1,12 +1,10 @@
-use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
 use workflow::StepEnd;
 
-use crate::executor::{
-    LISTENS, PASSED, hold_execution, origin, scene_of, show_until, show_work_until, wait_for_file,
-};
+use crate::executor::{origin, scene_of, show_until, show_work_until, wait_for_file};
+use crate::lifecycle::{assert_built_at_once, held, let_go};
 use crate::support::{Factory, passed, question};
 
 // a harness of the owner that runs one session at a time
@@ -388,48 +386,41 @@ fn an_engine_that_starts_again_begins_no_session_beside_one_that_the_engine_befo
     origin(&factory, "api", "alert.rs");
     set_up(&factory);
     factory.ok(&["harness", "limit", "stand-in", "1"]);
-    for work in ["w1", "w2"] {
-        let held = format!("while [ ! -e \"$scenes/go\" ]; do {LISTENS}; done");
-        let scene = format!("touch \"$scenes/runs\"\n{held}\n{PASSED}\n");
-        scene_of(&factory, work, 1, &scene);
-    }
+    // The harness of w1 holds a lock until it has ended, by itself or by force, and takes a moment to end once the test lets
+    // it go.
+    let ends_slowly = r#"exec 4> "$scenes/alive"
+flock 4
+touch "$scenes/runs"
+while [ ! -e "$scenes/go" ]; do sleep 0.05; done
+sleep 1
+"#;
+    scene_of(&factory, "w1", 1, ends_slowly);
+    let looks = r#"flock --nonblock "$STAND_IN_SCENES/w1/alive" true || touch "$scenes/beside""#;
+    scene_of(&factory, "w2", 1, &format!("{looks}\n{}", held()));
 
     factory.note("The stand-in harness runs one session at a time: that of w1 runs, and w2 waits.");
     factory.ok(&filing("quick", "stand-in", false));
     wait_for_file(&factory, "w1/runs");
     factory.ok(&filing("quick", "stand-in", false));
-    // the thread that keeps the end of the session from being confirmed, until the test lets it go
-    let folder = factory.path("state/factory/works/w1/folder");
-    let (lets_go, let_go) = mpsc::channel::<()>();
-    let (says, held) = mpsc::channel();
-    thread::spawn(move || {
-        says.send(hold_execution(&folder)).unwrap();
-        let _ = let_go.recv();
-    });
-    if !held.recv().unwrap() {
-        return;
-    }
 
     factory.note("The owner ends w1, and the engine is killed while the executor still ends its session. The next engine gives the place to w2, whose session begins once that of w1 is gone.");
     factory.ok(&["work", "end", "w1"]);
     factory.kill("factory-engine");
     factory.start_again("factory-engine");
     let ordered = (0..500).any(|_| {
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(20));
         let status = factory.ok(&["executor", "status"]);
-        status.contains("session w1 Build, ") && status.contains("session w2 Build, ")
+        status.contains("session w2 Build, ")
     });
     assert!(ordered, "{}", factory.ok(&["executor", "status"]));
-    thread::sleep(Duration::from_millis(500));
-    let runs = factory.path("scenes/w2/runs");
-    assert!(!runs.exists(), "w2 runs beside w1");
     let show = factory.ok(&["work", "show", "w2"]);
     assert!(show.contains("status: running Build\n"), "{show}");
-    drop(lets_go);
+    let_go(&factory, "w1");
     wait_for_file(&factory, "w2/runs");
-    factory.write("scenes/w2/go", "");
-    let show = show_work_until(&factory, "w2", "status: waiting for the owner's consent");
-    assert!(!show.contains("did not finish"), "{show}");
+    let beside = factory.path("scenes/w2/beside");
+    assert!(!beside.exists(), "w2 runs beside w1");
+    let_go(&factory, "w2");
+    assert_built_at_once(&factory, "w2");
 }
 
 #[test]
