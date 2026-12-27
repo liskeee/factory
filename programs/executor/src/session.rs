@@ -34,7 +34,7 @@ const STEPS: &str = "steps";
 const FACTORY_FILES: &str = "factory";
 const REQUEST: &str = "factory/request.md";
 // of the files of a work, the one that holds the number of the last start of a session
-const STARTED: &str = "started";
+pub const STARTED: &str = "started";
 const RESULT_LIMIT: u64 = 1_000_000;
 // of a path of steps, in bytes: it also bounds how deep they go, and the store takes any such path; a clone in which Git
 // failed is cut to it too, since Git holds each level open and may as a rule hold no more than 1024 files
@@ -566,7 +566,7 @@ pub fn left_by(root: &Path, sessions: &[u64]) -> Result<bool, String> {
 
 // What a file says that is kept beside the files of a work, none where it is not there. One that cannot be read is an
 // error, which may pass, and not a file that is not there: by that the files of an unfinished step would go.
-fn told_by(file: &Path) -> Result<Option<String>, String> {
+pub fn told_by(file: &Path) -> Result<Option<String>, String> {
     match fs::read_to_string(file) {
         Ok(told) => Ok(Some(told)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),

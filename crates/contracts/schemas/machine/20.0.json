@@ -359,6 +359,13 @@
       "required": ["order", "work", "filed_at", "sessions"],
       "additionalProperties": false
     },
+    "ListWorks": {
+      "description": "what the executor holds of each work, also of one that the store of the engine does not know; it only reads, and is answered at once",
+      "type": "object",
+      "properties": { "order": { "type": "string", "const": "list-works" } },
+      "required": ["order"],
+      "additionalProperties": false
+    },
     "Order": {
       "description": "a definition for each kind, so that each is one value of its own type",
       "oneOf": [
@@ -366,7 +373,8 @@
         { "$ref": "#/definitions/RunSession" },
         { "$ref": "#/definitions/PushBranch" },
         { "$ref": "#/definitions/EndWork" },
-        { "$ref": "#/definitions/ReadUnfinished" }
+        { "$ref": "#/definitions/ReadUnfinished" },
+        { "$ref": "#/definitions/ListWorks" }
       ]
     },
     "Failure": {
@@ -701,6 +709,48 @@
             "failure": { "$ref": "#/definitions/Failure" }
           },
           "required": ["unfinished", "failure"]
+        }
+      ]
+    },
+    "HeldWork": {
+      "description": "a directory that the executor keeps under the name of a work; one that it set aside is none",
+      "type": "object",
+      "properties": {
+        "work": { "type": "string" },
+        "filed_at": {
+          "description": "the time of the filing that made the directory, absent where nothing there tells it",
+          "type": ["integer", "null"],
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "started": {
+          "description": "the time of the last start of a session there, absent where none started or nothing there tells it",
+          "type": ["integer", "null"],
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": ["work"]
+    },
+    "HeldReport": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "held": { "type": "string", "const": "listed" },
+            "works": { "type": "array", "items": { "$ref": "#/definitions/HeldWork" } }
+          },
+          "required": ["held", "works"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "held": { "type": "string", "const": "refused" },
+            "failure": { "$ref": "#/definitions/Failure" }
+          },
+          "required": ["held", "failure"]
         }
       ]
     }

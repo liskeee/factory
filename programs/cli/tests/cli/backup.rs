@@ -5,13 +5,14 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use contracts::{Reply, Request, Response};
+use contracts::{Reply, Request, Response, SentRequest};
 use serde_json::{Value, json};
 use workspace::Sha256;
 
-use crate::executor::{scene_of, show_work_until, wait_for_file};
+use crate::executor::{COMMITTED, program, scene_of, show_work_until, wait_for_file};
+use crate::hold::seconds_ahead;
 use crate::install::{COMPONENTS, ENGINE_RUNS, EXECUTOR_RUNS, assert_refused, tree};
 use crate::lifecycle::{
     AT_APPROVE, ENGINE, EXECUTOR, OWNER_STOPPED, PASSED, STOPS, assert_built_at_once, file_held,
@@ -1247,4 +1248,441 @@ fn the_backup_made_before_an_update_brings_the_works_back_from_a_store_of_a_late
     assert_eq!(shown, stood);
     let ended = factory.exits(0, &["consent", "w1", "pass", "--wait"]);
     assert!(ended.contains("status: ended\n"), "{ended}");
+}
+
+// The hosting of the two scenarios below: one repository with the lists that the scenario writes, the branches and the
+// pull requests on two pages each and more of the latter behind them, and one pull request whose check runs. The other
+// repository holds nothing. No answer comes while the scenario holds them, for half a minute at most.
+const HOSTING: &str = r#"request=$(cat)
+echo "$request" >> asked
+for turn in $(seq 1500); do [ -e scenes/hold ] || break; sleep 0.02; done
+[ -e scenes/spent ] && printf 'HTTP/1.1 403 Forbidden\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: %s\r\n\r\n{}' "$(cat scenes/spent)" && exit
+more='link: <https://api.github.com/2>; rel="next"\r\n'
+next=
+case $request in
+*owner/web/*) found='[]' ;;
+*matching-refs/heads/factory/main*page=2*) found=$(cat scenes/more-branches) ;;
+*matching-refs/heads/factory/main*) found=$(cat scenes/branches); next=$more ;;
+*sort=created*page=3*) found='[]' ;;
+*sort=created*page=2*) found=$(cat scenes/more-pulls); next=$more ;;
+*sort=created*) found=$(cat scenes/pulls); next=$more ;;
+*git/ref/heads/factory/main/w1*) found='{"object":{"sha":"'$(cat scenes/commit)'"}}' ;;
+*pulls\?*) found='[{"number":7}]' ;;
+*pulls/7*) found='{"number":7,"state":"open","mergeable":true,"head":{"sha":"'$(cat scenes/commit)'"}}' ;;
+*check-runs*) found='{"total_count":1,"check_runs":[{"id":1,"status":"in_progress"}]}' ;;
+esac
+printf 'HTTP/1.1 200 OK\r\n%b\r\n%s' "$next" "$found""#;
+
+fn status_until(factory: &Factory, wanted: impl Fn(&str) -> bool) -> String {
+    let mut status = String::new();
+    for _ in 0..1500 {
+        status = factory.ok(&["status"]);
+        if wanted(&status) {
+            return status;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    panic!("{status}");
+}
+
+// the findings in the status, once the look for them has an answer from everyone
+fn findings(factory: &Factory) -> Vec<String> {
+    let status = status_until(factory, |status| !status.contains(" is not known: "));
+    let found = status.lines().filter_map(|l| l.strip_prefix("finding: "));
+    found.map(str::to_string).collect()
+}
+
+#[test]
+fn what_is_newer_than_a_restored_backup_is_told_and_left_as_it_is() {
+    let polls = [("FACTORY_POLL_SECONDS", "1".to_string())];
+    let Some(mut factory) = Factory::start_processes_with("newer", &[], &polls) else {
+        return;
+    };
+    program(&factory, "gh", "echo token");
+    program(&factory, "curl", HOSTING);
+    crate::executor::set_up(&factory);
+    for (flow, second) in [
+        ("quick", "consent Approve back=Build"),
+        ("checked", "operation wait-for-checks back=Build"),
+    ] {
+        let text = format!("flow {flow}\nrounds 1\nsession Build class=standard\n{second}\n");
+        factory.write("a.flow", &text);
+        factory.ok(&["flow", "add", "a.flow"]);
+    }
+    let on_api = |flow| {
+        let mut words = filing(flow, "stand-in", false);
+        words.extend(["--repository", "api"]);
+        factory.ok(&words);
+    };
+    let commits = format!("{COMMITTED}git rev-parse HEAD > \"$scenes/../commit\"\n");
+    let commit = || read(&factory.path("scenes/commit")).trim().to_string();
+
+    factory.note("At the backup the session of w1 runs, and w2 waits for the consent of the owner with a commit.");
+    file_held(&factory, "w1");
+    scene_of(&factory, "w2", 1, &commits);
+    on_api("quick");
+    show_work_until(&factory, "w2", AT_APPROVE);
+    let known = commit();
+    factory.ok(&["backup", "copy.tar"]);
+    next_second();
+
+    factory.note("After it w2 has one more session, w3 is filed and ends, the session of w4 runs, and w5 waits for the checks of its pull request.");
+    scene_of(&factory, "w2", 2, PASSED);
+    factory.ok(&["consent", "w2", "fail", "--remark", "Again."]);
+    show_work_until(&factory, "w2", AT_APPROVE);
+    scene_of(&factory, "w3", 1, PASSED);
+    factory.ok(&filing("quick", "stand-in", false));
+    show_work_until(&factory, "w3", AT_APPROVE);
+    factory.exits(0, &["consent", "w3", "pass", "--wait"]);
+    file_held(&factory, "w4");
+    scene_of(&factory, "w5", 1, &commits);
+    on_api("checked");
+    show_work_until(&factory, "w5", "status: running wait-for-checks\n");
+    let newer = commit();
+    let started = read(&factory.path("state/factory/works/w2/started"));
+    let started = contracts::utc(started.trim().parse().unwrap());
+
+    factory.note("Both programs end, and the owner restores the backup. The hosting has branches of other names too, a pull request that is older and one from a copy of the repository.");
+    factory.kill(ENGINE);
+    factory.kill(EXECUTOR);
+    let branch = |name: &str, commit: &str| json!({"ref": format!("refs/heads/{name}"), "object": {"sha": commit}});
+    let branches = json!([
+        branch("factory/main-2/w8", &newer),
+        branch("factory/main/w1", &newer),
+        branch("factory/main/w2", &known),
+    ]);
+    factory.write("scenes/branches", &branches.to_string());
+    let more = json!([
+        branch("factory/main/notes", &newer),
+        branch("factory/main/w5", &newer)
+    ]);
+    factory.write("scenes/more-branches", &more.to_string());
+    let opened = contracts::utc(seconds_ahead(0));
+    let pull = |number: u32, branch: &str, of: &str, opened: &str| {
+        json!({"number": number, "html_url": format!("https://github.com/owner/api/pull/{number}\u{1b}[2J"),
+            "created_at": opened, "head": {"ref": branch, "repo": {"full_name": of}},
+            "base": {"ref": "main", "repo": {"full_name": "owner/api"}}})
+    };
+    let pulls = json!([
+        // one that the restored factory opens and has not recorded yet
+        pull(9, "factory/main/w2", "owner/api", "2099-12-01T10:15:00Z"),
+        pull(8, "factory/main/w5", "other/api", &opened),
+    ]);
+    factory.write("scenes/pulls", &pulls.to_string());
+    let more = json!([
+        pull(7, "factory/main/w5", "owner/api", &opened),
+        pull(6, "factory/main/w2", "owner/api", "2026-01-01T10:15:00Z"),
+    ]);
+    factory.write("scenes/more-pulls", &more.to_string());
+    next_second();
+    assert_eq!(restored(&factory, "copy.tar").len(), 1);
+    let works = factory.path("state/factory/works");
+    let before = crate::restored::listing(&works);
+    fs::write(factory.path("asked"), "").unwrap();
+    factory.start_again(EXECUTOR);
+    factory.start_again(ENGINE);
+
+    let expected = [
+        format!("the executor holds files of a session of w2 that began at {started}, which the restored store does not know"),
+        "the executor holds files of w4, a work the restored store does not know".into(),
+        "the executor holds files of w5, a work the restored store does not know".into(),
+        format!("owner/api has the branch factory/main/w1 at {newer}, a commit the restored store does not know"),
+        "owner/api has the branch factory/main/w5 of w5, a work the restored store does not know".into(),
+        "owner/api has the pull request https://github.com/owner/api/pull/7\\u{1b}[2J from factory/main/w5, which the restored store does not know".into(),
+    ];
+    assert_eq!(findings(&factory), expected);
+    let json: Value = serde_json::from_str(&factory.ok(&["status", "--json"])).unwrap();
+    assert_eq!(json["ok"]["findings"], json!(expected));
+
+    factory
+        .note("None of it is touched, and none of it is in the store. The hosting was only read.");
+    assert_eq!(crate::restored::listing(&works), before);
+    assert_eq!(listed(&factory), ["w1", "w2"]);
+    let last = log(&factory);
+    let last = last.lines().last().unwrap();
+    assert!(last.contains(r#""event":"restored""#), "{last}");
+    assert!(!last.contains("w5"), "{last}");
+    let asked = read(&factory.path("asked"));
+    let reads = asked.matches("request = \"GET\"").count();
+    assert_eq!(
+        (reads, asked.matches("request = ").count()),
+        (6, 6),
+        "no page behind the backup is read: {asked}"
+    );
+
+    factory.note("w1 walks to its end once the owner has it run again.");
+    factory.ok(&["work", "retry", "w1"]);
+    let_go(&factory, "w1");
+    scene_of(&factory, "w1", 2, PASSED);
+    show_work_until(&factory, "w1", AT_APPROVE);
+    let ended = factory.exits(0, &["consent", "w1", "pass", "--wait"]);
+    assert!(ended.contains("status: ended\n"), "{ended}");
+
+    factory.note("The findings stay over a restart of both programs, though the executor is there a moment after the engine, and end with the first start after the next backup.");
+    factory.kill(ENGINE);
+    factory.kill(EXECUTOR);
+    factory.start_again(ENGINE);
+    status_until(&factory, |status| status.contains(": no executor at "));
+    let begun = Instant::now();
+    factory.start_again(EXECUTOR);
+    assert_eq!(findings(&factory), expected);
+    let took = begun.elapsed();
+    assert!(took < Duration::from_secs(10), "asked after {took:?}");
+    factory.ok(&["backup", "next.tar"]);
+    assert_eq!(findings(&factory), expected);
+    factory.kill(ENGINE);
+    factory.start_again(ENGINE);
+    let status = factory.ok(&["status"]);
+    assert!(!status.contains("finding: "), "{status}");
+}
+
+#[test]
+fn whoever_does_not_answer_after_a_restore_is_a_finding_and_is_asked_again() {
+    let polls = [("FACTORY_POLL_SECONDS", "1".to_string())];
+    let Some(mut factory) = Factory::start_processes_with("unanswered", &[], &polls) else {
+        return;
+    };
+    program(&factory, "gh", "echo token");
+    program(&factory, "curl", HOSTING);
+    crate::executor::set_up(&factory);
+    let flow = "flow opened\nrounds 1\nsession Build class=standard\nconsent Approve back=Build\noperation open-pull-request\n";
+    factory.write("a.flow", flow);
+    factory.ok(&["flow", "add", "a.flow"]);
+    scene_of(&factory, "w1", 1, COMMITTED);
+    let mut words = filing("opened", "stand-in", false);
+    words.extend(["--repository", "api"]);
+    factory.ok(&words);
+    let shown = show_work_until(&factory, "w1", AT_APPROVE);
+    let commit = shown.split_once("recorded commit: api ").unwrap().1;
+    let commit = commit.lines().next().unwrap();
+    factory.ok(&["backup", "copy.tar"]);
+    factory.kill(ENGINE);
+    factory.kill(EXECUTOR);
+
+    factory.note("The machine is a new one, with the files of another w1 and of w7.");
+    let works = factory.path("state/factory/works");
+    fs::remove_dir_all(&works).unwrap();
+    for work in ["w1", "w7"] {
+        fs::create_dir_all(works.join(work)).unwrap();
+        fs::write(works.join(work).join("filed"), "1").unwrap();
+    }
+    assert_eq!(restored(&factory, "copy.tar").len(), 1);
+    for list in ["branches", "more-branches", "pulls", "more-pulls"] {
+        factory.write(&format!("scenes/{list}"), "[]");
+    }
+
+    factory.note("No executor runs, and the hosting takes its time. The engine serves meanwhile.");
+    factory.write("scenes/hold", "");
+    fs::write(factory.path("asked"), "").unwrap();
+    factory.start_again(ENGINE);
+    let asked = || read(&factory.path("asked")).matches("request = ").count();
+    let nobody = "finding: what the executor holds is not known: no executor at ";
+    let status = status_until(&factory, |status| status.contains(nobody) && asked() == 1);
+    let not_known = |repository: &str, reason: &str| {
+        format!("finding: what owner/{repository} holds is not known: {reason}\n")
+    };
+    for repository in ["api", "web"] {
+        let not_yet = not_known(repository, "it was not asked yet");
+        assert!(status.contains(&not_yet), "{status}");
+    }
+    factory.ok(&["instructions", "set", "bookshop", "web", "api.md"]);
+    let status = factory.ok(&["status"]);
+    let not_yet = not_known("api", "it was not asked yet");
+    assert!(status.contains(&not_yet), "a command waited: {status}");
+
+    factory.note("The request budget of the hosting is spent, which w1 knows from the look.");
+    let reset = seconds_ahead(15);
+    factory.write("scenes/spent", &reset.to_string());
+    fs::remove_file(factory.path("scenes/hold")).unwrap();
+    let spent = ["api", "web"]
+        .map(|repository| not_known(repository, "the request budget of the hosting is spent"));
+    status_until(&factory, |status| {
+        spent.iter().all(|spent| status.contains(spent))
+    });
+    let waits = format!(
+        "status: waiting for the request budget of the hosting at open-pull-request, resets {}\n",
+        contracts::utc(reset)
+    );
+    factory.ok(&["consent", "w1", "pass"]);
+    show_work_until(&factory, "w1", &waits);
+    assert_eq!(asked(), 1, "neither web nor w1 asks the hosting");
+    fs::remove_file(factory.path("scenes/spent")).unwrap();
+    factory.write("scenes/commit", "another");
+
+    factory.note("The executor starts, and its answer is told at once.");
+    factory.start_again(EXECUTOR);
+    let of_executor = [
+        "the executor holds files of another w1 than that of the restored store",
+        "the executor holds files of w7, a work the restored store does not know",
+    ];
+    let status = status_until(&factory, |status| {
+        of_executor.iter().all(|found| status.contains(found))
+    });
+    assert!(spent.iter().all(|spent| status.contains(spent)), "{status}");
+    assert_eq!(findings(&factory), of_executor);
+    let answered = seconds_ahead(0);
+    assert!(answered > reset, "the hosting was asked before the reset");
+    assert!(answered < reset + 10, "not at the polling interval");
+
+    factory.note("The commit of w1 went with the old machine, and the branch holds another one. Once it holds that commit, the step has nothing to push.");
+    let lost = format!(
+        "status: stopped at open-pull-request: the hosting refused: nothing was pushed, since the recorded commit {commit} is lost: this machine does not have it, and it was never pushed before or its branch is gone or moved on (repository api)\ntakes: retry, end\n"
+    );
+    show_work_until(&factory, "w1", &lost);
+    factory.write("scenes/commit", commit);
+    let ended = factory.exits(0, &["work", "retry", "w1", "--wait"]);
+    assert!(ended.contains("status: ended\n"), "{ended}");
+}
+
+#[test]
+fn a_command_from_before_a_restore_is_not_carried_out_again_and_one_since_is_taken() {
+    let Some(mut factory) = started("before-restore") else {
+        return;
+    };
+    let asks =
+        r#"printf '{"verdict":"question","questions":[{"question":"Which price?"}]}' > "$result""#;
+    scene_of(&factory, "w1", 1, asks);
+    let now = || contracts::utc(seconds_ahead(0));
+    let sent = |identity: &str, sent_at: &str, request| SentRequest {
+        identity: Some(identity.into()),
+        sent_at: Some(sent_at.into()),
+        request,
+    };
+    let file = || Request::FileWork {
+        project: "bookshop".into(),
+        flow: Some("quick".into()),
+        harness: Some("stand-in".into()),
+        earlier: None,
+        repositories: Vec::new(),
+        request: "Add price alerts.".into(),
+        attachments: Vec::new(),
+    };
+    let [known, answers, files, copies] =
+        ["2", "3", "4", "5"].map(|digit| OTHER.replace('0', digit));
+    let long_ago = now();
+    let filed = factory.send(sent(&known, &long_ago, file()));
+    assert_eq!(filed, Response::Ok(Reply::WorkFiled { work: "w1".into() }));
+    let waits = "status: waiting for the owner's answer";
+    show_work_until(&factory, "w1", waits);
+    let receipt_of_filing = factory.ok(&["receipt", "show", &known]);
+    factory.ok(&["backup", "copy.tar"]);
+
+    factory.note("After the backup a client answers w1 and files w2.");
+    for work in ["w1", "w2"] {
+        scene_of(&factory, work, if work == "w1" { 2 } else { 1 }, PASSED);
+    }
+    let answer = || Request::Answer {
+        work: "w1".into(),
+        text: "The lowest.".into(),
+        keep: None,
+        attachments: Vec::new(),
+    };
+    let time = now();
+    let answered = factory.send(sent(ONE, &time, answer()));
+    assert_eq!(answered, Response::Ok(Reply::Done));
+    let filed = factory.send(sent(OTHER, &time, file()));
+    assert_eq!(filed, Response::Ok(Reply::WorkFiled { work: "w2".into() }));
+    for work in ["w1", "w2"] {
+        show_work_until(&factory, work, AT_APPROVE);
+    }
+
+    factory.note(
+        "The owner restores the backup at once, and the client sends both again as it sent them.",
+    );
+    factory.ok(&["engine", "stop", "--wait"]);
+    factory.kill(EXECUTOR);
+    assert_eq!(restored(&factory, "copy.tar").len(), 1);
+    factory.start_again(EXECUTOR);
+    factory.start_again(ENGINE);
+    let before = log(&factory);
+    let restore: Value = serde_json::from_str(before.lines().last().unwrap()).unwrap();
+    let restore = contracts::utc(restore["events"][0]["at"].as_u64().unwrap());
+    let backup = |file: &str| Request::Backup {
+        path: factory.path(file).display().to_string(),
+    };
+    for (identity, request) in [
+        (ONE, answer()),
+        (OTHER, file()),
+        (&copies, backup("old.tar")),
+    ] {
+        let failure = refusal(factory.send(sent(identity, &time, request)));
+        assert_eq!(
+            (failure.code.as_str(), failure.retry_safe, &failure.state),
+            ("before-restore", false, &None)
+        );
+        let told = format!(
+            "the command `{identity}` was made at {time}, before the store was restored from a backup at {restore}, and may have been carried out then; give it again as a new command if it is still to be done"
+        );
+        assert_eq!(failure.description, told);
+    }
+    assert!(!factory.path("old.tar").exists());
+
+    factory.note("One that the backup holds is answered from its receipt, however old it is.");
+    let again = factory.send(sent(&known, &long_ago, file()));
+    let looked_up = factory.exchange(Request::ShowReceipt {
+        identity: known.clone(),
+        sent_at: None,
+    });
+    assert!(
+        matches!(again, Response::Ok(Reply::Receipt { .. })),
+        "{again:?}"
+    );
+    assert_eq!(again, looked_up);
+
+    factory.note("The lookup of one of them is not safe to retry, nor is one with no time. One that was sent since is.");
+    let lost = json!({"identity": ONE, "command": "answer", "target": "w1", "sent_at": time});
+    fs::create_dir_all(factory.path("state/factory/client")).unwrap();
+    factory.write(
+        &format!("state/factory/client/{ONE}.json"),
+        &lost.to_string(),
+    );
+    let list = factory.ok(&["receipt", "list"]);
+    let told = format!(
+        "command {ONE}: answer w1\nstate: not known to the restored store\nretry: not safe\nsent: {time}\n"
+    );
+    assert_eq!(list, told);
+    let look_up = |identity: &str, sent_at: Option<String>| {
+        refusal(factory.exchange(Request::ShowReceipt {
+            identity: identity.into(),
+            sent_at,
+        }))
+    };
+    let unknown = format!(
+        "the engine has no command `{ONE}`, but its store was restored from a backup at {restore} and does not know what was carried out before that"
+    );
+    for sent_at in [Some(time.clone()), None] {
+        let failure = look_up(ONE, sent_at);
+        assert_eq!(
+            (failure.code.as_str(), failure.retry_safe),
+            ("unknown-command", false)
+        );
+        assert_eq!(failure.description, unknown);
+    }
+    let never = OTHER.replace('0', "6");
+    let failure = look_up(&never, Some(now()));
+    assert_eq!(
+        (failure.code.as_str(), failure.retry_safe),
+        ("unknown-command", true)
+    );
+    assert_eq!(
+        failure.description,
+        format!("the engine has no command `{never}`")
+    );
+    assert_eq!(factory.ok(&["receipt", "show", &known]), receipt_of_filing);
+
+    assert_eq!(log(&factory), before, "nothing of it is recorded");
+    assert_eq!(listed(&factory), ["w1"]);
+    let shown = factory.ok(&["work", "show", "w1"]);
+    assert!(shown.contains(waits), "{shown}");
+
+    factory.note(
+        "Both are taken as new commands, and refused as the old ones also after the next backup.",
+    );
+    let answered = factory.send(sent(&answers, &now(), answer()));
+    assert_eq!(answered, Response::Ok(Reply::Done));
+    let filed = factory.send(sent(&files, &now(), file()));
+    assert_eq!(filed, Response::Ok(Reply::WorkFiled { work: "w3".into() }));
+    factory.ok(&["backup", "next.tar"]);
+    let failure = refusal(factory.send(sent(ONE, &time, answer())));
+    assert_eq!(failure.code, "before-restore");
 }

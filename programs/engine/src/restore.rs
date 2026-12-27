@@ -2,6 +2,8 @@ use std::fs::{self, DirBuilder, File};
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 use contracts::{Failure, Instance, escaped};
 use domain::work_number;
@@ -66,6 +68,7 @@ pub fn restore(file: &Path) -> Result<Vec<String>, Failure> {
     let _turn = turn.map_err(|error| at(&data, error))?;
     let programs = ["engine", "executor"];
     let idle = contracts::idle(instance, &programs)?;
+    let ended = now();
     let drafts = [&workspace, &configuration].map(|place| draft(place));
     let clear = || {
         drafts
@@ -101,6 +104,10 @@ pub fn restore(file: &Path) -> Result<Vec<String>, Failure> {
         drop(idle);
         let _idle = contracts::idle(instance, &programs)?;
         let commit = store.head();
+        // a command is known by its second, and the replaced store may have carried one out in the last of them
+        while now() == ended {
+            thread::sleep(Duration::from_millis(10));
+        }
         commit
             .and_then(|commit| exchange(&workspace, &configuration, path, commit, now(), rename))
             .map_err(|error| unrestored(error.to_string()))

@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,6 +28,28 @@ echo "2026.11.4 linux-x64 (2026-11-12)""#;
     program(&factory, "mise", mise);
     program(&factory, "gh", "exit 1");
     Some(factory)
+}
+
+// the logins that a session on each harness looks for, that of Codex behind a link in a directory of its own
+fn log_in(factory: &Factory, harnesses: &[&str]) {
+    let configured = [sessions::opencode(), sessions::antigravity()];
+    for harness in harnesses {
+        let login = match *harness {
+            "claude-code" => sessions::CLAUDE_CODE_LOGIN,
+            "codex" => sessions::CODEX_LOGIN,
+            "opencode" => &configured[0].login[0],
+            _ => &configured[1].login[0],
+        };
+        let place = factory.path("home").join(login);
+        fs::create_dir_all(place.parent().unwrap()).unwrap();
+        if *harness == "codex" {
+            fs::create_dir(factory.path("home/codex-login")).unwrap();
+            factory.write("home/codex-login/auth.json", "");
+            symlink("../codex-login/auth.json", place).unwrap();
+        } else {
+            fs::write(place, "").unwrap();
+        }
+    }
 }
 
 #[test]
@@ -178,6 +201,8 @@ fn the_check_verifies_each_location_the_owner_named_in_a_fixed_order_and_changes
     let home = format!("{}\n", path("home"));
     factory.write("state/factory/harness-programs/kilo", &home);
     factory.write("state/factory/harness-programs/tau", "/opt/\u{1b}[2Jtau\n");
+    factory.note("OpenCode has no login on this machine, as after a restore on a new one.");
+    log_in(&factory, &["claude-code", "antigravity"]);
 
     // every file of the state and of the home, with its size and the time of its last change
     let files = || {
@@ -188,16 +213,25 @@ fn the_check_verifies_each_location_the_owner_named_in_a_fixed_order_and_changes
     };
     let before = files();
     let check = factory.ok(&["check"]);
+    // the sentence that holds the harness as a session is to start
+    let no_login = |title: &str, login: &str| {
+        let place = factory.path("home").join(login);
+        format!(
+            "{title} has no login at {} on this machine: log in with {title} itself",
+            place.display()
+        )
+    };
     let expected = format!(
         "ok       claude-code: version unknown\n\
          failed   codex: no program at {}\n\
-         ok       opencode: version unknown\n\
+         failed   opencode: {}\n\
          ok       antigravity: version unknown\n\
          failed   kilo: {} is the home directory or a directory above it\n\
          failed   tau: no program at /opt/\\u{{1b}}[2Jtau\n\
          ok       zeta: the directory {} exists, and its program is tested when a session starts\n\
          not ready\n",
         path("release"),
+        no_login("OpenCode", &sessions::opencode().login[0]),
         path("home"),
         path("bin")
     );
@@ -205,6 +239,26 @@ fn the_check_verifies_each_location_the_owner_named_in_a_fixed_order_and_changes
     assert_eq!(harnesses, expected);
     assert!(before.contains(" kilo\n"), "{before}");
     assert_eq!(files(), before);
+
+    factory
+        .note("The login of Claude Code goes, and that of Codex is where no session can renew it.");
+    fs::remove_file(factory.path("home").join(sessions::CLAUDE_CODE_LOGIN)).unwrap();
+    fs::create_dir(factory.path("release")).unwrap();
+    factory.write("release/codex", "");
+    let codex = factory.path("home").join(sessions::CODEX_LOGIN);
+    fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    fs::write(&codex, "").unwrap();
+    let check = factory.ok(&["check"]);
+    let claude_code = no_login("Claude Code", sessions::CLAUDE_CODE_LOGIN);
+    for line in [
+        format!("failed   claude-code: {claude_code}\n"),
+        format!(
+            "failed   codex: Codex keeps its login in a plain file at {} on this machine: move ",
+            codex.display()
+        ),
+    ] {
+        assert!(check.contains(&line), "{check}");
+    }
 }
 
 #[test]
@@ -215,16 +269,10 @@ fn the_check_asks_each_built_in_harness_for_its_version_and_warns_of_one_it_was_
     let bin = factory.path("bin").display().to_string();
     program(&factory, "gh", "echo token");
     let configured = [sessions::opencode(), sessions::antigravity()];
-    for login in [
-        sessions::CLAUDE_CODE_LOGIN,
-        sessions::CODEX_LOGIN,
-        &configured[0].login[0],
-        &configured[1].login[0],
-    ] {
-        let login = factory.path("home").join(login);
-        fs::create_dir_all(login.parent().unwrap()).unwrap();
-        fs::write(login, "").unwrap();
-    }
+    log_in(
+        &factory,
+        &["claude-code", "codex", "opencode", "antigravity"],
+    );
     // it answers this question alone, once its input has ended, and only where it sees no login and no route, cannot
     // write to itself and has a time limit that holds without the executor
     let tells = |name: &str, answer: &str| {
@@ -297,6 +345,7 @@ fn the_check_tells_that_the_end_of_a_harness_could_not_be_confirmed_and_goes_on(
     program(&factory, "gh", "echo token");
     program(&factory, "codex", "exec sleep 60");
     factory.ok(&["harness", "program", "codex", "bin"]);
+    log_in(&factory, &["codex"]);
 
     factory.note("The program of Codex does not end, and a process of it cannot go away.");
     let check = factory.begin(&["check"]);

@@ -105,10 +105,13 @@ pub fn result_fault(result: &[u8], files_of_steps: &[String]) -> Option<String> 
 }
 
 impl Order {
-    // Whether an executor that drains or that the owner stopped does not take it. The cleanup of an ended work and a look
-    // at the files of an unfinished step are no new work.
+    // Whether an executor that drains or that the owner stopped does not take it. The cleanup of an ended work, a look at
+    // the files of an unfinished step and one at what it holds are no new work.
     pub fn is_new_work(&self) -> bool {
-        !matches!(self, Order::EndWork(_) | Order::ReadUnfinished(_))
+        !matches!(
+            self,
+            Order::EndWork(_) | Order::ReadUnfinished(_) | Order::ListWorks(_)
+        )
     }
 }
 

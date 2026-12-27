@@ -742,6 +742,9 @@ pub struct State {
     // the time and the file of the last restore, and the number of its record
     pub restored: Option<(u64, String)>,
     restore_record: u64,
+    // From the last record of the restored backup to its restore, in seconds since the Unix epoch: what the factory did
+    // in this time the store does not know. None again once the next backup is made.
+    pub gap: Option<(u64, u64)>,
     // the receipt of each command by its identity, with the time of its record
     pub receipts: BTreeMap<String, (u64, Receipt)>,
     // the time of the last backup, as its event writes it
@@ -765,6 +768,10 @@ impl State {
                 .insert(flow.name.clone(), DefinedFlow { flow, text });
         }
         for (record, at, event) in records {
+            // it is the first event of its record
+            if let Event::Restored { at: restored, .. } = event {
+                state.gap = Some((state.at, *restored));
+            }
             (state.record, state.at) = (record, at);
             if let Err(reason) = state.apply(event) {
                 state.fault.get_or_insert((record, reason));
@@ -896,7 +903,10 @@ impl State {
                     .ok_or_else(|| format!("no command `{identity}` is carried out"))?;
                 (receipt.executing, receipt.failure) = (false, failure);
             }
-            Event::BackupMade { at } => self.last_backup = Some(at),
+            Event::BackupMade { at } => {
+                self.last_backup = Some(at);
+                self.gap = None;
+            }
             Event::ProjectSet(data) => {
                 let mut forbidden = Vec::new();
                 for id in &data.forbidden {
@@ -2176,6 +2186,27 @@ mod tests {
             let state = folded(events.iter().enumerate().map(|(i, e)| (i as u64, 0, e)));
             let found = ["w1", "w2"].map(|id| state.ended_before_restore(state.work(id).unwrap()));
             assert_eq!(found, before, "after {:?}", events.last());
+        }
+    }
+
+    #[test]
+    fn a_restore_leaves_a_time_that_the_store_does_not_know_until_the_next_backup() {
+        let backed_up = Event::BackupMade {
+            at: "2026-12-01T10:15:00Z".into(),
+        };
+        let mut events = vec![(3, filed_as("w1"))];
+        for (at, event, gap) in [
+            (4, backed_up.clone(), None),
+            // the backup ends with the record of 4, and `restored` says 5
+            (9, restored(0), Some((4, 5))),
+            (10, filed_as("w2"), Some((4, 5))),
+            (11, backed_up, None),
+            (12, restored(0), Some((11, 5))),
+        ] {
+            events.push((at, event));
+            let records = events.iter().zip(1..);
+            let state = folded(records.map(|((at, event), record)| (record, *at, event)));
+            assert_eq!(state.gap, gap, "after {:?}", events.last());
         }
     }
 

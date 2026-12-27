@@ -971,11 +971,7 @@ impl Factory {
                 "FACTORY_STAND_IN_HARNESS",
                 concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stand-in-harness"),
             )
-            .env("FACTORY_STAND_IN_SCENES", self.root.join("scenes"))
-            // no login of `gh` unless a scenario names the machine's own: no scenario reaches the hosting by chance
-            .env("GH_CONFIG_DIR", self.root.join("gh"))
-            .env_remove("GH_TOKEN")
-            .env_remove("GITHUB_TOKEN");
+            .env("FACTORY_STAND_IN_SCENES", self.root.join("scenes"));
     }
 
     pub fn git(&self, directory: &str, arguments: &[&str]) -> String {
@@ -1053,6 +1049,10 @@ impl Factory {
         command
             .current_dir(&self.root)
             .env("PATH", format!("{}:{machine}", self.path("bin").display()))
+            // no login of `gh` unless a scenario names the machine's own: no scenario reaches the hosting by chance
+            .env("GH_CONFIG_DIR", self.path("gh"))
+            .env_remove("GH_TOKEN")
+            .env_remove("GITHUB_TOKEN")
             .env_remove("DBUS_SESSION_BUS_ADDRESS");
         match &self.instance {
             Some(instance) => command.env("FACTORY_INSTANCE", instance),

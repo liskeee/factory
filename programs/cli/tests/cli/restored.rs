@@ -71,6 +71,15 @@ fn waiting_engine(factory: &Factory) -> Child {
     started
 }
 
+// The addresses of the requests to the hosting so far, without the two lists that the look for what is newer than the
+// backup reads.
+fn asked_for_works(factory: &Factory) -> Vec<String> {
+    let asked = fs::read_to_string(factory.path("asked")).unwrap_or_default();
+    let look = |url: &&str| url.contains("/git/matching-refs/") || url.contains("&sort=created&");
+    let urls = asked.lines().filter(|line| line.starts_with("url = "));
+    urls.filter(|url| !look(url)).map(str::to_string).collect()
+}
+
 // the lines of the log that hold a restore
 fn restores(factory: &Factory) -> Vec<String> {
     let log = read(&factory.path(&format!("{STORE}/events.jsonl")));
@@ -149,11 +158,11 @@ cd "$(repository api)"
     assert!(file("quick", &["--wait"]).contains(consent));
     factory.kill("factory-engine");
     factory.kill("factory-executor");
-    let marker = r#"{"at":1798365300,"file":"/backups/factory.tar"}"#;
+    let marker = r#"{"at":1798005300,"file":"/backups/factory.tar"}"#;
     restore(&factory, marker);
     // a request that was on its way as the engine was killed is written down by then
     next_second();
-    let asked = read(&factory.path("asked"));
+    let asked = asked_for_works(&factory);
     factory.start_again("factory-executor");
     factory.start_again("factory-engine");
     assert!(!factory.path(MARKER).exists());
@@ -212,7 +221,7 @@ cd "$(repository api)"
         "steps/half.md  unfinished Build visit 1\n"
     );
 
-    factory.note("The next start of the engine stops nothing again. The hosting was asked for nothing since the restore.");
+    factory.note("The next start of the engine stops nothing again. The hosting was asked for nothing of a work since the restore.");
     let log = |factory: &Factory| read(&factory.path(&format!("{STORE}/events.jsonl")));
     let before = log(&factory);
     factory.kill("factory-engine");
@@ -222,9 +231,9 @@ cd "$(repository api)"
         panic!("not one restore in the log");
     };
     let event =
-        r#"[{"event":"restored","at":1798365300,"file":"/backups/factory.tar","last_work":4},"#;
+        r#"[{"event":"restored","at":1798005300,"file":"/backups/factory.tar","last_work":4},"#;
     assert!(restored.contains(event), "{restored}");
-    assert_eq!(read(&factory.path("asked")), asked);
+    assert_eq!(asked_for_works(&factory), asked);
 
     factory.note("The owner runs the steps again. The next work is w5: the executor holds the files of a w4 that the backup does not know.");
     let run = factory.exits(10, &["work", "retry", "w2", "--wait"]);
@@ -257,7 +266,7 @@ fn no_new_work_gets_a_number_that_the_machine_or_the_marker_knows_from_before_th
     }
     back_up(&factory);
     factory.kill("factory-engine");
-    restore(&factory, r#"{"at":1798365300,"file":"/backups/1.tar"}"#);
+    restore(&factory, r#"{"at":1798005300,"file":"/backups/1.tar"}"#);
     factory.start_again("factory-engine");
     assert_eq!(identified(&factory.ok(&filing)).1, "filed w10\n");
     // a step that waited for the owner in the backup keeps its own stop
@@ -276,7 +285,7 @@ fn no_new_work_gets_a_number_that_the_machine_or_the_marker_knows_from_before_th
     factory.kill("factory-engine");
     restore(
         &factory,
-        r#"{"at":1798365400,"file":"/backups/2.tar","last_work":20}"#,
+        r#"{"at":1798005400,"file":"/backups/2.tar","last_work":20}"#,
     );
     factory.start_again("factory-engine");
     assert_eq!(identified(&factory.ok(&filing)).1, "filed w21\n");
@@ -292,7 +301,7 @@ fn an_engine_killed_before_it_removed_the_marker_records_the_restore_once() {
     factory.ok(&filing);
     back_up(&factory);
     factory.kill("factory-engine");
-    restore(&factory, r#"{"at":1798365300,"file":"/backups/1.tar"}"#);
+    restore(&factory, r#"{"at":1798005300,"file":"/backups/1.tar"}"#);
 
     factory.note("The engine is killed once the restore is recorded, and starts again.");
     let hooks = format!("{STORE}/.git/hooks");
@@ -324,7 +333,7 @@ fn an_engine_that_waited_for_the_store_while_it_was_replaced_finds_the_marker_to
         data.try_lock().is_err(),
         "a restore could begin before the engine has the store"
     );
-    restore(&factory, r#"{"at":1798365300,"file":"/backups/1.tar"}"#);
+    restore(&factory, r#"{"at":1798005300,"file":"/backups/1.tar"}"#);
     lock.unlock().unwrap();
     for _ in 0..500 {
         if factory.run(&["work", "list"]).status == 0 {
@@ -346,7 +355,7 @@ fn an_engine_that_cannot_record_the_restore_or_remove_its_marker_does_not_start(
     session_limit::set_up(&factory);
     back_up(&factory);
     factory.kill("factory-engine");
-    let marker = restore(&factory, r#"{"at":1798365300,"file":"/backups/1.tar"}"#);
+    let marker = restore(&factory, r#"{"at":1798005300,"file":"/backups/1.tar"}"#);
     let refused = |reason: &str, recorded: usize| {
         let output = factory.program("factory-engine").output().unwrap();
         let told = String::from_utf8(output.stderr).unwrap();
@@ -409,7 +418,7 @@ fn an_engine_starts_on_no_marker_it_cannot_read_and_on_none_without_a_store() {
     fs::create_dir_all(factory.path("data/factory")).unwrap();
     factory.write(
         MARKER,
-        r#"{"at":1798365300,"file":"/backups/1.tar","commit":"1f0c"}"#,
+        r#"{"at":1798005300,"file":"/backups/1.tar","commit":"1f0c"}"#,
     );
     let again = "; restore the backup again with `factory restore /backups/1.tar`\n";
     let told = refused("has no store beside it; ");
@@ -422,8 +431,8 @@ fn an_engine_starts_on_no_marker_it_cannot_read_and_on_none_without_a_store() {
 
     factory.note("The marker does not read.");
     // the last one names no store
-    let nameless = r#"{"at":1798365300,"file":"/backups/1.tar"}"#;
-    for text in ["", "yesterday\n", r#"{"at":1798365300}"#, nameless] {
+    let nameless = r#"{"at":1798005300,"file":"/backups/1.tar"}"#;
+    for text in ["", "yesterday\n", r#"{"at":1798005300}"#, nameless] {
         factory.write(MARKER, text);
         let told = refused("cannot be read: ");
         let again = "; restore the backup again with `factory restore <file>`\n";
@@ -495,7 +504,7 @@ git commit --quiet --message mail
     next_second();
     restore(
         &factory,
-        r#"{"at":1798365300,"file":"/backups/factory.tar"}"#,
+        r#"{"at":1798005300,"file":"/backups/factory.tar"}"#,
     );
     factory.start_again("factory-executor");
     factory.start_again("factory-engine");
@@ -535,7 +544,7 @@ git commit --quiet --message mail
 }
 
 // every name below the directory of a work on the executor, and the sum of the content of each file
-fn listing(directory: &Path) -> String {
+pub fn listing(directory: &Path) -> String {
     let list = "find . | sort; find . -type f -exec sha256sum {} + | sort";
     let listed = Command::new("sh")
         .args(["-ec", list])
@@ -685,9 +694,10 @@ fn the_cleanup_of_a_work_that_had_ended_in_the_backup_asks_the_hosting_for_nothi
     factory.kill("factory-executor");
     restore(
         &factory,
-        r#"{"at":1798365300,"file":"/backups/factory.tar"}"#,
+        r#"{"at":1798005300,"file":"/backups/factory.tar"}"#,
     );
-    let ran = read(&factory.path("ran"));
+    program(&factory, "gh", "echo token");
+    program(&factory, "curl", "cat >> asked\nexit 1");
     let files = factory.path("state/factory/works/w1/repositories");
     fs::create_dir_all(&files).unwrap();
     factory.write("state/factory/works/w1/filed", &filed);
@@ -697,7 +707,7 @@ fn the_cleanup_of_a_work_that_had_ended_in_the_backup_asks_the_hosting_for_nothi
     let shown = show_work_until(&factory, "w1", &format!("{left}{why}"));
     let open = "cleanup left: a pull request of api from factory/main/w1 may still be open: ";
     assert!(shown.contains(&format!("{open}{why}")), "{shown}");
-    assert_eq!(read(&factory.path("ran")), ran);
+    assert_eq!(asked_for_works(&factory), [""; 0]);
     assert!(!files.exists(), "the files of the work on this machine go");
 }
 
@@ -725,7 +735,7 @@ fn an_engine_takes_no_other_store_for_the_restored_one() {
     };
 
     factory.note("A restore was cut short between its marker and the exchange of the stores.");
-    mark(&factory, r#"{"at":1798365300,"file":"/backups/1.tar"}"#);
+    mark(&factory, r#"{"at":1798005300,"file":"/backups/1.tar"}"#);
     let log = factory.path(&format!("{STORE}/events.jsonl"));
     let before = read(&log);
     let mut engine = factory.program("factory-engine");
@@ -737,7 +747,7 @@ fn an_engine_takes_no_other_store_for_the_restored_one() {
     let lock = File::open(factory.path(&format!("{STORE}/.git/factory.lock"))).unwrap();
     lock.lock().unwrap();
     let engine = waiting_engine(&factory);
-    mark(&factory, r#"{"at":1798365300,"file":"/backups/1.tar"}"#);
+    mark(&factory, r#"{"at":1798005300,"file":"/backups/1.tar"}"#);
     fs::rename(factory.path(STORE), factory.path("data/replaced")).unwrap();
     lock.unlock().unwrap();
     refused(engine);

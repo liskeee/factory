@@ -2,7 +2,7 @@ mod operations;
 
 pub use operations::{
     Budget, Checks, HostedRepository, Hosting, HostingError, Operations, PULL_REQUESTS_FILE,
-    Publisher, PullRequest, PullState, Remembered, Waiting,
+    Published, PublishedPullRequest, Publisher, PullRequest, PullState, Remembered, Waiting,
 };
 
 use std::cell::RefCell;
@@ -186,9 +186,33 @@ pub trait Machine: Send + Sync {
         Arc::default()
     }
 
+    // how long to wait between two tries of a request to the hosting that failed for a while
+    fn interval(&self) -> Duration {
+        Duration::from_secs(30)
+    }
+
     fn unfinished_files(&self) -> UnfinishedFiles {
         Arc::new(|_, _, _, _| Err("this machine keeps no files of an unfinished step".into()))
     }
+
+    // what the machine holds of each work, also of one that the store does not know
+    fn held_works(&self) -> Result<Vec<HeldWork>, String> {
+        Ok(Vec::new())
+    }
+
+    // The branches of works in the repository at this address on the hosting, and the pull requests that were opened from
+    // such a branch at this time, written as `2026-12-01T10:15:00Z`, or later.
+    fn published(&self, _address: &str, _since: &str) -> Result<Published, HostingError> {
+        Ok(Published::default())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldWork {
+    pub work: String,
+    // the time of the filing whose files these are and that of the last start of a session there, where they are told
+    pub filed_at: Option<u64>,
+    pub started: Option<u64>,
 }
 
 pub type Stopper = Arc<dyn Fn(&str) + Send + Sync>;

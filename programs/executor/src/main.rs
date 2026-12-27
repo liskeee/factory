@@ -16,8 +16,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use contracts::{
-    EndRefused, EndRefusedEnd, EndReport, Failure, Instance, MACHINE, Order, PrepareReport,
-    PushReport, SessionReport, UNRESOLVED_EXECUTION, UnfinishedReport, receive_order, send_message,
+    EndRefused, EndRefusedEnd, EndReport, Failure, HeldReport, Instance, MACHINE, Order,
+    PrepareReport, PushReport, SessionReport, UNRESOLVED_EXECUTION, UnfinishedReport,
+    receive_order, send_message,
 };
 use drain::Drain;
 
@@ -239,6 +240,7 @@ fn refuse(kind: Option<&str>, failure: Failure, writer: &mut UnixStream) -> io::
             send_message(writer, EndReport::Refused(EndRefused { end, failure }))
         }
         Some("read-unfinished") => send_message(writer, UnfinishedReport::Refused { failure }),
+        Some("list-works") => send_message(writer, HeldReport::Refused { failure }),
         _ => send_message(writer, SessionReport::Refused { failure }),
     }
 }
@@ -291,6 +293,7 @@ fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Res
         Order::ReadUnfinished(order) => {
             return send_message(&mut writer, operation::unfinished(options, &order));
         }
+        Order::ListWorks(_) => return send_message(&mut writer, operation::list(options)),
     };
     if let Some(status) = status_after(written, refused) {
         // the sessions of the other works end with the executor, as in a crash
@@ -662,6 +665,9 @@ mod tests {
         let cleanup = serde_json::json!({"order": "end-work", "work": "w1", "filed_at": 1});
         let removed = "{\"end\":\"removed\"}\n".to_string();
         assert_eq!(served(Some(cleanup)), (true, removed));
+        let look = serde_json::json!({"order": "list-works"});
+        let listed = "{\"held\":\"listed\",\"works\":[]}\n".to_string();
+        assert_eq!(served(Some(look)), (true, listed));
         // an engine that has only new work orders nothing
         assert_eq!(served(None), (true, String::new()));
         drain.wait();
@@ -698,6 +704,7 @@ mod tests {
             ("push-branch", "push"),
             ("end-work", "end"),
             ("read-unfinished", "unfinished"),
+            ("list-works", "held"),
             ("run-session", "session"),
             ("drain", "session"),
         ] {
@@ -932,7 +939,7 @@ mod tests {
         session["harness"] = session::CLAUDE_CODE.into();
         push["repository"] = "web".into();
         let no_program = "\"no location of the program of claude-code is named on this machine";
-        let no_commit = "\"no commit of web was handed over on this machine";
+        let no_commit = "\"nothing was pushed, since the recorded commit ";
         for (order, missing) in [
             (prepare, no_program),
             (session, no_program),

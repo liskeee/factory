@@ -9,11 +9,11 @@ use std::time::{Duration, Instant};
 
 use contracts::{
     ChannelError, EXECUTOR_STOPPED, EndRefused, EndReport, EndWork, EndWorkOrder, FILE_LIMIT,
-    Failure, MACHINE, MachineStop, Message, Order, PrepareReport, PrepareWork, PrepareWorkOrder,
-    PushBranch, PushBranchOrder, PushReport, ReadUnfinished, ReadUnfinishedOrder, RepositoryAtStep,
-    RepositoryCommit, RepositoryToPrepare, RunSession, RunSessionOrder, SentFile, Service,
-    SessionCause, SessionReport, SessionStart, SessionUsage, StepResult, UnfinishedReport,
-    receive_message, send_message,
+    Failure, HeldReport, ListWorks, ListWorksOrder, MACHINE, MachineStop, Message, Order,
+    PrepareReport, PrepareWork, PrepareWorkOrder, PushBranch, PushBranchOrder, PushReport,
+    ReadUnfinished, ReadUnfinishedOrder, RepositoryAtStep, RepositoryCommit, RepositoryToPrepare,
+    RunSession, RunSessionOrder, SentFile, Service, SessionCause, SessionReport, SessionStart,
+    SessionUsage, StepResult, UnfinishedReport, receive_message, send_message,
 };
 use domain::{
     Asked, Cause, Cleanup, LimitWindow, Operation, REQUEST_FILE, RecordedCommit, STEPS_PART,
@@ -21,9 +21,9 @@ use domain::{
 };
 use integrations::GitHub;
 use workflow::{
-    Budget, FileEntry, HostedRepository, HostingError, Machine, Operations, Publisher, Remembered,
-    RunningTotal, Start, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper,
-    UnfinishedFiles, Waiting,
+    Budget, FileEntry, HeldWork, HostedRepository, HostingError, Machine, Operations, Published,
+    Publisher, Remembered, RunningTotal, Start, StepEnd, StepOutcome, StepRepository, StepRequest,
+    Stopper, UnfinishedFiles, Waiting,
 };
 
 use crate::core::now;
@@ -454,6 +454,10 @@ impl Machine for LocalExecutor {
         Arc::clone(&self.budget)
     }
 
+    fn interval(&self) -> Duration {
+        self.waiting.interval
+    }
+
     fn unfinished_files(&self) -> UnfinishedFiles {
         let place = self.place.clone();
         Arc::new(move |work, filed_at, sessions, path| {
@@ -471,6 +475,35 @@ impl Machine for LocalExecutor {
                 UnfinishedReport::Refused { failure } => Err(failure.description),
             })
         })
+    }
+
+    fn held_works(&self) -> Result<Vec<HeldWork>, String> {
+        let order = Order::ListWorks(ListWorks {
+            order: ListWorksOrder::ListWorks,
+        });
+        match self.place.exchange(order)? {
+            HeldReport::Listed { works } => Ok(works
+                .into_iter()
+                .map(|held| HeldWork {
+                    work: held.work,
+                    filed_at: held.filed_at,
+                    started: held.started,
+                })
+                .collect()),
+            HeldReport::Refused { failure } => Err(failure.description),
+        }
+    }
+
+    fn published(&self, address: &str, since: &str) -> Result<Published, HostingError> {
+        let branches = self.branch("");
+        let repository = HostedRepository {
+            name: address.into(),
+            slug: address.strip_prefix("github:").unwrap_or(address).into(),
+            base: String::new(),
+            branch: branches.trim_end_matches('/').into(),
+        };
+        let ask = || hosting().published(&repository, since);
+        self.budget.answered(&now, ask)
     }
 
     fn running_total(&self) -> RunningTotal {
@@ -1104,6 +1137,7 @@ mod tests {
             Order::PushBranch(order) => order.filed_at,
             Order::EndWork(order) => order.filed_at,
             Order::ReadUnfinished(order) => order.filed_at,
+            Order::ListWorks(_) => return Some(order),
         };
         assert_eq!(filed_at, 7, "{order:?}");
         Some(order)

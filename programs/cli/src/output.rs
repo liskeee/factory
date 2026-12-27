@@ -230,11 +230,14 @@ fn receipt(view: &ReceiptView) -> String {
         true => String::new(),
         false => format!(": {}", words.join(" ")),
     };
+    let (unknown, retry) = match view.retry_safe {
+        true => ("never accepted", "safe"),
+        false => ("not known to the restored store", "not safe"),
+    };
     let mut lines = format!(
-        "command {}{command}\nstate: {}\nretry: {}\n",
+        "command {}{command}\nstate: {}\nretry: {retry}\n",
         view.identity,
-        view.state.as_deref().unwrap_or("never accepted"),
-        if view.retry_safe { "safe" } else { "not safe" }
+        view.state.as_deref().unwrap_or(unknown),
     );
     match (&view.accepted_at, &view.sent_at) {
         (Some(accepted_at), _) => lines += &format!("accepted: {accepted_at}\n"),

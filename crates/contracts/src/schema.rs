@@ -12,8 +12,8 @@ use serde::{Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
-    EndReport, FieldProblem, Greeting, Hello, Order, PrepareReport, ProtocolRange, PushReport,
-    Reply, Request, Response, SelectedVersion, SentFile, SentRequest, SessionReport,
+    EndReport, FieldProblem, Greeting, HeldReport, Hello, Order, PrepareReport, ProtocolRange,
+    PushReport, Reply, Request, Response, SelectedVersion, SentFile, SentRequest, SessionReport,
     UnfinishedReport,
 };
 
@@ -150,6 +150,10 @@ impl Message for EndReport {
 
 impl Message for UnfinishedReport {
     const DEFINITION: &'static str = "UnfinishedReport";
+}
+
+impl Message for HeldReport {
+    const DEFINITION: &'static str = "HeldReport";
 }
 
 fn only(major: u32) -> ProtocolRange {
@@ -556,7 +560,7 @@ mod tests {
     use crate::{Asked, ExecutorView, StatusView, WorkLine};
 
     // the definitions that are messages, and whether one is sent to ask or to answer
-    const MESSAGES: [(&str, bool); 13] = [
+    const MESSAGES: [(&str, bool); 14] = [
         ("Hello", true),
         ("Greeting", false),
         ("SentRequest", true),
@@ -569,6 +573,7 @@ mod tests {
         ("PushReport", false),
         ("EndReport", false),
         ("UnfinishedReport", false),
+        ("HeldReport", false),
         ("ReportedContent", false),
     ];
 
@@ -600,6 +605,7 @@ mod tests {
             "PushReport" => contract.read::<PushReport>(line).map(written),
             "EndReport" => contract.read::<EndReport>(line).map(written),
             "UnfinishedReport" => contract.read::<UnfinishedReport>(line).map(written),
+            "HeldReport" => contract.read::<HeldReport>(line).map(written),
             SentRequest::CONTENT | Response::CONTENT | SessionReport::CONTENT => {
                 let content = contract.read_as::<SentContent>(definition, line);
                 content.map(written)
@@ -1708,6 +1714,7 @@ mod tests {
             (&*MACHINE, "PushReport", given::<PushReport>),
             (&*MACHINE, "EndReport", given::<EndReport>),
             (&*MACHINE, "UnfinishedReport", given::<UnfinishedReport>),
+            (&*MACHINE, "HeldReport", given::<HeldReport>),
         ] {
             let document = &contract.document;
             let (name, place) = match message {

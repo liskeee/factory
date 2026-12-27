@@ -1,5 +1,6 @@
 use std::any::Any;
 use std::io;
+use std::iter::{repeat, successors};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -16,8 +17,11 @@ use domain::Cleanup;
 use workflow::{Factory, Machine, Problem, Refusal, UnfinishedFiles};
 use workspace::{Backup, Fault, Sha256};
 
-use crate::core::{Core, Interrupted, Task, checksum, commanded, failure, now};
+use crate::core::{
+    Core, FIRST_WAIT, Interrupted, LONGEST_WAIT, Task, checksum, commanded, failure, now,
+};
 use crate::executor::lock;
+use crate::findings::{Look, looks};
 use crate::restore;
 use crate::store::GitStore;
 
@@ -102,7 +106,7 @@ pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<En
     if let Some(marker) = restore::marker(&options.workspace)? {
         restore::take_over(marker, &head, &options, &factory)?;
     }
-    let core = Core::new(
+    let mut core = Core::new(
         options.instance.clone(),
         factory,
         machine.stopper(),
@@ -110,6 +114,11 @@ pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<En
         machine.budget(),
         machine.stopping(),
     )?;
+    let state = core.state();
+    let state = state.map_err(|refusal| io::Error::other(failure(refusal).description))?;
+    let looks = looks(&state);
+    let unasked = looks.iter().flatten().flat_map(Look::not_asked);
+    core.findings = unasked.collect();
     let listener = contracts::bind_private(&options.channel)?;
     let shared = Arc::new(Shared {
         options,
@@ -119,8 +128,15 @@ pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<En
         over: OnceLock::new(),
         unfinished_files: machine.unfinished_files(),
     });
-    depend_on(&shared, "starts the steps", |shared| {
-        dispatch(shared, &Arc::new(machine));
+    let machine = Arc::new(machine);
+    if let Some([executor, hosting]) = looks {
+        // as a work waits for the executor, and as an operation for the hosting
+        let waits = successors(Some(FIRST_WAIT), |last| Some(LONGEST_WAIT.min(*last * 2)));
+        look_for_newer(&shared, &machine, executor, waits)?;
+        look_for_newer(&shared, &machine, hosting, repeat(machine.interval()))?;
+    }
+    depend_on(&shared, "starts the steps", move |shared| {
+        dispatch(shared, &machine);
     })?;
     depend_on(&shared, "takes the clients", move |shared| {
         let shared = Arc::clone(shared);
@@ -145,6 +161,30 @@ fn depend_on(
         let died = |death| format!("the thread that {does} died: {}", said(death));
         // the first end is the one that counts
         let _ = shared.over.set(ended.map_err(died));
+    })?;
+    Ok(())
+}
+
+// Starts a thread that asks whoever may hold something newer than the restored backup until all have answered, with the
+// core free and with these waits between.
+fn look_for_newer(
+    shared: &Arc<Shared>,
+    machine: &Arc<impl Machine + 'static>,
+    mut look: Look,
+    waits: impl Iterator<Item = Duration> + Send + 'static,
+) -> io::Result<()> {
+    let (shared, machine) = (Arc::clone(shared), Arc::clone(machine));
+    thread::Builder::new().spawn(move || {
+        let state = || lock(&shared.core).state();
+        let tell = |asked, findings| {
+            lock(&shared.core).findings.insert(asked, findings);
+        };
+        for wait in waits {
+            if look.ask(machine.as_ref(), state, tell) || lock(&shared.core).stops() {
+                return;
+            }
+            thread::sleep(wait);
+        }
     })?;
     Ok(())
 }
@@ -278,9 +318,15 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
                 Some(identity) => {
                     // with the core free, since a command may bring large files
                     let lines = checksum(&mut sent);
+                    // it is there wherever an identity is
+                    let sent_at = sent.sent_at.unwrap_or_default();
                     match sent.request {
-                        Request::Backup { path } => back_up(shared, &identity, &lines, path),
-                        request => lock(&shared.core).carry_out(&identity, &lines, request),
+                        Request::Backup { path } => {
+                            back_up(shared, &identity, &sent_at, &lines, path)
+                        }
+                        request => {
+                            lock(&shared.core).carry_out(&identity, &sent_at, &lines, request)
+                        }
                     }
                 }
                 None => lock(&shared.core).handle(sent.request),
@@ -318,16 +364,22 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
 
 // Makes a backup with the core free, since a large store takes minutes. It holds the store up to the last record before
 // that of its command, so a store that is restored from it has no command that never ends.
-fn back_up(shared: &Shared, identity: &str, lines: &Sha256, path: String) -> Response {
+fn back_up(
+    shared: &Shared,
+    identity: &str,
+    sent_at: &str,
+    lines: &Sha256,
+    path: String,
+) -> Response {
     let options = &shared.options;
     let mut core = lock(&shared.core);
-    let record = match core.last_record() {
-        Ok(record) => record,
+    let record = match core.state() {
+        Ok(state) => state.record,
         Err(refusal) => return commanded(Err(refusal)),
     };
     let at = contracts::utc(now());
     let request = Request::Backup { path: path.clone() };
-    let taken = core.carry_out(identity, lines, request);
+    let taken = core.carry_out(identity, sent_at, lines, request);
     // refused, or answered with the receipt of the same command
     if taken != Response::Ok(Reply::Done) {
         return taken;

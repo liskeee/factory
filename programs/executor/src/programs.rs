@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::drain::Drain;
-use crate::session::{CLAUDE_CODE, CODEX, STAND_IN};
+use crate::session::{self, CLAUDE_CODE, CODEX, Failed, STAND_IN};
 use crate::{Options, locks, readiness};
 use contracts::{
     CLIENT, Failure, FieldProblem, Reply, Request, Response, harness_program, harness_program_file,
@@ -206,7 +206,7 @@ pub fn checked(options: &Options) -> Vec<(String, (&'static str, String))> {
         let location = harness_program(&options.state, &harness)?;
         let told = match (holds(options, Path::new(&location), &names, None), &names) {
             (Err(fault), _) => ("failed", fault),
-            // shortcut: the directory alone is verified, with no version, as the configuration that names the program
+            // shortcut: the directory alone is verified, with no login and no version, as the configuration that names the program
             // and the versions rests in the store of the engine; have the CLI hand it over once a location without its
             // program is met
             (Ok(_), Names::Added) => (
@@ -215,22 +215,30 @@ pub fn checked(options: &Options) -> Vec<(String, (&'static str, String))> {
                     "the directory {location} exists, and its program is tested when a session starts"
                 ),
             ),
-            (Ok(program), _) => match version(&harness, &names, program) {
-                // an end that cannot be confirmed is only told here too
-                Err(error) if sandbox::unresolved(&error).is_some() => {
-                    ("ok", format!("version unknown: {error}"))
-                }
-                Err(_) | Ok(None) => ("ok", "version unknown".into()),
-                Ok(Some(installed)) => sessions::built_in()
-                    .iter()
-                    .find(|built_in| built_in.name == harness)
-                    .and_then(|built_in| built_in.another_version(&installed))
-                    .map_or(("ok", installed), |warning| ("warning", warning)),
+            (Ok(program), _) => match session::harness(options, &harness, None) {
+                // a session would be told the same, and would not start
+                Err(Failed::Cut(fault, _) | Failed::Other(fault)) => ("failed", fault),
+                _ => versioned(&harness, &names, program),
             },
         };
         Some((harness, told))
     };
     harnesses.into_iter().filter_map(found).collect()
+}
+
+fn versioned(harness: &str, names: &Names, program: PathBuf) -> (&'static str, String) {
+    match version(harness, names, program) {
+        // an end that cannot be confirmed is only told here too
+        Err(error) if sandbox::unresolved(&error).is_some() => {
+            ("ok", format!("version unknown: {error}"))
+        }
+        Err(_) | Ok(None) => ("ok", "version unknown".into()),
+        Ok(Some(installed)) => sessions::built_in()
+            .iter()
+            .find(|built_in| built_in.name == harness)
+            .and_then(|built_in| built_in.another_version(&installed))
+            .map_or(("ok", installed), |warning| ("warning", warning)),
+    }
 }
 
 // What a harness answers to `--version`, in an isolated execution of its own with an empty home, no login and no
@@ -636,6 +644,10 @@ mod tests {
         fs::write(root.join("state/harness-programs/kilo.new"), "/opt").unwrap();
         fs::write(root.join("state/harness-programs/claude-code.new"), "/opt").unwrap();
         fs::remove_file(release.join("codex")).unwrap();
+        for harness in [sessions::opencode(), sessions::antigravity()] {
+            let home = options.owner_home.as_ref().unwrap();
+            fs::create_dir_all(home.join(&harness.login[0])).unwrap();
+        }
         // no file of the release can be started
         let version = || ("ok", "version unknown".to_string());
         let shown = release.display();

@@ -6,8 +6,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use contracts::{
     AskedFile, Bytes, EndRefused, EndRefusedEnd, EndRemoved, EndRemovedEnd, EndReport, EndWork,
-    FOLDER_LIMIT, Failure, MachineStop, PrepareReport, PrepareWork, PushBranch, PushReport,
-    ReadUnfinished, RepositoryCommit, UNRESOLVED_EXECUTION, UnfinishedReport,
+    FOLDER_LIMIT, Failure, HeldReport, HeldWork, MachineStop, PrepareReport, PrepareWork,
+    PushBranch, PushReport, ReadUnfinished, RepositoryCommit, UNRESOLVED_EXECUTION,
+    UnfinishedReport,
 };
 use repositories::{Fetched, Push, Pushed};
 use sandbox::Mediation;
@@ -278,8 +279,10 @@ fn pushed(options: &Options, order: &PushBranch) -> Result<Pushed, (&'static str
         .map(|work| (repositories::verification(&work, repository), work))
         .filter(|(verification, _)| verification.exists());
     let Some((verification, work)) = handed_over else {
+        // the engine tells it where the branch does not hold the commit either
         return Ok(Pushed::Rejected(format!(
-            "no commit of {repository} was handed over on this machine"
+            "nothing was pushed, since the recorded commit {} is lost: this machine does not have it, and it was never pushed before or its branch is gone or moved on",
+            order.commit
         )));
     };
     if !slug(&order.slug) || !branch(&order.branch) {
@@ -398,6 +401,47 @@ pub fn unfinished(options: &Options, order: &ReadUnfinished) -> UnfinishedReport
     })
 }
 
+// Each directory of a work with the filing and the last start that its files tell. It changes nothing and waits for no
+// order, so one that a cleanup removes meanwhile is left out.
+pub fn list(options: &Options) -> HeldReport {
+    match held_works(&options.state.join("works")) {
+        Ok(works) => HeldReport::Listed { works },
+        Err(description) => HeldReport::Refused {
+            failure: refusal(description),
+        },
+    }
+}
+
+fn held_works(works: &Path) -> Result<Vec<HeldWork>, String> {
+    let unread = |error: io::Error| format!("cannot read {}: {error}", works.display());
+    let entries = match fs::read_dir(works) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries.map_err(unread)?,
+    };
+    let mut held = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(unread)?;
+        let directory = entry.path();
+        let work = entry.file_name().to_string_lossy().into_owned();
+        if !directory.is_dir() || work.contains(".replaced-") {
+            continue;
+        }
+        let time = |file| -> Result<Option<u64>, String> {
+            let told = session::told_by(&directory.join(file))?;
+            Ok(told.and_then(|told| told.trim().parse().ok()))
+        };
+        let (filed_at, started) = (time(FILED)?, time(session::STARTED)?);
+        if directory.is_dir() {
+            held.push(HeldWork {
+                work: contracts::escaped(&work),
+                filed_at,
+                started,
+            });
+        }
+    }
+    Ok(held)
+}
+
 // git's answer to a token the hosting refused, with what the owner does about it
 fn login_said(cause: String) -> String {
     match cause.contains("Authentication failed") {
@@ -493,6 +537,7 @@ mod tests {
     use std::net::Shutdown;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
     use std::thread;
 
     use contracts::{PrepareWorkOrder, PushBranchOrder, ReadUnfinishedOrder, RepositoryToPrepare};
@@ -519,6 +564,15 @@ mod tests {
             repositories: Vec::new(),
             toolchains: Vec::new(),
             host_tools: Vec::new(),
+        }
+    }
+
+    // the report of a push for which nothing was handed over
+    fn lost(commit: &str) -> PushReport {
+        PushReport::Rejected {
+            reason: format!(
+                "nothing was pushed, since the recorded commit {commit} is lost: this machine does not have it, and it was never pushed before or its branch is gone or moved on"
+            ),
         }
     }
 
@@ -565,8 +619,7 @@ mod tests {
                 slug: "owner/api".into(),
                 branch: "factory/main/w1".into(),
             };
-            let reason = "no commit of api was handed over on this machine".into();
-            assert_eq!(push(&options, &handed), PushReport::Rejected { reason });
+            assert_eq!(push(&options, &handed), lost(&handed.commit));
             let ended = EndWork {
                 order: contracts::EndWorkOrder::EndWork,
                 work: "w1".into(),
@@ -712,6 +765,71 @@ mod tests {
         assert_eq!(files(&[7]), [""; 0], "of a session newer than a backup");
         fs::write(work.join("started"), "").unwrap();
         assert_eq!(files(&[7]), left, "whose session it was is not known");
+        fs::remove_dir_all(&options.state).unwrap();
+    }
+
+    #[test]
+    fn the_list_of_what_is_held_names_the_filing_and_the_last_start_of_each_work_and_changes_nothing()
+     {
+        let options = crate::tests::options("held-works");
+        let listed = || match list(&options) {
+            HeldReport::Listed { mut works } => {
+                works.sort_by(|one, other| one.work.cmp(&other.work));
+                works
+            }
+            refused => panic!("{refused:?}"),
+        };
+        assert_eq!(listed(), []);
+        assert!(!options.state.exists());
+
+        let works = options.state.join("works");
+        for (work, files) in [
+            ("w1", &[("filed", "7"), ("started", "9")][..]),
+            ("w2", &[("filed", "8")]),
+            ("w3", &[]),
+            ("w4", &[("filed", ""), ("started", "")]),
+            ("w1.replaced-20261201T101500Z", &[("filed", "6")]),
+        ] {
+            fs::create_dir_all(works.join(work)).unwrap();
+            for (file, told) in files {
+                fs::write(works.join(work).join(file), told).unwrap();
+            }
+        }
+        fs::write(works.join("w5"), "no directory\n").unwrap();
+        let before = listing(&works);
+        // as an order that runs for hours holds it
+        let held_by_a_session = locks::lock(&works.join("w1"));
+        thread::scope(|scope| {
+            let ((says, heard), options) = (mpsc::channel(), &options);
+            scope.spawn(move || says.send(list(options)));
+            let answer = heard.recv_timeout(Duration::from_secs(10));
+            drop(held_by_a_session);
+            assert!(answer.is_ok(), "the list waits for the session");
+        });
+        let held = |work: &str, filed_at, started| HeldWork {
+            work: work.into(),
+            filed_at,
+            started,
+        };
+        assert_eq!(
+            listed(),
+            [
+                held("w1", Some(7), Some(9)),
+                held("w2", Some(8), None),
+                held("w3", None, None),
+                held("w4", None, None),
+            ]
+        );
+        assert_eq!(listing(&works), before);
+
+        // what cannot be read is no work without a filing
+        fs::create_dir(works.join("w3/filed")).unwrap();
+        let HeldReport::Refused { failure } = list(&options) else {
+            panic!("a list without what could not be read");
+        };
+        let unread = works.join("w3/filed").display().to_string();
+        let told = format!("cannot read {unread}: Is a directory (os error 21)");
+        assert_eq!(failure.description, told);
         fs::remove_dir_all(&options.state).unwrap();
     }
 
@@ -1097,12 +1215,7 @@ mod tests {
                 },
             )
         };
-        assert_eq!(
-            pushed("c++"),
-            PushReport::Rejected {
-                reason: "no commit of c++ was handed over on this machine".into()
-            }
-        );
+        assert_eq!(pushed("c++"), lost(&"0".repeat(40)));
         for name in ["", "..", "web/api", "api\n"] {
             assert!(
                 matches!(pushed(name), PushReport::Refused { .. }),

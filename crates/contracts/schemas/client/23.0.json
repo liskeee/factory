@@ -1200,7 +1200,7 @@
       ]
     },
     "ReceiptView": {
-      "description": "A command with the fields of its receipt as in the reply `receipt`. A command that the engine never accepted has no `state`, and of the others it has what its client kept.",
+      "description": "A command with the fields of its receipt as in the reply `receipt`. A command has no `state` where the engine never accepted it, or where a restored store does not know it: that one may have been carried out, and its `retry_safe` is false. Of the other fields such a command has what its client kept.",
       "type": "object",
       "properties": {
         "identity": { "type": "string" },

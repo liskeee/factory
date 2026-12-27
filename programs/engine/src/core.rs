@@ -26,8 +26,8 @@ use crate::views;
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
 // how long a work whose step failed with no session started, or whose cleanup the store refused to record, waits at
 // most for the next try, as one does whose files the executor has not removed: doubled at each failure in a row
-const FIRST_WAIT: Duration = Duration::from_secs(1);
-const LONGEST_WAIT: Duration = Duration::from_secs(30);
+pub const FIRST_WAIT: Duration = Duration::from_secs(1);
+pub const LONGEST_WAIT: Duration = Duration::from_secs(30);
 // how long the engine waits at most before it reads the clock again while a harness is limited: the limit passes at a time
 // of that clock, which runs on while the machine sleeps
 const READ_CLOCK: Duration = Duration::from_secs(60);
@@ -124,6 +124,8 @@ pub struct Core {
     // arrives with such an identity later is refused. An engine that ends takes with it every connection on which one
     // may still come.
     called_unknown: BTreeSet<String>,
+    // what is newer than the restored backup, by the one who was asked for it, as the looks tell
+    pub findings: BTreeMap<Option<String>, Vec<String>>,
 }
 
 impl Core {
@@ -159,6 +161,7 @@ impl Core {
             running_total,
             budget,
             called_unknown: BTreeSet::new(),
+            findings: BTreeMap::new(),
         })
     }
 
@@ -166,7 +169,7 @@ impl Core {
         self.stopping.store(true, Ordering::SeqCst);
     }
 
-    fn stops(&self) -> bool {
+    pub fn stops(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
     }
 
@@ -232,14 +235,21 @@ impl Core {
     }
 
     // Carries out a command that changes the store and keeps its receipt, or answers one that came before from its
-    // receipt. `lines` is the checksum of its lines.
-    pub fn carry_out(&mut self, identity: &str, lines: &Sha256, request: Request) -> Response {
-        commanded(self.receive(identity, lines, request))
+    // receipt. `lines` is the checksum of its lines, and `sent_at` the time at which its client made it.
+    pub fn carry_out(
+        &mut self,
+        identity: &str,
+        sent_at: &str,
+        lines: &Sha256,
+        request: Request,
+    ) -> Response {
+        commanded(self.receive(identity, sent_at, lines, request))
     }
 
     fn receive(
         &mut self,
         identity: &str,
+        sent_at: &str,
         lines: &Sha256,
         request: Request,
     ) -> Result<Reply, Refusal> {
@@ -260,6 +270,15 @@ impl Core {
                     contracts::utc(*at)
                 ),
             ));
+        }
+        if let Some(restored) = views::restored_after(&state, Some(sent_at)) {
+            return Err(Refusal::Problems(vec![Problem {
+                code: "before-restore",
+                field: Some("sent_at"),
+                description: format!(
+                    "the command `{identity}` was made at {sent_at}, before the store was restored from a backup at {restored}, and may have been carried out then; give it again as a new command if it is still to be done"
+                ),
+            }]));
         }
         if self.called_unknown.contains(identity) {
             return Err(refused_identity(
@@ -300,9 +319,8 @@ impl Core {
         answered
     }
 
-    // the number of the last record
-    pub fn last_record(&self) -> Result<u64, Refusal> {
-        Ok(self.factory.state()?.record)
+    pub fn state(&self) -> Result<State, Refusal> {
+        self.factory.state()
     }
 
     // Records what became of a backup that was made up to the time `at`, or why there is none, and answers its command.
@@ -1103,14 +1121,22 @@ impl Core {
                 factory.set_harness_class(&harness, &class, entry)?;
                 Reply::Done
             }
-            // shortcut: the engine does nothing with the time that a command or a lookup carries, until a restored store
-            // refuses the commands from before its restore
-            Request::ShowReceipt { identity, .. } => {
+            Request::ShowReceipt { identity, sent_at } => {
                 let state = factory.state()?;
                 let Some((at, receipt)) = state.receipts.get(&identity) else {
-                    let told = format!("the engine has no command `{identity}`");
+                    let mut told = format!("the engine has no command `{identity}`");
+                    let restored = views::restored_after(&state, sent_at.as_deref());
+                    if let Some(at) = &restored {
+                        told += &format!(
+                            ", but its store was restored from a backup at {at} and does not know what was carried out before that"
+                        );
+                    }
                     self.called_unknown.insert(identity);
-                    return Err(refused_identity("unknown-command", told));
+                    return Err(Refusal::Problems(vec![Problem {
+                        code: "unknown-command",
+                        field: Some(restored.map_or("identity", |_| "sent_at")),
+                        description: told,
+                    }]));
                 };
                 views::receipt_view(*at, receipt)
             }
@@ -1136,7 +1162,7 @@ impl Core {
                     suspended: Some(state.suspended),
                     store_bytes: None,
                     last_backup: state.last_backup,
-                    findings: Some(Vec::new()),
+                    findings: Some(self.findings.values().flatten().cloned().collect()),
                 }
             }
             // The server makes the file once this record stands, with the core free, and `end_backup` ends the command.
@@ -1188,7 +1214,7 @@ pub fn commanded(answered: Result<Reply, Refusal>) -> Response {
     if let Response::Refused(refusal) = &mut response {
         refusal.state = match refusal.code.as_str() {
             // neither left a receipt of this command
-            "identity-reused" | "unknown-command" => None,
+            "identity-reused" | "unknown-command" | "before-restore" => None,
             // a record that failed may be in the store all the same
             "store-failed" => Some("uncertain".into()),
             _ => Some("failed".into()),
@@ -1293,10 +1319,12 @@ pub fn failure(refusal: Refusal) -> Failure {
                 .map(|problem| problem.description.as_str())
                 .collect::<Vec<_>>()
                 .join("; "),
-            // the engine never took such a command, or it left nothing of it
+            // the engine never took such a command, or it left nothing of it; of one that was made before a restore,
+            // which its time tells, it does not know that
             retry_safe: matches!(
                 &problems[..],
                 [only] if ["unknown-command", "engine-stopping", "backup-failed"].contains(&only.code)
+                    && only.field != Some("sent_at")
             ),
             problems: problems
                 .into_iter()
@@ -1517,14 +1545,16 @@ mod tests {
     }
 
     fn carry_out(core: &mut Core, identity: &str, request: Request) -> Response {
-        let (identity, sent_at) = (Some(identity.to_string()), None);
+        let sent_at = "2026-12-01T10:15:00Z";
+        let (identity, sent_at) = (Some(identity.to_string()), Some(sent_at.to_string()));
         let mut sent = SentRequest {
             identity,
             sent_at,
             request,
         };
         let lines = checksum(&mut sent);
-        core.carry_out(&sent.identity.unwrap(), &lines, sent.request)
+        let [identity, sent_at] = [sent.identity, sent.sent_at].map(Option::unwrap);
+        core.carry_out(&identity, &sent_at, &lines, sent.request)
     }
 
     fn code(response: Response) -> String {

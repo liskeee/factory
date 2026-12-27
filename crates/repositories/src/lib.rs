@@ -140,10 +140,19 @@ impl WorkClone {
                 )
             })?;
             if fetched.ended.exit != Exit::Code(0) {
-                return Err(io::Error::other(format!(
-                    "neither the mirror nor the verification repository gave the recorded commit {commit}: {}",
-                    String::from_utf8_lossy(&fetched.stderr).trim()
-                )));
+                // Each recorded commit was handed over there. One that holds objects and does not give the commit is
+                // damaged, for which Git has the same words, and may still have it.
+                let objects = vec![self.verification.join("objects")];
+                let holds_nothing = !files(objects).any(|(_, found)| found.is_file());
+                return Err(io::Error::other(match holds_nothing {
+                    true => format!(
+                        "the recorded commit {commit} is lost: neither the hosting nor this machine has it, so it was never pushed or its branch is gone"
+                    ),
+                    false => format!(
+                        "neither the mirror nor the verification repository gave the recorded commit {commit}: {}",
+                        String::from_utf8_lossy(&fetched.stderr).trim()
+                    ),
+                }));
             }
         }
         Ok(draft)
@@ -1263,6 +1272,62 @@ mod tests {
         fs::write(verification.join("HEAD"), "").unwrap();
         assert_eq!(handed_back(), Handed::Descends(base.clone()));
         host_git(&verification, &["cat-file", "-e", &built]).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_commit_is_lost_where_nothing_was_handed_over_and_not_where_what_was_is_damaged() {
+        let Some(root) = root("verification-lost") else {
+            return;
+        };
+        let origin = origin(&root);
+        let clone = clone_of(&origin, &root);
+        let base = base_head(&origin, "main", LIMIT).unwrap().unwrap();
+        clone.put_back("factory/w1", &base).unwrap();
+        fs::write(clone.path().join("readme.md"), "built\n").unwrap();
+        commit_all(clone.path(), "build");
+        let built = clone.branch_commit("factory/w1").unwrap();
+        let handed = clone.handed_back("factory/w1", &base).unwrap();
+        assert_eq!(handed, Handed::Descends(built.clone()));
+        let verification = verification(&root.join("work"), "api");
+        host_git(&verification, &["repack", "-a", "-d", "--quiet"]).unwrap();
+        let packs = verification.join("objects/pack");
+        let index = fs::read_dir(&packs)
+            .unwrap()
+            .map(|entry| entry.unwrap().path());
+        let mut index = index.filter(|path| path.extension().is_some_and(|kind| kind == "idx"));
+        let index = index.next().unwrap();
+
+        let refused = || clone.draft(&built).map(drop).unwrap_err().to_string();
+        // Git says of one that is gone no more than of a commit that never was there
+        let whole = fs::read(&index).unwrap();
+        for damaged in [Some(&whole[..100]), None] {
+            fs::remove_file(&index).unwrap();
+            if let Some(cut) = damaged {
+                fs::write(&index, cut).unwrap();
+            }
+            let told = refused();
+            let kept = format!(
+                "neither the mirror nor the verification repository gave the recorded commit {built}: "
+            );
+            assert!(told.starts_with(&kept), "{told}");
+            assert!(
+                told.contains("not our ref") && !told.contains("lost"),
+                "{told}"
+            );
+            fs::write(&index, &whole).unwrap();
+            clone.draft(&built).unwrap();
+        }
+
+        let lost = format!(
+            "the recorded commit {built} is lost: neither the hosting nor this machine has it, so it was never pushed or its branch is gone"
+        );
+        fs::remove_dir_all(&verification).unwrap();
+        // the first look leaves an empty repository there
+        for _ in 0..2 {
+            let told = refused();
+            assert_eq!(told, lost);
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

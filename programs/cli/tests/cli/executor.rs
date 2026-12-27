@@ -3876,6 +3876,35 @@ printf 'Fix the alert\n' > "$folder/steps/pull-request/api.md"
 printf '{"verdict":"passed"}' > "$result"
 "#;
 
+#[test]
+fn a_session_whose_recorded_commit_is_nowhere_ends_its_step_with_a_sentence_that_says_so() {
+    let Some(mut factory) = Factory::start_processes("executor-lost-commit") else {
+        return;
+    };
+    set_up(&factory);
+    let flow = "flow quick\nrounds 1\nsession Build class=standard\nconsent Approve back=Build\n";
+    factory.write("quick.flow", flow);
+    factory.ok(&["flow", "add", "quick.flow"]);
+    scene(&factory, 1, COMMITTED);
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "quick", "--wait"];
+    filing.extend(["--harness", "stand-in", "--repository", "api", "Fix it."]);
+    let shown = factory.exits(10, &filing);
+    let commit = shown.split_once("recorded commit: api ").unwrap().1;
+    let commit = commit.lines().next().unwrap();
+
+    factory.note("The machine is a new one: it has a mirror of the hosting, and what w1 handed over and never pushed is gone.");
+    factory.kill("factory-executor");
+    fs::remove_dir_all(factory.path("state/factory/works/w1")).unwrap();
+    factory.start_again("factory-executor");
+    let again = ["consent", "w1", "fail", "--remark", "Again.", "--wait"];
+    let shown = factory.exits(11, &again);
+    let told = format!(
+        "fresh starts: repository api: the recorded commit {commit} is lost: neither the hosting nor this machine has it, so it was never pushed or its branch is gone"
+    );
+    let stop = shown.lines().find(|line| line.starts_with("status: "));
+    assert!(stop.unwrap().contains(&told), "{shown}");
+}
+
 fn file_fix_work(factory: &Factory, request: &str) -> Run {
     factory.run(&[
         "work",

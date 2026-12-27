@@ -127,6 +127,18 @@ fn cleanup_left(cleanup: &Cleanup, asked_again: Option<&str>) -> Vec<String> {
     files.chain(cleanup.left.iter().cloned()).collect()
 }
 
+// The time of the restore of this store, where a command of this time was made before it, or where none tells when it was
+// made: the replaced store may have carried it out.
+// shortcut: where the clock was ahead at the restore and was put right since, every new command counts as one from before
+// it until that time has passed, or the backup is restored again; keep the clock of the restore apart once an owner meets it
+pub fn restored_after(state: &State, sent_at: Option<&str>) -> Option<String> {
+    let (at, _) = state.restored.as_ref()?;
+    let restored = utc(*at);
+    // both are text of one form
+    let since = sent_at.is_some_and(|sent_at| *sent_at >= *restored);
+    (!since).then_some(restored)
+}
+
 pub fn receipt_view(at: u64, receipt: &Receipt) -> Reply {
     let failure = receipt.failure.clone();
     Reply::Receipt {

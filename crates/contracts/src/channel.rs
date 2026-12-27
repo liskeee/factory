@@ -1454,7 +1454,13 @@ mod tests {
             places.sort();
             (kind, places)
         };
-        for kind in ["prepare-work", "push-branch", "end-work", "read-unfinished"] {
+        for kind in [
+            "prepare-work",
+            "push-branch",
+            "end-work",
+            "read-unfinished",
+            "list-works",
+        ] {
             let line = format!("{{\"order\":\"{kind}\",\"work\":7,\"force\":1}}\n");
             let (named, places) = refused(&line);
             assert_eq!(named.as_deref(), Some(kind));

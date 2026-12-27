@@ -93,7 +93,8 @@ pub fn view(receipt: &Reply) -> ReceiptView {
     serde_json::from_value(fields).expect("an entry has each field of a receipt")
 }
 
-// The receipt of a command. It is `unknown-command` where the engine never accepted it, nor will.
+// The receipt of a command. It is `unknown-command` where the engine never accepted it, nor will, or where a restored
+// store does not know it.
 fn look_up(instance: &Instance, kept: &ReceiptView) -> Result<Reply, RequestRefusal> {
     let request = Request::ShowReceipt {
         identity: kept.identity.clone(),
@@ -109,7 +110,7 @@ fn is_unknown(refusal: &RequestRefusal) -> bool {
     refusal.code == "unknown-command"
 }
 
-// Whether nothing is left to learn of a command. The engine never accepted one with no state.
+// Whether nothing is left to learn of a command. The engine does not know one with no state.
 fn is_over(state: Option<&str>) -> bool {
     matches!(state, None | Some("completed" | "failed"))
 }
@@ -163,7 +164,7 @@ pub fn list(instance: &Instance) -> Result<Vec<ReceiptView>, RequestRefusal> {
                     ..view(&receipt)
                 };
             }
-            Err(refusal) if is_unknown(&refusal) => {}
+            Err(refusal) if is_unknown(&refusal) => command.retry_safe = refusal.retry_safe,
             Err(refusal) => return Err(refusal),
         }
     }
