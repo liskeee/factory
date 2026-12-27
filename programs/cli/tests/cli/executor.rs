@@ -862,7 +862,7 @@ fn a_work_goes_on_from_its_recorded_commit_where_its_clone_is_broken_and_its_bas
     let log = read(&factory.path("factory-executor.log"));
     for told in [
         "w1 Note visit 1: the clone of api gets a new repository: it held none",
-        "w1 Note visit 2: the clone of api is made anew: git checkout ",
+        "w1 Note visit 2: the clone of api is made anew: git clean ",
     ] {
         assert!(log.contains(told), "{told} in {log}");
     }

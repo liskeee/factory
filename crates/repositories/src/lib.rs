@@ -188,11 +188,14 @@ impl WorkClone {
         if listed.map_or(true, |files| files.lines().any(marked)) {
             self.git(Access::Write, &["read-tree", "--empty"])?;
         }
+        // The checkout and the clean go by the rules that they find in the files. Those of the dropped session go first, or
+        // files come out converted, and what its `.gitignore` named stays once that file is gone.
+        self.remove_untracked(&[":(glob)**/.gitattributes", ":(glob)**/.gitignore"])?;
         let checkout = ["checkout", "--quiet", "--force", "-B", branch, &commit];
         self.git(Access::Write, &checkout)?;
         // after the checkout, since it makes a stash of the changes that a merge had put aside
         self.git(Access::Write, &["stash", "clear"])?;
-        self.remove_untracked()?;
+        self.remove_untracked(&[])?;
         // a handover takes the whole history, of which the checkout reads the last commit alone, and that of the base
         // where the session merged it
         // shortcut: a file of an older commit is looked for and not read, so a damaged one still refuses each handover;
@@ -216,7 +219,7 @@ impl WorkClone {
             Access::Write,
             &["checkout", "--quiet", "--force", "--detach", &commit],
         )?;
-        self.remove_untracked()
+        self.remove_untracked(&[])
     }
 
     pub fn handed_back(&self, branch: &str, start: &str) -> io::Result<Handed> {
@@ -342,13 +345,12 @@ impl WorkClone {
         self.git(Access::WriteFromOrigin, &arguments).map(|_| ())
     }
 
-    fn remove_untracked(&self) -> io::Result<()> {
+    // removes what is untracked and not ignored, at these paths alone where any are named
+    fn remove_untracked(&self, paths: &[&str]) -> io::Result<()> {
         // forced twice, since once leaves a directory that is a repository of its own
-        self.git(
-            Access::Write,
-            &["clean", "--quiet", "-d", "--force", "--force"],
-        )
-        .map(|_| ())
+        let clean = ["clean", "--quiet", "-d", "--force", "--force", "--"];
+        self.git(Access::Write, &[&clean[..], paths].concat())
+            .map(|_| ())
     }
 
     fn git(&self, access: Access, arguments: &[&str]) -> io::Result<String> {
@@ -1051,6 +1053,17 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    const UNTRACKED: [&str; 3] = ["status", "--short", "--untracked-files=all"];
+
+    // What a session adds to the rules of Git, with a file that they ignore.
+    fn add_rules(clone: &Path) {
+        let package = clone.join("apps/web");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join(".gitignore"), "local\n").unwrap();
+        fs::write(package.join("local"), "left\n").unwrap();
+        fs::write(clone.join(".gitattributes"), "* text eol=crlf\n").unwrap();
+    }
+
     #[test]
     fn what_a_dropped_session_had_in_progress_ends_with_the_put_back_and_brings_nothing_back() {
         let Some(root) = root("in-progress") else {
@@ -1097,6 +1110,14 @@ mod tests {
             assert_eq!(clone.branch_commit("factory/w1").unwrap(), start);
         }
 
+        let readme = || fs::read_to_string(clone.path().join("readme.md")).unwrap();
+        let recorded = readme();
+        git(&["reset", "--quiet", "--hard", &two]).unwrap();
+        add_rules(clone.path());
+        clone.put_back("factory/w1", &start).unwrap();
+        assert_eq!(git(&UNTRACKED).unwrap(), "");
+        assert_eq!(readme(), recorded, "a rule that is gone converted it");
+
         // a session may leave a link in such a place, and in that of the whole Git directory
         let outside = root.join("outside");
         fs::create_dir_all(outside.join("rebase-merge")).unwrap();
@@ -1133,6 +1154,7 @@ mod tests {
             let files = git(&["ls-files", "-v"]).unwrap();
             assert!(files.lines().all(|file| file.starts_with("H ")), "{files}");
             assert!(git(&["sparse-checkout", "list"]).is_err(), "still sparse");
+            assert_eq!(git(&UNTRACKED).unwrap(), "");
         };
         put_back();
         // a session may leave a link to the patterns of another repository
@@ -1154,6 +1176,7 @@ mod tests {
             hide();
             // Git checks out no other content over a change that is hidden from it
             fs::write(&guide, "committed\n").unwrap();
+            add_rules(clone.path());
             commit_all(clone.path(), "committed");
             hide();
         }
