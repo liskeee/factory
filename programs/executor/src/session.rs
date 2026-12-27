@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use contracts::{
-    FILE_LIMIT, FOLDER_LIMIT, Failure, FolderFile, LimitWindow, Progress, RepositoryCommit,
-    SessionCause, SessionOrder, SessionReport, SessionStart, SessionUsage, write_message,
+    Bytes, FILE_LIMIT, FOLDER_LIMIT, Failure, LimitWindow, RepositoryCommit, RunSession, SentFile,
+    SessionCause, SessionReport, SessionStart, SessionUsage, send_message,
 };
 use repositories::{Handed, WorkClone};
 use rustix::io::Errno;
@@ -100,7 +100,8 @@ pub struct EngineWatch {
 type Sent = (u64, Instant);
 type ToEngine = (UnixStream, Option<Sent>);
 
-// Whether the engine closed its half of the connection of an order, on which it sends nothing after the order.
+// Whether the engine closed its half of the connection of an order, on which it sends nothing after the contents of the
+// order.
 pub fn given_up(connection: &UnixStream) -> bool {
     let read = rustix::net::recv(connection, &mut [0; 1][..], RecvFlags::DONTWAIT);
     !matches!(read, Err(Errno::AGAIN))
@@ -151,7 +152,7 @@ impl EngineWatch {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let now = Instant::now();
         if due(progress.1, tokens, now)
-            && write_message(&mut progress.0, &Progress { tokens }).is_ok()
+            && send_message(&mut progress.0, SessionReport::Progress { tokens }).is_ok()
         {
             progress.1 = Some((tokens, now));
         }
@@ -174,7 +175,7 @@ fn due(last: Option<Sent>, tokens: u64, now: Instant) -> bool {
     last.is_none_or(|(sent, at)| sent != tokens && now.duration_since(at) >= PROGRESS)
 }
 
-pub fn run(options: &Options, order: &SessionOrder, engine: &EngineWatch) -> SessionReport {
+pub fn run(options: &Options, order: &RunSession, engine: &EngineWatch) -> SessionReport {
     match run_session(options, order, engine) {
         Ok(report) => report,
         // a known reason, as when the role is lost during a session, so the step starts fresh
@@ -291,7 +292,7 @@ impl Harness<'_> {
 const NO_HOME: &str = "HOME names no home directory to find the login of a harness in";
 
 // The model of an order for a harness whose adapter starts no session on a default one.
-fn model(order: &SessionOrder) -> Result<&str, String> {
+fn model(order: &RunSession) -> Result<&str, String> {
     let named = order.model.as_deref();
     named.ok_or_else(|| format!("the order names no model for the harness {}", order.harness))
 }
@@ -530,7 +531,7 @@ pub fn left_by(root: &Path, sessions: &[u64]) -> bool {
 
 fn run_session(
     options: &Options,
-    order: &SessionOrder,
+    order: &RunSession,
     engine: &EngineWatch,
 ) -> Result<SessionReport, Failed> {
     if !crate::operation::branch(&order.branch) {
@@ -667,7 +668,7 @@ fn run_session(
     }
     let interrupted = match &order.start {
         SessionStart::First => None,
-        SessionStart::Fresh { interrupted } => Some(interrupted.as_str()),
+        SessionStart::Fresh(interrupted) => Some(interrupted.as_str()),
     };
     let message = FirstMessage {
         work: &order.work,
@@ -872,7 +873,7 @@ fn usage(session: &mut dyn HarnessSession) -> SessionUsage {
 
 struct Supervised<'a> {
     session: &'a mut dyn HarnessSession,
-    order: &'a SessionOrder,
+    order: &'a RunSession,
     layout: &'a Layout,
     clones: &'a [HeldClone],
     identity: &'a (String, String),
@@ -987,7 +988,7 @@ impl Supervised<'_> {
         };
         Ok(match commits(self.order, self.clones, self.identity)? {
             Commits::Descending(commits) => SessionReport::HandedOver {
-                result,
+                result: Bytes(result),
                 files,
                 removed,
                 commits,
@@ -1192,7 +1193,7 @@ enum Commits {
 }
 
 fn commits(
-    order: &SessionOrder,
+    order: &RunSession,
     clones: &[HeldClone],
     identity: &(String, String),
 ) -> Result<Commits, Failed> {
@@ -1231,7 +1232,7 @@ fn commits(
 // The mirrors were refreshed by the preparation the engine ordered just before the session.
 fn prepare_clones(
     options: &Options,
-    order: &SessionOrder,
+    order: &RunSession,
     places: &Path,
     kept: bool,
 ) -> Result<Vec<HeldClone>, Failed> {
@@ -1352,11 +1353,11 @@ fn prepare_clones(
     Ok(clones)
 }
 
-fn write_inputs(inputs: &Path, order: &SessionOrder) -> Result<Vec<PathBuf>, String> {
-    let standing_answers = FolderFile {
-        path: "standing-answers.md".into(),
-        content: order.standing_answers.clone().into_bytes(),
-    };
+fn write_inputs(inputs: &Path, order: &RunSession) -> Result<Vec<PathBuf>, String> {
+    let standing_answers = SentFile::new(
+        "standing-answers.md".into(),
+        order.standing_answers.clone().into_bytes(),
+    );
     let files = std::iter::once((Path::new(""), &standing_answers))
         .chain(
             order
@@ -1375,7 +1376,7 @@ fn write_inputs(inputs: &Path, order: &SessionOrder) -> Result<Vec<PathBuf>, Str
 
 fn replace<'a>(
     directory: &Path,
-    files: impl Iterator<Item = (&'a Path, &'a FolderFile)>,
+    files: impl Iterator<Item = (&'a Path, &'a SentFile)>,
 ) -> Result<Vec<PathBuf>, String> {
     fresh_directory(directory)?;
     write_files(directory, files)
@@ -1383,7 +1384,7 @@ fn replace<'a>(
 
 fn write_files<'a>(
     directory: &Path,
-    files: impl Iterator<Item = (&'a Path, &'a FolderFile)>,
+    files: impl Iterator<Item = (&'a Path, &'a SentFile)>,
 ) -> Result<Vec<PathBuf>, String> {
     let mut written = Vec::new();
     for (prefix, file) in files {
@@ -1431,12 +1432,12 @@ fn remove_file(path: &Path) -> Result<(), String> {
     }
 }
 
-type Handover = (Vec<u8>, Vec<FolderFile>, Vec<String>);
+type Handover = (Vec<u8>, Vec<SentFile>, Vec<String>);
 
 // The result, the files of steps that changed and those of the order the session deleted.
 fn handed_back(
     layout: &Layout,
-    sent: &[FolderFile],
+    sent: &[SentFile],
     asked: Option<Vec<u8>>,
 ) -> Result<Handover, (Fault, String)> {
     let size = |problem: String| (Fault::Size, problem);
@@ -1489,7 +1490,7 @@ fn handed_back(
             )));
         }
         if sent.get(path.as_str()) != Some(&content.as_slice()) {
-            changed.push(FolderFile { path, content });
+            changed.push(SentFile::new(path, content));
         }
     }
     Ok((result, changed, removed))
@@ -1893,7 +1894,7 @@ exit 1
             work.join("repositories/api"),
             work.join("verification/api.git"),
         );
-        let prepare = |order: &SessionOrder, kept| {
+        let prepare = |order: &RunSession, kept| {
             prepare_clones(&options, order, &work.join("repositories"), kept)
         };
         let commit = |content: &str| {
@@ -2198,8 +2199,11 @@ exit 1
         .run();
         assert!(matches!(report, Ok(SessionReport::HandedOver { .. })));
         assert_eq!(session.0, [], "it was ended in the middle of its turn");
-        let told: Progress = contracts::read_message(&mut io::BufReader::new(engine)).unwrap();
-        assert_eq!(told.tokens, 1, "the total was told only as the turn ended");
+        let told: SessionReport =
+            contracts::receive_message(&contracts::MACHINE, &mut io::BufReader::new(engine))
+                .unwrap();
+        let first = SessionReport::Progress { tokens: 1 };
+        assert_eq!(told, first, "the total was told only as the turn ended");
         fs::remove_dir_all(&root).unwrap();
     }
 

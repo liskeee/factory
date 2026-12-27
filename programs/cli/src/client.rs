@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use contracts::{
-    CLIENT, Failure, Instance, Reply, Request, Response, receive_response, send_request,
+    CLIENT, Failure, Instance, Reply, Request, Response, receive_message, send_message,
 };
 
 pub fn local(description: String) -> Failure {
@@ -50,10 +50,10 @@ pub fn exchange(
     let own = CLIENT.hello("factory", env!("CARGO_PKG_VERSION"));
     let (mut reader, mut writer) = contracts::connect(&channel, peer, &CLIENT, &own)?;
     let view = changes_nothing(&request);
-    if let Err(error) = send_request(&mut writer, request) {
+    if let Err(error) = send_message(&mut writer, request) {
         return Err(unsent(&error, view, &mut reader, &writer));
     }
-    match receive_response(&mut reader).map_err(|error| lost(&error, view))? {
+    match receive_message(&CLIENT, &mut reader).map_err(|error| lost(&error, view))? {
         Response::Ok(reply) => Ok((reply, reader)),
         Response::Refused(failure) => Err(failure),
     }
@@ -138,7 +138,7 @@ fn unsent(
     // A peer that refuses the request does not take the rest of it, and its answer may be here. One that still waits
     // for the rest reads the end and answers too.
     let _ = writer.shutdown(Shutdown::Write);
-    match receive_response(reader) {
+    match receive_message(&CLIENT, reader) {
         Ok(Response::Refused(failure)) => failure,
         _ => lost(error, view),
     }

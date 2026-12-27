@@ -1972,6 +1972,63 @@ exit 4
     assert_eq!(scene_file(&factory, "sessions").trim(), "3");
 }
 
+#[test]
+fn a_session_gets_fifty_files_and_its_skills_each_with_its_content_and_still_ends_with_its_engine()
+{
+    let Some(mut factory) = Factory::start_processes("executor-fifty-files") else {
+        return;
+    };
+    set_up(&factory);
+    let flow = "flow many\nrounds 3\nsession Write class=fast\nsession Check class=fast skill=fix skills=review\n";
+    factory.write("many.flow", flow);
+    factory.ok(&["flow", "add", "many.flow"]);
+    factory.add_skills(&["fix", "review"]);
+    // contents of one length, which nothing but the order of their lines pairs with their files
+    let write =
+        r#"for i in $(seq 10 59); do printf 'content of %s' "$i" > "$folder/steps/$i.md"; done"#;
+    scene(&factory, 1, &format!("{write}\n{PASSED}"));
+    let check = r##"for i in $(seq 10 59); do [ "$(cat "$folder/steps/$i.md")" = "content of $i" ]; done
+for skill in fix review; do [ "$(cat "/factory/skills/$skill/SKILL.md")" = "# $skill" ]; done
+grep -q 'Read fifty files' "$folder/factory/request.md"
+"##;
+    scene(&factory, 2, &format!("{check}{HELD}"));
+    scene(&factory, 3, &format!("{check}{PASSED}"));
+
+    factory.note("The first step leaves fifty files, and the session of the next one finds each of them and both skills.");
+    factory.ok(&[
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "many",
+        "--harness",
+        "stand-in",
+        "--repository",
+        "api",
+        "Read fifty files.",
+    ]);
+    wait_for_file(&factory, "2.ready");
+
+    factory.note("The engine is killed during that session, which ends, and the step starts fresh with the same files.");
+    factory.kill("factory-engine");
+    factory.start_again("factory-engine");
+    let show = show_work_until(&factory, "w1", "Check visit 1: passed");
+    assert!(
+        show.contains(
+            "Check visit 1: a session did not finish: the engine stopped during the session; "
+        ),
+        "{show}"
+    );
+    assert_eq!(scene_file(&factory, "sessions").trim(), "3");
+    // a session that lives on goes on now
+    factory.write("scenes/go", "");
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        !factory.path("scenes/2.after").exists(),
+        "the session outlived its engine"
+    );
+}
+
 // An executor whose `git` runs a scene of the test first: `scenes/prepare-<n>.sh` as the executor prepares the n-th
 // start of a session and `scenes/order-<n>.sh` as it takes its order. It reads the commit identity of the machine at
 // both, and a start that failed is followed at once by the next, which leaves the test no time to act in between.

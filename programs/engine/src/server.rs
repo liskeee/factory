@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use contracts::{
     Bytes, CLIENT, Failure, FileView, Instance, Reply, Request, Response, receive_request,
-    send_response,
+    send_message,
 };
 use workflow::{Factory, Machine, Problem, Refusal, UnfinishedFiles};
 
@@ -250,7 +250,7 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
             Response::Refused(failure)
         }
     };
-    let written = send_response(&mut writer, response);
+    let written = send_message(&mut writer, response);
     lock(&shared.core).answering -= 1;
     shared.answered.notify_all();
     if stop {

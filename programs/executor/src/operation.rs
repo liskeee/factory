@@ -4,9 +4,9 @@ use std::process::{Command, Output};
 use std::time::Duration;
 
 use contracts::{
-    EndOrder, EndReport, FOLDER_LIMIT, Failure, FolderFile, MachineStop, PrepareOrder,
-    PrepareReport, PushOrder, PushReport, RepositoryCommit, UNRESOLVED_EXECUTION, UnfinishedOrder,
-    UnfinishedReport,
+    AskedFile, Bytes, EndRefused, EndRefusedEnd, EndRemoved, EndRemovedEnd, EndReport, EndWork,
+    FOLDER_LIMIT, Failure, MachineStop, PrepareReport, PrepareWork, PushBranch, PushReport,
+    ReadUnfinished, RepositoryCommit, UNRESOLVED_EXECUTION, UnfinishedReport,
 };
 use repositories::{Fetched, Push, Pushed};
 use sandbox::Mediation;
@@ -50,7 +50,7 @@ pub fn gh_auth_token(limit: Duration) -> io::Result<Output> {
 
 // The checks of the harness and of the machine before a session of the work, with the installs it needs, then the
 // refresh of its mirrors. Once the engine is gone no install goes on and no further mirror is refreshed.
-pub fn prepare(options: &Options, order: &PrepareOrder, engine: &EngineWatch) -> PrepareReport {
+pub fn prepare(options: &Options, order: &PrepareWork, engine: &EngineWatch) -> PrepareReport {
     let harness = match session::harness(options, &order.harness, order.configuration.as_deref()) {
         Ok(harness) => harness,
         Err(Failed::Cut(reason, _)) => return PrepareReport::Held { reason },
@@ -105,7 +105,7 @@ type Heads = Result<Vec<RepositoryCommit>, PrepareReport>;
 
 fn heads(
     options: &Options,
-    order: &PrepareOrder,
+    order: &PrepareWork,
     engine: &EngineWatch,
 ) -> Result<Heads, (&'static str, String)> {
     let other = |description: String| ("executor-failed", description);
@@ -190,7 +190,7 @@ fn heads(
     Ok(Ok(heads))
 }
 
-pub fn push(options: &Options, order: &PushOrder) -> PushReport {
+pub fn push(options: &Options, order: &PushBranch) -> PushReport {
     match pushed(options, order) {
         Ok(Pushed::Done) => PushReport::Pushed,
         Ok(Pushed::Rejected(reason)) => PushReport::Rejected {
@@ -205,7 +205,7 @@ pub fn push(options: &Options, order: &PushOrder) -> PushReport {
     }
 }
 
-fn pushed(options: &Options, order: &PushOrder) -> Result<Pushed, (&'static str, String)> {
+fn pushed(options: &Options, order: &PushBranch) -> Result<Pushed, (&'static str, String)> {
     let other = |description: String| ("executor-failed", description);
     let work = options
         .state
@@ -261,7 +261,7 @@ fn pushed(options: &Options, order: &PushOrder) -> Result<Pushed, (&'static str,
     Ok(outcome)
 }
 
-pub fn end(options: &Options, order: &EndOrder) -> EndReport {
+pub fn end(options: &Options, order: &EndWork) -> EndReport {
     let removed = single(&order.work).and_then(|work| {
         let directory = options.state.join("works").join(work);
         match sandbox::remove_tree(&directory) {
@@ -276,17 +276,19 @@ pub fn end(options: &Options, order: &EndOrder) -> EndReport {
                 "factory-executor: {} ended, its clones and session files are removed",
                 order.work
             ));
-            EndReport::Removed
+            let end = EndRemovedEnd::Removed;
+            EndReport::Removed(EndRemoved { end })
         }
-        Err(description) => EndReport::Refused {
+        Err(description) => EndReport::Refused(EndRefused {
+            end: EndRefusedEnd::Refused,
             failure: refusal(description),
-        },
+        }),
     }
 }
 
 // The files of steps in the copy of the work folder, without what the work folder cannot keep, since the step may be
 // unfinished for exactly that.
-pub fn unfinished(options: &Options, order: &UnfinishedOrder) -> UnfinishedReport {
+pub fn unfinished(options: &Options, order: &ReadUnfinished) -> UnfinishedReport {
     let read = single(&order.work).and_then(|work| {
         let root = options.state.join("works").join(work);
         let folder = root.join("folder");
@@ -302,9 +304,9 @@ pub fn unfinished(options: &Options, order: &UnfinishedOrder) -> UnfinishedRepor
                 .map(|file| {
                     // over the limit of a handover, so the file that broke it can be read
                     session::read_regular(&folder, file, FOLDER_LIMIT)
-                        .map(|content| FolderFile {
+                        .map(|content| AskedFile {
                             path: path.clone(),
-                            content,
+                            content: Bytes(content),
                         })
                         .map_err(|problem| format!("{path} {problem}"))
                 })
@@ -417,16 +419,16 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::thread;
 
-    use contracts::RepositoryToPrepare;
+    use contracts::{PrepareWorkOrder, PushBranchOrder, ReadUnfinishedOrder, RepositoryToPrepare};
 
     use super::*;
 
     // the two for an engine that waits for them
-    fn prepare(options: &Options, order: &PrepareOrder) -> PrepareReport {
+    fn prepare(options: &Options, order: &PrepareWork) -> PrepareReport {
         super::prepare(options, order, &EngineWatch::default())
     }
 
-    fn heads(options: &Options, order: &PrepareOrder) -> Result<Heads, (&'static str, String)> {
+    fn heads(options: &Options, order: &PrepareWork) -> Result<Heads, (&'static str, String)> {
         super::heads(options, order, &EngineWatch::default())
     }
 
@@ -437,7 +439,8 @@ mod tests {
         fs::create_dir_all(work.join("folder/steps")).unwrap();
         fs::write(work.join("folder/steps/half.md"), "half\n").unwrap();
         let files = |sessions: &[u64]| {
-            let order = UnfinishedOrder {
+            let order = ReadUnfinished {
+                order: ReadUnfinishedOrder::ReadUnfinished,
                 work: "w1".into(),
                 sessions: sessions.into(),
                 path: None,
@@ -473,7 +476,8 @@ mod tests {
             address: format!("github:owner/{name}"),
             base: Some("main".into()),
         };
-        let order = PrepareOrder {
+        let order = PrepareWork {
+            order: PrepareWorkOrder::PrepareWork,
             work: "w1".into(),
             harness: session::STAND_IN.into(),
             configuration: None,
@@ -516,7 +520,8 @@ mod tests {
             address: format!("github:owner/{name}"),
             base: Some("main".into()),
         });
-        let order = PrepareOrder {
+        let order = PrepareWork {
+            order: PrepareWorkOrder::PrepareWork,
             work: "w1".into(),
             harness: session::STAND_IN.into(),
             configuration: None,
@@ -557,7 +562,8 @@ mod tests {
         let options = crate::tests::options("base-gone");
         crate::tests::mirror(&options);
         let heads = |base: Option<&str>| {
-            let order = PrepareOrder {
+            let order = PrepareWork {
+                order: PrepareWorkOrder::PrepareWork,
                 work: "w1".into(),
                 harness: session::STAND_IN.into(),
                 configuration: None,
@@ -600,7 +606,8 @@ mod tests {
         let mut options = crate::tests::options("harness-missing");
         let home = options.state.join("home");
         let login = home.join(sessions::CLAUDE_CODE_LOGIN);
-        let order = PrepareOrder {
+        let order = PrepareWork {
+            order: PrepareWorkOrder::PrepareWork,
             work: "w1".into(),
             harness: session::CLAUDE_CODE.into(),
             configuration: None,
@@ -608,7 +615,7 @@ mod tests {
             toolchains: Vec::new(),
             host_tools: Vec::new(),
         };
-        let refused = |options: &Options, order: &PrepareOrder| match prepare(options, order) {
+        let refused = |options: &Options, order: &PrepareWork| match prepare(options, order) {
             PrepareReport::Refused { failure } => failure.description,
             report => panic!("{report:?}"),
         };
@@ -646,7 +653,7 @@ mod tests {
             fs::write(release.join(harness), "").unwrap();
             crate::programs::name(&options, harness, release.to_str().unwrap()).unwrap();
             let harness = harness.into();
-            let order = PrepareOrder {
+            let order = PrepareWork {
                 harness,
                 ..order.clone()
             };
@@ -656,7 +663,7 @@ mod tests {
             let held = no_login(title, &home.join(login));
             assert_eq!(prepare(&options, &order), held);
         }
-        let unreadable = PrepareOrder {
+        let unreadable = PrepareWork {
             harness: "fake".into(),
             configuration: Some("{".into()),
             ..order
@@ -727,7 +734,8 @@ mod tests {
         // it ends before it takes a connection, so no Git reaches the hosting
         options.roles = "/usr/bin/false".into();
         let reason = "the network mediator ended before it was ready: exit status: 1";
-        let refresh = PrepareOrder {
+        let refresh = PrepareWork {
+            order: PrepareWorkOrder::PrepareWork,
             work: "w1".into(),
             harness: session::STAND_IN.into(),
             configuration: None,
@@ -749,7 +757,8 @@ mod tests {
         let verification = options.state.join("works/w1/verification");
         fs::create_dir_all(&verification).unwrap();
         std::os::unix::fs::symlink(api.join(".git"), verification.join("api.git")).unwrap();
-        let handed = PushOrder {
+        let handed = PushBranch {
+            order: PushBranchOrder::PushBranch,
             work: "w1".into(),
             repository: "api".into(),
             commit: repositories::base_head(&api, "main", options.git_limit)
@@ -776,11 +785,11 @@ mod tests {
         ));
 
         // a push of a commit that is not here and one with no login are refused, since neither passes by itself
-        let refused = |options: &Options, order: &PushOrder| {
+        let refused = |options: &Options, order: &PushBranch| {
             let pushed = push(options, order);
             assert!(matches!(pushed, PushReport::Rejected { .. }), "{pushed:?}");
         };
-        let unknown = PushOrder {
+        let unknown = PushBranch {
             commit: "1".repeat(40),
             ..handed.clone()
         };
@@ -814,7 +823,8 @@ mod tests {
         let pushed = |repository: &str| {
             push(
                 &options,
-                &PushOrder {
+                &PushBranch {
+                    order: PushBranchOrder::PushBranch,
                     work: "w1".into(),
                     repository: repository.into(),
                     commit: "0".repeat(40),

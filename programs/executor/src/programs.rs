@@ -332,7 +332,7 @@ pub fn serve(options: &Options, drain: &Drain, stream: UnixStream) -> io::Result
 mod tests {
     use std::io::{BufReader, Write};
 
-    use contracts::{Greeting, read_message};
+    use contracts::{Greeting, receive_message};
 
     use super::*;
 
@@ -529,7 +529,7 @@ mod tests {
         write_message(&mut client, &hello).unwrap();
         let options = crate::tests::options("control-protocol");
         serve(&options, &Drain::new(&options.state), stream).unwrap();
-        let answer = read_message::<Greeting>(&mut BufReader::new(client)).unwrap();
+        let answer = receive_message(&CLIENT, &mut BufReader::new(client)).unwrap();
         let Greeting::Refused(refusal) = answer else {
             panic!("{answer:?}");
         };
@@ -546,8 +546,8 @@ mod tests {
         let options = crate::tests::options("control-request");
         serve(&options, &Drain::new(&options.state), stream).unwrap();
         let mut reader = BufReader::new(client);
-        let _: Greeting = read_message(&mut reader).unwrap();
-        let answer = read_message(&mut reader).unwrap();
+        let _: Greeting = receive_message(&CLIENT, &mut reader).unwrap();
+        let answer = receive_message(&CLIENT, &mut reader).unwrap();
         let Response::Refused(failure) = answer else {
             panic!("{answer:?}");
         };

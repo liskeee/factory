@@ -12,13 +12,12 @@ use std::time::{Duration, Instant};
 
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use rustix::process::{Pid, PidfdFlags, Signal};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::messages::SentContent;
 use crate::schema::{Contract, LISTED, Message, fits, problem, shown};
 use crate::{
-    CLIENT, ConnectionRefusal, Failure, FieldProblem, Greeting, Hello, Request, Response,
+    CLIENT, ConnectionRefusal, Failure, FieldProblem, Greeting, Hello, MACHINE, Order, Request,
     SelectedVersion, SpokenRange, Welcome, escaped, no_new_work,
 };
 
@@ -42,7 +41,6 @@ pub enum ChannelError {
     Io(io::Error),
     Closed,
     TooLarge,
-    Invalid(serde_json::Error),
     Faults(Vec<FieldProblem>),
 }
 
@@ -52,7 +50,6 @@ impl fmt::Display for ChannelError {
             ChannelError::Io(error) => write!(f, "{error}"),
             ChannelError::Closed => write!(f, "the peer closed the channel"),
             ChannelError::TooLarge => write!(f, "a message is larger than {MESSAGE_LIMIT} bytes"),
-            ChannelError::Invalid(error) => write!(f, "invalid message: {error}"),
             ChannelError::Faults(faults) => {
                 let told = faults.iter().map(|fault| match &fault.field {
                     Some(field) => format!("`{field}`: {}", fault.description),
@@ -310,7 +307,7 @@ fn greeted(
     stream.set_read_timeout(Some(limit))?;
     write_message(&mut stream, own)?;
     let mut reader = BufReader::new(stream.try_clone()?);
-    let greeting = receive(MESSAGE_LIMIT, contract, &mut reader)?;
+    let greeting = receive_message(contract, &mut reader)?;
     // from here on the peer has all the time it needs, as for a session
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(None)?;
@@ -359,7 +356,7 @@ fn greet_up_to(
         "{} {} speaks the {} {}",
         own.component, own.version, contract.name, own.protocol
     );
-    let selected = match receive::<Hello>(limit, contract, &mut reader) {
+    let selected = match receive_up_to::<Hello>(limit, contract, &mut reader) {
         Err(error @ (ChannelError::Io(_) | ChannelError::Closed)) => {
             return Err(io::Error::other(error.to_string()));
         }
@@ -544,28 +541,14 @@ fn write_up_to(limit: u64, writer: &mut impl Write, message: &impl Serialize) ->
     writer.flush()
 }
 
-pub fn read_message<T: DeserializeOwned>(reader: &mut impl BufRead) -> Result<T, ChannelError> {
-    serde_json::from_slice(&read_line(MESSAGE_LIMIT, reader)?).map_err(ChannelError::Invalid)
+// Sends a message, and after it the content of each of its files on a line of its own, in the order of its lists.
+pub fn send_message(writer: &mut impl Write, message: impl Message) -> io::Result<()> {
+    send_up_to(MESSAGE_LIMIT, writer, message)
 }
 
-// Sends a request, and after it the content of each of its files on a line of its own, in the order of its list.
-pub fn send_request(writer: &mut impl Write, request: Request) -> io::Result<()> {
-    send_up_to(MESSAGE_LIMIT, writer, request)
-}
-
-// The same for the answer.
-pub fn send_response(writer: &mut impl Write, response: Response) -> io::Result<()> {
-    send_up_to(MESSAGE_LIMIT, writer, response)
-}
-
-fn send_up_to(
-    limit: u64,
-    writer: &mut impl Write,
-    mut message: impl Message + Serialize,
-) -> io::Result<()> {
+fn send_up_to(limit: u64, writer: &mut impl Write, mut message: impl Message) -> io::Result<()> {
     write_up_to(limit, writer, &message)?;
-    let files = message.files().into_iter().flat_map(|(_, files)| files);
-    for file in files {
+    for file in message.files().into_iter().flat_map(|(_, files)| files) {
         let content = mem::take(&mut file.content);
         write_up_to(limit, writer, &SentContent { content })
             .map_err(|error| io::Error::new(error.kind(), of_content(&file.path, &error)))?;
@@ -579,37 +562,76 @@ fn of_content(path: &str, told: &dyn fmt::Display) -> String {
 
 // Receives a request with the contents of its files, or tells why it cannot be read, in the refusal for its sender.
 pub fn receive_request(reader: &mut impl BufRead) -> Result<Request, Failure> {
-    receive_up_to(MESSAGE_LIMIT, reader).map_err(|error| {
-        let told = error.to_string();
-        Failure {
-            problems: faults(error),
-            ..failed("invalid-request", true, told)
-        }
-    })
+    receive_message(&CLIENT, reader).map_err(|error| unread(&CLIENT, error))
 }
 
-// Receives the answer to a request with the contents of its files.
-pub fn receive_response(reader: &mut impl BufRead) -> Result<Response, ChannelError> {
-    receive_up_to(MESSAGE_LIMIT, reader)
+// The same for an order, or none where the engine closed the connection without one. The refusal comes with the kind that
+// the text names, since it goes out in the form of the report of that kind.
+pub fn receive_order(
+    reader: &mut impl BufRead,
+) -> Result<Option<Order>, (Option<String>, Failure)> {
+    #[derive(Deserialize)]
+    struct Kind {
+        order: String,
+    }
+    let line = match read_line(MESSAGE_LIMIT, reader) {
+        Err(ChannelError::Closed) => return Ok(None),
+        line => line.map_err(|error| (None, unread(&MACHINE, error)))?,
+    };
+    let kind = serde_json::from_slice::<Kind>(&line);
+    receive_after(line, MESSAGE_LIMIT, &MACHINE, reader)
+        .map(Some)
+        .map_err(|error| (kind.ok().map(|kind| kind.order), unread(&MACHINE, error)))
 }
 
-fn receive_up_to<T: Message>(limit: u64, reader: &mut impl BufRead) -> Result<T, ChannelError> {
+// the refusal of a message that cannot be read
+fn unread(contract: &Contract, error: ChannelError) -> Failure {
+    let told = error.to_string();
+    Failure {
+        problems: faults(error),
+        ..failed(contract.too_large, true, told)
+    }
+}
+
+// Receives a message as the document of its contract has it, with the contents of its files, or tells every fault of it.
+pub fn receive_message<T: Message>(
+    contract: &Contract,
+    reader: &mut impl BufRead,
+) -> Result<T, ChannelError> {
+    receive_up_to(MESSAGE_LIMIT, contract, reader)
+}
+
+fn receive_up_to<T: Message>(
+    limit: u64,
+    contract: &Contract,
+    reader: &mut impl BufRead,
+) -> Result<T, ChannelError> {
     let line = read_line(limit, reader)?;
+    receive_after(line, limit, contract, reader)
+}
+
+// the same once the line of the message is there
+fn receive_after<T: Message>(
+    line: Vec<u8>,
+    limit: u64,
+    contract: &Contract,
+    reader: &mut impl BufRead,
+) -> Result<T, ChannelError> {
     // The message and what is told of its contents: once they are longer than the limit, no further wrong content is
     // told. A line of a content can hold thousands of faults, and a message can announce thousands of lines.
     let mut length = line.len();
-    let mut message: T = CLIENT.read(&line).map_err(ChannelError::Faults)?;
+    let mut message: T = contract.read(&line).map_err(ChannelError::Faults)?;
     drop(line);
-    let Some((list, files)) = message.files() else {
-        return Ok(message);
-    };
     let mut wrong = Vec::new();
-    for (at, file) in files.iter_mut().enumerate() {
+    let files = message.files().into_iter().flat_map(|(list, files)| {
+        let files = files.iter_mut().enumerate();
+        files.map(move |(at, file)| (format!("{list}/{at}"), file))
+    });
+    for (place, file) in files {
         // behind a line that was read whole stands the one of the next file
         let mut whole = true;
-        let line = read_line(limit, reader);
-        let content = line.and_then(|line| {
-            let content = CLIENT.read_as(T::CONTENT, &line);
+        let content = read_line(limit, reader).and_then(|line| {
+            let content = contract.read_as(T::CONTENT, &line);
             content.map_err(ChannelError::Faults)
         });
         let told = match content {
@@ -625,6 +647,11 @@ fn receive_up_to<T: Message>(limit: u64, reader: &mut impl BufRead) -> Result<T,
                 )
             }
             Err(ChannelError::Io(error)) => return Err(error.into()),
+            // a request or an order that ends early is refused, since its sender may still read that, and an export names
+            // the file at which it ended; a report that ends early is that of an executor which is gone
+            Err(ChannelError::Closed) if T::CONTENT == "ReportedContent" => {
+                return Err(ChannelError::Closed);
+            }
             Err(error) => {
                 whole = matches!(error, ChannelError::Faults(_));
                 error.to_string()
@@ -632,7 +659,7 @@ fn receive_up_to<T: Message>(limit: u64, reader: &mut impl BufRead) -> Result<T,
         };
         let told = of_content(&file.path, &told);
         length += told.len();
-        wrong.push(problem("invalid-value", Some(format!("{list}/{at}")), told));
+        wrong.push(problem("invalid-value", Some(place), told));
         if !whole || length > LISTED {
             break;
         }
@@ -642,17 +669,6 @@ fn receive_up_to<T: Message>(limit: u64, reader: &mut impl BufRead) -> Result<T,
     } else {
         Err(ChannelError::Faults(wrong))
     }
-}
-
-// Receives a message as the document of its contract has it, or tells every fault of it.
-fn receive<T: Message>(
-    limit: u64,
-    contract: &Contract,
-    reader: &mut impl BufRead,
-) -> Result<T, ChannelError> {
-    contract
-        .read(&read_line(limit, reader)?)
-        .map_err(ChannelError::Faults)
 }
 
 fn read_line(limit: u64, reader: &mut impl BufRead) -> Result<Vec<u8>, ChannelError> {
@@ -678,7 +694,10 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use crate::{MACHINE, Reply, SentFile};
+    use crate::{
+        Bytes, Reply, Response, RunSession, RunSessionOrder, SentFile, SessionReport, SessionStart,
+        SessionUsage,
+    };
 
     // One test at a time starts a program or takes a socket for unserved: a program that starts holds every open file
     // of this process for a moment, and so also a listener that a test has just closed.
@@ -1034,7 +1053,7 @@ mod tests {
     }
 
     fn received(limit: usize, lines: &str) -> Result<Request, ChannelError> {
-        receive_up_to(limit as u64, &mut lines.as_bytes())
+        receive_up_to(limit as u64, &CLIENT, &mut lines.as_bytes())
     }
 
     #[test]
@@ -1067,12 +1086,12 @@ mod tests {
         ];
         let reply = Response::Ok(Reply::Export { files });
         let mut lines = Vec::new();
-        send_response(&mut lines, reply.clone()).unwrap();
+        send_message(&mut lines, reply.clone()).unwrap();
         let lines = String::from_utf8(lines).unwrap();
         let first = r#"{"ok":{"reply":"export","files":[{"path":"steps/plan.md","bytes":5},{"path":"empty","bytes":0}]}}"#;
         let contents = "{\"content\":\"cGxhbgo=\"}\n{\"content\":\"\"}\n";
         assert_eq!(lines, format!("{first}\n{contents}"));
-        let received = |lines: &str| receive_response(&mut lines.as_bytes());
+        let received = |lines: &str| receive_message::<Response>(&CLIENT, &mut lines.as_bytes());
         assert_eq!(received(&lines).unwrap(), reply);
         let more = lines.replace(r#""content":"""#, r#""content":"","new":1"#);
         assert_eq!(received(&more).unwrap(), reply);
@@ -1185,6 +1204,136 @@ mod tests {
         assert!(matches!(error, ChannelError::Closed), "{error}");
         let error = received(line.len(), &format!("{line}\n")).unwrap_err();
         assert!(matches!(error, ChannelError::TooLarge), "{error}");
+    }
+
+    // the order of a session with nothing but these contents in its four lists
+    fn session_order(
+        earlier: &[u8],
+        folder: &[&[u8]],
+        instructions: &[u8],
+        skills: &[u8],
+    ) -> Order {
+        let file = |content: &[u8]| SentFile::new("a".into(), content.to_vec());
+        Order::RunSession(RunSession {
+            order: RunSessionOrder::RunSession,
+            work: "w1".into(),
+            step: "Build".into(),
+            visit: 1,
+            sessions: vec![7],
+            harness: "stand-in".into(),
+            configuration: None,
+            model: None,
+            effort: None,
+            note: None,
+            skill: None,
+            skills: vec![file(skills)],
+            request: String::new(),
+            start: SessionStart::First,
+            branch: "factory/main/w1".into(),
+            toolchains: Vec::new(),
+            reason: None,
+            answered: Vec::new(),
+            repositories: Vec::new(),
+            folder: folder.iter().map(|content| file(content)).collect(),
+            standing_answers: String::new(),
+            instructions: vec![file(instructions)],
+            earlier: vec![file(earlier)],
+        })
+    }
+
+    #[test]
+    fn the_contents_of_an_order_cross_in_the_alphabet_of_its_lists_and_those_of_a_report_after_it()
+    {
+        // of one length, so nothing but the order of the lines pairs them with their files
+        let order = session_order(b"one", &[b"two", b"six"], b"ten", b"end");
+        let mut lines = Vec::new();
+        send_message(&mut lines, order.clone()).unwrap();
+        let contents: Vec<_> = lines.split(|byte| *byte == b'\n').skip(1).collect();
+        let sent = [&b"one"[..], b"two", b"six", b"ten", b"end"].map(|content| {
+            let content = content.to_vec();
+            serde_json::to_vec(&SentContent { content }).unwrap()
+        });
+        assert_eq!(contents[..5], sent);
+        let mut reader = &lines[..];
+        assert_eq!(receive_order(&mut reader), Ok(Some(order)));
+        assert!(reader.is_empty());
+
+        let report = SessionReport::HandedOver {
+            result: Bytes(b"{}".to_vec()),
+            files: vec![SentFile::new("steps/plan.md".into(), b"plan".to_vec())],
+            removed: Vec::new(),
+            commits: Vec::new(),
+            usage: SessionUsage::default(),
+        };
+        let mut lines = Vec::new();
+        send_message(&mut lines, report.clone()).unwrap();
+        // a report is open, and so is each line after it
+        let lines = String::from_utf8(lines).unwrap();
+        let lines = lines.replace(r#"{"content""#, r#"{"new":1,"content""#);
+        assert!(
+            lines.contains(r#"{"new":1,"content":"cGxhbg=="}"#),
+            "{lines}"
+        );
+        let read = receive_message::<SessionReport>(&MACHINE, &mut lines.as_bytes());
+        assert_eq!(read.unwrap(), report);
+        let short = lines.replace("cGxhbg==", "cGxh");
+        let read = receive_message::<SessionReport>(&MACHINE, &mut short.as_bytes());
+        assert_eq!(
+            read.unwrap_err().to_string(),
+            "invalid message: `files/0`: the content of `steps/plan.md`: its length in bytes is 3 and not 4"
+        );
+    }
+
+    #[test]
+    fn an_order_that_cannot_be_read_is_refused_with_all_its_faults_and_the_kind_it_names() {
+        let refused = |lines: &str| {
+            let (kind, failure) = receive_order(&mut lines.as_bytes()).unwrap_err();
+            let retry = (failure.code.as_str(), failure.retry_safe);
+            assert_eq!(retry, ("invalid-order", true));
+            for fault in &failure.problems {
+                assert!(failure.description.contains(&fault.description));
+            }
+            let places = failure.problems.into_iter().map(|fault| fault.field);
+            let mut places: Vec<_> = places.map(Option::unwrap_or_default).collect();
+            places.sort();
+            (kind, places)
+        };
+        for kind in ["prepare-work", "push-branch", "end-work", "read-unfinished"] {
+            let line = format!("{{\"order\":\"{kind}\",\"work\":7,\"force\":1}}\n");
+            let (named, places) = refused(&line);
+            assert_eq!(named.as_deref(), Some(kind));
+            assert!(places.contains(&"force".into()) && places.contains(&"work".into()));
+        }
+        let unknown = "{\"order\":\"drain\"}\n";
+        assert_eq!(
+            refused(unknown),
+            (Some("drain".into()), vec!["order".into()])
+        );
+        for whole in [
+            "{\"order\":\"end-work\",\"order\":\"end-work\",\"work\":\"w1\"}\n",
+            "[]\n",
+            "end\n",
+        ] {
+            assert_eq!(refused(whole), (None, vec![String::new()]), "{whole}");
+        }
+
+        // a content that is wrong, and the end of the engine before the last one
+        let mut lines = Vec::new();
+        send_message(&mut lines, session_order(b"one", &[b"two"], b"ten", b"end")).unwrap();
+        let lines = String::from_utf8(lines).unwrap();
+        let wrong = lines.replace("dHdv", "dHdvIQ==");
+        let kind = Some("run-session".to_string());
+        assert_eq!(refused(&wrong), (kind.clone(), vec!["folder/0".into()]));
+        let (short, _) = lines.trim_end().rsplit_once('\n').unwrap();
+        assert_eq!(
+            refused(&format!("{short}\n")),
+            (kind, vec!["skills/0".into()])
+        );
+
+        // no order at all, also where the engine ends in the middle of it
+        for lines in ["", "{\"order\":\"end-work\",\"work\":\"w1\"}"] {
+            assert_eq!(receive_order(&mut lines.as_bytes()), Ok(None));
+        }
     }
 
     #[test]

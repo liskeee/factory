@@ -1,0 +1,1 @@
+{"session": "handed-over", "result": "", "files": [{"path": "steps/plan.md", "bytes": 18446744073709551615, "content": 7}], "removed": [], "commits": [{"repository": "api", "commit": "1111", "more": 1}], "usage": {"seconds": 18446744073709551615, "limits": [{"window": "5h", "used_percent": 4294967295, "resets_at": 0, "more": 1}], "more": 1}, "tokens": "many", "more": 1}

@@ -971,8 +971,8 @@ impl Factory {
         let channel = self.path("run/factory/engine.sock");
         let opened = contracts::connect(&channel, "engine", &CLIENT, &own);
         let (mut reader, mut writer) = opened.unwrap();
-        contracts::send_request(&mut writer, request).unwrap();
-        contracts::receive_response(&mut reader).unwrap()
+        contracts::send_message(&mut writer, request).unwrap();
+        contracts::receive_message(&CLIENT, &mut reader).unwrap()
     }
 
     // a command that goes on in the background while the test runs others

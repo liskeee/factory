@@ -2,15 +2,15 @@ use serde::{Deserialize, Serialize};
 
 pub use client::{
     Asked, ClassEntry, ClassView, ConsentView, ContextSpread, CostView, EntryView, ExecutorSession,
-    ExecutorView, Failure, FileView, FlowView, HarnessView, HeldHarness, Keep, LimitWindowView,
-    LimitsView, OutcomeView, PendingDecision, ProjectRepositoryView, PullRequestView,
-    ReadinessCheck, Reply, ReportView, RepositoryChoice, RepositoryCommit, RepositorySetting,
-    Request, Response, RunningSessionView, SessionView, SkillView, Spread, StandingAnswerView,
-    StatusView, TokensSpread, UsageView, WorkLine, WorkRepositoryView,
+    ExecutorView, FileView, FlowView, HarnessView, HeldHarness, Keep, LimitWindowView, LimitsView,
+    OutcomeView, PendingDecision, ProjectRepositoryView, PullRequestView, ReadinessCheck, Reply,
+    ReportView, RepositoryChoice, RepositorySetting, Request, Response, RunningSessionView,
+    SessionView, SkillView, Spread, StandingAnswerView, StatusView, TokensSpread, UsageView,
+    WorkLine, WorkRepositoryView,
 };
 
-// The types of the opening serve both contracts and come from the document of the other one. The words stay text: the
-// document holds them where they come in, and a test of the engine those that go out.
+// The types of the opening, a failure and a commit serve both contracts and come from the document of the other one. The
+// words stay text: the document holds them where they come in, and a test of the engine those that go out.
 mod client {
     typify::import_types!(
         schema = "schemas/client/23.0.json",
@@ -25,6 +25,7 @@ mod client {
             ExecutorState = ::std::string::String,
             ExportedContent = crate::messages::SentContent,
             ExportedFile = crate::SentFile,
+            Failure = crate::Failure,
             FieldProblem = crate::FieldProblem,
             FlowLevel = ::std::string::String,
             Greeting = crate::Greeting,
@@ -32,6 +33,7 @@ mod client {
             Hello = crate::Hello,
             ProtocolRange = crate::ProtocolRange,
             ReadinessOutcome = ::std::string::String,
+            RepositoryCommit = crate::RepositoryCommit,
             SelectedVersion = crate::SelectedVersion,
             SentContent = crate::messages::SentContent,
             SentFile = crate::SentFile,
@@ -45,8 +47,8 @@ mod client {
     );
 }
 
-// A file that a request or the reply `export` carries. The message holds its path and its length, and the content
-// crosses after it on a line of its own.
+// A file that a request, an order, a report or the reply `export` carries. The message holds its path and its length, and
+// the content crosses after it on a line of its own.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SentFile {
     pub path: String,
@@ -72,16 +74,9 @@ pub(crate) struct SentContent {
     pub content: Vec<u8>,
 }
 
-// the content of the one file that a message is about, which stays inside it
+// a content that stays in its message
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bytes(#[serde(with = "crate::base64_text")] pub Vec<u8>);
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FieldProblem {
-    pub code: String,
-    pub field: Option<String>,
-    pub description: String,
-}
 
 // A time as the client contract writes it, `YYYY-MM-DDTHH:MM:SSZ`, from the seconds since the Unix epoch, by the civil
 // calendar of Howard Hinnant.

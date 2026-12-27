@@ -1,0 +1,1 @@
+{"order": "prepare-work", "work": "w1", "harness": "kilo", "configuration": "{}", "repositories": [{"name": "api", "address": "github:owner/api", "base": "main"}, {"name": "web", "address": "github:owner/web"}], "toolchains": ["node@22"], "host_tools": ["python3"]}

@@ -1,0 +1,1 @@
+{"session": "unreadable-question", "problem": "a question with no text", "usage": {"tokens": 1204551, "context_at_start": 21000, "model": "gpt-6-luna", "harness_version": "0.153.0", "limits": [{"window": "5h", "used_percent": 12, "resets_at": 1788000000}]}}

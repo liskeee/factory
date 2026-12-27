@@ -349,7 +349,7 @@ fn each_socket_greets_the_component_it_expects_and_refuses_any_other_first_line_
             refused(
                 "protocol-incompatible",
                 format!("{unread}{fault}"),
-                json!([{"code": "invalid-value", "field": null, "description": fault}])
+                json!([{"code": "invalid-value", "description": fault}])
             )
         );
     }
@@ -374,7 +374,10 @@ fn a_request_that_cannot_be_read_is_refused_with_all_its_faults_at_both_sockets_
         problems.sort_by_key(|problem| problem["code"].to_string());
         failure
     };
-    let problem = |code: &str, field: Option<&str>, told: &str| json!({"code": code, "field": field, "description": told});
+    let problem = |code: &str, field: Option<&str>, told: &str| match field {
+        Some(field) => json!({"code": code, "field": field, "description": told}),
+        None => json!({"code": code, "description": told}),
+    };
     for socket in ["engine", "executor-control"] {
         factory.note(&format!(
             "The socket {socket}: a request with three faults, one of no kind and lines that are none."

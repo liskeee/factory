@@ -13,8 +13,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use contracts::{
-    ChannelError, ClassEntry, ExecutorView, Failure, Instance, Keep, Reply, RepositoryChoice,
-    RepositorySetting, Request, Response, SentFile, StatusView, receive_response,
+    CLIENT, ChannelError, ClassEntry, ExecutorView, Failure, Instance, Keep, Reply,
+    RepositoryChoice, RepositorySetting, Request, Response, SentFile, StatusView, receive_message,
 };
 
 use arguments::Arguments;
@@ -1002,7 +1002,7 @@ fn until_closed(
             });
         }
     }
-    match receive_response(&mut connection) {
+    match receive_message(&CLIENT, &mut connection) {
         Err(ChannelError::Closed | ChannelError::Io(_)) => Ok(()),
         Err(error) => Err(client::lost(&error, false)),
         Ok(Response::Refused(failure)) => Err(failure),

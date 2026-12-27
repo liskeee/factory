@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use contracts::{
-    ChannelError, Failure, Instance, MACHINE, Order, PrepareReport, PushReport, SessionReport,
-    UNRESOLVED_EXECUTION, read_message, write_message,
+    EndRefused, EndRefusedEnd, EndReport, Failure, Instance, MACHINE, Order, PrepareReport,
+    PushReport, SessionReport, UNRESOLVED_EXECUTION, UnfinishedReport, receive_order, send_message,
 };
 use drain::Drain;
 
@@ -206,11 +206,11 @@ fn serve(options: &Options, drain: &Drain, stream: UnixStream) -> io::Result<()>
     let Some((mut reader, mut writer)) = opened else {
         return Ok(());
     };
-    match read_message::<Order>(&mut reader) {
-        Ok(order) if refuses.is_some() && order.is_new_work() => Err(io::Error::other(
+    match receive_order(&mut reader) {
+        Ok(Some(order)) if refuses.is_some() && order.is_new_work() => Err(io::Error::other(
             "it ordered new work after a welcome that refused it",
         )),
-        Ok(order) => {
+        Ok(Some(order)) => {
             if let (Order::RunSession(order), Some(in_hand)) = (&order, &in_hand) {
                 let engine = rustix::net::sockopt::socket_peercred(&writer)?.pid;
                 in_hand.runs(&order.work, &order.step, &order.harness, engine);
@@ -219,16 +219,27 @@ fn serve(options: &Options, drain: &Drain, stream: UnixStream) -> io::Result<()>
             carry_out(options, order, writer)
         }
         // an engine whose work was refused, or whose store did not record the start, orders nothing
-        Err(ChannelError::Closed) => Ok(()),
-        Err(error) => {
-            let failure = Failure {
-                code: "invalid-order".into(),
-                description: error.to_string(),
-                retry_safe: true,
-                problems: Vec::new(),
-            };
-            write_message(&mut writer, &SessionReport::Refused { failure })
+        Ok(None) => Ok(()),
+        Err((kind, failure)) => {
+            // the engine may still write, and would then not read a refusal that the socket cannot hold
+            let _ = writer.shutdown(Shutdown::Read);
+            refuse(kind.as_deref(), failure, &mut writer)
         }
+    }
+}
+
+// Answers an order that cannot be read in the form of its own report, which is all that its sender reads. One of no kind
+// that this program knows gets that of a session.
+fn refuse(kind: Option<&str>, failure: Failure, writer: &mut UnixStream) -> io::Result<()> {
+    match kind {
+        Some("prepare-work") => send_message(writer, PrepareReport::Refused { failure }),
+        Some("push-branch") => send_message(writer, PushReport::Refused { failure }),
+        Some("end-work") => {
+            let end = EndRefusedEnd::Refused;
+            send_message(writer, EndReport::Refused(EndRefused { end, failure }))
+        }
+        Some("read-unfinished") => send_message(writer, UnfinishedReport::Refused { failure }),
+        _ => send_message(writer, SessionReport::Refused { failure }),
     }
 }
 
@@ -241,39 +252,39 @@ fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Res
         Order::RunSession(order) => {
             _work = hold(&order.work);
             let report = session::run(options, &order, &session::EngineWatch::start(&writer)?);
-            let written = write_message(&mut writer, &report);
-            match report {
-                SessionReport::Refused { failure } => (written, Some(failure)),
-                _ => (written, None),
-            }
+            let refused = match &report {
+                SessionReport::Refused { failure } => Some(failure.clone()),
+                _ => None,
+            };
+            (send_message(&mut writer, report), refused)
         }
         Order::PrepareWork(order) => {
             _work = hold(&order.work);
             let report =
                 operation::prepare(options, &order, &session::EngineWatch::start(&writer)?);
-            let written = write_message(&mut writer, &report);
-            match report {
-                PrepareReport::Refused { failure } => (written, Some(failure)),
-                _ => (written, None),
-            }
+            let refused = match &report {
+                PrepareReport::Refused { failure } => Some(failure.clone()),
+                _ => None,
+            };
+            (send_message(&mut writer, report), refused)
         }
         Order::PushBranch(order) => {
             _work = hold(&order.work);
             let report = operation::push(options, &order);
-            let written = write_message(&mut writer, &report);
-            match report {
-                PushReport::Refused { failure } => (written, Some(failure)),
-                _ => (written, None),
-            }
+            let refused = match &report {
+                PushReport::Refused { failure } => Some(failure.clone()),
+                _ => None,
+            };
+            (send_message(&mut writer, report), refused)
         }
         Order::EndWork(order) => {
             _work = hold(&order.work);
             let report = operation::end(options, &order);
-            (write_message(&mut writer, &report), None)
+            (send_message(&mut writer, report), None)
         }
         // it only reads, and the owner reads also while a session of the work runs
         Order::ReadUnfinished(order) => {
-            return write_message(&mut writer, &operation::unfinished(options, &order));
+            return send_message(&mut writer, operation::unfinished(options, &order));
         }
     };
     if let Some(status) = status_after(written, refused) {
@@ -305,7 +316,7 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    use contracts::SessionOrder;
+    use contracts::{RunSession, write_message};
     use rustix::fs::{CWD, FileType, Mode, OFlags};
 
     use super::*;
@@ -327,9 +338,9 @@ mod tests {
         }
     }
 
-    pub fn session_order(repositories: serde_json::Value) -> SessionOrder {
+    pub fn session_order(repositories: serde_json::Value) -> RunSession {
         serde_json::from_value(serde_json::json!({
-            "work": "w1", "step": "Build", "visit": 1, "sessions": [1],
+            "order": "run-session", "work": "w1", "step": "Build", "visit": 1, "sessions": [1],
             "harness": session::STAND_IN, "configuration": null,
             "skill": null, "skills": [], "request": "", "start": {"start": "first"},
             "branch": "factory/main/w1", "toolchains": [], "reason": null, "answered": [],
@@ -341,7 +352,7 @@ mod tests {
 
     // the orders that start an isolated execution: the preparation of a session, a push and a session of w1
     fn isolated_orders() -> [serde_json::Value; 3] {
-        let session = Order::RunSession(Box::new(session_order(serde_json::json!([]))));
+        let session = Order::RunSession(session_order(serde_json::json!([])));
         [
             serde_json::json!({"order": "prepare-work", "work": "w1", "harness": session::STAND_IN,
                 "configuration": null, "toolchains": [], "host_tools": [],
@@ -519,7 +530,7 @@ mod tests {
     fn a_session_the_engine_gave_up_before_its_turn_makes_nothing_after_the_cleanup() {
         let options = options("given-up");
         let (engine, connection) = UnixStream::pair().unwrap();
-        let order = Order::RunSession(Box::new(session_order(serde_json::json!([]))));
+        let order = Order::RunSession(session_order(serde_json::json!([])));
         // an engine is lost and the next one orders the cleanup, which may be done first where the order of the
         // session is long to read
         let cleanup = locks::lock(&options.state.join("works/w1"));
@@ -546,8 +557,8 @@ mod tests {
         let (mut engine, connection) = UnixStream::pair().unwrap();
         let hello = MACHINE.hello("factory-engine", VERSION);
         write_message(&mut engine, &hello).unwrap();
-        let order = Order::RunSession(Box::new(session_order(serde_json::json!([]))));
-        write_message(&mut engine, &order).unwrap();
+        let order = Order::RunSession(session_order(serde_json::json!([])));
+        send_message(&mut engine, order).unwrap();
         let served = thread::scope(|scope| {
             let session = scope.spawn(|| serve(&options, &drain, connection));
             thread::sleep(Duration::from_millis(500));
@@ -578,7 +589,7 @@ mod tests {
         // with no program of its harness on this machine the session is refused once its watch has begun
         let mut order = session_order(serde_json::json!([]));
         order.harness = session::CLAUDE_CODE.into();
-        write_message(&mut engine, &Order::RunSession(Box::new(order))).unwrap();
+        send_message(&mut engine, Order::RunSession(order)).unwrap();
         let options = options("order-over");
         serve(&options, &Drain::new(&options.state), connection).unwrap();
         let limit = Some(Duration::from_secs(10));
@@ -618,6 +629,75 @@ mod tests {
         // an engine that has only new work orders nothing
         assert_eq!(served(None), (true, String::new()));
         drain.wait();
+    }
+
+    #[test]
+    fn an_order_that_cannot_be_read_starts_nothing_and_is_refused_in_the_form_of_its_own_report() {
+        let options = options("unread-order");
+        let answer = |lines: &str| {
+            let (engine, connection) = UnixStream::pair().unwrap();
+            let limit = Some(Duration::from_secs(10));
+            engine.set_read_timeout(limit).unwrap();
+            engine.set_write_timeout(limit).unwrap();
+            let (sent, told) = thread::scope(|scope| {
+                scope.spawn(|| serve(&options, &Drain::new(&options.state), connection).unwrap());
+                write_message(&mut &engine, &MACHINE.hello("factory-engine", VERSION)).unwrap();
+                // as an engine, which reads once its write has ended or failed, and keeps its writing half open
+                let sent = (&engine).write_all(lines.as_bytes());
+                let told = BufReader::new(&engine).lines().map_while(Result::ok);
+                let told: Vec<_> = told.collect();
+                // a test that fails ends too
+                let _ = engine.shutdown(Shutdown::Both);
+                (sent, told)
+            });
+            let waited = sent.is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock);
+            assert!(!waited, "the engine and the executor wait for each other");
+            let [_, report] = &told[..] else {
+                panic!("a welcome and a report were expected: {told:?}");
+            };
+            serde_json::from_str::<serde_json::Value>(report).unwrap()
+        };
+        for (order, report) in [
+            ("prepare-work", "prepare"),
+            ("push-branch", "push"),
+            ("end-work", "end"),
+            ("read-unfinished", "unfinished"),
+            ("run-session", "session"),
+            ("drain", "session"),
+        ] {
+            let answer = answer(&format!(
+                "{{\"order\":\"{order}\",\"work\":7,\"force\":1}}\n"
+            ));
+            assert_eq!(answer[report], "refused", "{order}: {answer}");
+            let failure = &answer["failure"];
+            assert_eq!(failure["code"], "invalid-order");
+            let problems = failure["problems"].as_array().unwrap().iter();
+            let mut fields: Vec<_> = problems.map(|problem| &problem["field"]).collect();
+            // of an unknown kind nothing but the kind can be told
+            let told = if order == "drain" {
+                &["order"][..]
+            } else {
+                &["work", "force"]
+            };
+            fields.retain(|field| told.iter().any(|told| *field == told));
+            assert_eq!(fields.len(), told.len(), "{order}: {answer}");
+        }
+
+        // a content that is not the one announced: the session is not begun
+        let session = serde_json::to_value(session_order(serde_json::json!([]))).unwrap();
+        let mut order = session;
+        order["folder"] = serde_json::json!([{"path": "steps/plan.md", "bytes": 4}]);
+        let refused = answer(&format!("{order}\n{{\"content\":\"cGxh\"}}\n"));
+        assert_eq!(refused["session"], "refused");
+        assert_eq!(refused["failure"]["problems"][0]["field"], "folder/0");
+
+        // a refusal and a content that are both larger than what the socket holds
+        order["folder"] = vec![serde_json::json!({}); 1000].into();
+        let content = "A".repeat(4_000_000);
+        let refused = answer(&format!("{order}\n{{\"content\":\"{content}\"}}\n"));
+        let problems = refused["failure"]["problems"].as_array().unwrap();
+        assert_eq!(problems.len(), 2000);
+        assert!(!options.state.exists());
     }
 
     #[test]
@@ -824,7 +904,7 @@ mod tests {
             assert!(report.contains(missing), "{report}");
         }
         let read = serde_json::json!({"order": "read-unfinished", "work": "w1", "sessions": [], "path": null});
-        let found = "{\"unfinished\":\"found\",\"files\":[],\"asked\":null}\n";
+        let found = "{\"unfinished\":\"found\",\"files\":[]}\n";
         assert_eq!(report(read), found);
         let ended = report(serde_json::json!({"order": "end-work", "work": "w1"}));
         assert_eq!(ended, "{\"end\":\"removed\"}\n");
