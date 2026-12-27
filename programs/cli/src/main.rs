@@ -1209,10 +1209,14 @@ fn stop(
     let Reply::Stopping { sessions } = reply else {
         return Err(client::unexpected(&reply).into());
     };
+    // The program has the stop, so from here on Ctrl-C ends the waiting alone. `systemctl` inherits the blocked signal, so
+    // the service gets the stop too.
+    // shortcut: Ctrl-C waits for the answer of the service manager, at most its limit of 30 s; end that wait too when a
+    // manager is met that takes so long
+    let interrupt = Interrupt::block();
     if of_engine {
         starts_no_more("stops once its sessions have ended")?;
     }
-    let interrupt = Interrupt::block();
     if !(wait && json) {
         let told = match (of_engine, sessions) {
             (true, 1) => "the engine stops when 1 session has ended".into(),

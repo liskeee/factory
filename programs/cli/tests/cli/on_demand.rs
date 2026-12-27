@@ -12,7 +12,7 @@ use crate::executor::{origin, program, scene_of, show_work_until, wait_for_file}
 use crate::install::calls;
 use crate::lifecycle::{
     AT_APPROVE, DRAINS, ENGINE, EXECUTOR, INTERRUPT, NO_EXECUTOR, NO_SESSION, OWNER_STOPPED,
-    PASSED, RESUMED, STOPS, executor_status, held, intent, let_go, running,
+    PASSED, RESUMED, STOPS, executor_status, file_held, held, intent, let_go, running,
 };
 use crate::session_limit::{filing, set_up};
 use crate::store::aside;
@@ -509,6 +509,42 @@ fn a_program_that_is_about_to_end_is_not_started_and_a_waiting_command_starts_no
     factory.service_ended(ENGINE);
     assert_eq!(calls(&factory), "");
     assert_eq!(factory.starts(ENGINE), 1);
+}
+
+#[test]
+fn ctrl_c_while_the_service_is_told_of_the_stop_ends_the_waiting_alone() {
+    let Some(factory) = installed("demand-ctrl-c") else {
+        return;
+    };
+    file_held(&factory, "w1");
+    factory.note("The service manager has much to do, and Ctrl-C comes before it answers.");
+    let busy = File::create(factory.path("busy")).unwrap();
+    busy.lock().unwrap();
+    // `exec`, since the real one keeps the signals blocked that it inherits, and a shell that runs a program does not
+    let answers = "echo \"$*\" >> systemctl.log\nexec flock busy true";
+    program(&factory, "systemctl", answers);
+    let forms = [
+        (&["engine", "stop", "--wait"][..], 130, "wait-interrupted"),
+        (
+            &["engine", "stop", "--wait", "--json"],
+            130,
+            "wait-interrupted",
+        ),
+        (&["engine", "stop"], 0, STOPS),
+    ];
+    let stops = forms.map(|(words, status, says)| (factory.begin(words), status, says));
+    called_until(&factory, &stop_of("engine"), stops.len());
+    for (stop, _, _) in &stops {
+        stop.takes_ctrl_c();
+        stop.interrupt();
+    }
+    busy.unlock().unwrap();
+    for (stop, status, says) in stops {
+        let run = stop.finish(&factory);
+        let told = run.stdout + &run.stderr;
+        assert_eq!(run.status, status, "{told}");
+        assert!(told.contains(says), "{told}");
+    }
 }
 
 #[test]
