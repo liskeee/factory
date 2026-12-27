@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::thread;
 use std::time::Duration;
 
-use contracts::{Hello, ProtocolRange, Request, Response};
+use contracts::{CLIENT, Request, Response};
 use domain::{Asked, Event, State, StepKind, Usage, Verdict};
 use serde_json::Value;
 use workflow::{
@@ -874,13 +874,10 @@ impl Factory {
 
     // the answer of the engine to a request that no command of the CLI sends
     pub fn exchange(&self, request: Request) -> Response {
-        let hello = Hello {
-            component: "test".into(),
-            version: "0".into(),
-            protocol: ProtocolRange::supported(),
-        };
+        let own = CLIENT.hello("factory", env!("CARGO_PKG_VERSION"));
         let channel = self.path("run/factory/engine.sock");
-        let (mut reader, mut writer) = contracts::connect(&channel, "engine", &hello).unwrap();
+        let opened = contracts::connect(&channel, "engine", &CLIENT, &own);
+        let (mut reader, mut writer) = opened.unwrap();
         contracts::write_message(&mut writer, &request).unwrap();
         contracts::read_message(&mut reader).unwrap()
     }

@@ -1,0 +1,1 @@
+{"refused": {"code": "protocol-incompatible", "description": "an example", "retry_safe": true, "problems": [{"code": "unknown-field", "field": "new"}], "component": "factory-executor", "version": "0.3.0", "protocol": {"major": 20, "min": 0, "max": 0}}}

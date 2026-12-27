@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use contracts::{
-    Failure, Instance, MachineGreeting, Order, PrepareReport, PushReport, SessionReport,
+    Failure, Instance, MACHINE, Order, PrepareReport, PushReport, SessionReport,
     UNRESOLVED_EXECUTION, read_message, write_message,
 };
 
@@ -180,20 +180,14 @@ impl Drop for Closing {
     }
 }
 
-// the greeting on both sockets of the executor
-fn welcome(protocol: u32) -> MachineGreeting {
-    MachineGreeting::Welcome {
-        executor_version: VERSION.into(),
-        protocol,
-    }
-}
+// what the executor says of itself on both of its sockets
+const COMPONENT: &str = "factory-executor";
 
 fn serve(options: &Options, stream: UnixStream) -> io::Result<()> {
     let _closing = Closing(stream.try_clone()?);
-    let speaks = format!("factory-executor {VERSION} speaks machine protocol");
-    let supported = contracts::machine_protocol();
-    let Some((mut reader, mut writer)) = contracts::greet(stream, &speaks, &supported, welcome)?
-    else {
+    let own = MACHINE.hello(COMPONENT, VERSION);
+    let opened = contracts::greet(stream, "factory-engine", &MACHINE, &own)?;
+    let Some((mut reader, mut writer)) = opened else {
         return Ok(());
     };
     match read_message::<Order>(&mut reader) {
@@ -282,7 +276,7 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    use contracts::{Hello, SessionOrder};
+    use contracts::SessionOrder;
     use rustix::fs::{CWD, FileType, Mode, OFlags};
 
     use super::*;
@@ -498,11 +492,7 @@ mod tests {
     #[test]
     fn the_connection_of_an_order_ends_with_it_although_the_watch_of_its_session_holds_it_too() {
         let (mut engine, connection) = UnixStream::pair().unwrap();
-        let hello = Hello {
-            component: "factory-engine".into(),
-            version: VERSION.into(),
-            protocol: contracts::machine_protocol(),
-        };
+        let hello = MACHINE.hello("factory-engine", VERSION);
         write_message(&mut engine, &hello).unwrap();
         // with no program of its harness on this machine the session is refused once its watch has begun
         let mut order = session_order(serde_json::json!([]));

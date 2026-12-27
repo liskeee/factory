@@ -8,8 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use contracts::{
-    Failure, FileView, Greeting, Instance, ProtocolRange, Reply, Request, Response, read_message,
-    write_message,
+    CLIENT, Failure, FileView, Instance, Reply, Request, Response, read_message, write_message,
 };
 use workflow::{Machine, Problem, Refusal, UnfinishedFiles};
 
@@ -168,13 +167,8 @@ fn said(death: Box<dyn Any + Send>) -> String {
 }
 
 fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
-    let speaks = format!("factory-engine {VERSION} speaks protocol");
-    let welcome = |protocol| Greeting::Welcome {
-        engine_version: VERSION.into(),
-        protocol,
-    };
-    let supported = ProtocolRange::supported();
-    let opened = contracts::greet(stream, &speaks, &supported, welcome)?;
+    let own = CLIENT.hello("factory-engine", VERSION);
+    let opened = contracts::greet(stream, "factory", &CLIENT, &own)?;
     let Some((mut reader, mut writer)) = opened else {
         return Ok(());
     };

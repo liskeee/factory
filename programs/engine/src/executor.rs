@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use contracts::{
-    EndOrder, EndReport, FILE_LIMIT, Failure, FolderFile, Hello, MachineStop, Order, PrepareOrder,
-    PrepareReport, Progress, PushOrder, PushReport, RepositoryAtStep, RepositoryCommit,
-    RepositoryToPrepare, SessionCause, SessionMessage, SessionOrder, SessionReport, SessionStart,
-    SessionUsage, StepResult, UnfinishedOrder, UnfinishedReport, read_message, write_message,
+    EndOrder, EndReport, FILE_LIMIT, Failure, FolderFile, MACHINE, MachineStop, Order,
+    PrepareOrder, PrepareReport, Progress, PushOrder, PushReport, RepositoryAtStep,
+    RepositoryCommit, RepositoryToPrepare, SessionCause, SessionMessage, SessionOrder,
+    SessionReport, SessionStart, SessionUsage, StepResult, UnfinishedOrder, UnfinishedReport,
+    read_message, write_message,
 };
 use domain::{
     Asked, Cause, LimitWindow, Operation, REQUEST_FILE, RecordedCommit, STEPS_PART, StepKind,
@@ -251,13 +252,9 @@ impl Drop for Connection {
 
 // nothing is ordered until the executor has welcomed the engine
 fn connect(channel: &Path) -> Result<Connection, String> {
-    let hello = Hello {
-        component: "factory-engine".into(),
-        version: VERSION.into(),
-        protocol: contracts::machine_protocol(),
-    };
-    let (reader, writer) =
-        contracts::connect(channel, "executor", &hello).map_err(|failure| failure.description)?;
+    let own = MACHINE.hello("factory-engine", VERSION);
+    let (reader, writer) = contracts::connect(channel, "executor", &MACHINE, &own)
+        .map_err(|failure| failure.description)?;
     Ok(Connection { reader, writer })
 }
 
@@ -741,7 +738,6 @@ mod tests {
     use std::process::Command;
     use std::time::Instant;
 
-    use contracts::MachineGreeting;
     use domain::RecordedPullRequest;
 
     use super::*;
@@ -857,14 +853,15 @@ mod tests {
 
     // the executor's end of the next connection of the engine, which waits for an order
     fn welcomed(listener: &UnixListener) -> UnixStream {
-        let (mut stream, _) = listener.accept().unwrap();
-        read_message::<Hello>(&mut BufReader::new(&stream)).unwrap();
-        let welcome = MachineGreeting::Welcome {
-            executor_version: VERSION.into(),
-            protocol: contracts::MACHINE_PROTOCOL_MAX,
-        };
-        write_message(&mut stream, &welcome).unwrap();
-        stream
+        let own = MACHINE.hello("factory-executor", VERSION);
+        greeted(listener, &own).expect("the engine is welcome")
+    }
+
+    // the same for an executor that says of itself what the test wants, and which may refuse the engine
+    fn greeted(listener: &UnixListener, own: &contracts::Hello) -> Option<UnixStream> {
+        let (stream, _) = listener.accept().unwrap();
+        let opened = contracts::greet(stream, "factory-engine", &MACHINE, own).unwrap();
+        opened.map(|(_, writer)| writer)
     }
 
     // the same once its order has come
@@ -926,6 +923,45 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(root);
         end
+    }
+
+    #[test]
+    fn an_executor_of_another_component_or_version_gets_no_order_and_the_reason_names_it() {
+        let right = || MACHINE.hello("factory-executor", VERSION);
+        let (mut major, mut package, mut component) = (right(), right(), right());
+        major.protocol.major = 21;
+        package.version = "0.2.9".into();
+        component.component = "factory-ui".into();
+        for (own, told) in [
+            (
+                major,
+                format!(
+                    "factory-executor {VERSION} speaks the machine contract 21.0..21.0, factory-engine {VERSION} asked for 20.0..20.0"
+                ),
+            ),
+            (
+                package,
+                format!(
+                    "factory-engine {VERSION} works with factory-executor >=0.3.0 <1.0.0 and not with 0.2.9"
+                ),
+            ),
+            (
+                component,
+                "the peer on the local channel is factory-ui and not factory-executor".into(),
+            ),
+        ] {
+            let (root, listener, executor) = played("another-version");
+            let end = std::thread::scope(|scope| {
+                let step = scope.spawn(|| {
+                    executor.run_step(request("w1"), &mut |_| panic!("a start was recorded"))
+                });
+                greeted(&listener, &own);
+                step.join().unwrap()
+            });
+            // the engine tries such an executor again, and the work waits for it with the reason
+            assert_eq!(end, Err(told));
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

@@ -10,10 +10,14 @@ use std::time::{Duration, Instant};
 
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use rustix::process::Pid;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 
-use crate::{Failure, Greeting, Hello, ProtocolRange};
+use crate::schema::{Contract, Message, fits};
+use crate::{
+    ConnectionRefusal, Failure, FieldProblem, Greeting, Hello, SelectedVersion, SpokenRange,
+    Welcome, escaped,
+};
 
 pub const MESSAGE_LIMIT: u64 = 1 << 30;
 
@@ -30,6 +34,7 @@ pub enum ChannelError {
     Closed,
     TooLarge,
     Invalid(serde_json::Error),
+    Faults(Vec<FieldProblem>),
 }
 
 impl fmt::Display for ChannelError {
@@ -39,6 +44,14 @@ impl fmt::Display for ChannelError {
             ChannelError::Closed => write!(f, "the peer closed the channel"),
             ChannelError::TooLarge => write!(f, "a message is larger than {MESSAGE_LIMIT} bytes"),
             ChannelError::Invalid(error) => write!(f, "invalid message: {error}"),
+            ChannelError::Faults(faults) => {
+                let told = faults.iter().map(|fault| match &fault.field {
+                    Some(field) => format!("`{field}`: {}", fault.description),
+                    None => fault.description.clone(),
+                });
+                let told: Vec<_> = told.collect();
+                write!(f, "invalid message: {}", told.join("; "))
+            }
         }
     }
 }
@@ -150,22 +163,22 @@ fn bind_within(limit: Duration, channel: &Path) -> io::Result<UnixListener> {
 
 // Opens a connection to the `engine` or the `executor` that serves the channel, or tells why there is none. The peer has
 // got the hello alone, so nothing was asked of it yet.
-pub fn connect(channel: &Path, peer: &str, hello: &Hello) -> Result<Connection, Failure> {
-    connect_within(GREETING_LIMIT, channel, peer, hello)
+pub fn connect(
+    channel: &Path,
+    peer: &str,
+    contract: &Contract,
+    own: &Hello,
+) -> Result<Connection, Failure> {
+    connect_within(GREETING_LIMIT, channel, peer, contract, own)
 }
 
 fn connect_within(
     limit: Duration,
     channel: &Path,
     peer: &str,
-    hello: &Hello,
+    contract: &Contract,
+    own: &Hello,
 ) -> Result<Connection, Failure> {
-    let failed = |code: &str, retry_safe, description| Failure {
-        code: code.into(),
-        description,
-        retry_safe,
-        problems: Vec::new(),
-    };
     let foreign = |error: io::Error| failed("foreign-peer", false, error.to_string());
     let unreachable = |told| failed(&format!("{peer}-unreachable"), true, told);
     let served = format!("{peer} at {}", channel.display());
@@ -185,56 +198,88 @@ fn connect_within(
         })
     })?;
     let process = verify_peer(&stream).map_err(foreign)?;
-    let (greeting, reader) = greeted(&stream, limit, hello).map_err(|error| {
-        unreachable(match error {
-            ChannelError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => format!(
-                "the {served} does not answer: process {process} gave no greeting within {seconds} s"
-            ),
-            error => format!("the {served} gave no greeting: {error}"),
-        })
-    })?;
-    match greeting {
-        AnyGreeting::Refused(failure) => Err(failure),
-        AnyGreeting::Welcome { protocol }
-            if !(hello.protocol.min..=hello.protocol.max).contains(&protocol) =>
-        {
-            let told = format!("the {served} chose protocol {protocol}, {}", asked(hello));
-            Err(failed("protocol-incompatible", true, told))
+    let (greeting, reader) =
+        greeted(&stream, limit, contract, own).map_err(|error| match error {
+            ChannelError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                unreachable(format!(
+                    "the {served} does not answer: process {process} gave no greeting within {seconds} s"
+                ))
+            }
+            ChannelError::Io(_) | ChannelError::Closed => {
+                unreachable(format!("the {served} gave no greeting: {error}"))
+            }
+            error => {
+                let told = format!(
+                    "the {served} gave a greeting that cannot be read, {}: {error}",
+                    asked(own)
+                );
+                Failure {
+                    problems: faults(error),
+                    ..failed("protocol-incompatible", true, told)
+                }
+            }
+        })?;
+    let welcome = match greeting {
+        Greeting::Welcome(welcome) => welcome,
+        Greeting::Refused(refusal) => {
+            return Err(Failure {
+                code: refusal.code,
+                description: refusal.description,
+                retry_safe: refusal.retry_safe,
+                problems: refusal.problems,
+            });
         }
-        AnyGreeting::Welcome { .. } => Ok((reader, stream)),
+    };
+    verify_component(
+        own,
+        &format!("factory-{peer}"),
+        &welcome.component,
+        &welcome.version,
+        &welcome.requires,
+    )?;
+    let SelectedVersion { major, minor } = welcome.protocol;
+    let range = &own.protocol;
+    if major != range.major || !(range.min..=range.max).contains(&minor) {
+        let (name, asked) = (contract.name, asked(own));
+        let told = format!("the {served} chose the {name} {major}.{minor}, {asked}");
+        return Err(failed("protocol-incompatible", true, told));
     }
-}
-
-// what the greetings of the engine and of the executor share
-#[derive(Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum AnyGreeting {
-    Welcome { protocol: u32 },
-    Refused(Failure),
+    Ok((reader, stream))
 }
 
 fn greeted(
     mut stream: &UnixStream,
     limit: Duration,
-    hello: &Hello,
-) -> Result<(AnyGreeting, BufReader<UnixStream>), ChannelError> {
+    contract: &Contract,
+    own: &Hello,
+) -> Result<(Greeting, BufReader<UnixStream>), ChannelError> {
     stream.set_read_timeout(Some(limit))?;
-    write_message(&mut stream, hello)?;
+    write_message(&mut stream, own)?;
     let mut reader = BufReader::new(stream.try_clone()?);
-    let greeting = read_message(&mut reader)?;
+    let greeting = receive(MESSAGE_LIMIT, contract, &mut reader)?;
     // from here on the peer has all the time it needs, as for a session
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(None)?;
     Ok((greeting, reader))
 }
 
-// Opens a connection that a peer asked for and greets it with the welcome for the version both speak. A peer with none
-// is refused in the words of `speaks`, which name this program and its contract, and there is no connection.
-pub fn greet<Welcome: Serialize>(
+// Opens a connection that the component `peer` asked for, and greets it with what this program says of itself and the
+// version both speak. Any other peer is refused in words, and there is no connection.
+pub fn greet(
     stream: UnixStream,
-    speaks: &str,
-    supported: &ProtocolRange,
-    welcome: impl FnOnce(u32) -> Welcome,
+    peer: &str,
+    contract: &Contract,
+    own: &Hello,
+) -> io::Result<Option<Connection>> {
+    greet_up_to(MESSAGE_LIMIT, stream, peer, contract, own)
+}
+
+fn greet_up_to(
+    limit: u64,
+    stream: UnixStream,
+    peer: &str,
+    contract: &Contract,
+    own: &Hello,
 ) -> io::Result<Option<Connection>> {
     // a connection that was accepted has the name its program bound, which lies in the channel directory
     if let Some(directory) = stream.local_addr()?.as_pathname().and_then(Path::parent) {
@@ -243,30 +288,120 @@ pub fn greet<Welcome: Serialize>(
     verify_peer(&stream)?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
-    let hello: Hello =
-        read_message(&mut reader).map_err(|error| io::Error::other(error.to_string()))?;
-    let Some(protocol) = supported.select(&hello.protocol) else {
-        let ProtocolRange { min, max } = supported;
-        let refusal = Failure {
-            code: "protocol-incompatible".into(),
-            description: format!("{speaks} {min}..{max}, {}", asked(&hello)),
-            retry_safe: true,
-            problems: Vec::new(),
-        };
-        // a refusal has one form in the greetings of both programs
-        write_message(&mut writer, &Greeting::Refused(refusal))?;
-        return Ok(None);
+    let speaks = format!(
+        "{} {} speaks the {} {}",
+        own.component, own.version, contract.name, own.protocol
+    );
+    let selected = match receive::<Hello>(limit, contract, &mut reader) {
+        Err(error @ (ChannelError::Io(_) | ChannelError::Closed)) => {
+            return Err(io::Error::other(error.to_string()));
+        }
+        Err(error) => {
+            let told = format!("{speaks} and cannot read the hello of its peer: {error}");
+            let code = match error {
+                ChannelError::TooLarge => contract.too_large,
+                _ => "protocol-incompatible",
+            };
+            Err(Failure {
+                problems: faults(error),
+                ..failed(code, true, told)
+            })
+        }
+        Ok(hello) => {
+            let (component, version) = (&hello.component, &hello.version);
+            verify_component(own, peer, component, version, &hello.requires).and_then(|()| {
+                let told = || format!("{speaks}, {}", asked(&hello));
+                let selected = own.protocol.select(&hello.protocol);
+                selected.ok_or_else(|| failed("protocol-incompatible", true, told()))
+            })
+        }
     };
-    write_message(&mut writer, &welcome(protocol))?;
-    Ok(Some((reader, writer)))
+    let (component, version) = (own.component.clone(), own.version.clone());
+    match selected {
+        Ok(protocol) => {
+            let welcome = Welcome {
+                component,
+                version,
+                requires: own.requires.clone(),
+                protocol,
+                capabilities: own.capabilities.clone(),
+            };
+            write_message(&mut writer, &Greeting::Welcome(welcome))?;
+            Ok(Some((reader, writer)))
+        }
+        Err(failure) => {
+            let refusal = ConnectionRefusal {
+                code: failure.code,
+                description: failure.description,
+                retry_safe: failure.retry_safe,
+                problems: failure.problems,
+                component,
+                version,
+                protocol: SpokenRange {
+                    major: own.protocol.major,
+                    min: own.protocol.min,
+                    max: own.protocol.max,
+                },
+            };
+            write_message(&mut writer, &Greeting::Refused(refusal))?;
+            Ok(None)
+        }
+    }
 }
 
+fn failed(code: &str, retry_safe: bool, description: String) -> Failure {
+    Failure {
+        code: code.into(),
+        description,
+        retry_safe,
+        problems: Vec::new(),
+    }
+}
+
+fn faults(error: ChannelError) -> Vec<FieldProblem> {
+    match error {
+        ChannelError::Faults(faults) => faults,
+        _ => Vec::new(),
+    }
+}
+
+// The hello of a peer comes here once its component and its version passed, so neither has a control character.
 fn asked(hello: &Hello) -> String {
-    let ProtocolRange { min, max } = hello.protocol;
     format!(
-        "{} {} asked for {min}..{max}",
-        hello.component, hello.version
+        "{} {} asked for {}",
+        hello.component, hello.version, hello.protocol
     )
+}
+
+// Whether the peer is the component that belongs at the other end, in a version that each of the two works with.
+fn verify_component(
+    own: &Hello,
+    expected: &str,
+    component: &str,
+    version: &str,
+    requires: &str,
+) -> Result<(), Failure> {
+    let (component, version) = (escaped(component), escaped(version));
+    if component != expected {
+        let told = format!("the peer on the local channel is {component} and not {expected}");
+        return Err(failed("foreign-peer", false, told));
+    }
+    let works = if !fits(&version, &own.requires) {
+        format!(
+            "{} {} works with {component} {} and not with {version}",
+            own.component, own.version, own.requires
+        )
+    } else if !fits(&own.version, requires) {
+        format!(
+            "{component} {version} works with {} {} and not with {}",
+            own.component,
+            escaped(requires),
+            own.version
+        )
+    } else {
+        return Ok(());
+    };
+    Err(failed("protocol-incompatible", true, works))
 }
 
 // Connects within a limit. The standard library has none for it, and waits for good on a program that hangs once the
@@ -333,17 +468,30 @@ pub fn write_message(writer: &mut impl Write, message: &impl Serialize) -> io::R
 }
 
 pub fn read_message<T: DeserializeOwned>(reader: &mut impl BufRead) -> Result<T, ChannelError> {
+    serde_json::from_slice(&read_line(MESSAGE_LIMIT, reader)?).map_err(ChannelError::Invalid)
+}
+
+// Receives a message as the document of its contract has it, or tells every fault of it.
+fn receive<T: Message>(
+    limit: u64,
+    contract: &Contract,
+    reader: &mut impl BufRead,
+) -> Result<T, ChannelError> {
+    contract
+        .read(&read_line(limit, reader)?)
+        .map_err(ChannelError::Faults)
+}
+
+fn read_line(limit: u64, reader: &mut impl BufRead) -> Result<Vec<u8>, ChannelError> {
     let mut line = Vec::new();
-    let read = reader
-        .take(MESSAGE_LIMIT + 1)
-        .read_until(b'\n', &mut line)?;
+    let read = reader.take(limit + 1).read_until(b'\n', &mut line)?;
     if read == 0 {
         return Err(ChannelError::Closed);
     }
-    if read as u64 > MESSAGE_LIMIT {
+    if read as u64 > limit {
         return Err(ChannelError::TooLarge);
     }
-    serde_json::from_slice(&line).map_err(ChannelError::Invalid)
+    Ok(line)
 }
 
 #[cfg(test)]
@@ -352,7 +500,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::MachineGreeting;
+    use crate::{CLIENT, MACHINE};
 
     // an empty directory of the test and a socket in a channel directory below it, which is not there yet
     fn place(name: &str) -> (PathBuf, PathBuf) {
@@ -363,35 +511,33 @@ mod tests {
         (root, channel)
     }
 
-    fn hello() -> Hello {
-        Hello {
-            component: "factory".into(),
-            version: "1.2.3".into(),
-            protocol: ProtocolRange { min: 3, max: 4 },
-        }
+    // a program that speaks two versions of its contract, which no build of the first version does
+    fn program(component: &str, version: &str) -> Hello {
+        let mut own = CLIENT.hello(component, version);
+        (own.protocol.min, own.protocol.max) = (3, 4);
+        own
+    }
+
+    fn client() -> Hello {
+        program("factory", "0.4.2")
+    }
+
+    fn engine() -> Hello {
+        program("factory-engine", "0.3.1")
     }
 
     // why no connection to an engine opens, within a limit that the test does not notice
     fn unopened(channel: &Path) -> Failure {
-        connect_within(Duration::from_millis(100), channel, "engine", &hello()).unwrap_err()
+        let limit = Duration::from_millis(100);
+        connect_within(limit, channel, "engine", &CLIENT, &client()).unwrap_err()
     }
 
     fn unreachable(description: String) -> Failure {
-        Failure {
-            code: "engine-unreachable".into(),
-            description,
-            retry_safe: true,
-            problems: Vec::new(),
-        }
+        failed("engine-unreachable", true, description)
     }
 
     fn foreign(description: String) -> Failure {
-        Failure {
-            code: "foreign-peer".into(),
-            description,
-            retry_safe: false,
-            problems: Vec::new(),
-        }
+        failed("foreign-peer", false, description)
     }
 
     fn entries(directory: &Path) -> Vec<String> {
@@ -482,7 +628,7 @@ mod tests {
             // with no hello, an end that passed over the directory would tell of that and not wait
             drop(UnixStream::connect(&channel).unwrap());
             let (taken, _) = serves.accept().unwrap();
-            let greeted = greet(taken, "", &ProtocolRange::supported(), |_| ());
+            let greeted = greet(taken, "factory", &CLIENT, &engine());
             assert_eq!(greeted.unwrap_err().to_string(), told);
             let mode = fs::metadata(directory).unwrap().permissions().mode();
             assert_eq!(mode & 0o7777, open);
@@ -543,27 +689,32 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    // both ends of a connection between the client above and an engine that says this of itself
+    fn opened(
+        listener: &UnixListener,
+        channel: &Path,
+        own: &Hello,
+    ) -> (Result<Connection, Failure>, Option<Connection>) {
+        thread::scope(|scope| {
+            let answers = scope.spawn(|| {
+                let (stream, _) = listener.accept().unwrap();
+                greet(stream, "factory", &CLIENT, own).unwrap()
+            });
+            let asking = connect(channel, "engine", &CLIENT, &client());
+            (asking, answers.join().unwrap())
+        })
+    }
+
     #[test]
     fn a_connection_opens_on_a_version_that_both_ends_speak_and_has_no_limit_then() {
         let (root, channel) = place("channel-version");
         let listener = bind_private(&channel).unwrap();
-        // both ends of a connection to an executor of these versions, which may tell of another one than it chose
-        let opened = |min, max, told: Option<u32>| {
-            thread::scope(|scope| {
-                let executor = scope.spawn(|| {
-                    let (stream, _) = listener.accept().unwrap();
-                    let welcome = |protocol| MachineGreeting::Welcome {
-                        executor_version: "1.0.0".into(),
-                        protocol: told.unwrap_or(protocol),
-                    };
-                    let supported = ProtocolRange { min, max };
-                    greet(stream, "the executor speaks", &supported, welcome).unwrap()
-                });
-                let asking = connect(&channel, "executor", &hello());
-                (asking, executor.join().unwrap())
-            })
+        let speaking = |major, min, max| {
+            let mut own = engine();
+            own.protocol = crate::ProtocolRange { major, min, max };
+            opened(&listener, &channel, &own)
         };
-        let (asking, answering) = opened(2, 3, None);
+        let (asking, answering) = speaking(23, 2, 3);
         let (reader, writer) = asking.unwrap();
         for half in [reader.get_ref(), &writer] {
             assert_eq!(half.read_timeout().unwrap(), None);
@@ -571,19 +722,180 @@ mod tests {
         }
         assert!(answering.is_some());
 
-        let incompatible = |told: &str| Failure {
-            code: "protocol-incompatible".into(),
-            description: format!("{told}, factory 1.2.3 asked for 3..4"),
-            retry_safe: true,
-            problems: Vec::new(),
-        };
-        let (asking, answering) = opened(5, 6, None);
-        let refused = incompatible("the executor speaks 5..6");
+        for (major, min, max) in [(23, 5, 6), (24, 3, 4)] {
+            let (asking, answering) = speaking(major, min, max);
+            let told = format!(
+                "factory-engine 0.3.1 speaks the client contract {major}.{min}..{major}.{max}, factory 0.4.2 asked for 23.3..23.4"
+            );
+            assert_eq!(
+                asking.unwrap_err(),
+                failed("protocol-incompatible", true, told)
+            );
+            assert!(answering.is_none());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn each_end_refuses_a_component_it_does_not_expect_and_a_package_version_it_does_not_work_with()
+    {
+        let (root, channel) = place("channel-component");
+        let listener = bind_private(&channel).unwrap();
+        // the answering end refuses, and its words reach the asking one
+        let mut own = engine();
+        own.requires = ">=0.5.0 <1.0.0".into();
+        let (asking, answering) = opened(&listener, &channel, &own);
+        let told = "factory-engine 0.3.1 works with factory >=0.5.0 <1.0.0 and not with 0.4.2";
+        let refused = failed("protocol-incompatible", true, told.into());
         assert_eq!(asking.unwrap_err(), refused);
         assert!(answering.is_none());
-        let (asking, _) = opened(4, 4, Some(5));
-        let chose = format!("the executor at {} chose protocol 5", channel.display());
-        assert_eq!(asking.unwrap_err(), incompatible(&chose));
+
+        // the asking end refuses what an answering one takes, by its welcome
+        let own = program("factory-executor\n", "0.3.1");
+        let (asking, answering) = opened(&listener, &channel, &own);
+        let told = "the peer on the local channel is factory-executor\\u{a} and not factory-engine";
+        assert_eq!(asking.unwrap_err(), foreign(told.into()));
+        assert!(answering.is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_hello_past_the_limit_of_a_line_is_answered_with_the_code_of_its_contract() {
+        for (contract, peer, component, code) in [
+            (&CLIENT, "factory", "factory-engine", "invalid-request"),
+            (
+                &MACHINE,
+                "factory-engine",
+                "factory-executor",
+                "invalid-order",
+            ),
+        ] {
+            let own = contract.hello(component, "0.3.1");
+            let mut line = Vec::new();
+            write_message(&mut line, &contract.hello(peer, "0.4.2")).unwrap();
+            // whether a connection opens, and all that the peer reads until its end
+            let greeted = |limit: usize| {
+                let (mut asking, answering) = UnixStream::pair().unwrap();
+                asking.write_all(&line).unwrap();
+                let opened = greet_up_to(limit as u64, answering, peer, contract, &own)
+                    .unwrap()
+                    .is_some();
+                (opened, io::read_to_string(asking).unwrap())
+            };
+            let (opened, _) = greeted(line.len());
+            assert!(opened);
+            let (opened, answer) = greeted(line.len() - 1);
+            assert!(!opened);
+            let Greeting::Refused(refusal) = serde_json::from_str(&answer).unwrap() else {
+                panic!("{answer}");
+            };
+            assert_eq!(refusal.code, code);
+            let told = "cannot read the hello of its peer: a message is larger than ";
+            assert!(refusal.description.contains(told), "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_welcome_is_held_to_what_was_asked_for_and_to_the_document() {
+        let (root, channel) = place("channel-welcome");
+        let listener = bind_private(&channel).unwrap();
+        // an engine that greets every hello with one line
+        let greeted = |line: &str| {
+            thread::scope(|scope| {
+                let answers = scope.spawn(|| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    read_line(MESSAGE_LIMIT, &mut BufReader::new(&stream)).unwrap();
+                    writeln!(stream, "{line}").unwrap();
+                });
+                let asking = connect(&channel, "engine", &CLIENT, &client());
+                answers.join().unwrap();
+                asking.map(|_| ())
+            })
+        };
+        let welcome = |version: &str, requires: &str, major: u32, minor: u32| {
+            format!(
+                r#"{{"welcome":{{"component":"factory-engine","version":"{version}","requires":"{requires}","protocol":{{"major":{major},"minor":{minor}}},"capabilities":[],"new":1}}}}"#
+            )
+        };
+        let served = format!("the engine at {}", channel.display());
+        let asked = "factory 0.4.2 asked for 23.3..23.4";
+        let incompatible = |told: String| Err(failed("protocol-incompatible", true, told));
+        let any = ">=0.3.0 <1.0.0";
+        assert_eq!(greeted(&welcome("0.3.1", any, 23, 4)), Ok(()));
+        assert_eq!(
+            greeted(&welcome("0.3.1", any, 23, 5)),
+            incompatible(format!("{served} chose the client contract 23.5, {asked}"))
+        );
+        assert_eq!(
+            greeted(&welcome("0.3.1", any, 24, 4)),
+            incompatible(format!("{served} chose the client contract 24.4, {asked}"))
+        );
+        assert_eq!(
+            greeted(&welcome("1.0.0", any, 23, 4)),
+            incompatible(format!(
+                "factory 0.4.2 works with factory-engine {any} and not with 1.0.0"
+            ))
+        );
+        assert_eq!(
+            greeted(&welcome("0.3.1", ">=0.3.0 <0.4.0", 23, 4)),
+            incompatible(
+                "factory-engine 0.3.1 works with factory >=0.3.0 <0.4.0 and not with 0.4.2".into()
+            )
+        );
+
+        // what the peer made up is told with no control character in it
+        assert_eq!(
+            greeted(&welcome(r"0.3.1\u001b[2J", any, 23, 4)),
+            incompatible(format!(
+                r"factory 0.4.2 works with factory-engine {any} and not with 0.3.1\u{{1b}}[2J"
+            ))
+        );
+        assert_eq!(
+            greeted(&welcome("0.3.1", r">=0.3.0\u001b[2J", 23, 4)),
+            incompatible(
+                r"factory-engine 0.3.1 works with factory >=0.3.0\u{1b}[2J and not with 0.4.2"
+                    .into()
+            )
+        );
+
+        // a refusal comes to the caller as it was told, with its faults
+        let refused = r#"{"refused":{"code":"protocol-incompatible","description":"no","retry_safe":true,"problems":[{"code":"unknown-field","field":"new","description":"the field is not known"}],"component":"factory-engine","version":"0.3.1","protocol":{"major":23,"min":3,"max":4}}}"#;
+        assert_eq!(
+            greeted(refused),
+            Err(Failure {
+                problems: vec![FieldProblem {
+                    code: "unknown-field".into(),
+                    field: Some("new".into()),
+                    description: "the field is not known".into(),
+                }],
+                ..failed("protocol-incompatible", true, "no".into())
+            })
+        );
+
+        // the greeting of a build of stage 2
+        let unread = greeted(r#"{"welcome":{"engine_version":"0.2.0","protocol":22}}"#);
+        let unread = unread.unwrap_err();
+        assert_eq!(unread.code, "protocol-incompatible");
+        assert!(unread.retry_safe);
+        let told =
+            format!("{served} gave a greeting that cannot be read, {asked}: invalid message: ");
+        assert!(unread.description.starts_with(&told), "{unread:?}");
+        let faults = unread.problems.iter().map(|fault| {
+            let field = fault.field.as_deref().unwrap();
+            (fault.code.as_str(), field)
+        });
+        let mut faults: Vec<_> = faults.collect();
+        faults.sort();
+        assert_eq!(
+            faults,
+            [
+                ("invalid-value", "welcome/protocol"),
+                ("missing-field", "welcome/capabilities"),
+                ("missing-field", "welcome/component"),
+                ("missing-field", "welcome/requires"),
+                ("missing-field", "welcome/version"),
+            ]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -619,7 +931,7 @@ mod tests {
         // an end that passed over the user would wait for a hello
         let limit = Some(Duration::from_millis(100));
         stream.set_read_timeout(limit).unwrap();
-        let greeted = greet(stream, "", &ProtocolRange::supported(), |_| ());
+        let greeted = greet(stream, "factory", &CLIENT, &engine());
         assert_eq!(greeted.unwrap_err().to_string(), told);
         fs::remove_dir_all(root).unwrap();
     }

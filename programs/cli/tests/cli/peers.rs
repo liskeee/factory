@@ -1,11 +1,13 @@
 use std::fs::{self, File, Permissions};
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use contracts::{Failure, Hello, ProtocolRange};
+use contracts::CLIENT;
 use serde_json::{Value, json};
 
 use crate::executor::{origin, show_until};
@@ -123,12 +125,8 @@ fn a_work_waits_for_an_executor_that_hangs_and_walks_on_once_it_answers_again() 
 // Whether the engine greets a client. It does not where nobody takes the connection or where it closes with no word, as
 // while an engine is killed. Anything else, as a path with no socket, fails the scenario.
 fn greeted(channel: &Path) -> bool {
-    let hello = Hello {
-        component: "factory".into(),
-        version: "0".into(),
-        protocol: ProtocolRange::supported(),
-    };
-    let Err(failure) = contracts::connect(channel, "engine", &hello) else {
+    let own = CLIENT.hello("factory", env!("CARGO_PKG_VERSION"));
+    let Err(failure) = contracts::connect(channel, "engine", &CLIENT, &own) else {
         return true;
     };
     let told = &failure.description;
@@ -228,45 +226,115 @@ fn a_program_that_cannot_use_its_directory_publishes_no_socket() {
     fs::remove_dir_all(factory.path(store)).unwrap();
 }
 
+// what a program answers to the first line of a connection to one of its sockets
+fn answer(factory: &Factory, socket: &str, line: &str) -> Value {
+    let channel = factory.path(&format!("run/factory/{socket}.sock"));
+    let mut stream = UnixStream::connect(channel).unwrap();
+    writeln!(stream, "{line}").unwrap();
+    let mut answer = String::new();
+    BufReader::new(stream).read_line(&mut answer).unwrap();
+    serde_json::from_str(&answer).unwrap_or_else(|_| panic!("{socket} answered {answer:?}"))
+}
+
 #[test]
-fn each_socket_refuses_a_version_that_its_program_does_not_speak_and_names_the_program() {
-    let Some(factory) = Factory::start_processes("peers-versions") else {
+fn each_socket_greets_the_component_it_expects_and_refuses_any_other_first_line_in_words() {
+    let Some(factory) = Factory::start_processes("peers-greetings") else {
         return;
     };
-    let hello = Hello {
-        component: "factory".into(),
-        version: "9.0.0".into(),
-        protocol: ProtocolRange { min: 900, max: 900 },
-    };
     let version = env!("CARGO_PKG_VERSION");
-    let (client, machine) = (ProtocolRange::supported(), contracts::machine_protocol());
-    for (socket, speaks, ProtocolRange { min, max }) in [
-        (
-            "engine",
-            format!("factory-engine {version} speaks protocol"),
-            &client,
-        ),
+    let requires = ">=0.3.0 <1.0.0";
+    for (socket, own, peer, contract, major) in [
+        ("engine", "factory-engine", "factory", "client", 23),
         (
             "executor",
-            format!("factory-executor {version} speaks machine protocol"),
-            &machine,
+            "factory-executor",
+            "factory-engine",
+            "machine",
+            20,
         ),
         (
             "executor-control",
-            format!("the control channel of factory-executor {version} speaks protocol"),
-            &client,
+            "factory-executor",
+            "factory",
+            "client",
+            23,
         ),
     ] {
-        let channel = factory.path(&format!("run/factory/{socket}.sock"));
-        let refused = Failure {
-            code: "protocol-incompatible".into(),
-            description: format!("{speaks} {min}..{max}, factory 9.0.0 asked for 900..900"),
-            retry_safe: true,
-            problems: Vec::new(),
+        factory.note(&format!(
+            "The socket {socket}: a right hello, and hellos of another component, version and form."
+        ));
+        let hello = json!({"component": peer, "version": version, "requires": requires,
+            "protocol": {"major": major, "min": 0, "max": 0}, "capabilities": []});
+        let answered = |field: &str, value: Value| {
+            let mut hello = hello.clone();
+            hello[field] = value;
+            answer(&factory, socket, &hello.to_string())
         };
+        let refused = |code: &str, description: String, problems: Value| {
+            json!({"refused": {"code": code, "description": description,
+                "retry_safe": code != "foreign-peer", "problems": problems,
+                "component": own, "version": version,
+                "protocol": {"major": major, "min": 0, "max": 0}}})
+        };
+        let incompatible = |description| refused("protocol-incompatible", description, json!([]));
+
         assert_eq!(
-            contracts::connect(&channel, "peer", &hello).unwrap_err(),
-            refused
+            answered("capabilities", json!(["one it does not know"])),
+            json!({"welcome": {"component": own, "version": version, "requires": requires,
+                "protocol": {"major": major, "minor": 0}, "capabilities": []}})
+        );
+        assert_eq!(
+            answered("component", json!("factory-ui")),
+            refused(
+                "foreign-peer",
+                format!("the peer on the local channel is factory-ui and not {peer}"),
+                json!([])
+            )
+        );
+        let speaks = format!("{own} {version} speaks the {contract} contract {major}.0..{major}.0");
+        assert_eq!(
+            answered("protocol", json!({"major": 900, "min": 0, "max": 1})),
+            incompatible(format!("{speaks}, {peer} {version} asked for 900.0..900.1"))
+        );
+        assert_eq!(
+            answered("version", json!("0.2.9")),
+            incompatible(format!(
+                "{own} {version} works with {peer} {requires} and not with 0.2.9"
+            ))
+        );
+        assert_eq!(
+            answered("requires", json!(">=0.4.0 <1.0.0")),
+            incompatible(format!(
+                "{peer} {version} works with {own} >=0.4.0 <1.0.0 and not with {version}"
+            ))
+        );
+
+        // the hello of a build of stage 2, and a line that is no hello
+        let unread = format!("{speaks} and cannot read the hello of its peer: invalid message: ");
+        let old = r#"{"component":"factory","version":"0.2.0","protocol":{"min":22,"max":22}}"#;
+        let missing = |field: &str| json!({"code": "missing-field", "field": field, "description": "the field is required"});
+        assert_eq!(
+            answer(&factory, socket, old),
+            refused(
+                "protocol-incompatible",
+                format!(
+                    "{unread}`requires`: the field is required; `capabilities`: the field is required; `protocol/major`: the field is required"
+                ),
+                json!([
+                    missing("requires"),
+                    missing("capabilities"),
+                    missing("protocol/major")
+                ])
+            )
+        );
+        let fault = "expected ident at line 1 column 2";
+        assert_eq!(
+            answer(&factory, socket, "no hello"),
+            refused(
+                "protocol-incompatible",
+                format!("{unread}{fault}"),
+                json!([{"code": "invalid-value", "field": null, "description": fault}])
+            )
         );
     }
 }

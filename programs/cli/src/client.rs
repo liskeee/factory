@@ -1,6 +1,4 @@
-use contracts::{
-    Failure, Hello, Instance, ProtocolRange, Reply, Request, Response, read_message, write_message,
-};
+use contracts::{CLIENT, Failure, Instance, Reply, Request, Response, read_message, write_message};
 
 pub fn local(description: String) -> Failure {
     Failure {
@@ -23,12 +21,9 @@ pub fn send(instance: &Instance, request: Request) -> Result<Reply, Failure> {
         | Request::CheckReadiness => ("executor", instance.executor_control_channel_path()),
         _ => ("engine", instance.channel_path()),
     };
-    let hello = Hello {
-        component: "factory".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
-        protocol: ProtocolRange::supported(),
-    };
-    let (mut reader, mut writer) = contracts::connect(&channel.map_err(local)?, peer, &hello)?;
+    let own = CLIENT.hello("factory", env!("CARGO_PKG_VERSION"));
+    let channel = channel.map_err(local)?;
+    let (mut reader, mut writer) = contracts::connect(&channel, peer, &CLIENT, &own)?;
     let lost = |error: String| Failure {
         code: "connection-lost".into(),
         description: format!("{error}; the command may or may not have been applied"),

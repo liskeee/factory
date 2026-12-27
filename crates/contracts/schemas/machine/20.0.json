@@ -1,0 +1,113 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "machine contract 20.0",
+  "definitions": {
+    "ProtocolRange": {
+      "description": "the versions of the contract that the side that asks speaks",
+      "type": "object",
+      "properties": {
+        "major": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 },
+        "min": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 },
+        "max": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 }
+      },
+      "required": ["major", "min", "max"],
+      "additionalProperties": false
+    },
+    "Hello": {
+      "description": "the first line of a connection, from the side that opened it",
+      "type": "object",
+      "properties": {
+        "component": { "type": "string" },
+        "version": { "type": "string" },
+        "requires": {
+          "description": "the package versions of its peer that it works with, such as `>=0.3.0 <1.0.0`",
+          "type": "string"
+        },
+        "protocol": { "$ref": "#/definitions/ProtocolRange" },
+        "capabilities": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["component", "version", "requires", "protocol", "capabilities"],
+      "additionalProperties": false
+    },
+    "SelectedVersion": {
+      "type": "object",
+      "properties": {
+        "major": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 },
+        "minor": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 }
+      },
+      "required": ["major", "minor"]
+    },
+    "Welcome": {
+      "type": "object",
+      "properties": {
+        "component": { "type": "string" },
+        "version": { "type": "string" },
+        "requires": {
+          "description": "the package versions of its peer that it works with, such as `>=0.3.0 <1.0.0`",
+          "type": "string"
+        },
+        "protocol": { "$ref": "#/definitions/SelectedVersion" },
+        "capabilities": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["component", "version", "requires", "protocol", "capabilities"]
+    },
+    "SpokenRange": {
+      "description": "the versions of the contract that the side that refuses speaks",
+      "type": "object",
+      "properties": {
+        "major": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 },
+        "min": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 },
+        "max": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 }
+      },
+      "required": ["major", "min", "max"]
+    },
+    "FieldProblem": {
+      "type": "object",
+      "properties": {
+        "code": { "type": "string" },
+        "field": { "type": ["string", "null"] },
+        "description": { "type": "string" }
+      },
+      "required": ["code", "description"]
+    },
+    "ConnectionRefusal": {
+      "description": "a failure, and beside it the component that refuses with its version and what it speaks",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string" },
+        "description": { "type": "string" },
+        "retry_safe": { "type": "boolean" },
+        "problems": { "type": "array", "items": { "$ref": "#/definitions/FieldProblem" } },
+        "component": { "type": "string" },
+        "version": { "type": "string" },
+        "protocol": { "$ref": "#/definitions/SpokenRange" }
+      },
+      "required": [
+        "code",
+        "description",
+        "retry_safe",
+        "problems",
+        "component",
+        "version",
+        "protocol"
+      ]
+    },
+    "Greeting": {
+      "description": "the answer to the hello",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": { "welcome": { "$ref": "#/definitions/Welcome" } },
+          "required": ["welcome"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": { "refused": { "$ref": "#/definitions/ConnectionRefusal" } },
+          "required": ["refused"],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

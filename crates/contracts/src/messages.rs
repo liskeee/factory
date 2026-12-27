@@ -2,48 +2,6 @@ use std::num::NonZeroU32;
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_MIN: u32 = 22;
-pub const PROTOCOL_MAX: u32 = 22;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProtocolRange {
-    pub min: u32,
-    pub max: u32,
-}
-
-impl ProtocolRange {
-    pub fn supported() -> ProtocolRange {
-        ProtocolRange {
-            min: PROTOCOL_MIN,
-            max: PROTOCOL_MAX,
-        }
-    }
-
-    pub fn select(&self, other: &ProtocolRange) -> Option<u32> {
-        let highest = self.max.min(other.max);
-        (highest >= self.min.max(other.min)).then_some(highest)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Hello {
-    pub component: String,
-    pub version: String,
-    pub protocol: ProtocolRange,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Greeting {
-    Welcome {
-        engine_version: String,
-        protocol: u32,
-    },
-    Refused(Failure),
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepositoryChoice {
@@ -744,13 +702,6 @@ pub struct HeldHarness {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn selects_the_highest_version_both_sides_support() {
-        let engine = ProtocolRange { min: 2, max: 5 };
-        assert_eq!(engine.select(&ProtocolRange { min: 1, max: 3 }), Some(3));
-        assert_eq!(engine.select(&ProtocolRange { min: 6, max: 7 }), None);
-    }
 
     #[test]
     fn rejects_an_unknown_command_and_an_unknown_field() {

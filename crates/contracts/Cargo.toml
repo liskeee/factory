@@ -11,4 +11,6 @@ name = "contracts"
 serde.workspace = true
 serde_json.workspace = true
 base64.workspace = true
+typify.workspace = true
+jsonschema.workspace = true
 rustix.workspace = true

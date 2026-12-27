@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use crate::session::{CLAUDE_CODE, CODEX, STAND_IN};
 use crate::{Options, locks, readiness};
 use contracts::{
-    Failure, FieldProblem, ProtocolRange, Reply, Request, Response, read_message, write_message,
+    CLIENT, Failure, FieldProblem, Reply, Request, Response, read_message, write_message,
 };
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
@@ -292,12 +292,8 @@ fn version(harness: &str, names: &Names, location: PathBuf) -> io::Result<Option
 }
 
 pub fn serve(options: &Options, stream: UnixStream) -> io::Result<()> {
-    let speaks = format!(
-        "the control channel of factory-executor {} speaks protocol",
-        crate::VERSION
-    );
-    let supported = ProtocolRange::supported();
-    let opened = contracts::greet(stream, &speaks, &supported, crate::welcome)?;
+    let own = CLIENT.hello(crate::COMPONENT, crate::VERSION);
+    let opened = contracts::greet(stream, "factory", &CLIENT, &own)?;
     let Some((mut reader, mut writer)) = opened else {
         return Ok(());
     };
@@ -324,7 +320,7 @@ pub fn serve(options: &Options, stream: UnixStream) -> io::Result<()> {
 mod tests {
     use std::io::BufReader;
 
-    use contracts::{Hello, MachineGreeting};
+    use contracts::Greeting;
 
     use super::*;
 
@@ -516,19 +512,16 @@ mod tests {
     #[test]
     fn a_client_of_another_protocol_may_ask_again_as_on_the_other_channels() {
         let (mut client, stream) = UnixStream::pair().unwrap();
-        let hello = Hello {
-            component: "factory".into(),
-            version: "9.0.0".into(),
-            protocol: ProtocolRange { min: 900, max: 900 },
-        };
+        let mut hello = CLIENT.hello("factory", crate::VERSION);
+        hello.protocol.major = 900;
         write_message(&mut client, &hello).unwrap();
         serve(&crate::tests::options("control-protocol"), stream).unwrap();
-        let answer = read_message::<MachineGreeting>(&mut BufReader::new(client)).unwrap();
-        let MachineGreeting::Refused(failure) = answer else {
+        let answer = read_message::<Greeting>(&mut BufReader::new(client)).unwrap();
+        let Greeting::Refused(refusal) = answer else {
             panic!("{answer:?}");
         };
-        assert_eq!(failure.code, "protocol-incompatible");
-        assert!(failure.retry_safe && failure.problems.is_empty());
+        assert_eq!(refusal.code, "protocol-incompatible");
+        assert!(refusal.retry_safe && refusal.problems.is_empty());
     }
 
     #[test]

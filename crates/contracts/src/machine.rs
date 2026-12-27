@@ -1,9 +1,15 @@
 use serde::{Deserialize, Serialize};
 
-use crate::messages::{Asked, Failure, ProtocolRange, RepositoryCommit};
+use crate::messages::{Asked, Failure, RepositoryCommit};
 
-pub const MACHINE_PROTOCOL_MIN: u32 = 19;
-pub const MACHINE_PROTOCOL_MAX: u32 = 19;
+// The opening of a connection has one form in both contracts, so its types serve both.
+typify::import_types!(
+    schema = "schemas/machine/20.0.json",
+    derives = [PartialEq, Eq],
+    patch = { ProtocolRange = { derives = [Copy] } },
+    replace = { FieldProblem = crate::FieldProblem },
+);
+
 pub const FILE_LIMIT: u64 = 20_000_000;
 pub const FOLDER_LIMIT: u64 = 200_000_000;
 
@@ -89,23 +95,6 @@ pub fn result_fault(result: &[u8], files_of_steps: &[String]) -> Option<String> 
         Err(problem) => problem,
     };
     Some(format!("the result file is not valid: {problem}"))
-}
-
-pub fn machine_protocol() -> ProtocolRange {
-    ProtocolRange {
-        min: MACHINE_PROTOCOL_MIN,
-        max: MACHINE_PROTOCOL_MAX,
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum MachineGreeting {
-    Welcome {
-        executor_version: String,
-        protocol: u32,
-    },
-    Refused(Failure),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
