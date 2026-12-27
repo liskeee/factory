@@ -26,6 +26,14 @@ const LONGEST_WAIT: Duration = Duration::from_secs(30);
 // how long the engine waits at most before it reads the clock again while a harness is limited: the limit passes at a time
 // of that clock, which runs on while the machine sleeps
 const READ_CLOCK: Duration = Duration::from_secs(60);
+// how a line ends in which Git, or the system by itself, tells of a full disk
+const FULL_DISK: [&str; 5] = [
+    "No space left on device",
+    "No space left on device (os error 28)",
+    "Out of diskspace",
+    "Disk quota exceeded",
+    "Disk quota exceeded (os error 122)",
+];
 
 // What a thread of the engine carries out: a step of a work, or the built-in cleanup of a work that ended.
 pub enum Task {
@@ -164,6 +172,8 @@ impl Core {
                 Unrecorded::CleanUp(left) => self.cleaned(&work, left),
             }
         }
+        // the signal counts from its coming, also while the engine starts or hands out what is ready
+        self.stopping |= contracts::end_asked();
         if self.stopping {
             self.look_again = None;
             return None;
@@ -245,15 +255,23 @@ impl Core {
         self.stopping && self.in_flight.is_empty() && self.unrecorded.is_empty()
     }
 
-    // The sessions whose start has no end in the store yet. One that was lost with an earlier engine never gets one where
-    // the owner had ended its work.
-    fn sessions(&self, state: &State) -> usize {
-        let ends_here = |work: &&Work| {
-            matches!(self.in_flight.get(&work.id), Some(Some(_)))
-                || matches!(self.unrecorded.get(&work.id), Some(Unrecorded::Session(_)))
+    // The sessions that this engine waits for: those whose start has no end in the store yet, or each that it holds
+    // where the store cannot be read.
+    fn sessions(&self) -> usize {
+        let state = self.factory.state().ok();
+        let open = |work: &&String| {
+            let recorded = state.as_ref().map(|state| state.work(work));
+            recorded.is_none_or(|work| work.is_some_and(|work| work.session.is_some()))
         };
-        let open = state.works.iter().filter(|work| work.session.is_some());
-        open.filter(ends_here).count()
+        let running = self.in_flight.iter().filter(|(_, place)| place.is_some());
+        let ended = self
+            .unrecorded
+            .iter()
+            .filter(|(_, left)| matches!(left, Unrecorded::Session(_)));
+        let held = running
+            .map(|(work, _)| work)
+            .chain(ended.map(|(work, _)| work));
+        held.filter(open).count()
     }
 
     pub fn finish(&mut self, request: &StepRequest, end: Result<StepEnd, String>) {
@@ -301,13 +319,16 @@ impl Core {
         if recorded.is_err() && open(self) {
             recorded = self.record_end(request, end.clone());
         }
-        // a handover that is refused again is one the engine cannot take
-        if let (Err(reason), Ok(StepEnd::Handed(StepOutcome { usage, .. }))) = (&recorded, &end)
+        // a handover that is refused again is one the engine cannot take, but not on a full disk: that may have room for
+        // this smaller record alone, and the result would be lost
+        if let (Err(refusal), Ok(StepEnd::Handed(StepOutcome { usage, .. }))) = (&recorded, &end)
+            && !tells_of_a_full_disk(refusal)
             && open(self)
         {
-            recorded = self.record_end(request, Ok(unfinished(reason.clone(), usage.clone())));
+            let reason = failure(refusal.clone()).description;
+            recorded = self.record_end(request, Ok(unfinished(reason, usage.clone())));
         }
-        match recorded {
+        match recorded.map_err(|refusal| failure(refusal).description) {
             Ok(()) => {
                 self.waiting.remove(&request.work);
             }
@@ -323,6 +344,8 @@ impl Core {
     }
 
     // keeps the end of a session of which the store refused every record, for the next try
+    // shortcut: a session lasts until its end is recorded, so its time holds this wait too; record the time of the end
+    // with it once an owner meets a session time that is too long
     fn record_later(
         &mut self,
         request: &StepRequest,
@@ -342,7 +365,7 @@ impl Core {
         &mut self,
         request: &StepRequest,
         end: Result<StepEnd, String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Refusal> {
         match end? {
             StepEnd::Handed(outcome) => self.factory.hand_over(request, outcome),
             StepEnd::Unfinished {
@@ -363,7 +386,6 @@ impl Core {
                 Ok(())
             }
         }
-        .map_err(|refusal| failure(refusal).description)
     }
 
     // The status of the work shows the reason until the next try is due, and each try that fails doubles the wait.
@@ -821,8 +843,8 @@ impl Core {
                 Reply::Done
             }
             Request::StopEngine => {
-                let sessions = self.sessions(&factory.state()?);
                 self.stopping = true;
+                let sessions = self.sessions();
                 Reply::Stopping {
                     sessions: u32::try_from(sessions).unwrap_or(u32::MAX),
                 }
@@ -854,6 +876,16 @@ fn unknown_work(work: &str) -> Refusal {
         field: Some("work"),
         description: format!("no work `{work}`"),
     }])
+}
+
+// A refusal also quotes the files that a session handed over, and a quote never ends a line with a name. The text is the
+// one before `failure` escapes it: a name may hold what the end of a line looks like there.
+fn tells_of_a_full_disk(refusal: &Refusal) -> bool {
+    let Refusal::Store(error) = refusal else {
+        return false;
+    };
+    let mut lines = error.lines();
+    lines.any(|line| FULL_DISK.iter().any(|told| line.ends_with(told)))
 }
 
 pub fn failure(refusal: Refusal) -> Failure {
@@ -1039,6 +1071,17 @@ mod tests {
             pull_requests: Vec::new(),
             usage: None,
         })
+    }
+
+    fn passed_with(path: &str) -> StepEnd {
+        let mut end = passed();
+        if let StepEnd::Handed(outcome) = &mut end {
+            outcome.files.push(FileEntry {
+                path: path.into(),
+                content: b"built".to_vec(),
+            });
+        }
+        end
     }
 
     // the end of a session that its harness ended for the cause
@@ -1922,6 +1965,67 @@ exit 1";
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn a_result_that_a_full_disk_refuses_is_kept_until_it_has_room() {
+        // what the system says, and Git as it writes its index
+        for (case, told) in [
+            "No space left on device (os error 28)",
+            "write error. Out of diskspace",
+            "unable to write loose object file: Disk quota exceeded",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (root, mut core) = core_with_w1(&format!("full-disk-{case}"));
+            let request = step(&mut core).unwrap();
+            core.record_start(&request, &[]).unwrap();
+            // the disk has room for a record with no file, as that of a session that did not finish is
+            let script = format!(
+                "[ -e .git/full ] || exit 0
+git diff --cached --name-only | grep -q report.md || exit 0
+echo '{told}' >&2
+echo 'fatal: adding files failed' >&2
+exit 1"
+            );
+            hook(&root, "pre-commit", &script);
+            fs::write(root.join(".git/full"), "").unwrap();
+            core.finish(&request, Ok(passed_with("report.md")));
+            for _ in 0..2 {
+                assert!(step(&mut core).is_none(), "{told}: w1 was started again");
+                let reason = waits(&mut core).expect("w1 waits for the record");
+                assert!(reason.contains(told), "{reason}");
+                // the wait is over
+                core.later.clear();
+            }
+            fs::remove_file(root.join(".git/full")).unwrap();
+            assert_eq!(step(&mut core).unwrap().step, "wait-for-checks", "{told}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_file_name_that_speaks_of_a_full_disk_keeps_no_result_that_the_store_never_takes() {
+        // the second one writes an end of a line as a refusal shows it
+        for (case, named) in ["No space left on device", r"No space left on device\u{a}"]
+            .into_iter()
+            .enumerate()
+        {
+            let (root, mut core) = core_with_w1(&format!("named-full-disk-{case}"));
+            let request = step(&mut core).unwrap();
+            core.record_start(&request, &[]).unwrap();
+            // Git refuses each name that NTFS reads as `.git`
+            core.finish(&request, Ok(passed_with(&format!("{named}/git~1"))));
+            let history = w1(&mut core).history;
+            assert!(
+                matches!(&history[..], [EntryView::Unfinished { .. }]),
+                "{named}: {history:?}"
+            );
+            stop(&mut core);
+            assert!(core.has_ended(), "{named}: the engine never stops");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     // asks the engine to stop and gives the number of sessions it waits for
     fn stop(core: &mut Core) -> u32 {
         match core.handle(Request::StopEngine) {
@@ -1971,6 +2075,22 @@ exit 1";
         ] {
             assert!(next.contains(&expected), "{next:?}");
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_engine_that_cannot_read_its_log_stops_all_the_same_and_counts_the_sessions_it_holds() {
+        let (root, mut core) = core_with_w1("stopping-unreadable");
+        core.handle(filing());
+        let [ended, running] = [(); 2].map(|()| step(&mut core).unwrap());
+        for request in [&ended, &running] {
+            core.record_start(request, &[]).unwrap();
+        }
+        log_can_be_read(&root, false);
+        core.finish(&ended, Ok(passed()));
+        // the end of the one has no record yet, and the other runs
+        assert_eq!(stop(&mut core), 2);
+        assert!(core.stopping);
         fs::remove_dir_all(root).unwrap();
     }
 

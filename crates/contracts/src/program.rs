@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::thread;
 use std::time::Duration;
 
-// the pipe through which the handler of the end signal tells the program, until it has told it
+// the pipe through which the handler of the end signal tells the program, and `ASKED` once it has told it
 static TELLS: AtomicI32 = AtomicI32::new(-1);
+const ASKED: i32 = -2;
 
 // From here on SIGTERM asks this program to stop and does not end it. Gives the wait for the first one; those after it
 // change nothing. A mask would do the same with no handler, but every program this one starts would inherit it and
@@ -32,8 +33,13 @@ pub fn end_signal() -> io::Result<impl FnOnce() + Send> {
     })
 }
 
+// whether the signal of `end_signal` has come, also where nobody has waited for it yet
+pub fn end_asked() -> bool {
+    TELLS.load(Ordering::SeqCst) == ASKED
+}
+
 extern "C" fn tell(_: libc::c_int) {
-    let tells = TELLS.swap(-1, Ordering::SeqCst);
+    let tells = TELLS.swap(ASKED, Ordering::SeqCst);
     if tells < 0 {
         return;
     }

@@ -706,6 +706,12 @@ impl Factory {
         times.map(|time| time.parse::<u64>().unwrap()).sum()
     }
 
+    // how many files the program has open
+    pub fn open_files(&mut self, name: &str) -> usize {
+        let files = format!("/proc/{}/fd", self.process(name).child.id());
+        fs::read_dir(files).unwrap().count()
+    }
+
     // waits until the program has ended by itself and gives the status it ended with
     pub fn ended(&mut self, name: &str) -> Option<i32> {
         let child = &mut self.process(name).child;

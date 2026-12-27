@@ -13,5 +13,5 @@ pub use channel::{
 pub use instance::Instance;
 pub use machine::*;
 pub use messages::*;
-pub use program::{end_signal, serve_each};
+pub use program::{end_asked, end_signal, serve_each};
 pub use schema::{CLIENT, Contract, MACHINE};

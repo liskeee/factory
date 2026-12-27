@@ -5,10 +5,11 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use contracts::CLIENT;
+use contracts::{CLIENT, Request};
 use serde_json::{Value, json};
 
 use crate::executor::{origin, scene_of, show_work_until, wait_for_file};
+use crate::instances::ended;
 use crate::session_limit::{filing, set_up};
 use crate::support::{Factory, read};
 
@@ -86,7 +87,22 @@ fn an_engine_that_stops_waits_for_its_session_starts_no_step_and_takes_every_com
     assert_eq!(factory.ok(&["answer", "w1", "push"]), "answered w1\n");
     let show = factory.ok(&["work", "show", "w2"]);
     assert!(show.contains("status: running Build\n"), "{show}");
-    assert_eq!(factory.ok(&["engine", "stop"]), STOPS);
+
+    factory.note("However often he asks, the engine holds no file open for it.");
+    let before = factory.open_files(ENGINE);
+    for _ in 0..10 {
+        assert_eq!(factory.ok(&["engine", "stop"]), STOPS);
+    }
+    // the engine learns of the end of a command a moment after it
+    let closed = (0..500).any(|_| {
+        thread::sleep(Duration::from_millis(20));
+        factory.open_files(ENGINE) <= before
+    });
+    assert!(
+        closed,
+        "{before} files, then {}",
+        factory.open_files(ENGINE)
+    );
 
     factory.note("The session ends, and the engine with it.");
     let_go(&factory, "w2");
@@ -149,6 +165,42 @@ end";
     let none = "the engine stops when 0 sessions have ended\nstopped the engine\n";
     assert_eq!(stopped, none);
     assert_eq!(factory.ended(ENGINE), Some(0));
+}
+
+#[test]
+fn an_engine_that_gets_the_end_signal_as_it_starts_begins_nothing() {
+    let Some(mut factory) = started("stop-engine-early") else {
+        return;
+    };
+    scene_of(&factory, "w2", 1, PASSED);
+    file_held(&factory, "w1");
+    factory.note("The engine stops with w2 ready for its session and with the cleanup of w3 owed.");
+    factory.ok(&["engine", "stop"]);
+    factory.ok(&filing("quick", "stand-in", false));
+    factory.ok(&filing("quick", "stand-in", false));
+    factory.ok(&["work", "end", "w3"]);
+    let_go(&factory, "w1");
+    assert_eq!(factory.ended(ENGINE), Some(0));
+    let log = factory.path("data/factory/workspace/events.jsonl");
+    let before = read(&log);
+
+    factory.note("The service manager ends the next one while it still waits for the store.");
+    // a shell holds the lock of the store until the engine handles the signal and has got it
+    let start = r#"exec 9< data/factory/workspace/.git/factory.lock && flock 9
+(until grep -q '^SigCgt:.*[4-7c-f]...$' /proc/$$/status; do sleep 0.01; done; kill -TERM $$) &
+exec "$@" 9<&-"#;
+    let engine = factory.program(ENGINE);
+    let mut held = Command::new("timeout");
+    factory.apart(&mut held);
+    held.args(["10", "sh", "-c", start, "sh"]);
+    held.args(engine.get_args().skip(1));
+    let (status, told, _) = ended(&factory, &mut held);
+    assert_eq!((status, told.as_str()), (Some(0), ""));
+    assert_eq!(read(&log), before, "the engine began a task");
+
+    factory.note("The next engine goes on.");
+    factory.start_again(ENGINE);
+    assert_built_at_once(&factory, "w2");
 }
 
 #[test]
@@ -218,6 +270,41 @@ fn a_stop_with_no_engine_says_so_and_starts_none() {
     factory.spawn(ENGINE, &[], "run/factory/engine.sock");
     factory.kill(ENGINE);
     says_so(&factory);
+}
+
+#[test]
+fn a_stop_whose_engine_goes_away_before_its_reply_says_so_and_one_that_stays_has_failed() {
+    let factory = Factory::without_programs("stop-engine-goes");
+    let channel = factory.path("run/factory/engine.sock");
+    for goes in [true, false] {
+        // an engine that closes the connection of the request with no reply
+        let listener = contracts::bind_private(&channel).unwrap();
+        let served = channel.clone();
+        let engine = thread::spawn(move || {
+            let own = CLIENT.hello("factory-engine", env!("CARGO_PKG_VERSION"));
+            let (stream, _) = listener.accept().unwrap();
+            let opened = contracts::greet(stream, "factory", &CLIENT, &own).unwrap();
+            let (mut reader, writer) = opened.unwrap();
+            let request = contracts::read_message::<Request>(&mut reader).unwrap();
+            assert!(matches!(request, Request::StopEngine), "{request:?}");
+            if goes {
+                // a program that another scenario starts in this moment may hold the closed listener a little longer
+                fs::remove_file(served).unwrap();
+            }
+            drop((reader, writer));
+            listener
+        });
+        let run = factory.run(&["engine", "stop"]);
+        engine.join().unwrap();
+        if goes {
+            assert_eq!((run.status, run.stdout.as_str()), (0, ABSENT));
+            assert_eq!(run.stderr, "");
+        } else {
+            assert_eq!((run.status, run.stdout.as_str()), (1, ""));
+            let lost = "factory: refused (connection-lost): ";
+            assert!(run.stderr.starts_with(lost), "{}", run.stderr);
+        }
+    }
 }
 
 #[test]

@@ -46,8 +46,6 @@ struct Shared {
     core: Mutex<Core>,
     work_arrived: Condvar,
     answered: Condvar,
-    // the connections of the requests to stop, which the end of the program closes and nothing before it
-    stops: Mutex<Vec<UnixStream>>,
     // how the engine ended: at a stop, or with a thread that died
     over: OnceLock<Result<(), String>>,
     unfinished_files: UnfinishedFiles,
@@ -96,7 +94,6 @@ pub fn start(options: Options, machine: impl Machine + 'static) -> io::Result<En
         core: Mutex::new(core),
         work_arrived: Condvar::new(),
         answered: Condvar::new(),
-        stops: Mutex::default(),
         over: OnceLock::new(),
         unfinished_files: machine.unfinished_files(),
     });
@@ -249,11 +246,12 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
         }),
     };
     let written = write_message(&mut writer, &response);
-    if stop {
-        lock(&shared.stops).push(writer);
-    }
     lock(&shared.core).answering -= 1;
     shared.answered.notify_all();
+    if stop {
+        // the connection of a stop tells its client of the end of this program, so it stays until one of the two goes
+        let _ = io::copy(&mut reader, &mut io::sink());
+    }
     written
 }
 
