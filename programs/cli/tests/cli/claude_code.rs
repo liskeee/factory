@@ -84,8 +84,8 @@ fn a_reminder_reaches_a_running_session_and_subagents_count_in_one_total() {
         HARNESS,
         "once",
         "Use the Agent tool once: ask a subagent to list the files of the repository tiny. \
-         Write the names it reports to steps/files.md. Then end your turn without writing the result file \
-         and wait, because the factory sends you one more message.",
+         Write the names it reports to steps/files.md. Then end your turn without writing the result file: \
+         the factory sends you one more message once your turn has ended.",
     );
     let (engine, executor) = logs(&factory);
     assert!(
