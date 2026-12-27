@@ -1899,7 +1899,7 @@ printf '{"verdict":"passed"}' > "$result"
         &factory,
         2,
         r#"printf 'ready\n' > "$scenes/2.ready"
-sleep 30
+read -r -t 30 _
 exit 4
 "#,
     );
@@ -1939,7 +1939,7 @@ exit 4
     );
 
     factory.note(
-        "The engine is killed while the fresh Plan session runs, and starts again; the executor ends that session at once, so the next start does not wait out its 30 seconds.",
+        "The engine is killed while the fresh Plan session runs, and starts again; the executor asks that session to end, so the next start does not wait out its 30 seconds.",
     );
     factory.kill("factory-engine");
     // the engine stays down for a while, which is no time of the session
@@ -3344,7 +3344,7 @@ fn ending_a_work_stops_its_running_session_and_removes_its_files_on_the_executor
         1,
         r#"echo tokens 1500 >&3
 printf 'ready\n' > "$scenes/1.ready"
-for i in $(seq 300); do [ -e "$scenes/1.go" ] && break; sleep 0.1; done
+for i in $(seq 300); do [ -e "$scenes/1.go" ] && break; read -r -t 0.1 _ || [ $? -gt 128 ] || exit 0; done
 printf 'after\n' > "$scenes/1.after"
 printf '{"verdict":"passed"}' > "$result"
 "#,
@@ -3402,12 +3402,15 @@ printf '{"verdict":"passed"}' > "$result"
     );
 }
 
+// in the loop of a scene: waits a moment, and ends the session once its input closes, as a harness that is asked to end
+pub const LISTENS: &str = "read -r -t 0.05 _ || [ $? -gt 128 ] || exit 0";
 const WORKS: [&str; 2] = ["w1", "w2"];
 const AT_CONSENT: &str = "status: waiting for the owner's consent at Approve";
 
-// a session that runs until the test lets every such session go; one that lived on past its end would then tell
+// a session that runs until the test lets every such session go, or until its input closes; one that lived on past its
+// end would then tell
 const HELD: &str = r#"touch "$scenes/$session.ready"
-for i in $(seq 600); do [ -e "$STAND_IN_SCENES/go" ] && break; sleep 0.05; done
+for i in $(seq 600); do [ -e "$STAND_IN_SCENES/go" ] && break; read -r -t 0.05 _ || [ $? -gt 128 ] || exit 0; done
 touch "$scenes/$session.after"
 printf '{"verdict":"passed"}' > "$result"
 "#;

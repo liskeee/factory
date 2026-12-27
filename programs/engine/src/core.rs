@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use contracts::{
@@ -59,6 +59,25 @@ enum Unrecorded {
     CleanUp(Vec<String>),
 }
 
+// The place on a harness that a step has until its thread returns.
+struct Place {
+    harness: String,
+    step: String,
+    // whether the start of its session is recorded; until then the step is being prepared
+    started: bool,
+    // told how its session ended, where the owner interrupted it
+    interrupted: Option<Arc<OnceLock<bool>>>,
+}
+
+// A step that the owner interrupted.
+pub struct Interrupted {
+    pub work: String,
+    // none where the step was still being prepared
+    pub step: Option<String>,
+    // known once the thread of the step has returned: whether the executor confirmed the end of the session
+    pub ended: Arc<OnceLock<bool>>,
+}
+
 pub struct Core {
     // the name of the instance in the branch of every work
     instance: String,
@@ -78,9 +97,9 @@ pub struct Core {
     // the engine before it still ends.
     // shortcut: a step that is being prepared when the owner lowers the session limit keeps its place and starts its
     // session over the new limit; refuse that start, as on a harness in its limit, once an owner meets it
-    in_flight: BTreeMap<String, Option<String>>,
-    // those of them whose start was refused, as their harness was held, in its limit or configured anew, or as factory
-    // work is suspended or the engine stops
+    in_flight: BTreeMap<String, Option<Place>>,
+    // those of them whose start is refused, as their harness was held, in its limit or configured anew, factory work is
+    // suspended, the engine stops or the owner interrupted the preparation
     limited: BTreeSet<String>,
     // the works whose operation had a turn in this visit, which goes on to its end while factory work is suspended; an
     // engine that starts again does not know of it, and waits there as between two steps
@@ -143,7 +162,9 @@ impl Core {
         // the next engine starts the step, and this refusal is no failed try, as that of a held harness is none
         if self.stopping {
             self.limited.insert(request.work.clone());
-            return Err("the engine stops".into());
+        }
+        if self.limited.contains(&request.work) {
+            return Err("the engine stops or the owner interrupted the preparation".into());
         }
         let request = self
             .factory
@@ -157,7 +178,37 @@ impl Core {
                 failure.description
             })?;
         self.waiting.remove(&request.work);
+        if let Some(Some(place)) = self.in_flight.get_mut(&request.work) {
+            place.started = true;
+        }
         Ok(request)
+    }
+
+    // Begins to interrupt every session that runs and every preparation, and gives them. The rule of a crash holds for a
+    // session. A preparation records no start, so its step comes back with no fresh start used.
+    pub fn interrupt(&mut self) -> Vec<Interrupted> {
+        let mut interrupted = Vec::new();
+        for (work, place) in &mut self.in_flight {
+            let Some(place) = place else {
+                continue;
+            };
+            if !place.started {
+                self.limited.insert(work.clone());
+            }
+            interrupted.push(Interrupted {
+                work: work.clone(),
+                step: place.started.then(|| place.step.clone()),
+                ended: Arc::clone(place.interrupted.get_or_insert_default()),
+            });
+        }
+        interrupted
+    }
+
+    // Asks the machine to stop each of them that has not ended, and gives whether there was one.
+    pub fn stop_interrupted(&self, interrupted: &[Interrupted]) -> bool {
+        let runs = |one: &&Interrupted| one.ended.get().is_none();
+        let running = interrupted.iter().filter(runs);
+        running.map(|one| (self.stop_session)(&one.work)).count() > 0
     }
 
     pub fn handle(&mut self, request: Request) -> Response {
@@ -345,7 +396,12 @@ impl Core {
                 Ok(request) => {
                     return request.map(|request| {
                         let session = matches!(request.kind, StepKind::Session { .. });
-                        let place = session.then(|| request.harness.clone());
+                        let place = session.then(|| Place {
+                            harness: request.harness.clone(),
+                            step: request.step.clone(),
+                            started: false,
+                            interrupted: None,
+                        });
                         self.in_flight.insert(request.work.clone(), place);
                         Task::Step(Box::new(request))
                     });
@@ -393,8 +449,23 @@ impl Core {
         u32::try_from(held.filter(open).count()).unwrap_or(u32::MAX)
     }
 
-    pub fn finish(&mut self, request: &StepRequest, end: Result<StepEnd, String>) {
-        self.in_flight.remove(&request.work);
+    pub fn finish(&mut self, request: &StepRequest, mut end: Result<StepEnd, String>) {
+        let place = self.in_flight.remove(&request.work).flatten();
+        if let Some(ended) = place.and_then(|place| place.interrupted) {
+            // every report of the executor on a session carries its usage, and an end that nobody confirmed has none
+            let confirmed = matches!(
+                &end,
+                Ok(StepEnd::Handed(StepOutcome { usage: Some(_), .. })
+                    | StepEnd::Unfinished { usage: Some(_), .. })
+            );
+            let _ = ended.set(confirmed);
+            // an end with a cause of its own keeps it
+            if let Ok(StepEnd::Unfinished { reason, .. }) = &mut end
+                && reason == contracts::GIVEN_UP
+            {
+                *reason = "the owner interrupted the session".into();
+            }
+        }
         // a start refused for the hold, the limit, a new configuration, a suspension or a stop is no order that failed,
         // also where that is over since: the executor took the order, so the wait for it starts over
         if self.limited.remove(&request.work) {
@@ -542,14 +613,16 @@ impl Core {
     // Whether the suspension of factory work holds back the step that the work is ready at: not one whose session has a
     // recorded start, nor an operation that runs or had a turn.
     fn suspended(&self, state: &State, work: &Work) -> bool {
-        let operates = self.begun.contains(&work.id) || self.in_flight.get(&work.id) == Some(&None);
+        let operates =
+            self.begun.contains(&work.id) || matches!(self.in_flight.get(&work.id), Some(None));
         let ready = matches!(work.status, Status::Ready { .. }) && work.session.is_none();
         state.suspended && ready && !operates
     }
 
     // the harness of each place that is taken
     fn taken(&self) -> Vec<String> {
-        self.in_flight.values().flatten().cloned().collect()
+        let places = self.in_flight.values().flatten();
+        places.map(|place| place.harness.clone()).collect()
     }
 
     fn status(&self, state: &State, work: &Work) -> StatusView {
@@ -801,7 +874,7 @@ impl Core {
                         .collect(),
                 }
             }
-            Request::UnfinishedFiles { .. } => {
+            Request::UnfinishedFiles { .. } | Request::InterruptSessions => {
                 unreachable!("the server answers it with the core free")
             }
             Request::ListFiles { work } => {
@@ -2847,6 +2920,122 @@ exit 1"
         assert_eq!(stop(&mut core), 2);
         assert!(core.stopping);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_interrupt_confirms_the_end_that_the_executor_reported_and_no_other() {
+        const LOST: &str = "the executor stopped during the session";
+        let ended = |reason: &str, known, usage, cause| {
+            Ok(StepEnd::Unfinished {
+                reason: reason.into(),
+                known,
+                usage,
+                stop: None,
+                cause,
+            })
+        };
+        let reported = || Some(Usage::default());
+        let mut handed = passed();
+        if let StepEnd::Handed(outcome) = &mut handed {
+            outcome.usage = reported();
+        }
+        for (name, end, confirmed, told) in [
+            (
+                "asked",
+                ended(contracts::GIVEN_UP, true, reported(), None),
+                true,
+                "the owner interrupted the session",
+            ),
+            (
+                "refused",
+                ended("the handover was refused", true, reported(), None),
+                true,
+                "the handover was refused",
+            ),
+            // what ended the session before the interrupt came to it still counts
+            ("handed", Ok(handed), true, ""),
+            (
+                "killed",
+                ended("SIGKILL", false, reported(), None),
+                true,
+                "SIGKILL",
+            ),
+            (
+                "cut",
+                ended(
+                    "cut",
+                    true,
+                    reported(),
+                    Some(Cause::Limit { resets_at: None }),
+                ),
+                true,
+                "cut",
+            ),
+            ("lost", ended(LOST, true, None, None), false, LOST),
+            (
+                "dead",
+                Err("the thread of the step died".into()),
+                false,
+                "the thread of the step died",
+            ),
+        ] {
+            let (root, mut core) = core_with_w1(&format!("interrupt-{name}"));
+            let request = step(&mut core).unwrap();
+            core.record_start(&request, &[]).unwrap();
+            // two terminals ask, and both learn of the one end
+            let [first, second] = [(); 2].map(|()| core.interrupt());
+            assert!(core.stop_interrupted(&first), "{name}");
+            core.finish(&request, end);
+            for interrupted in [first, second] {
+                assert!(!core.stop_interrupted(&interrupted), "{name}");
+                let [one] = &interrupted[..] else {
+                    panic!("{name}: {} steps", interrupted.len());
+                };
+                assert_eq!(
+                    (one.work.as_str(), one.step.as_deref()),
+                    ("w1", Some("Build"))
+                );
+                assert_eq!(one.ended.get(), Some(&confirmed), "{name}");
+            }
+            let unfinished = match &w1(&mut core).history[0] {
+                EntryView::Unfinished { description, .. } => description.clone(),
+                _ => String::new(),
+            };
+            let reason = unfinished.trim_start_matches("a session did not finish: ");
+            assert_eq!(reason, told, "{name}");
+            assert!(core.interrupt().is_empty(), "{name}: the end is recorded");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_interrupted_preparation_starts_no_session_and_its_step_comes_back_at_once() {
+        for stops in [false, true] {
+            let (root, mut core) = core_with_w1(&format!("interrupt-prepared-{stops}"));
+            let request = step(&mut core).unwrap();
+            if stops {
+                stop(&mut core);
+            }
+            let [one] = &core.interrupt()[..] else {
+                panic!("the preparation is left out");
+            };
+            assert_eq!(one.step, None);
+            // the machine had it prepared in the moment of the interrupt, or lost the connection of its order
+            let end = match stops {
+                true => Err("the connection to the executor was lost".into()),
+                false => core.record_start(&request, &[]).map(|_| passed()),
+            };
+            assert!(end.is_err());
+            core.finish(&request, end);
+            assert!(one.ended.get().is_some(), "the interrupt waits on");
+            assert_eq!(waits(&mut core), None);
+            assert_eq!(w1(&mut core).history, []);
+            match stops {
+                true => assert!(core.has_ended()),
+                false => assert_eq!(step(&mut core).unwrap().start, Start::First),
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

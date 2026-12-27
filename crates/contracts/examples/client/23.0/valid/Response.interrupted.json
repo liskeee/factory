@@ -1,0 +1,1 @@
+{"ok": {"reply": "interrupted", "sessions": [{"work": "w1", "step": "Build", "ended": true}, {"work": "w2", "step": "Plan", "ended": false}]}}

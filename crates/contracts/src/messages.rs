@@ -6,12 +6,12 @@ use serde::{Deserialize, Serialize};
 
 pub use client::{
     Asked, ClassEntry, ClassView, ConsentView, ContextSpread, CostView, EngineView, EntryView,
-    ExecutorSession, ExecutorView, FileView, FlowView, HarnessView, HeldHarness, Keep,
-    LimitWindowView, LimitsView, OutcomeView, PendingDecision, ProjectRepositoryView,
-    PullRequestView, ReadinessCheck, ReceiptView, Reply, ReportView, RepositoryChoice,
-    RepositorySetting, Request, RequestRefusal, Response, RunningSessionView, SentRequest,
-    SessionView, SkillView, Spread, StandingAnswerView, StatusView, TokensSpread, UsageView,
-    WorkLine, WorkRepositoryView,
+    ExecutorSession, ExecutorView, FileView, FlowView, HarnessView, HeldHarness,
+    InterruptedSession, Keep, LimitWindowView, LimitsView, OutcomeView, PendingDecision,
+    ProjectRepositoryView, PullRequestView, ReadinessCheck, ReceiptView, Reply, ReportView,
+    RepositoryChoice, RepositorySetting, Request, RequestRefusal, Response, RunningSessionView,
+    SentRequest, SessionView, SkillView, Spread, StandingAnswerView, StatusView, TokensSpread,
+    UsageView, WorkLine, WorkRepositoryView,
 };
 
 // The types of the opening, a failure and a commit serve both contracts and come from the document of the other one. The
@@ -103,6 +103,7 @@ impl Request {
             | Request::ShowHarness { .. }
             | Request::ShowReceipt { .. }
             | Request::StopEngine
+            | Request::InterruptSessions
             | Request::ShowEngine
             | Request::NameHarnessProgram { .. }
             | Request::CheckReadiness

@@ -35,6 +35,9 @@ pub struct LocalExecutor {
     // the name of the instance in the branch of every work, `main` for the default one
     instance: String,
     waiting: Waiting,
+    // Each work whose step is being prepared, with the connection of its order once the executor has welcomed the engine.
+    // A stop takes the work out.
+    preparing: Arc<Mutex<BTreeMap<String, Option<UnixStream>>>>,
     // the running session of each work
     running: Arc<Mutex<BTreeMap<String, RunningSession>>>,
     // the one of the hosting for every work, which their status reads too
@@ -54,6 +57,19 @@ struct Place {
 struct RunningSession {
     connection: UnixStream,
     tokens: Option<u64>,
+    // whether its order is out with the contents of its files, and whether it was asked to stop
+    ordered: bool,
+    stopped: bool,
+}
+
+impl RunningSession {
+    // A stop that comes before the order is out would cut it, so the thread of the step carries that one out after it.
+    fn stop_ordered(&self) {
+        if self.ordered && self.stopped {
+            // the reading half stays open: the step holds its place until the executor reports the end
+            let _ = self.connection.shutdown(Shutdown::Write);
+        }
+    }
 }
 
 // A client of the hosting for one turn of an operation or one cleanup: it holds no connection, so the turns of
@@ -99,6 +115,7 @@ impl LocalExecutor {
                 interval: setting("FACTORY_POLL_SECONDS", 30)?,
                 limit: setting("FACTORY_CHECKS_SECONDS", 3600)?,
             },
+            preparing: Arc::default(),
             running: Arc::default(),
             budget: Arc::default(),
             remembered: Mutex::default(),
@@ -174,7 +191,23 @@ impl LocalExecutor {
             toolchains: request.toolchains.clone(),
             host_tools: request.host_tools.clone(),
         });
-        Ok(match self.place.exchange::<PrepareReport>(order)? {
+        lock(&self.preparing).insert(request.work.clone(), None);
+        let prepared = || {
+            let mut connection = self
+                .place
+                .connect(true)
+                .map_err(|failure| failure.description)?;
+            let stream = connection.writer.try_clone();
+            let stream = stream.map_err(|error| error.to_string())?;
+            match lock(&self.preparing).get_mut(&request.work) {
+                Some(place) => *place = Some(stream),
+                None => return Err("the preparation was given up".into()),
+            }
+            connection.send(order, || ()).map_err(lost_order)
+        };
+        let report = prepared();
+        lock(&self.preparing).remove(&request.work);
+        Ok(match report? {
             PrepareReport::Prepared { heads } => Ok(heads),
             PrepareReport::Stopped { stop } => {
                 // a stop added here is added to `before_session` of the fold too, or its retry starts a new visit
@@ -218,9 +251,7 @@ impl Place {
         let mut connection = self
             .connect(order.is_new_work())
             .map_err(|failure| failure.description)?;
-        connection.send(order).map_err(|error| {
-            format!("the connection to the executor was lost, the order may still run: {error}")
-        })
+        connection.send(order, || ()).map_err(lost_order)
     }
 
     // Nothing is ordered until the executor has welcomed the engine. One that drains or that the owner stopped welcomes
@@ -246,14 +277,20 @@ impl Place {
     }
 }
 
+fn lost_order(error: ChannelError) -> String {
+    format!("the connection to the executor was lost, the order may still run: {error}")
+}
+
 impl Connection {
-    // Gives the first answer to the order. An executor that refuses an order takes no more of its contents, and its answer
-    // may be there when a write fails. One that still waits for them reads the end and answers too.
-    fn send<T: Message>(&mut self, order: Order) -> Result<T, ChannelError> {
+    // Gives the first answer to the order, and says when the order is out. An executor that refuses an order takes no
+    // more of its contents, and its answer may be there when a write fails. One that still waits for them reads the end
+    // and answers too.
+    fn send<T: Message>(&mut self, order: Order, out: impl FnOnce()) -> Result<T, ChannelError> {
         let sent = send_message(&mut self.writer, order);
         if sent.is_err() {
             let _ = self.writer.shutdown(Shutdown::Write);
         }
+        out();
         match (sent, receive_message(&MACHINE, &mut self.reader)) {
             (Err(error), Err(_)) => Err(error.into()),
             (_, answer) => answer,
@@ -265,9 +302,10 @@ impl Connection {
     fn run_session(
         mut self,
         order: Order,
+        out: impl FnOnce(),
         progress: impl Fn(u64),
     ) -> Result<SessionReport, ChannelError> {
-        let mut report = self.send(order)?;
+        let mut report = self.send(order, out)?;
         loop {
             match report {
                 SessionReport::Progress { tokens } => progress(tokens),
@@ -322,11 +360,15 @@ impl Publisher for ExecutorPublisher<'_> {
 
 impl Machine for LocalExecutor {
     fn stopper(&self) -> Stopper {
-        let running = Arc::clone(&self.running);
+        let (preparing, running) = (Arc::clone(&self.preparing), Arc::clone(&self.running));
         Arc::new(move |work| {
-            if let Some(session) = lock(&running).get(work) {
-                // the reading half stays open: the step holds its place until the executor reports the end
-                let _ = session.connection.shutdown(Shutdown::Write);
+            // nobody waits for what the executor says of a preparation that is given up
+            if let Some(Some(connection)) = lock(&preparing).remove(work) {
+                let _ = connection.shutdown(Shutdown::Both);
+            }
+            if let Some(session) = lock(&running).get_mut(work) {
+                session.stopped = true;
+                session.stop_ordered();
             }
         })
     }
@@ -458,6 +500,8 @@ impl Machine for LocalExecutor {
         let session = RunningSession {
             connection: stream,
             tokens: None,
+            ordered: false,
+            stopped: false,
         };
         lock(&self.running).insert(request.work.clone(), session);
         // the order holds the request of the start, with what the owner added meanwhile; the step and the commits
@@ -497,7 +541,13 @@ impl Machine for LocalExecutor {
                 instructions: folder_files(&request.instructions),
                 earlier: folder_files(&request.earlier),
             });
-            connection.run_session(order, |tokens| {
+            let ordered = || {
+                if let Some(session) = lock(&self.running).get_mut(&request.work) {
+                    session.ordered = true;
+                    session.stop_ordered();
+                }
+            };
+            connection.run_session(order, ordered, |tokens| {
                 if let Some(session) = lock(&self.running).get_mut(&request.work) {
                     session.tokens = Some(tokens);
                 }
@@ -561,7 +611,14 @@ impl Machine for LocalExecutor {
                     cause: None,
                 })
             }
-            SessionReport::Refused { failure } => Err(failure.description),
+            // a report as every other: no session of the step is left, which an end with no usage does not tell
+            SessionReport::Refused { failure } => Ok(StepEnd::Unfinished {
+                reason: failure.description,
+                known: true,
+                usage: Some(Usage::default()),
+                stop: None,
+                cause: None,
+            }),
             SessionReport::Progress { .. } => unreachable!("it is no report"),
         }
     }
@@ -997,6 +1054,17 @@ mod tests {
         })
     }
 
+    // the end of a session that the executor refused, which carries a usage as that of every report
+    fn refused(reason: &str) -> StepEnd {
+        StepEnd::Unfinished {
+            reason: reason.into(),
+            known: true,
+            usage: Some(Usage::default()),
+            stop: None,
+            cause: None,
+        }
+    }
+
     // the end of a step whose session the test carries out, from the welcome on
     fn answered(
         name: &str,
@@ -1096,7 +1164,7 @@ mod tests {
             work: "w".repeat(4_000_000),
             filed_at: 7,
         });
-        let answer: SessionReport = connection.send(order).unwrap();
+        let answer: SessionReport = connection.send(order, || ()).unwrap();
         assert_eq!(answer, SessionReport::Progress { tokens: 7 });
         let limit = Some(Duration::from_secs(5));
         executor.set_read_timeout(limit).unwrap();
@@ -1122,7 +1190,7 @@ mod tests {
             };
             send_message(session, SessionReport::Refused { failure }).unwrap();
         });
-        assert_eq!(end, Err("cannot be read".into()));
+        assert_eq!(end, Ok(refused("cannot be read")));
     }
 
     #[test]
@@ -1235,7 +1303,7 @@ mod tests {
 
     #[test]
     fn a_session_whose_end_the_executor_cannot_confirm_is_lost_with_the_executor() {
-        let refused = |code: &str| {
+        let by = |code: &str| {
             let failure = Failure {
                 code: code.into(),
                 description: "work w1: the session: processes of it are alive".into(),
@@ -1245,7 +1313,7 @@ mod tests {
             ended_by(code, SessionReport::Refused { failure })
         };
         assert_eq!(
-            refused("unresolved-execution"),
+            by("unresolved-execution"),
             Ok(StepEnd::Unfinished {
                 reason: "the executor stopped during the session".into(),
                 known: true,
@@ -1255,8 +1323,8 @@ mod tests {
             })
         );
         assert_eq!(
-            refused("executor-failed"),
-            Err("work w1: the session: processes of it are alive".into()),
+            by("executor-failed"),
+            Ok(refused("work w1: the session: processes of it are alive")),
             "the code alone tells, not the text"
         );
     }
@@ -1505,6 +1573,86 @@ mod tests {
             // an executor that goes away before it has said so ends the step too
             drop(of_second);
             second.join().unwrap().unwrap();
+        });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_stop_that_comes_before_the_order_is_out_waits_for_its_last_content() {
+        let mut request = request("w1");
+        // more than the connection takes while nobody reads it
+        let content = vec![b'a'; 4_000_000];
+        request.folder = vec![FileEntry {
+            path: "steps/plan.md".into(),
+            content: content.clone(),
+        }];
+        let (root, listener, executor) = played("stop-early");
+        std::thread::scope(|scope| {
+            let step = scope.spawn(|| {
+                executor.run_step(request.clone(), &mut |_| {
+                    // the connection is there, and the order is not begun
+                    Machine::stopper(&executor)("w1");
+                    Ok(request.clone())
+                })
+            });
+            let heads = Vec::new();
+            send_message(&mut ordered(&listener), PrepareReport::Prepared { heads }).unwrap();
+            let mut session = welcomed(&listener);
+            std::thread::sleep(Duration::from_millis(200));
+            // and once more in the middle of it
+            Machine::stopper(&executor)("w1");
+            let mut reader = BufReader::new(session.try_clone().unwrap());
+            let Some(Order::RunSession(order)) = received(&mut reader) else {
+                panic!("another order came");
+            };
+            assert_eq!(order.folder[0].content, content);
+            assert!(closed(&mut session), "the session is not stopped");
+            let report = SessionReport::Unfinished {
+                reason: "stopped".into(),
+                known: true,
+                cause: None,
+                usage: SessionUsage::default(),
+            };
+            send_message(&mut session, report).unwrap();
+            assert_eq!(step.join().unwrap(), Ok(refused("stopped")));
+        });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_stop_during_a_preparation_closes_its_connection_and_waits_for_no_report() {
+        let (root, listener, executor) = played("stop-prepare");
+        std::thread::scope(|scope| {
+            let step = scope.spawn(|| executor.run_step(request("w1"), &mut |_| panic!("started")));
+            let mut preparation = ordered(&listener);
+            Machine::stopper(&executor)("w2");
+            preparation
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            let read = preparation.read(&mut [0]).map_err(|error| error.kind());
+            assert_eq!(read, Err(io::ErrorKind::WouldBlock), "w2 stopped w1");
+            Machine::stopper(&executor)("w1");
+            // before the thread of the step is waited for, which would wait on with the preparation
+            assert!(closed(&mut preparation), "the preparation goes on");
+            let end = step.join().unwrap();
+            assert!(end.is_err(), "{end:?}");
+        });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_stop_before_the_executor_welcomed_the_engine_orders_no_preparation() {
+        let (root, listener, executor) = played("stop-unwelcomed");
+        std::thread::scope(|scope| {
+            let step = scope.spawn(|| executor.run_step(request("w1"), &mut |_| panic!("started")));
+            // the executor has taken the connection and says nothing yet
+            let (stream, _) = listener.accept().unwrap();
+            Machine::stopper(&executor)("w1");
+            let own = MACHINE.hello("factory-executor", VERSION);
+            let opened = contracts::greet(stream, "factory-engine", &MACHINE, &own).unwrap();
+            let (_, mut preparation) = opened.expect("the engine is welcome");
+            assert!(closed(&mut preparation), "the preparation is ordered");
+            assert!(step.join().unwrap().is_err());
         });
         let _ = std::fs::remove_dir_all(root);
     }

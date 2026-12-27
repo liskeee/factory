@@ -5,13 +5,13 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use contracts::{
-    Bytes, FILE_LIMIT, FOLDER_LIMIT, Failure, LimitWindow, RepositoryCommit, RunSession, SentFile,
-    SessionCause, SessionReport, SessionStart, SessionUsage, send_message,
+    Bytes, FILE_LIMIT, FOLDER_LIMIT, Failure, GIVEN_UP, LimitWindow, RepositoryCommit, RunSession,
+    SentFile, SessionCause, SessionReport, SessionStart, SessionUsage, send_message,
 };
 use repositories::{Handed, WorkClone};
 use rustix::io::Errno;
@@ -87,13 +87,29 @@ struct HeldClone {
 }
 
 // The watch of a session and of a preparation. The engine closes its writing half of the connection of a session to stop
-// it, as when the owner ends the work, and waits for the report; a gone engine closes both. The connection also carries
-// the running total of the session.
+// it, as when the owner ends the work or interrupts its session, and waits for the report; a gone engine closes both.
+// The connection also carries the running total of the session.
 #[derive(Clone, Default)]
 pub struct EngineWatch {
-    held: Arc<Mutex<(bool, Option<Killer>)>>,
+    held: Arc<Mutex<Held>>,
     // the connection of the order and the running total last sent on it, with its time
     progress: Option<Arc<Mutex<ToEngine>>>,
+}
+
+#[derive(Default)]
+struct Held {
+    gave_up: bool,
+    // the session that runs
+    session: Option<Killer>,
+}
+
+impl Held {
+    // the thread of the session learns of it, asks the harness to end and forces the end where that is needed
+    fn stop_given_up(&self) {
+        if let (true, Some(killer)) = (self.gave_up, &self.session) {
+            killer.ask();
+        }
+    }
 }
 
 // a running total sent to the engine, and when
@@ -108,38 +124,43 @@ pub fn given_up(connection: &UnixStream) -> bool {
 }
 
 impl EngineWatch {
-    // Started with the lock of the work held. An order given up before that is not begun: the cleanup of its work may be
-    // done already, and what a session makes would stay for good.
+    // Started with the lock of the work held. An order given up before that is known as such at once, and is not begun:
+    // the cleanup of its work may be done already, and what a session makes would stay for good.
     pub fn start(connection: &UnixStream) -> io::Result<EngineWatch> {
         let watch = EngineWatch {
-            held: Arc::default(),
+            held: Arc::new(Mutex::new(Held {
+                gave_up: given_up(connection),
+                session: None,
+            })),
             progress: Some(Arc::new(Mutex::new((connection.try_clone()?, None)))),
         };
-        if given_up(connection) {
-            return Err(io::Error::other(
-                "the engine gave up an order before it began",
-            ));
-        }
         let mut connection = connection.try_clone()?;
         let gone = watch.clone();
         thread::spawn(move || {
             let _ = connection.read(&mut [0]);
-            let mut held = gone
-                .held
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            held.0 = true;
-            if let Some(killer) = &held.1 {
-                let _ = killer.kill();
-            }
+            let mut held = gone.held();
+            held.gave_up = true;
+            held.stop_given_up();
         });
         Ok(watch)
     }
 
     // whether nobody waits any more for what the order still does
     pub fn gave_up(&self) -> bool {
+        self.held().gave_up
+    }
+
+    fn held(&self) -> MutexGuard<'_, Held> {
         let held = self.held.lock();
-        held.unwrap_or_else(|poisoned| poisoned.into_inner()).0
+        held.unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    // asked where a session that has not begun may stop with nothing to end
+    fn still_waits(&self) -> Result<(), Failed> {
+        match self.gave_up() {
+            true => Err(GIVEN_UP.into()),
+            false => Ok(()),
+        }
     }
 
     // a lost engine reads nothing, and the watch ends the session
@@ -158,15 +179,11 @@ impl EngineWatch {
         }
     }
 
+    // the session runs from here on, and its adapter looks whether its end was asked for
     fn session_started(&self, killer: Killer) {
-        let mut held = self
-            .held
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if held.0 {
-            let _ = killer.kill();
-        }
-        held.1 = Some(killer);
+        let mut held = self.held();
+        held.session = Some(killer);
+        held.stop_given_up();
     }
 }
 
@@ -178,6 +195,19 @@ fn due(last: Option<Sent>, tokens: u64, now: Instant) -> bool {
 pub fn run(options: &Options, order: &RunSession, engine: &EngineWatch) -> SessionReport {
     match run_session(options, order, engine) {
         Ok(report) => report,
+        // whatever it failed at, no session is left and the engine waits for that alone
+        Err(Failed::Other(_)) if engine.gave_up() => {
+            contracts::log(&format!(
+                "factory-executor: {} {} visit {}: no session started: {GIVEN_UP}",
+                order.work, order.step, order.visit
+            ));
+            SessionReport::Unfinished {
+                reason: GIVEN_UP.into(),
+                known: true,
+                cause: None,
+                usage: SessionUsage::default(),
+            }
+        }
         // a known reason, as when the role is lost during a session, so the step starts fresh
         Err(Failed::NotReady(role, said)) => {
             contracts::log(&format!(
@@ -564,6 +594,8 @@ fn run_session(
         self::toolchains(&options.state, harness.tools(), engine).map_err(|(tool, cause)| {
             format!("the install of the harness tool {tool} failed: {cause}")
         })?;
+    // before any file of the work is made
+    engine.still_waits()?;
     let root = crate::operation::claimed(options, &order.work, order.filed_at)?;
     let layout = Layout {
         folder: root.join("folder"),
@@ -638,7 +670,7 @@ fn run_session(
                 .map(|file| (Path::new(FOLDER).join(&file.path), factory_kind(&file.path))),
         )
         .collect();
-    let clones = prepare_clones(options, order, &layout.repositories, kept)?;
+    let clones = prepare_clones(options, order, &layout.repositories, kept, engine)?;
     if first {
         fs::write(&prepared, &visit).map_err(|error| format!("{}: {error}", prepared.display()))?;
     }
@@ -734,6 +766,9 @@ fn run_session(
         identity: Some(identity.clone()),
         ..Execution::default()
     };
+    // shortcut: from here on until the harness runs, up to a minute on a machine under load, nothing gives the session
+    // up, so an interrupt tells its end as not confirmed; end the launch too once an owner meets that
+    engine.still_waits()?;
     let mut session: Box<dyn HarnessSession> = match harness {
         Harness::StandIn(program) => {
             let stand_in = StandInHarness {
@@ -929,7 +964,7 @@ impl Supervised<'_> {
                 });
             }
             // a session may write its result long before it ends its turn
-            if observation != Observation::Working
+            if !matches!(observation, Observation::Working | Observation::StopAsked)
                 && self.layout.result_file.symlink_metadata().is_ok()
             {
                 if observation != Observation::TurnEnded {
@@ -944,10 +979,17 @@ impl Supervised<'_> {
                     });
                 }
                 // checked while the session lives, so that it may put a fault right; the check after its end counts alone
+                let engine = self.engine.clone();
+                let given_up = move || engine.gave_up();
                 let fault = match handed_back(self.layout, &self.order.folder, None) {
-                    Ok(_) => match commits(self.order, self.clones, self.identity)? {
-                        Commits::Descending(_) => None,
-                        Commits::Refused(fault) => Some(fault),
+                    Ok(_) => match commits(self.order, self.clones, self.identity, given_up) {
+                        Ok(Commits::Descending(_)) => None,
+                        Ok(Commits::Refused(fault)) => Some(fault),
+                        // Git may wait for good in the clone, and the harness is still to be asked to end
+                        Err(Failed::Other(_)) if self.engine.gave_up() => {
+                            return self.given_up(GIVEN_UP);
+                        }
+                        Err(error) => return Err(error),
                     },
                     Err(fault) => Some(fault),
                 };
@@ -988,6 +1030,7 @@ impl Supervised<'_> {
                 Observation::Silent => return self.given_up(SILENT),
                 // the harness is not held: a fresh session begins with the login the machine has now
                 Observation::LoginReplaced => return self.given_up(LOGIN_REPLACED),
+                Observation::StopAsked => return self.given_up(GIVEN_UP),
                 Observation::RoleLost(role) => return Ok(self.lost(role)),
                 Observation::Question(_) | Observation::Unreadable(_) | Observation::Working => {}
             }
@@ -1004,7 +1047,10 @@ impl Supervised<'_> {
                 return Ok(self.unfinished(format!("the handover was refused: {problem}"), true));
             }
         };
-        Ok(match commits(self.order, self.clones, self.identity)? {
+        // shortcut: what a harness that has ended left still counts, so this check is not given up, and an interrupt that
+        // it outlasts tells the end as not confirmed; give it a limit of seconds then, once an owner meets that
+        let commits = commits(self.order, self.clones, self.identity, || false)?;
+        Ok(match commits {
             Commits::Descending(commits) => SessionReport::HandedOver {
                 result: Bytes(result),
                 files,
@@ -1214,9 +1260,11 @@ fn commits(
     order: &RunSession,
     clones: &[HeldClone],
     identity: &(String, String),
+    given_up: impl Fn() -> bool + Clone + Send + Sync + 'static,
 ) -> Result<Commits, Failed> {
     let mut commits = Vec::new();
     for clone in clones.iter().filter(|clone| clone.writable) {
+        let git = clone.clone.until(given_up.clone());
         let in_repository = |error: io::Error| failed(&format!("repository {}", clone.name), error);
         // both faults carry text of the session: what Git says of its clone, and the names in its commits
         let refused = |fault, problem: String| {
@@ -1224,16 +1272,14 @@ fn commits(
             let problem = format!("repository {}: {problem}", clone.name);
             Commits::Refused((fault, contracts::escaped(&problem)))
         };
-        let commit = match clone
-            .clone
+        let commit = match git
             .handed_back(&order.branch, &clone.start)
             .map_err(in_repository)?
         {
             Handed::Descends(commit) => commit,
             Handed::Refused(problem) => return Ok(refused(Fault::History, problem)),
         };
-        if let Some(foreign) = clone
-            .clone
+        if let Some(foreign) = git
             .foreign_commit(&commit, &clone.start, identity)
             .map_err(in_repository)?
         {
@@ -1253,6 +1299,7 @@ fn prepare_clones(
     order: &RunSession,
     places: &Path,
     kept: bool,
+    engine: &EngineWatch,
 ) -> Result<Vec<HeldClone>, Failed> {
     let mut clones = Vec::new();
     for repository in &order.repositories {
@@ -1260,15 +1307,22 @@ fn prepare_clones(
         let directory = name(&repository.name)?;
         let in_repository =
             |error: io::Error| failed(&format!("repository {}", repository.name), error);
+        let watch = engine.clone();
         let clone = WorkClone::at(&mirror, &places.join(directory), options.git_limit)
-            .map_err(in_repository)?;
+            .map_err(in_repository)?
+            .until(move || watch.gave_up());
         let start = match (&repository.commit, repository.writable) {
             (Some(commit), true) => commit.clone(),
             _ => repository.start.clone(),
         };
-        // the mirror is held for a clone or a fetch and no longer: a checkout runs what a session left in its clone
+        // The mirror is held for a clone or a fetch and no longer: a checkout runs what a session left in its clone. An
+        // order that refreshes it holds it for up to half an hour, and a session that is given up does not wait for that.
+        let hold_mirror = || {
+            locks::lock_unless(&mirror, || engine.gave_up())
+                .ok_or_else(|| io::Error::other(GIVEN_UP))
+        };
         let fetch = || {
-            let _mirror = locks::lock(&mirror);
+            let _mirror = hold_mirror()?;
             clone.fetch()
         };
         let check_out = |clone: &WorkClone| {
@@ -1280,7 +1334,7 @@ fn prepare_clones(
         };
         let make_anew = || {
             let draft = {
-                let _mirror = locks::lock(&mirror);
+                let _mirror = hold_mirror()?;
                 clone.draft(&start)?
             };
             check_out(&draft)?;
@@ -1825,6 +1879,112 @@ exit 1
     }
 
     #[test]
+    fn a_session_given_up_between_two_clones_starts_no_harness_and_waits_for_no_mirror() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let options = crate::tests::options("given-up-between");
+        if std::env::var_os("FACTORY_TEST_ONCE_MORE").is_none() {
+            fs::create_dir_all(&options.state).unwrap();
+            let name = "session::tests::a_session_given_up_between_two_clones_starts_no_harness_and_waits_for_no_mirror";
+            crate::tests::once_more(&options.state, name);
+            return fs::remove_dir_all(&options.state).unwrap();
+        }
+        let api = crate::tests::mirror(&options);
+        let web = api.with_file_name("web.git");
+        std::os::unix::fs::symlink(&api, &web).unwrap();
+        let start = repositories::base_head(&api, "main", options.git_limit);
+        let start = start.unwrap().unwrap();
+        let repositories = ["api", "web"].map(|name| {
+            serde_json::json!({"name": name, "writable": true,
+                "address": format!("github:owner/{name}"), "start": start, "commit": null})
+        });
+        let order = crate::tests::session_order(serde_json::json!(repositories));
+        let (engine, connection) = UnixStream::pair().unwrap();
+        let watch = EngineWatch::start(&connection).unwrap();
+        let work = options.state.join("works/w1");
+        // another order refreshes the mirror of web, and does so for as long as this test runs
+        let _refreshed = locks::lock(&web);
+        let (says, heard) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| says.send(run(&options, &order, &watch)).unwrap());
+            let cloned = (0..500).any(|_| {
+                thread::sleep(Duration::from_millis(20));
+                work.join("repositories/api/notes.md").exists()
+            });
+            assert!(cloned, "api was not cloned");
+            let early = heard.recv_timeout(Duration::from_millis(200));
+            assert!(early.is_err(), "it did not wait for web: {early:?}");
+            engine.shutdown(std::net::Shutdown::Write).unwrap();
+            let report = heard.recv_timeout(Duration::from_secs(5));
+            // the thread ends also where it waits on
+            if report.is_err() {
+                std::process::exit(1);
+            }
+            let given_up = SessionReport::Unfinished {
+                reason: GIVEN_UP.into(),
+                known: true,
+                cause: None,
+                usage: SessionUsage::default(),
+            };
+            assert_eq!(report, Ok(given_up));
+        });
+        // the next session of the step prepares its files as a first one
+        for file in ["prepared", STARTED, "session/first-message.md"] {
+            assert!(!work.join(file).exists(), "{file}");
+        }
+
+        // a clone that a fresh start keeps is good without the heads of the mirror that it did not wait for
+        let mut order = order;
+        order.repositories.truncate(1);
+        let (_engine, connection) = UnixStream::pair().unwrap();
+        run(&options, &order, &EngineWatch::start(&connection).unwrap());
+        let launched = work.join("session/run");
+        assert!(launched.exists(), "no session was launched");
+        fs::remove_dir_all(&launched).unwrap();
+        order.start = SessionStart::Fresh("it was killed".into());
+        order.sessions.push(2);
+        let refreshed = locks::lock(&api);
+        let (engine, connection) = UnixStream::pair().unwrap();
+        let watch = EngineWatch::start(&connection).unwrap();
+        let report = thread::scope(|scope| {
+            let session = scope.spawn(|| run(&options, &order, &watch));
+            thread::sleep(Duration::from_millis(500));
+            assert!(!session.is_finished(), "it did not wait for api");
+            engine.shutdown(std::net::Shutdown::Write).unwrap();
+            session.join().unwrap()
+        });
+        let given_up = |report| matches!(report, SessionReport::Unfinished { reason, .. } if reason == GIVEN_UP);
+        assert!(
+            given_up(report) && !launched.exists(),
+            "a session was launched"
+        );
+
+        // nor does one wait for a Git that is held up in its clone
+        drop(refreshed);
+        order.sessions.push(3);
+        let held = crate::tests::hold_git(&work.join("repositories/api"));
+        let (engine, connection) = UnixStream::pair().unwrap();
+        let watch = EngineWatch::start(&connection).unwrap();
+        let report = thread::scope(|scope| {
+            scope.spawn(|| says.send(run(&options, &order, &watch)).unwrap());
+            let git = held();
+            engine.shutdown(std::net::Shutdown::Write).unwrap();
+            let report = heard.recv_timeout(Duration::from_secs(5));
+            // a Git that still waits goes on, and the thread ends
+            drop(git);
+            report
+        });
+        let report = report.expect("it waited for Git");
+        assert!(
+            given_up(report) && !launched.exists(),
+            "a session was launched"
+        );
+        fs::remove_dir_all(&options.state).unwrap();
+    }
+
+    #[test]
     fn a_clone_reads_its_mirror_alone_and_its_checkout_holds_no_mirror() {
         if !sandbox::available() {
             eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
@@ -1840,7 +2000,8 @@ exit 1
             "address": "github:owner/api", "start": start, "commit": null}]));
         let places = options.state.join("works/w1/repositories");
         let clone = places.join("api");
-        let prepare = || prepare_clones(&options, &order, &places, false).is_ok();
+        let prepare =
+            || prepare_clones(&options, &order, &places, false, &EngineWatch::default()).is_ok();
         thread::scope(|scope| {
             let let_go = crate::tests::hold_next_git(&mirror);
             let first = scope.spawn(prepare);
@@ -1895,7 +2056,8 @@ exit 1
             crate::tests::session_order(serde_json::json!([{"name": "api", "writable": true,
             "address": "github:owner/api", "start": start, "commit": null}]));
         let places = options.state.join("works/w1/repositories");
-        let passes = || prepare_clones(&options, &order, &places, false).unwrap();
+        let passes =
+            || prepare_clones(&options, &order, &places, false, &EngineWatch::default()).unwrap();
         let short = Options {
             state: options.state.clone(),
             // a clone is made within it too, on a machine under load
@@ -1905,7 +2067,7 @@ exit 1
         // only the first Git in the repository waits, so a second one after its limit would pass
         let held = |repository: &Path| {
             let first = thread::spawn(crate::tests::hold_git(repository));
-            let prepared = prepare_clones(&short, &order, &places, false);
+            let prepared = prepare_clones(&short, &order, &places, false, &EngineWatch::default());
             drop(first.join().unwrap());
             prepared
         };
@@ -1940,7 +2102,8 @@ exit 1
             crate::tests::session_order(serde_json::json!([{"name": "api", "writable": true,
             "address": "github:owner/api", "start": start, "commit": null}]));
         let places = options.state.join("works/w1/repositories");
-        let prepare = || prepare_clones(&options, &order, &places, false).unwrap();
+        let prepare =
+            || prepare_clones(&options, &order, &places, false, &EngineWatch::default()).unwrap();
         let release = mirror.join(".git/refs/heads/release");
         fs::write(&release, &start).unwrap();
         prepare();
@@ -1979,7 +2142,13 @@ exit 1
             work.join("verification/api.git"),
         );
         let prepare = |order: &RunSession, kept| {
-            prepare_clones(&options, order, &work.join("repositories"), kept)
+            prepare_clones(
+                &options,
+                order,
+                &work.join("repositories"),
+                kept,
+                &EngineWatch::default(),
+            )
         };
         let commit = |content: &str| {
             fs::write(api.join("notes.md"), content).unwrap();

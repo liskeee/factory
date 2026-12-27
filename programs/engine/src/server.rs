@@ -9,13 +9,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use contracts::{
-    Bytes, CLIENT, Failure, FileView, Instance, Reply, Request, Response, SentRequest,
-    receive_request, send_message,
+    Bytes, CLIENT, Failure, FileView, Instance, InterruptedSession, Reply, Request, Response,
+    SentRequest, receive_request, send_message,
 };
 use workflow::{Factory, Machine, Problem, Refusal, UnfinishedFiles};
 use workspace::{Backup, Fault, Sha256};
 
-use crate::core::{Core, Task, checksum, commanded, failure, now};
+use crate::core::{Core, Interrupted, Task, checksum, commanded, failure, now};
 use crate::executor::lock;
 use crate::restore;
 use crate::store::GitStore;
@@ -24,6 +24,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // how long an engine that ended still waits for a client to take the answer it was given
 const ANSWERS: Duration = Duration::from_secs(10);
+// how long an interrupt waits for the sessions to end: the ten seconds in which a harness is asked, and the six in which
+// its end is forced and confirmed, fit into it
+const INTERRUPT: Duration = Duration::from_secs(20);
+// how often it asks again for the end of those that have not ended
+const ASK_AGAIN: Duration = Duration::from_millis(100);
 
 pub struct Options {
     // the name of the instance in the branch of every work, `main` for the default one
@@ -246,6 +251,10 @@ fn serve(shared: &Shared, stream: UnixStream) -> io::Result<()> {
             Ok(reply) => Response::Ok(reply),
             Err(failure) => Response::Refused(failure.into()),
         },
+        Ok(SentRequest {
+            request: Request::InterruptSessions,
+            ..
+        }) => Response::Ok(interrupt(shared)),
         Ok(mut sent) => {
             let mut response = match sent.identity.take() {
                 Some(identity) => {
@@ -338,6 +347,31 @@ fn back_up(shared: &Shared, identity: &str, lines: &Sha256, path: String) -> Res
     lock(&shared.core).end_backup(identity, path, at, made)
 }
 
+// Waits with the core free, so the ends are recorded meanwhile and no other command is held. The machine is asked again
+// and again, since it has no connection yet to stop for a step that was handed out a moment ago.
+fn interrupt(shared: &Shared) -> Reply {
+    let deadline = Instant::now() + INTERRUPT;
+    let mut core = lock(&shared.core);
+    let interrupted = core.interrupt();
+    while core.stop_interrupted(&interrupted) && Instant::now() < deadline {
+        core = shared
+            .work_arrived
+            .wait_timeout(core, ASK_AGAIN)
+            .map_or_else(|poisoned| poisoned.into_inner().0, |(core, _)| core);
+    }
+    drop(core);
+    let ended = |one: Interrupted| {
+        Some(InterruptedSession {
+            work: one.work,
+            step: one.step?,
+            ended: one.ended.get() == Some(&true),
+        })
+    };
+    Reply::Interrupted {
+        sessions: interrupted.into_iter().filter_map(ended).collect(),
+    }
+}
+
 // The executor is asked with the core free, so one that does not answer holds no other command.
 fn unfinished_files(shared: &Shared, work: &str, path: Option<&str>) -> Result<Reply, Failure> {
     let refused = |code: &'static str, field, description| {
@@ -389,13 +423,23 @@ fn unfinished_files(shared: &Shared, work: &str, path: Option<&str>) -> Result<R
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc;
+
+    use domain::RecordedCommit;
+    use workflow::{StepEnd, StepRequest, Stopper};
 
     use super::*;
     use crate::LocalExecutor;
 
     // an engine on a store of its own, which meets no executor
     fn started(name: &str) -> (PathBuf, Engine) {
+        let channel = PathBuf::from("/nonexistent/executor.sock");
+        let machine = LocalExecutor::from_env(channel, PathBuf::new(), "main".into());
+        started_on(name, machine.unwrap())
+    }
+
+    fn started_on(name: &str, machine: impl Machine + 'static) -> (PathBuf, Engine) {
         let root =
             std::env::temp_dir().join(format!("factory-engine-{name}-{}", std::process::id()));
         let options = Options {
@@ -405,9 +449,7 @@ mod tests {
             configuration: root.join("config"),
             channel: root.join("run/engine.sock"),
         };
-        let channel = root.join("run/executor.sock");
-        let machine = LocalExecutor::from_env(channel, root.join("state"), "main".into());
-        let engine = start(options, machine.unwrap()).unwrap();
+        let engine = start(options, machine).unwrap();
         (root, engine)
     }
 
@@ -440,6 +482,60 @@ mod tests {
         engine.0.answered.notify_all();
         // well before the limit
         assert_eq!(heard.recv_timeout(ANSWERS / 2), Ok(Ok(())));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_interrupt_asks_again_for_a_step_that_had_nothing_to_stop_yet() {
+        // a machine whose step has a connection to stop only where it is asked for the third time
+        #[derive(Default)]
+        struct Late(Arc<AtomicU32>);
+
+        impl Machine for Late {
+            fn run_step(
+                &self,
+                _: StepRequest,
+                _: &mut dyn FnMut(&[RecordedCommit]) -> Result<StepRequest, String>,
+            ) -> Result<StepEnd, String> {
+                while self.0.load(Ordering::SeqCst) < 3 {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err("its preparation was given up".into())
+            }
+
+            fn stopper(&self) -> Stopper {
+                let asked = Arc::clone(&self.0);
+                Arc::new(move |_| {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                })
+            }
+        }
+
+        let (root, engine) = started_on("asks-again", Late::default());
+        let shared = &engine.0;
+        for request in [
+            serde_json::json!({"command": "add-project", "project": "bookshop", "forbidden": [],
+                "repositories": [{"name": "api", "address": "github:owner/api", "base": "main"}]}),
+            serde_json::json!({"command": "add-flow",
+                "text": "flow quick\nrounds 1\nsession Build class=standard\n"}),
+            serde_json::json!({"command": "file-work", "project": "bookshop", "flow": "quick",
+                "harness": "stand-in", "repositories": [],
+                "request": "Add price alerts.", "attachments": []}),
+        ] {
+            let response = lock(&shared.core).handle(serde_json::from_value(request).unwrap());
+            assert!(matches!(response, Response::Ok(_)), "{response:?}");
+        }
+        shared.work_arrived.notify_all();
+        // the step is handed out, and begins no session
+        while lock(&shared.core).interrupt().is_empty() {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let begun = Instant::now();
+        let sessions = Vec::new();
+        assert_eq!(interrupt(shared), Reply::Interrupted { sessions });
+        assert!(begun.elapsed() < INTERRUPT / 2, "it asked once and waited");
+        engine.stop();
+        assert_eq!(engine.wait(), Ok(()));
         std::fs::remove_dir_all(root).unwrap();
     }
 

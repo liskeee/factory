@@ -5,7 +5,7 @@ use std::time::Duration;
 use workflow::StepEnd;
 
 use crate::executor::{
-    PASSED, hold_execution, origin, scene_of, show_until, show_work_until, wait_for_file,
+    LISTENS, PASSED, hold_execution, origin, scene_of, show_until, show_work_until, wait_for_file,
 };
 use crate::support::{Factory, passed, question};
 
@@ -389,7 +389,7 @@ fn an_engine_that_starts_again_begins_no_session_beside_one_that_the_engine_befo
     set_up(&factory);
     factory.ok(&["harness", "limit", "stand-in", "1"]);
     for work in ["w1", "w2"] {
-        let held = "while [ ! -e \"$scenes/go\" ]; do sleep 0.05; done";
+        let held = format!("while [ ! -e \"$scenes/go\" ]; do {LISTENS}; done");
         let scene = format!("touch \"$scenes/runs\"\n{held}\n{PASSED}\n");
         scene_of(&factory, work, 1, &scene);
     }

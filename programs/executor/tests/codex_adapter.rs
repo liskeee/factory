@@ -464,6 +464,26 @@ fn an_app_server_that_sends_nothing_for_the_silence_limit_is_silent() {
 }
 
 #[test]
+fn a_codex_session_whose_end_is_asked_for_comes_back_and_is_asked_to_end() {
+    let Some(root) = root("asked", None) else {
+        return;
+    };
+    let mut session = start(&root, None).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    // asked from another thread while the adapter waits for a word of the harness
+    let killer = session.killer();
+    let asks = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        killer.ask();
+    });
+    let begun = std::time::Instant::now();
+    assert_eq!(session.observe().unwrap(), Observation::StopAsked);
+    asks.join().unwrap();
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
+}
+
+#[test]
 fn a_killed_app_server_gives_its_signal_and_its_error_output_to_the_last_word() {
     let Some(root) = root("killed", None) else {
         return;

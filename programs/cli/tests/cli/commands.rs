@@ -35,7 +35,7 @@ Entry points:
   factory work retry|back|pass|end <work>   answer a stop, or end a work
   factory work flow|harness <work> ...
 
-  factory engine stop|status|autostart
+  factory engine stop|interrupt|status|autostart
   factory executor stop|status|resume|autostart
   factory suspend | factory resume
   factory backup <path>

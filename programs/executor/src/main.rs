@@ -260,8 +260,13 @@ fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Res
         }
         Order::PrepareWork(order) => {
             _work = hold(&order.work);
-            let report =
-                operation::prepare(options, &order, &session::EngineWatch::start(&writer)?);
+            let engine = session::EngineWatch::start(&writer)?;
+            if engine.gave_up() {
+                return Err(io::Error::other(
+                    "the engine gave up an order before it began",
+                ));
+            }
+            let report = operation::prepare(options, &order, &engine);
             let refused = match &report {
                 PrepareReport::Refused { failure } => Some(failure.clone()),
                 _ => None,
@@ -552,16 +557,32 @@ mod tests {
             // the session comes to the lock meanwhile, and waits there for its turn
             thread::sleep(Duration::from_millis(200));
             // closed at once, also where a child of another test holds this end for a moment between its fork and its exec
-            engine.shutdown(std::net::Shutdown::Both).unwrap();
+            engine.shutdown(std::net::Shutdown::Write).unwrap();
             drop(cleanup);
             session.join().unwrap()
         });
         assert!(!options.state.join("works/w1").exists());
-        assert!(carried_out.is_err());
+        carried_out.unwrap();
+        // an engine that lives and gave it up learns that no session of it is left
+        assert_eq!(report_of(&mut BufReader::new(engine)), not_begun());
+    }
+
+    fn report_of(engine: &mut impl BufRead) -> SessionReport {
+        contracts::receive_message(&MACHINE, engine).unwrap()
+    }
+
+    // the report of a session that was given up before it began
+    fn not_begun() -> SessionReport {
+        SessionReport::Unfinished {
+            reason: contracts::GIVEN_UP.into(),
+            known: true,
+            cause: None,
+            usage: contracts::SessionUsage::default(),
+        }
     }
 
     #[test]
-    fn a_session_whose_engine_goes_while_another_one_has_its_place_is_not_begun() {
+    fn a_session_given_up_while_another_engine_has_its_place_is_reported_and_not_begun() {
         let options = options("no-place");
         let drain = Drain::new(&options.state);
         // what an engine that is gone ordered still ends, and the engine of the socket is this process
@@ -576,7 +597,7 @@ mod tests {
             let session = scope.spawn(|| serve(&options, &drain, connection));
             thread::sleep(Duration::from_millis(500));
             let held = !session.is_finished() && drain.view().sessions.unwrap().len() == 2;
-            engine.shutdown(Shutdown::Both).unwrap();
+            engine.shutdown(Shutdown::Write).unwrap();
             let over = (0..500).any(|_| {
                 thread::sleep(Duration::from_millis(20));
                 session.is_finished()
@@ -585,12 +606,14 @@ mod tests {
             // the thread ends also where the session still waits for the place
             drop(left);
             assert!(held, "the session is not held back");
-            assert!(over, "the session waits on with no engine");
+            assert!(over, "the session waits on");
             assert_eq!(sessions, 1);
             session.join().unwrap()
         });
-        let told = served.unwrap_err().to_string();
-        assert_eq!(told, "the engine gave up an order before it began");
+        served.unwrap();
+        let mut engine = BufReader::new(engine);
+        engine.read_line(&mut String::new()).unwrap();
+        assert_eq!(report_of(&mut engine), not_begun());
         assert!(!options.state.join("works/w1").exists());
     }
 

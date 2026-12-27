@@ -1,8 +1,8 @@
 use std::io::{self, Write};
 
 use contracts::{
-    ConsentView, EntryView, ExecutorView, Failure, FlowView, HarnessView, LimitsView, ReceiptView,
-    Reply, ReportView, Response, SessionView, Spread, StatusView, utc,
+    ConsentView, EntryView, ExecutorView, Failure, FlowView, HarnessView, InterruptedSession,
+    LimitsView, ReceiptView, Reply, ReportView, Response, SessionView, Spread, StatusView, utc,
 };
 
 use crate::{client, receipts};
@@ -66,6 +66,13 @@ fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
         // the executor a reply `status`
         Reply::Done | Reply::Stopping { .. } | Reply::Export { .. } | Reply::Executor { .. } => {
             writeln!(out, "{done}")?;
+        }
+        // with none the command says why
+        Reply::Interrupted { sessions } if sessions.is_empty() => writeln!(out, "{done}")?,
+        Reply::Interrupted { sessions } => {
+            for session in sessions {
+                writeln!(out, "{}", interrupted(session))?;
+            }
         }
         // to a lookup alone: this program sends each command once, and gets none for it
         Reply::Receipt { .. } => write!(out, "{}", receipt(&receipts::view(reply)))?,
@@ -203,6 +210,17 @@ fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+pub fn interrupted(session: &InterruptedSession) -> String {
+    let ended = match session.ended {
+        true => "ended",
+        false => "could not confirm the end of",
+    };
+    format!(
+        "{ended} the session of {} at {}",
+        session.work, session.step
+    )
 }
 
 // a command with what became of it, where one that the engine never accepted has no state

@@ -1,6 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use sandbox::{Execution, Exit, Grant, Mediation};
@@ -57,6 +58,8 @@ pub struct WorkClone {
     bundle: PathBuf,
     // past which each of its Gits is ended by force
     limit: Duration,
+    // whether nobody waits for its Gits any more, which ends each by force too
+    given_up: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,7 +97,16 @@ impl WorkClone {
             verification: verification(work, &name),
             bundle: work.join("verification").join(format!("{name}.bundle")),
             limit,
+            given_up: Arc::new(|| false),
         })
+    }
+
+    // the same clone, whose Gits are also ended by force once they are given up
+    pub fn until(&self, given_up: impl Fn() -> bool + Send + Sync + 'static) -> WorkClone {
+        WorkClone {
+            given_up: Arc::new(given_up),
+            ..self.clone()
+        }
     }
 
     // A clone made anew beside the place of this one, for the caller to move there once it is put back, since what a
@@ -372,7 +384,7 @@ impl WorkClone {
             git.environment
                 .push(("GIT_SHALLOW_FILE".into(), String::new()));
         }
-        sandbox::run(&git, self.limit)
+        sandbox::run_until(&git, self.limit, &*self.given_up)
     }
 }
 

@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use contracts::{CLIENT, Request};
 use serde_json::{Value, json};
 
-use crate::executor::{hold_session, origin, program, scene_of, show_work_until, wait_for_file};
+use crate::executor::{
+    LISTENS, hold_session, origin, program, scene_of, show_work_until, wait_for_file,
+};
 use crate::instances::ended;
 use crate::session_limit::{filing, set_up};
 use crate::support::{Factory, identified, read};
@@ -22,6 +24,10 @@ const PASSED: &str = r#"printf '{"verdict":"passed"}' > "$result""#;
 pub const STOPS: &str = "the engine stops when 1 session has ended\n";
 const ABSENT: &str = "the engine is not running\n";
 const AT_APPROVE: &str = "status: waiting for the owner's consent at Approve\n";
+const INTERRUPT: [&str; 2] = ["engine", "interrupt"];
+const NO_SESSION: &str = "no session runs\n";
+const W1_ENDED: &str = "ended the session of w1 at Build\n";
+const INTERRUPTED: &str = "  Build visit 1: a session did not finish: the owner interrupted the session; session standard, ";
 const DRAINS: &str = "the executor drains: 1 session runs\n";
 const NO_EXECUTOR: &str = "the executor is not running\n";
 const RESUMED: &str = "resumed the executor\n";
@@ -35,14 +41,20 @@ pub fn started(name: &str) -> Option<Factory> {
     Some(factory)
 }
 
+// a session that runs until `let_go`, or until its input closes
+fn held() -> String {
+    format!(
+        "touch \"$scenes/runs\" \"$scenes/$session.runs\"\nwhile [ ! -e \"$scenes/go\" ]; do {LISTENS}; done\n{PASSED}"
+    )
+}
+
 // files the work, whose session then runs until `let_go`
 pub fn file_held(factory: &Factory, work: &str) {
     file_held_in(factory, "quick", work);
 }
 
 fn file_held_in(factory: &Factory, flow: &str, work: &str) {
-    let held = "touch \"$scenes/runs\"\nwhile [ ! -e \"$scenes/go\" ]; do sleep 0.05; done\n";
-    scene_of(factory, work, 1, &format!("{held}{PASSED}"));
+    scene_of(factory, work, 1, &held());
     let filed = factory.ok(&filing(flow, "stand-in", false));
     assert_eq!(identified(&filed).1, format!("filed {work}\n"));
     wait_for_file(factory, &format!("{work}/runs"));
@@ -134,6 +146,14 @@ fn intent(factory: &Factory) -> bool {
 
 fn done() -> Value {
     json!({"ok": {"reply": "done"}})
+}
+
+// what an interrupt that confirmed the end of the sessions of these works at their Build says in JSON
+fn interrupted(works: &[&str]) -> Value {
+    let sessions = works
+        .iter()
+        .map(|work| json!({"work": work, "step": "Build", "ended": true}));
+    json!({"ok": {"reply": "interrupted", "sessions": sessions.collect::<Vec<_>>()}})
 }
 
 fn parsed(printed: &str) -> Value {
@@ -315,6 +335,9 @@ fn a_stop_with_no_engine_says_so_and_starts_none() {
             let told = factory.ok(&[&stop[..], &["--json"]].concat());
             assert_eq!(parsed(&told), done());
         }
+        assert_eq!(factory.ok(&INTERRUPT), ABSENT);
+        let told = factory.ok(&["engine", "interrupt", "--json"]);
+        assert_eq!(parsed(&told), interrupted(&[]));
     };
     says_so(&factory);
     assert!(!factory.path("run").exists());
@@ -329,7 +352,8 @@ fn a_stop_with_no_engine_says_so_and_starts_none() {
 fn a_stop_whose_engine_goes_away_before_its_reply_says_so_and_one_that_stays_has_failed() {
     let factory = Factory::without_programs("stop-engine-goes");
     let channel = factory.path("run/factory/engine.sock");
-    for goes in [true, false] {
+    // an engine that goes away as it interrupts its sessions has confirmed no end
+    for (command, goes) in [("stop", true), ("stop", false), ("interrupt", true)] {
         // an engine that closes the connection of the request with no reply
         let listener = contracts::bind_private(&channel).unwrap();
         let served = channel.clone();
@@ -338,8 +362,12 @@ fn a_stop_whose_engine_goes_away_before_its_reply_says_so_and_one_that_stays_has
             let (stream, _) = listener.accept().unwrap();
             let opened = contracts::greet(stream, "factory", &CLIENT, &own).unwrap();
             let (mut reader, writer) = opened.unwrap();
-            let sent = contracts::receive_request(&mut reader).unwrap();
-            assert!(matches!(sent.request, Request::StopEngine), "{sent:?}");
+            let request = contracts::receive_request(&mut reader).unwrap().request;
+            let asked = match command {
+                "stop" => matches!(request, Request::StopEngine),
+                _ => matches!(request, Request::InterruptSessions),
+            };
+            assert!(asked, "{request:?}");
             if goes {
                 // a program that another scenario starts in this moment may hold the closed listener a little longer
                 fs::remove_file(served).unwrap();
@@ -347,9 +375,9 @@ fn a_stop_whose_engine_goes_away_before_its_reply_says_so_and_one_that_stays_has
             drop((reader, writer));
             listener
         });
-        let run = factory.run(&["engine", "stop"]);
+        let run = factory.run(&["engine", command]);
         engine.join().unwrap();
-        if goes {
+        if goes && command == "stop" {
             assert_eq!((run.status, run.stdout.as_str()), (0, ABSENT));
             assert_eq!(run.stderr, "");
         } else {
@@ -965,6 +993,285 @@ fn an_end_that_cannot_be_confirmed_ends_a_draining_executor_with_its_own_status(
     factory.ok(&["work", "end", "w1"]);
     assert_eq!(factory.ended(EXECUTOR), Some(10));
     assert!(intent(&factory));
+}
+
+// how many interrupted sessions the history of a work has, and not its consent, which repeats them
+fn interruptions(show: &str) -> usize {
+    show.matches(&format!("\n{INTERRUPTED}")).count()
+}
+
+#[test]
+fn an_interrupt_ends_every_session_at_once_and_each_step_starts_fresh_twice_and_no_more() {
+    let Some(factory) = started("interrupt") else {
+        return;
+    };
+    assert_eq!(factory.ok(&INTERRUPT), NO_SESSION);
+    let in_json = ["engine", "interrupt", "--json"];
+    assert_eq!(parsed(&factory.ok(&in_json)), interrupted(&[]));
+
+    factory.note("The sessions of two works run, and the owner ends both at once.");
+    scene_of(&factory, "w1", 2, &held());
+    scene_of(&factory, "w1", 3, &held());
+    scene_of(&factory, "w2", 2, PASSED);
+    file_held(&factory, "w1");
+    // it writes with no pause, and ends as its input closes
+    let writes =
+        "touch \"$scenes/runs\"\nuntil read -r -t 0 _; do echo 'tokens 1' >&3; done\nexit 0\n";
+    scene_of(&factory, "w2", 1, writes);
+    factory.ok(&filing("quick", "stand-in", false));
+    wait_for_file(&factory, "w2/runs");
+    let begun = Instant::now();
+    assert_eq!(
+        factory.ok(&INTERRUPT),
+        format!("{W1_ENDED}ended the session of w2 at Build\n")
+    );
+    // each harness ends as it is asked
+    assert!(begun.elapsed() < Duration::from_secs(8), "ended by force");
+    let show = show_work_until(&factory, "w2", AT_APPROVE);
+    assert!(show.contains(&format!("{INTERRUPTED}first, ")), "{show}");
+    assert_eq!(sessions(&factory, "w2"), 2);
+    let message = read(&factory.path("scenes/w2/2.message"));
+    let told = "This step was interrupted: the owner interrupted the session.";
+    assert!(message.contains(told), "{message}");
+
+    factory.note("He ends the two fresh sessions of w1 as well, and the step has no third one.");
+    wait_for_file(&factory, "w1/2.runs");
+    assert_eq!(parsed(&factory.ok(&in_json)), interrupted(&["w1"]));
+    wait_for_file(&factory, "w1/3.runs");
+    assert_eq!(factory.ok(&INTERRUPT), W1_ENDED);
+    let show = show_work_until(&factory, "w1", "status: stopped at Build");
+    let stop = "the step did not finish after 2 fresh starts: the owner interrupted the session";
+    assert!(show.contains(stop), "{show}");
+    assert_eq!(interruptions(&show), 3, "{show}");
+    assert_eq!(sessions(&factory, "w1"), 3);
+}
+
+#[test]
+fn an_interrupted_harness_that_does_not_listen_is_forced_and_only_what_was_handed_over_counts() {
+    let Some(factory) = started("interrupt-forced") else {
+        return;
+    };
+    for work in ["w1", "w2"] {
+        scene_of(&factory, work, 2, PASSED);
+    }
+    scene_of(&factory, "w1", 1, "touch \"$scenes/runs\"\nsleep 60\n");
+    let wrote_early = format!("{PASSED}\n{}", held());
+    scene_of(&factory, "w2", 1, &wrote_early);
+    let ends_slowly = format!("{PASSED}\necho turn-ended >&3\ntouch \"$scenes/runs\"\nsleep 60\n");
+    scene_of(&factory, "w3", 1, &ends_slowly);
+    for work in ["w1", "w2", "w3"] {
+        factory.ok(&filing("quick", "stand-in", false));
+        wait_for_file(&factory, &format!("{work}/runs"));
+    }
+    // the end of the turn of w3 is read by then, and its harness is waited for
+    thread::sleep(Duration::from_millis(500));
+
+    factory.note(
+        "w1 does not listen, w2 has a result and works on, and w3 has ended its turn with one.",
+    );
+    let begun = Instant::now();
+    let told = factory.ok(&INTERRUPT);
+    let took = begun.elapsed();
+    let ended = ["w1", "w2", "w3"].map(|work| format!("ended the session of {work} at Build\n"));
+    assert_eq!(told, ended.concat());
+    let forced = Duration::from_secs(9)..Duration::from_secs(20);
+    assert!(forced.contains(&took), "it took {took:?}");
+    for work in ["w1", "w2"] {
+        let show = show_work_until(&factory, work, AT_APPROVE);
+        assert!(show.contains(&format!("{INTERRUPTED}first, ")), "{show}");
+        assert_eq!(sessions(&factory, work), 2, "{show}");
+    }
+    assert_built_at_once(&factory, "w3");
+}
+
+#[test]
+fn a_stop_while_git_checks_what_a_session_hands_over_gives_the_check_up_and_asks_the_harness() {
+    let Some(factory) = started("interrupt-check") else {
+        return;
+    };
+    // Git waits at its configuration, a pipe, which opens once a Git reads it
+    let checked = format!(
+        r#"cd "$(repository api)"
+mv .git/config .git/kept
+mkfifo .git/config
+{PASSED}
+echo turn-ended >&3
+exec 4> .git/config
+touch "$scenes/checked"
+read -r _ || mv .git/kept .git/config
+touch "$scenes/asked"
+exit 0
+"#
+    );
+    scene_of(&factory, "w1", 2, PASSED);
+    for work in ["w1", "w2"] {
+        scene_of(&factory, work, 1, &checked);
+        factory.ok(&filing("quick", "stand-in", false));
+        wait_for_file(&factory, &format!("{work}/checked"));
+    }
+
+    factory.note("The turns of both sessions ended with a result, and Git waits for good as it checks what they hand over. The owner ends w2 and interrupts w1.");
+    let begun = Instant::now();
+    let ends = factory.begin(&["work", "end", "--wait", "w2"]);
+    // before the wait for the command, which lasts as long as a check that is not given up
+    wait_for_file(&factory, "w2/asked");
+    assert_eq!(ends.finish(&factory).status, 0);
+    assert_eq!(factory.ok(&INTERRUPT), W1_ENDED);
+    let took = begun.elapsed();
+    assert!(took < Duration::from_secs(10), "it took {took:?}");
+    let asked = factory.path("scenes/w1/asked");
+    assert!(asked.exists(), "the harness of w1 was not asked");
+    let show = show_work_until(&factory, "w1", AT_APPROVE);
+    assert!(show.contains(&format!("{INTERRUPTED}first, ")), "{show}");
+}
+
+#[test]
+fn an_interrupt_names_each_session_whose_end_it_could_not_confirm_and_fails() {
+    let Some(mut factory) = started("interrupt-unconfirmed") else {
+        return;
+    };
+    scene_of(&factory, "w1", 2, PASSED);
+    file_held(&factory, "w1");
+    if !hold_session(&factory, "w1") {
+        return;
+    }
+
+    factory
+        .note("A process of the session cannot go away. The owner interrupts it in two terminals.");
+    let shown = factory.begin(&INTERRUPT);
+    let in_json = factory.begin(&["engine", "interrupt", "--json"]);
+    let unconfirmed = "could not confirm the end of the session of w1 at Build";
+    let told = "the end of 1 session could not be confirmed";
+    let run = shown.finish(&factory);
+    assert_eq!(run.stdout, format!("{unconfirmed}\n"));
+    assert_eq!(
+        run.stderr,
+        format!(
+            "factory: refused (end-unconfirmed): {told}\n  -: {unconfirmed} (end-unconfirmed)\n"
+        )
+    );
+    assert_eq!(run.status, 1);
+    let run = in_json.finish(&factory);
+    let problem = json!({"code": "end-unconfirmed", "field": null, "description": unconfirmed});
+    let failure = json!({"code": "end-unconfirmed", "description": told, "retry_safe": false,
+        "problems": [problem], "identity": null, "state": null});
+    assert_eq!(
+        (run.status, run.stderr.as_str(), parsed(&run.stdout)),
+        (1, "", json!({"refused": failure}))
+    );
+    assert_eq!(factory.ended(EXECUTOR), Some(10));
+
+    factory.note("The next executor hangs with a session: that is no confirmed end either.");
+    factory.start_again(EXECUTOR);
+    show_work_until(&factory, "w1", AT_APPROVE);
+    scene_of(&factory, "w2", 2, PASSED);
+    file_held(&factory, "w2");
+    factory.freeze(EXECUTOR);
+    let begun = Instant::now();
+    let told = factory.exits(1, &INTERRUPT);
+    assert!(told.starts_with(&unconfirmed.replace("w1", "w2")), "{told}");
+    let waited = begun.elapsed();
+    let limit = Duration::from_secs(20)..Duration::from_secs(30);
+    assert!(limit.contains(&waited), "it waited {waited:?}");
+    let show = factory.ok(&["work", "show", "w2"]);
+    assert!(show.contains("status: running Build\n"), "{show}");
+    factory.thaw(EXECUTOR);
+    let show = show_work_until(&factory, "w2", AT_APPROVE);
+    assert!(show.contains(&format!("{INTERRUPTED}first, ")), "{show}");
+}
+
+#[test]
+fn an_interrupt_lets_the_stop_of_either_program_return_and_nothing_starts_again_under_it() {
+    let Some(mut factory) = started("interrupt-stop") else {
+        return;
+    };
+    scene_of(&factory, "w1", 2, &held());
+    scene_of(&factory, "w1", 3, PASSED);
+    file_held(&factory, "w1");
+
+    factory.note("The engine stops and waits for its session, and the owner ends that at once.");
+    let mut waits = factory.begin(&["engine", "stop", "--wait"]);
+    assert_eq!(waits.accepted(), STOPS);
+    assert_eq!(factory.ok(&INTERRUPT), W1_ENDED);
+    let run = waits.finish(&factory);
+    assert_eq!(run.stdout, format!("{STOPS}stopped the engine\n"));
+    assert_eq!(factory.ended(ENGINE), Some(0));
+    assert_eq!(sessions(&factory, "w1"), 1);
+
+    factory.note("The next engine starts the step fresh. The same with the executor.");
+    factory.start_again(ENGINE);
+    wait_for_file(&factory, "w1/2.runs");
+    let mut waits = factory.begin(&["executor", "stop", "--wait"]);
+    assert_eq!(waits.accepted(), DRAINS);
+    assert_eq!(factory.ok(&INTERRUPT), W1_ENDED);
+    let run = waits.finish(&factory);
+    assert_eq!(run.stdout, format!("{DRAINS}stopped the executor\n"));
+    assert_eq!(factory.ended(EXECUTOR), Some(0));
+    show_work_until(&factory, "w1", OWNER_STOPPED);
+    assert_eq!(sessions(&factory, "w1"), 2);
+    factory.start_again(EXECUTOR);
+    factory.ok(&["executor", "resume"]);
+    let show = show_work_until(&factory, "w1", AT_APPROVE);
+    assert_eq!(interruptions(&show), 2, "{show}");
+}
+
+#[test]
+fn an_interrupt_under_a_suspension_ends_the_session_and_its_step_waits_until_the_owner_resumes() {
+    let Some(factory) = started("interrupt-suspended") else {
+        return;
+    };
+    scene_of(&factory, "w1", 2, PASSED);
+    file_held(&factory, "w1");
+    factory.ok(&["suspend"]);
+    assert_eq!(factory.ok(&INTERRUPT), W1_ENDED);
+    let waits = "status: suspended at Build: factory work is suspended\n";
+    let show = show_work_until(&factory, "w1", waits);
+    assert_eq!(interruptions(&show), 1, "{show}");
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(sessions(&factory, "w1"), 1);
+
+    factory.ok(&["resume"]);
+    show_work_until(&factory, "w1", AT_APPROVE);
+    assert_eq!(sessions(&factory, "w1"), 2);
+}
+
+#[test]
+fn an_interrupt_gives_up_a_step_that_is_being_prepared_which_costs_no_fresh_start() {
+    let name = "interrupt-install";
+    let root = std::env::temp_dir().join(format!("factory-{name}-{}", std::process::id()));
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let Some(mut factory) = Factory::start_processes_with(name, &[("PATH", path)], &[]) else {
+        return;
+    };
+    origin(&factory, "api", "alert.rs");
+    set_up(&factory);
+    // the first two installs do not end by themselves
+    program(
+        &factory,
+        "mise",
+        r#"mkdir scenes/first 2> /dev/null || mkdir scenes/second 2> /dev/null && sleep 300
+mkdir -p "$MISE_DATA_DIR/installs/fake/1.0/bin""#,
+    );
+    factory.ok(&["project", "toolchains", "bookshop", "fake@1.0"]);
+    scene_of(&factory, "w1", 1, PASSED);
+
+    factory.note("The engine stops while the machine installs a toolchain for a work, and waits for that. The owner ends it at once.");
+    factory.ok(&filing("quick", "stand-in", false));
+    wait_for_file(&factory, "first");
+    let mut waits = factory.begin(&["engine", "stop", "--wait"]);
+    let none = "the engine stops when 0 sessions have ended\n";
+    assert_eq!(waits.accepted(), none);
+    assert_eq!(factory.ok(&INTERRUPT), NO_SESSION);
+    let run = waits.finish(&factory);
+    assert_eq!(run.stdout, format!("{none}stopped the engine\n"));
+
+    factory.note("The next engine prepares the step again. With no stop it comes back at once.");
+    factory.start_again(ENGINE);
+    wait_for_file(&factory, "second");
+    assert_eq!(factory.ok(&INTERRUPT), NO_SESSION);
+    assert_built_at_once(&factory, "w1");
+    let ran = read(&factory.path("ran"));
+    assert_eq!(ran.matches("mise install --yes fake@1.0\n").count(), 3);
 }
 
 #[test]

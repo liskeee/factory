@@ -971,13 +971,16 @@ fn log_in_to_codex(factory: &Factory) {
     std::os::unix::fs::symlink("../login/auth.json", link).unwrap();
 }
 
-// a work whose session waits for the answer of its harness to the start; the harness refuses it once `go` is there
+// A work whose session waits for the answer of its harness to the start. The harness refuses it once `go` is there, and
+// ends by itself a second after its input closed.
 fn start_with_a_held_start(name: &str, harness: &str) -> Option<Factory> {
     let factory = start_with_script(
         name,
         harness,
-        r#"for i in $(seq 600); do [ -e go ] && break; sleep 0.05; done
-echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"no"}}'"#,
+        r#"(for i in $(seq 600); do [ -e go ] && break; sleep 0.05; done
+echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"no"}}') &
+while read -r _; do :; done
+sleep 1"#,
     )?;
     factory.ok(&[
         "work",
@@ -1013,6 +1016,28 @@ fn a_work_ends_at_once_while_its_harness_has_not_answered_its_start() {
         // the harness would answer after 30 s, and the executor waits 60 s for an answer
         let took = ending.elapsed();
         assert!(took < Duration::from_secs(20), "{harness} took {took:?}");
+    }
+}
+
+#[test]
+fn an_interrupt_asks_a_harness_that_has_not_answered_its_start_to_end() {
+    for harness in ["fake", "codex"] {
+        let Some(factory) = start_with_a_held_start("held-interrupt", harness) else {
+            return;
+        };
+        let begun = Instant::now();
+        assert_eq!(
+            factory.ok(&["engine", "interrupt"]),
+            "ended the session of w1 at Write\n"
+        );
+        // the executor would wait 60 s for the answer, and a harness that is not asked is gone at once
+        let took = begun.elapsed();
+        let asked = Duration::from_secs(1)..Duration::from_secs(10);
+        assert!(asked.contains(&took), "{harness} took {took:?}");
+        show_until(
+            &factory,
+            "a session did not finish: the owner interrupted the session; session fast, first, ",
+        );
     }
 }
 

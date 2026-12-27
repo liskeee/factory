@@ -18,7 +18,7 @@ use std::time::Duration;
 use rustix::process::{Pid, Signal};
 
 pub use bubblewrap::{
-    Isolated, Killer, Ran, available, run, start, start_on_terminal, start_piped,
+    Isolated, Killer, Ran, available, run, run_until, start, start_on_terminal, start_piped,
 };
 pub use environment::{PROXY, SESSION_HOME, session_environment};
 pub use mediator::{HostNetworks, permitted, refused_address};

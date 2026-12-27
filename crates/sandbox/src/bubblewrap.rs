@@ -8,9 +8,10 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::fs::OFlags;
 use rustix::io::FdFlags;
@@ -58,16 +59,25 @@ pub fn available() -> bool {
     Path::new(BUBBLEWRAP).is_file()
 }
 
-// kills the execution from any thread; an execution that already ended is left as it is
+// ends the execution from any thread; an execution that already ended is left as it is
 #[derive(Clone)]
-pub struct Killer(Arc<[OwnedFd; 2]>);
+pub struct Killer {
+    // the init of the namespace and bubblewrap
+    processes: Arc<[OwnedFd; 2]>,
+    asked: Arc<AtomicBool>,
+}
 
 impl Killer {
+    // Asks the one that supervises the execution to end it, which learns of it by `Isolated::stop_asked`.
+    pub fn ask(&self) {
+        self.asked.store(true, Ordering::SeqCst);
+    }
+
     // Every process of the namespace ends with its init, and bubblewrap outside ends by itself once it reaped the init.
     // Where a process cannot go away it would wait for good, so it is ended too after a second, and the confirmation of
     // the end tells.
     pub fn kill(&self) -> io::Result<()> {
-        let [init, bubblewrap] = &*self.0;
+        let [init, bubblewrap] = &*self.processes;
         signal(init)?;
         let ended = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
         for _ in 0..REAP_ATTEMPTS {
@@ -156,6 +166,15 @@ pub fn start_on_terminal(
 // Runs an execution to its end. One that runs past the limit is ended by force, and so is one that writes more than an
 // output may hold: an error of the kind `TimedOut` and one of the kind `Other`, unless that end cannot be confirmed.
 pub fn run(execution: &Execution, limit: Duration) -> io::Result<Ran> {
+    run_until(execution, limit, || false)
+}
+
+// The same for an execution that is ended by force, with an error of the kind `Other`, also once it is given up.
+pub fn run_until(
+    execution: &Execution,
+    limit: Duration,
+    given_up: impl Fn() -> bool,
+) -> io::Result<Ran> {
     let mut isolated = launch(execution, limit, |command| {
         command
             .stdin(Stdio::null())
@@ -178,17 +197,29 @@ pub fn run(execution: &Execution, limit: Duration) -> io::Result<Ran> {
     });
     // this thread launched the execution, which dies with it, so it is the one that waits; both outputs end with
     // bubblewrap and not before
-    let Ok((stdout, stderr)) = heard.recv_timeout(limit) else {
+    let begun = Instant::now();
+    let (stdout, stderr) = loop {
+        let over = match heard.recv_timeout(POLL) {
+            Ok(outputs) => break outputs,
+            Err(RecvTimeoutError::Timeout) => begun.elapsed() > limit,
+            Err(RecvTimeoutError::Disconnected) => true,
+        };
+        if !over && !given_up() {
+            continue;
+        }
         isolated.kill()?;
         isolated.wait()?;
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!(
-                "{} ran for {} s and was ended by force",
-                execution.program.display(),
-                limit.as_secs()
+        let program = execution.program.display();
+        return Err(match over {
+            true => io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "{program} ran for {} s and was ended by force",
+                    limit.as_secs()
+                ),
             ),
-        ));
+            false => io::Error::other(format!("{program} was given up and ended by force")),
+        });
     };
     let stderr = stderr.map_err(|_| io::Error::other("the error output reader failed"))??;
     let ended = isolated.wait()?;
@@ -246,6 +277,11 @@ impl Isolated {
 
     pub fn killer(&self) -> Killer {
         self.killer.clone()
+    }
+
+    // whether another thread asked for the end of the execution
+    pub fn stop_asked(&self) -> bool {
+        self.killer.asked.load(Ordering::SeqCst)
     }
 
     pub fn try_wait(&mut self) -> io::Result<Option<Ended>> {
@@ -320,7 +356,10 @@ fn launch(
         let Some((pid, namespace)) = reported else {
             return Err(io::Error::other("bubblewrap did not start the execution"));
         };
-        let killer = Killer(Arc::new([pidfd(pid)?, pidfd(child.id() as i32)?]));
+        let killer = Killer {
+            processes: Arc::new([pidfd(pid)?, pidfd(child.id() as i32)?]),
+            asked: Arc::default(),
+        };
         let watcher = mediator
             .map(|mediator| mediator.watch(killer.clone()))
             .transpose()?;

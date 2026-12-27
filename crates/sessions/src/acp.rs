@@ -464,6 +464,7 @@ impl AcpSession {
                 }
                 return Err(self.said(&format!("refused {label}: {}", said(error))));
             }
+            self.lines.still_starts()?;
             if Instant::now() > deadline {
                 return Err(self.said(&format!("did not answer {label} in time")));
             }
@@ -565,6 +566,9 @@ impl HarnessSession for AcpSession {
                     continue;
                 }
                 return Ok(ended(end));
+            }
+            if self.lines.isolated.stop_asked() {
+                return Ok(Observation::StopAsked);
             }
             // OpenCode sends nothing of the step a prompt comes into, a question neither, so it is not prompted at work
             // shortcut: a step that is silent for longer than the rest still loses its question; wait for the end of

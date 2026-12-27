@@ -14,9 +14,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use contracts::{
-    CLIENT, ChannelError, ClassEntry, EngineView, ExecutorView, Failure, Instance, Keep, Reply,
-    RepositoryChoice, RepositorySetting, Request, RequestRefusal, Response, SentFile, StatusView,
-    receive_message,
+    CLIENT, ChannelError, ClassEntry, EngineView, ExecutorView, Failure, FieldProblem, Instance,
+    Keep, Reply, RepositoryChoice, RepositorySetting, Request, RequestRefusal, Response, SentFile,
+    StatusView, receive_message,
 };
 
 use arguments::Arguments;
@@ -45,7 +45,7 @@ Entry points:
   factory work retry|back|pass|end <work>   answer a stop, or end a work
   factory work flow|harness <work> ...
 
-  factory engine stop|status|autostart
+  factory engine stop|interrupt|status|autostart
   factory executor stop|status|resume|autostart
   factory suspend | factory resume
   factory backup <path>
@@ -70,6 +70,7 @@ enum Plan {
         program: &'static str,
         wait: bool,
     },
+    Interrupt,
     // of the engine, of the executor or of both
     ShowStatus {
         of_engine: bool,
@@ -380,12 +381,13 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
         }
         "work" => work_plan(arguments)?,
         "engine" => {
-            let action = arguments.word("stop, status or autostart")?;
+            let action = arguments.word("stop, interrupt, status or autostart")?;
             match action.as_str() {
                 "stop" => Plan::Stop {
                     program: "engine",
                     wait: arguments.flag("--wait"),
                 },
+                "interrupt" => Plan::Interrupt,
                 "status" => Plan::ShowStatus {
                     of_engine: true,
                     of_executor: false,
@@ -921,6 +923,10 @@ fn run(
             stop(instance, program, wait, json)?;
             Ok(ExitCode::SUCCESS)
         }
+        Plan::Interrupt => {
+            interrupt(instance, json)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Plan::ShowStatus {
             of_engine,
             of_executor,
@@ -1102,6 +1108,46 @@ fn stop(instance: &Instance, program: &str, wait: bool, json: bool) -> Result<()
         output::reply(Reply::Done, &format!("stopped the {program}"), json)?;
     }
     Ok(())
+}
+
+// Ends every session of the engine at once. Each session whose end is not confirmed fails the command.
+fn interrupt(instance: &Instance, json: bool) -> Result<(), RequestRefusal> {
+    let asked = client::exchange_if_it_runs(instance, Request::InterruptSessions)?;
+    let (reply, none) = match asked {
+        Some((reply, _)) => (reply, "no session runs"),
+        None => {
+            let sessions = Vec::new();
+            (Reply::Interrupted { sessions }, "the engine is not running")
+        }
+    };
+    let Reply::Interrupted { sessions } = &reply else {
+        return Err(client::unexpected(&reply).into());
+    };
+    let unconfirmed = sessions.iter().filter(|session| !session.ended);
+    let problems: Vec<_> = unconfirmed
+        .map(|session| FieldProblem {
+            code: "end-unconfirmed".into(),
+            field: None,
+            description: output::interrupted(session),
+        })
+        .collect();
+    // an object of JSON is written once, and the failure is the one that counts
+    if problems.is_empty() || !json {
+        output::reply(reply, none, json)?;
+    }
+    let of = match problems.len() {
+        0 => return Ok(()),
+        1 => "1 session".into(),
+        several => format!("{several} sessions"),
+    };
+    let unconfirmed = Failure {
+        code: "end-unconfirmed".into(),
+        description: format!("the end of {of} could not be confirmed"),
+        // the steps may have started fresh meanwhile, and one more interrupt would end those sessions too
+        retry_safe: false,
+        problems,
+    };
+    Err(unconfirmed.into())
 }
 
 // A program leaves the connection of a stop to its end, so this waits for that very program. An executor that is resumed

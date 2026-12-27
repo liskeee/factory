@@ -94,12 +94,15 @@ pub fn exchange_if_it_runs(
 ) -> Result<Option<(Reply, BufReader<UnixStream>)>, RequestRefusal> {
     let (_, channel) = peer(instance, &request)?;
     let start = Instant::now();
+    // an engine that goes away while it interrupts its sessions has confirmed no end
+    let may_be_lost = !matches!(request, Request::InterruptSessions);
     let failure = match exchange(instance, request, &mut None) {
         Err(failure)
-            if matches!(
-                failure.code.as_str(),
-                "engine-unreachable" | "executor-unreachable" | "connection-lost"
-            ) =>
+            if match failure.code.as_str() {
+                "engine-unreachable" | "executor-unreachable" => true,
+                "connection-lost" => may_be_lost,
+                _ => false,
+            } =>
         {
             failure
         }

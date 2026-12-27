@@ -611,6 +611,9 @@ impl HarnessSession for ClaudeCodeSession {
                 self.question_reported = Some(id.clone());
                 return Ok(question.map_or_else(Observation::Unreadable, Observation::Question));
             }
+            if self.isolated.stop_asked() {
+                return Ok(Observation::StopAsked);
+            }
             if self.tails.main.is_none() && self.started.elapsed() > STARTUP {
                 return Err(io::Error::other(
                     "Claude Code wrote no transcript within two minutes of its start",

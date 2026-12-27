@@ -116,6 +116,10 @@ impl Order {
 // more work and stops.
 pub const UNRESOLVED_EXECUTION: &str = "unresolved-execution";
 
+// The reason in the report of a session that ended because the engine closed its half of the connection, and not for a
+// fault of its own.
+pub const GIVEN_UP: &str = "the engine gave up the session";
+
 #[cfg(test)]
 mod tests {
     use super::*;

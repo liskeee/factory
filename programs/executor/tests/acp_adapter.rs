@@ -435,6 +435,26 @@ fn an_acp_agent_that_sends_nothing_for_the_silence_limit_is_silent() {
 }
 
 #[test]
+fn an_acp_session_whose_end_is_asked_for_comes_back_and_is_asked_to_end() {
+    let Some(root) = root("asked") else {
+        return;
+    };
+    let mut session = start(&root, Some("x/luna"), None).unwrap();
+    assert_eq!(session.observe().unwrap(), Observation::TurnEnded);
+    // asked from another thread while the adapter waits for a word of the harness
+    let killer = session.killer();
+    let asks = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        killer.ask();
+    });
+    let begun = Instant::now();
+    assert_eq!(session.observe().unwrap(), Observation::StopAsked);
+    asks.join().unwrap();
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    assert_eq!(session.stop().unwrap(), Observation::Exited(Exit::Code(0)));
+}
+
+#[test]
 fn a_turn_that_ends_while_a_subagent_runs_counts_once_all_have_ended_and_the_session_went_on() {
     let Some(root) = root("subagents") else {
         return;

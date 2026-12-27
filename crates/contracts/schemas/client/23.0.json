@@ -647,6 +647,13 @@
           "additionalProperties": false
         },
         {
+          "description": "Ends every running session of the engine and gives up each step that it prepares. The reply `interrupted` comes once all of them have ended, after 20 seconds at the latest.",
+          "type": "object",
+          "properties": { "command": { "type": "string", "const": "interrupt-sessions" } },
+          "required": ["command"],
+          "additionalProperties": false
+        },
+        {
           "description": "No step starts until `resume`. The reply `stopping` tells how many sessions finish theirs.",
           "type": "object",
           "properties": { "command": { "type": "string", "const": "suspend" } },
@@ -1075,6 +1082,14 @@
               "minimum": 0,
               "maximum": 4294967295
             }
+          },
+          "required": ["reply", "sessions"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "reply": { "type": "string", "const": "interrupted" },
+            "sessions": { "type": "array", "items": { "$ref": "#/definitions/InterruptedSession" } }
           },
           "required": ["reply", "sessions"]
         },
@@ -1983,6 +1998,18 @@
         }
       },
       "required": ["work", "step", "seconds"]
+    },
+    "InterruptedSession": {
+      "type": "object",
+      "properties": {
+        "work": { "type": "string" },
+        "step": { "type": "string" },
+        "ended": {
+          "description": "false where the executor did not confirm the end",
+          "type": "boolean"
+        }
+      },
+      "required": ["work", "step", "ended"]
     },
     "ReadinessCheck": {
       "type": "object",
