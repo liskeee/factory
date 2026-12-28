@@ -188,13 +188,15 @@ impl WorkClone {
         if listed.map_or(true, |files| files.lines().any(marked)) {
             self.git(Access::Write, &["read-tree", "--empty"])?;
         }
-        // The checkout and the clean go by the rules that they find in the files. Those of the dropped session go first, or
-        // files come out converted, and what its `.gitignore` named stays once that file is gone.
-        self.remove_untracked(&[":(glob)**/.gitattributes", ":(glob)**/.gitignore"])?;
+        // The checkout goes by the attributes that it finds in the files: under those of the dropped session they come out
+        // converted.
+        self.remove_untracked(&[":(glob)**/.gitattributes"])?;
         let checkout = ["checkout", "--quiet", "--force", "-B", branch, &commit];
         self.git(Access::Write, &checkout)?;
         // after the checkout, since it makes a stash of the changes that a merge had put aside
         self.git(Access::Write, &["stash", "clear"])?;
+        // the rule files first, since one of the dropped session may name with a `!` what a recorded rule ignores
+        self.remove_untracked(&[":(glob)**/.gitignore"])?;
         self.remove_untracked(&[])?;
         // a handover takes the whole history, of which the checkout reads the last commit alone, and that of the base
         // where the session merged it
@@ -345,12 +347,14 @@ impl WorkClone {
         self.git(Access::WriteFromOrigin, &arguments).map(|_| ())
     }
 
-    // removes what is untracked and not ignored, at these paths alone where any are named
+    // Removes what is untracked and not ignored, at these paths alone where any are named. Git runs until it names nothing
+    // more that it removed: what a `.gitignore` of a session names stays in the turn in which that file goes. One that
+    // ignores itself, as in a `.venv`, stays with what it names.
     fn remove_untracked(&self, paths: &[&str]) -> io::Result<()> {
         // forced twice, since once leaves a directory that is a repository of its own
-        let clean = ["clean", "--quiet", "-d", "--force", "--force", "--"];
-        self.git(Access::Write, &[&clean[..], paths].concat())
-            .map(|_| ())
+        let clean = [&["clean", "-d", "--force", "--force", "--"], paths].concat();
+        while !self.git(Access::Write, &clean)?.is_empty() {}
+        Ok(())
     }
 
     fn git(&self, access: Access, arguments: &[&str]) -> io::Result<String> {
@@ -807,7 +811,7 @@ mod tests {
         host_git(&origin, &["init", "--quiet", "--initial-branch=main"]).unwrap();
         fs::write(origin.join(".gitignore"), "cache/\n").unwrap();
         // its path, so that two repositories made in the same second do not share this commit
-        fs::write(origin.join("readme.md"), root.display().to_string()).unwrap();
+        fs::write(origin.join("readme.md"), format!("{}\n", root.display())).unwrap();
         commit_all(&origin, "base");
         origin
     }
@@ -1055,10 +1059,14 @@ mod tests {
 
     const UNTRACKED: [&str; 3] = ["status", "--short", "--untracked-files=all"];
 
-    // What a session adds to the rules of Git, with a file that they ignore.
+    // What a session adds to the rules of Git, with a file that they ignore. The first one ignores the second as well, and
+    // takes back what a recorded one ignores.
     fn add_rules(clone: &Path) {
         let package = clone.join("apps/web");
         fs::create_dir_all(&package).unwrap();
+        fs::write(clone.join("apps/.gitignore"), "web/\n!cache/\n").unwrap();
+        fs::create_dir_all(clone.join("apps/cache")).unwrap();
+        fs::write(clone.join("apps/cache/kept"), "ignored\n").unwrap();
         fs::write(package.join(".gitignore"), "local\n").unwrap();
         fs::write(package.join("local"), "left\n").unwrap();
         fs::write(clone.join(".gitattributes"), "* text eol=crlf\n").unwrap();
@@ -1114,9 +1122,18 @@ mod tests {
         let recorded = readme();
         git(&["reset", "--quiet", "--hard", &two]).unwrap();
         add_rules(clone.path());
+        // one that ignores itself, as `python -m venv` makes it
+        let tools = clone.path().join(".venv");
+        fs::create_dir(&tools).unwrap();
+        fs::write(tools.join(".gitignore"), "*\n").unwrap();
         clone.put_back("factory/w1", &start).unwrap();
         assert_eq!(git(&UNTRACKED).unwrap(), "");
         assert_eq!(readme(), recorded, "a rule that is gone converted it");
+        assert!(tools.exists(), "an ignored directory is gone");
+        assert!(
+            clone.path().join("apps/cache/kept").exists(),
+            "a recorded rule ignores it"
+        );
 
         // a session may leave a link in such a place, and in that of the whole Git directory
         let outside = root.join("outside");
