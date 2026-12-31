@@ -5154,6 +5154,30 @@ Remark 5.
     }
 
     #[test]
+    fn a_work_on_one_repository_opens_another_pull_request_after_a_merge_and_a_failed_push() {
+        // the owner merged #7 on the commit of the round before, which the first turn remembers before its push fails
+        let hosting = FakeHosting {
+            earlier: vec![PullRequest {
+                state: PullState::Merged,
+                ..open(EARLIER)
+            }],
+            ..FakeHosting::default()
+        };
+        let mut request = request(Operation::OpenPullRequest, Some("Title\n"));
+        request.repositories[0].pull_request = Some(7);
+        let failed = Err(HostingError::Transient("network".into()));
+        let mut publisher = FakePublisher {
+            answers: [failed].into(),
+            ..FakePublisher::default()
+        };
+        cut(&hosting, &mut publisher, &request, "network");
+        let end = run(&hosting, &mut publisher, 0, &request);
+        assert_eq!(verdict(&end), &PASSED);
+        assert_eq!(publisher.pushed.len(), 2);
+        assert_eq!(hosting.opened.borrow().len(), 1);
+    }
+
+    #[test]
     fn a_pull_request_that_this_visit_opened_and_somebody_merged_on_top_gets_no_second_one() {
         // the read of #9 after its push fails for a while
         let hosting = FakeHosting {
