@@ -15,6 +15,7 @@
 + w11 visits: { "Split": 1, },
 + w11 sessions: [ 1767253580, ],
 + w11 commits: { "api": "4444444444444444444444444444444444444444", },
++ w11 collected: [ RecordedCommit { repository: "api", commit: "4444444444444444444444444444444444444444", }, ],
 + w11 starts: { "api": "1111111111111111111111111111111111111111", "web": "2222222222222222222222222222222222222222", },
 + w11 status: Stopped { reason: ChildLacksStart { child: "w14", }, },
 + w11 filed_at: 1767253520,

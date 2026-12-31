@@ -3285,6 +3285,100 @@ exit 1";
     }
 
     #[test]
+    fn suspended_factory_work_lets_a_parent_collect_file_and_go_on_and_starts_no_step_of_either() {
+        let (root, mut core) = core_that_collects("suspended-parent");
+        assert_eq!(suspend(&mut core), 0);
+        let asked = collection(&mut core);
+        core.collected(&asked, Ok(true));
+        assert_eq!(commit_of_w1(&core), "one");
+        assert_eq!(cleanup(&mut core), "w2");
+        assert!(task(&mut core).is_none(), "the session of w3 starts");
+        assert_eq!(core.next_wake(), None);
+        assert_eq!(view(&mut core, "w3").status, is_suspended("Build"));
+        assert_eq!(w1(&mut core).status, waits_for_children());
+
+        assert_eq!(core.handle(Request::Resume), Response::Ok(Reply::Done));
+        let two = session(&mut core).unwrap();
+        assert_eq!(two.work, "w3");
+        assert_eq!(suspend(&mut core), 1, "it finishes its step");
+        core.finish(&two, Ok(committing(passed(), "two")));
+        let asked = collection(&mut core);
+        core.collected(&asked, Ok(true));
+        assert_eq!(cleanup(&mut core), "w3");
+        assert!(task(&mut core).is_none(), "the next session of w1 starts");
+        assert_eq!(w1(&mut core).status, is_suspended("Report"));
+        core.handle(Request::Resume);
+        let report = session(&mut core).unwrap();
+        assert_eq!((&*report.work, &*report.step), ("w1", "Report"));
+        assert_eq!(report.start, Start::First);
+        drop(core);
+        assert_eq!(collected(&root), ["w2", "w3"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_interrupt_ends_the_session_of_a_child_work_and_leaves_a_collection_alone() {
+        let (root, mut core) = core_that_collects("interrupted-parent");
+        let asked = collection(&mut core);
+        core.handle(filing_by("audit"));
+        let audit = session(&mut core).unwrap();
+        core.finish(&audit, Ok(lists(&["One."])));
+        let one = session(&mut core).unwrap();
+        assert_eq!(one.work, "w4");
+        let interrupted = core.interrupt();
+        let [ended] = &interrupted[..] else {
+            panic!("{} steps", interrupted.len());
+        };
+        assert_eq!((&*ended.work, ended.step.as_deref()), ("w4", Some("Build")));
+        let end = StepEnd::Unfinished {
+            reason: contracts::GIVEN_UP.into(),
+            known: true,
+            usage: None,
+            stop: None,
+            cause: None,
+        };
+        core.finish(&one, Ok(end));
+        assert_eq!(view(&mut core, "w3").status, waits_for_children());
+        // the rule of a crash holds for the child work
+        let again = session(&mut core).unwrap();
+        assert_eq!((&*again.work, again.visit), ("w4", 1));
+        assert!(matches!(again.start, Start::Fresh { .. }));
+        core.collected(&asked, Ok(true));
+        assert_eq!(commit_of_w1(&core), "one");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_engine_that_stops_hands_out_no_collection_and_waits_for_the_one_that_runs() {
+        for runs in [false, true] {
+            let (root, mut core) = core_that_collects(&format!("stopping-parent-{runs}"));
+            let asked = runs.then(|| collection(&mut core));
+            assert_eq!(stop(&mut core), 0);
+            assert!(task(&mut core).is_none(), "the engine starts a task");
+            assert_eq!(core.has_ended(), !runs);
+            if let Some(asked) = asked {
+                core.collected(&asked, Ok(true));
+                assert_eq!(commit_of_w1(&core), "one", "what came is recorded");
+                assert!(task(&mut core).is_none(), "the engine starts a task");
+                assert!(core.has_ended());
+            }
+            assert_eq!(core.state().unwrap().works.len(), 2);
+            // the next engine does what is left, once
+            drop(core);
+            let mut core = started(&root).unwrap();
+            if !runs {
+                let asked = collection(&mut core);
+                core.collected(&asked, Ok(true));
+            }
+            assert_eq!(cleanup(&mut core), "w2");
+            assert_eq!(session(&mut core).unwrap().work, "w3");
+            drop(core);
+            assert_eq!(collected(&root), ["w2"]);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn a_session_whose_end_the_store_refuses_gets_no_second_start_until_the_end_is_recorded() {
         // three records are tried for a handover, and two for any other end
         for (name, end, refusals) in [

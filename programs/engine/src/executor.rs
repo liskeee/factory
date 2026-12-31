@@ -630,11 +630,17 @@ impl Machine for LocalExecutor {
         };
         // Where the files of the parent do not have them, the session is sent all the same: the preparation of its clones
         // tells the lost commit, as it does for every work.
-        // shortcut: a stop that falls between this order and the next, as one before the first, finds no connection, so
-        // the preparation of an ended work runs to its end and no session follows; keep the work in `preparing` from the
-        // hand-out of its step to its session once an owner waits for one
+        // shortcut: a stop that falls between one of these orders and the next, as one before the first, finds no
+        // connection, so the preparation of an ended work runs to its end and no session follows; keep the work in
+        // `preparing` from the hand-out of its step to its session once an owner waits for one
         if let Some(bringing) = &request.from_parent {
-            self.bring_commits(bringing)?;
+            // an order brings nothing where one of its commits is lost, and the others may be there
+            for commit in &bringing.commits {
+                self.bring_commits(&Bringing {
+                    commits: vec![commit.clone()],
+                    ..bringing.clone()
+                })?;
+            }
         }
         let mut learned = Learned::default();
         if request.asks_merges {
@@ -2219,8 +2225,16 @@ mod tests {
         }
     }
 
-    // takes the order that brings these commits and gives the connection on which it came
+    // takes the order that brings the commit and gives the connection on which it came
     fn asked_to_bring(listener: &UnixListener, start: Option<&str>) -> UnixStream {
+        asked_to_bring_of(listener, "api", start)
+    }
+
+    fn asked_to_bring_of(
+        listener: &UnixListener,
+        repository: &str,
+        start: Option<&str>,
+    ) -> UnixStream {
         let stream = welcomed(listener);
         let order = received(&mut BufReader::new(&stream));
         let expected = Order::BringCommits(BringCommits {
@@ -2231,7 +2245,7 @@ mod tests {
             from: "w1".into(),
             from_filed_at: 5,
             repositories: vec![CommitToBring {
-                repository: "api".into(),
+                repository: repository.into(),
                 start: start.map(String::from),
                 commit: "one".into(),
             }],
@@ -2274,8 +2288,14 @@ mod tests {
     #[test]
     fn the_commits_of_a_parent_are_asked_for_before_the_preparation_which_tells_those_that_are_lost()
      {
+        let mut from_parent = bringing(None);
+        let web = RecordedCommit {
+            repository: "web".into(),
+            commit: "one".into(),
+        };
+        from_parent.commits.push((web, None));
         let child = StepRequest {
-            from_parent: Some(bringing(None)),
+            from_parent: Some(from_parent),
             ..request("w2")
         };
         // a preparation that ends the turn, behind each answer that lets it come
@@ -2288,6 +2308,9 @@ mod tests {
             let end = std::thread::scope(|scope| {
                 let step = scope.spawn(|| executor.run_step(child.clone(), &mut |_| panic!()));
                 send_message(&mut asked_to_bring(&listener, None), report).unwrap();
+                // one that is lost in a repository holds up none of another
+                let mut web = asked_to_bring_of(&listener, "web", None);
+                send_message(&mut web, BringReport::Brought).unwrap();
                 let held = PrepareReport::Held {
                     reason: reason.clone(),
                 };

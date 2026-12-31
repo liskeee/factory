@@ -16,11 +16,11 @@ use crate::lifecycle::hook_of_the_store;
 use crate::receipts::refusal;
 use crate::support::{Factory, committed, file, listed, not_passed, passed, question};
 
-const WAITS: &str = "status: waiting for child works at Audit\n";
+pub const WAITS: &str = "status: waiting for child works at Audit\n";
 const NO_FAULTS: Vec<String> = Vec::new();
 
 // the flow of the child works, and one that lists them with no consent behind the list and one with
-fn add_flows(factory: &Factory) {
+pub fn add_flows(factory: &Factory) {
     for (name, steps) in [
         ("mend", "session Build class=standard\n"),
         (
@@ -58,7 +58,7 @@ fn filing(flow: &str) -> [&str; 6] {
 }
 
 // every work there is, in order
-fn works(factory: &Factory) -> Vec<String> {
+pub fn works(factory: &Factory) -> Vec<String> {
     let list = factory.ok(&["work", "list", "--all"]);
     let names = list
         .lines()
@@ -766,7 +766,7 @@ fn a_consent_and_a_read_by_visit_give_the_list_of_child_works_that_the_end_of_ea
 }
 
 // from now on the store refuses each record whose message holds these words
-fn refuse(factory: &Factory, words: &str) {
+pub fn refuse(factory: &Factory, words: &str) {
     let script = format!("! grep -q '{words}' \"$1\"");
     hook_of_the_store(factory, "commit-msg", &script);
 }
@@ -1082,36 +1082,36 @@ const WAITS_TO_GO: &str = r#"touch "$scenes/$session.ready"
 while [ ! -e "$scenes/$session.go" ]; do sleep 0.05; done
 "#;
 // the end of a session with two child works
-const LISTS: &str = r#"printf '%s' '{"verdict":"child-works","children":[{"request":"Fix the alert."},{"request":"Fix the mail."}]}' > "$result"
+pub const LISTS: &str = r#"printf '%s' '{"verdict":"child-works","children":[{"request":"Fix the alert."},{"request":"Fix the mail."}]}' > "$result"
 "#;
 // a session that notes the history of both repositories, and commits in api under the name of its work
-const COMMITS: &str = r#"git -C "$(repository api)" log --format=%s > "$scenes/$session.api"
+pub const COMMITS: &str = r#"git -C "$(repository api)" log --format=%s > "$scenes/$session.api"
 git -C "$(repository web)" log --format=%s > "$scenes/$session.web"
 cd "$(repository api)"
 git commit --quiet --allow-empty --message "fix of $(basename "$scenes")"
 "#;
 
 // files w1 on the real programs, which writes to api and reads web
-fn file_work(factory: &Factory, flow: &str) {
+pub fn file_work(factory: &Factory, flow: &str) {
     let mut filing = vec!["work", "file", "bookshop", "--flow", flow];
     filing.extend(["--harness", "stand-in", "--repository", "api"]);
     filing.extend(["--read-only", "web", "Audit it."]);
     factory.ok(&filing);
 }
 
-fn files_of(work: &str) -> String {
+pub fn files_of(work: &str) -> String {
     format!("state/factory/works/{work}")
 }
 
 // the commit in api that the executor keeps for the pushes and the child works of the work
-fn handed_over(factory: &Factory, work: &str) -> String {
+pub fn handed_over(factory: &Factory, work: &str) -> String {
     let verification = format!("{}/verification/api.git", files_of(work));
     let reference = format!("refs/handed/factory/main/{work}");
     let commit = factory.git(&verification, &["rev-parse", &reference]);
     commit.trim().to_string()
 }
 
-fn recorded(shown: &str) -> &str {
+pub fn recorded(shown: &str) -> &str {
     let recorded = shown.split_once("recorded commit: api ");
     let recorded = recorded.unwrap_or_else(|| panic!("no recorded commit in {shown}"));
     recorded.1.lines().next().unwrap()
@@ -1294,4 +1294,273 @@ fn a_child_work_whose_start_is_lost_with_the_files_of_its_parent_stops_and_tells
     }
     show_until(&factory, WAITS);
     assert_eq!(works(&factory), ["w1", "w2"]);
+}
+
+#[test]
+fn suspended_factory_work_holds_a_child_work_between_its_steps_and_its_parent_waits_on() {
+    let factory = Factory::start("parent-suspended");
+    set_up(&factory);
+    for (name, steps) in [
+        (
+            "patch",
+            "session Build class=standard\nsession Check class=fast\n",
+        ),
+        (
+            "patching",
+            "session Audit class=strong collected=patch\nsession Report class=fast\n",
+        ),
+    ] {
+        factory.write(name, &format!("flow {name}\nrounds 1\n{steps}"));
+        factory.ok(&["flow", "add", name]);
+    }
+    let stand_in = &factory.stand_in;
+    let audit = committed(listed(&["One.", "Two."], Vec::new()), "audit");
+    let parent = stand_in.of("w1");
+    parent
+        .then("Audit", audit)
+        .then("Report", passed(Vec::new()));
+    for (work, commit) in [("w2", "one"), ("w3", "two")] {
+        let child = stand_in.of(work);
+        child
+            .then("Build", committed(passed(Vec::new()), commit))
+            .then("Check", committed(passed(Vec::new()), commit));
+    }
+    let first = stand_in.of("w2");
+    first.hold();
+
+    factory.note("The owner suspends factory work while the first of two collected child works runs. It finishes its step and stands before the next one.");
+    factory.ok(&filing("patching"));
+    first.wait_running("Build");
+    factory.ok(&["suspend"]);
+    first.release();
+    let suspended = "status: suspended at Check: factory work is suspended\n";
+    show_work_until(&factory, "w2", suspended);
+    // time enough for a step, had one been owed
+    thread::sleep(Duration::from_millis(300));
+    show_until(&factory, WAITS);
+    assert_eq!(works(&factory), ["w1", "w2"]);
+    assert_eq!(stand_in.seen().len(), 2, "no step starts");
+
+    factory.note("After the resume all of them walk to their ends.");
+    factory.ok(&["resume"]);
+    let ended = show_until(&factory, "status: ended\n");
+    assert!(ended.contains("recorded commit: api two\n"), "{ended}");
+    let audit = "  Audit visit 1: child works, recorded api audit; session ";
+    assert!(
+        ended.contains(audit),
+        "its child works did the rest: {ended}"
+    );
+    let took = |child: &str, commit: &str| (child.to_string(), commit.to_string());
+    assert_eq!(taken(&factory), [took("w2", "one"), took("w3", "two")]);
+    assert_eq!(works(&factory), ["w1", "w2", "w3"]);
+    assert!(stand_in.script_is_spent());
+    assert_eq!(stand_in.faults(), NO_FAULTS);
+}
+
+// how many records of the store have this message, behind the number of each
+fn recorded_as(factory: &Factory, message: &str) -> usize {
+    let log = factory.git("data/factory/workspace", &["log", "--format=%s"]);
+    log.lines().filter(|line| line.ends_with(message)).count()
+}
+
+#[test]
+fn an_engine_killed_behind_a_collection_records_its_commit_the_next_child_work_and_the_cleanup_once()
+ {
+    let Some(mut factory) = Factory::start_processes("parent-killed-collecting") else {
+        return;
+    };
+    crate::executor::set_up(&factory);
+    add_flows(&factory);
+    scene_of(&factory, "w1", 1, LISTS);
+    scene_of(&factory, "w1", 2, PASSED);
+    for work in ["w2", "w3"] {
+        scene_of(&factory, work, 1, &format!("{COMMITS}{PASSED}"));
+    }
+
+    factory.note("The executor has brought the commit of the first child work to the parent, and the engine is killed before the record of it.");
+    let collects = "collect w2, a child work of w1";
+    refuse(&factory, collects);
+    file_work(&factory, "collecting");
+    show_until(&factory, "status: waiting for an executor at Audit: ");
+    let first = factory.ok(&["work", "show", "w2"]);
+    assert!(first.contains("status: ended\n"), "{first}");
+    assert_eq!(handed_over(&factory, "w1"), recorded(&first));
+    factory.kill("factory-engine");
+    assert_eq!(works_on_disk(&factory), ["w1", "w2"]);
+
+    factory.note("The next engine asks for the commit again and goes on from there.");
+    refuse(&factory, "nothing");
+    factory.start_again("factory-engine");
+    let ended = show_until(&factory, "status: ended\n");
+    assert_eq!(works(&factory), ["w1", "w2", "w3"]);
+    let last = factory.ok(&["work", "show", "w3"]);
+    assert_eq!(recorded(&ended), recorded(&last));
+    assert_eq!(scene_file(&factory, "w3/1.api"), "fix of w2\nbase\n");
+    show_work_until(&factory, "w3", "status: ended\n");
+    for message in [collects, "file w3, a child work of w1", "w2 cleaned up"] {
+        assert_eq!(recorded_as(&factory, message), 1, "{message}");
+    }
+    assert!(!factory.path(&files_of("w2")).exists());
+}
+
+// the works whose files the executor holds
+fn works_on_disk(factory: &Factory) -> Vec<String> {
+    let works = fs::read_dir(factory.path("state/factory/works")).unwrap();
+    let mut works: Vec<_> = works
+        .map(|work| work.unwrap().file_name().into_string().unwrap())
+        .collect();
+    works.sort();
+    works
+}
+
+#[test]
+fn child_works_whose_sessions_are_lost_with_the_engine_start_fresh_and_their_parent_waits_on() {
+    let Some(mut factory) = Factory::start_processes("parent-killed-waiting") else {
+        return;
+    };
+    crate::executor::set_up(&factory);
+    add_flows(&factory);
+    scene_of(&factory, "w1", 1, LISTS);
+    scene_of(&factory, "w1", 2, PASSED);
+    for work in ["w2", "w3"] {
+        scene_of(
+            &factory,
+            work,
+            1,
+            "touch \"$scenes/runs\"\nread -r -t 60 _\n",
+        );
+        scene_of(&factory, work, 2, &format!("{WAITS_TO_GO}{PASSED}"));
+    }
+
+    factory.note("The engine is killed while two child works run side by side.");
+    file_work(&factory, "listing");
+    for work in ["w2", "w3"] {
+        wait_for_file(&factory, &format!("{work}/runs"));
+    }
+    factory.kill("factory-engine");
+    factory.start_again("factory-engine");
+    for work in ["w2", "w3"] {
+        wait_for_file(&factory, &format!("{work}/2.ready"));
+    }
+    show_until(&factory, WAITS);
+
+    factory.note("Each used a fresh start of its visit, and the parent goes on behind both.");
+    for work in ["w2", "w3"] {
+        factory.write(&format!("scenes/{work}/2.go"), "");
+        let shown = show_work_until(&factory, work, "status: ended\n");
+        let lost = "  Build visit 1: a session did not finish: the engine stopped during the session; session standard, first, ";
+        assert_eq!(shown.matches(lost).count(), 1, "{shown}");
+        let passed = shown.lines().find(|line| line.contains("1: passed"));
+        assert!(passed.unwrap().contains(", fresh start, "), "{shown}");
+    }
+    let shown = show_until(&factory, "status: ended\n");
+    assert!(shown.contains("  Report visit 1: passed"), "{shown}");
+    assert!(!shown.contains("Audit visit 2"), "{shown}");
+    assert_eq!(works(&factory), ["w1", "w2", "w3"]);
+}
+
+#[test]
+fn a_child_work_takes_no_repository_that_its_parent_lacks_and_a_collected_one_reads_where_that_does()
+ {
+    let factory = Factory::start("child-given-refused");
+    set_up(&factory);
+    for (name, address) in [("web", "github:owner/web"), ("docs", "github:owner/docs")] {
+        let repository = format!("{name}={address}");
+        let add = ["project", "repository", "bookshop", &repository];
+        factory.ok(&[&add[..], &["--base", "main"]].concat());
+    }
+    let stand_in = &factory.stand_in;
+    for (parent, flow, child) in [("w1", "collecting", "w2"), ("w3", "listing", "w4")] {
+        let audit = listed(&["Fix it."], Vec::new());
+        stand_in.of(parent).then("Audit", audit);
+        let asks = question("Which list?", "the long one");
+        stand_in.of(child).then("Build", asks);
+        let mut filing = filing(flow).to_vec();
+        filing.extend(["--repository", "api", "--read-only", "web"]);
+        factory.ok(&filing);
+        let asks = "status: waiting for the owner's answer at Build\n";
+        show_work_until(&factory, child, asks);
+
+        factory.note("The project has the repository and the parent does not, so its child work gets it neither to write nor to read.");
+        let give = ["work", "repository", child];
+        let refused = |arguments: &[&str], told: &str| {
+            let run = factory.run(&[&give[..], arguments].concat());
+            assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+            let refused = format!("factory: refused {told}\n");
+            assert!(run.stderr.starts_with(&refused), "{}", run.stderr);
+        };
+        let lacks = format!(
+            "(unknown-repository): work `{parent}`, the parent of `{child}`, has no repository `docs`, and a child work gets none that its parent lacks"
+        );
+        refused(&["docs"], &lacks);
+        refused(&["docs", "--read-only"], &lacks);
+        let shown = || factory.ok(&["work", "show", child]);
+        if child == "w2" {
+            factory.note("The commits of a collected one go to the parent, which only reads web.");
+            let reads = "(not-writable): work `w1`, the parent of `w2`, only reads the repository `web`, so it cannot take what `w2` commits there";
+            refused(&["web"], reads);
+            assert!(shown().contains("web (read-only)"), "{}", shown());
+        } else {
+            factory.note("One that stands alone has a pull request of its own.");
+            let gave = "gave w4 the repository web\n";
+            assert!(
+                factory
+                    .ok(&["work", "repository", "w4", "web"])
+                    .ends_with(gave)
+            );
+            assert!(shown().contains("web (write)"), "{}", shown());
+        }
+    }
+    assert_eq!(stand_in.faults(), NO_FAULTS);
+}
+
+#[test]
+fn a_collected_child_work_given_a_repository_of_its_parent_goes_on_from_the_commit_of_the_parent() {
+    let Some(factory) = Factory::start_processes("child-given-collected") else {
+        return;
+    };
+    crate::executor::set_up(&factory);
+    add_flows(&factory);
+    let audits = r#"for name in api web; do
+git -C "$(repository "$name")" commit --quiet --allow-empty --message "mark $name"
+done
+printf '%s' '{"verdict":"child-works","children":[{"request":"Fix the alert.","repositories":[{"name":"api","writable":true}]}]}' > "$result"
+"#;
+    scene_of(&factory, "w1", 1, audits);
+    let looks = r#"git -C "$(repository web)" log --format=%s > "$scenes/2.web"
+"#;
+    scene_of(&factory, "w1", 2, &format!("{looks}{PASSED}"));
+    let asks = r#"git -C "$(repository api)" commit --quiet --allow-empty --message 'fix of api'
+printf '%s' '{"verdict":"question","questions":[{"question":"The page too?"}]}' > "$result"
+"#;
+    scene_of(&factory, "w2", 1, asks);
+    let commits = r#"git -C "$(repository web)" log --format=%s > "$scenes/2.web"
+git -C "$(repository web)" commit --quiet --allow-empty --message 'fix of web'
+"#;
+    scene_of(&factory, "w2", 2, &format!("{commits}{PASSED}"));
+
+    factory.note("The parent commits in both repositories and lists a child work for api alone, which commits there and asks the owner.");
+    let mut filing = filing("collecting").to_vec();
+    filing.extend(["--harness", "stand-in"]);
+    factory.ok(&filing);
+    let asks = "status: waiting for the owner's answer at Build\n";
+    show_work_until(&factory, "w2", asks);
+
+    factory.note("The owner gives it web too. It starts there where the parent stands, and the parent takes both commits.");
+    factory.ok(&["work", "repository", "w2", "web"]);
+    factory.ok(&["answer", "w2", "Yes, the page too."]);
+    let ended = show_until(&factory, "status: ended\n");
+    assert_eq!(scene_file(&factory, "w2/2.web"), "mark web\nbase\n");
+    let web = scene_file(&factory, "w1/2.web");
+    assert_eq!(web, "fix of web\nmark web\nbase\n");
+    let child = factory.ok(&["work", "show", "w2"]);
+    for repository in ["api", "web"] {
+        let commit = |shown: &str| {
+            let line = format!("recorded commit: {repository} ");
+            let line = shown.lines().find(|shown| shown.starts_with(&line));
+            line.map(String::from)
+        };
+        assert!(commit(&child).is_some(), "{child}");
+        assert_eq!(commit(&ended), commit(&child));
+    }
 }

@@ -172,7 +172,8 @@ pub struct StepRequest {
     // the time of each start of a session of the work, in order; in the request that `started` gives back the last one
     // is that of this start
     pub sessions: Vec<u64>,
-    // the commits of its parent at which a collected child work starts, as long as it committed nothing itself
+    // of a collected child work: the commits on which it goes on and which the files of its parent may be the only ones
+    // to hold
     pub from_parent: Option<Bringing>,
     // how long the work has waited at the step since the event in the store that set it there
     pub waited: Duration,
@@ -1061,20 +1062,18 @@ impl<S: Store> Factory<S> {
         let flow = flows
             .find(|known| named.is_some_and(|named| named.flow == known.flow.name))
             .ok_or_else(|| format!("work `{}` holds no flow for its child works", parent.id))?;
-        let named = |held: &WorkRepository| {
+        // In the order of the parent, which the operations follow. The list was refused where it named one that the parent
+        // lacks, and no command takes one away. An entry that names none gets every one.
+        let repositories = parent.repositories.iter().filter_map(|held| {
             let mut listed = entry.repositories.iter();
-            let listed = listed.find(|listed| listed.name == held.name)?;
-            Some(WorkRepository {
-                writable: listed.writable && held.writable,
+            let listed = listed.find(|listed| listed.name == held.name);
+            let gets = listed.is_some() || entry.repositories.is_empty();
+            gets.then(|| WorkRepository {
+                writable: parent.writes_to(held) && listed.is_none_or(|listed| listed.writable),
                 ..held.clone()
             })
-        };
-        let repositories = match entry.repositories.as_slice() {
-            [] => parent.repositories.clone(),
-            // In the order of the parent, which the operations follow. The list was refused where it named one that the
-            // parent lacks, and no command takes one away.
-            _ => parent.repositories.iter().filter_map(named).collect(),
-        };
+        });
+        let repositories = repositories.collect();
         let work = state.next_work_id();
         let event = Event::WorkFiled {
             work: work.clone(),
@@ -1363,11 +1362,13 @@ impl<S: Store> Factory<S> {
     pub fn end(&self, work_id: &str) -> Result<Vec<String>, Refusal> {
         let state = self.state()?;
         let work = known_work(&state, work_id)?;
-        let files = match work.status {
-            Status::Ended { .. } => return Err(already_ended(work_id)),
+        if work.status.is_ended() {
+            return Err(already_ended(work_id));
+        }
+        let files = match work.listing_step() {
             // the wait ends with the child works, and a later work may read the folder
-            Status::WaitingChildren { .. } => vec![self.children_list(&state, work)?],
-            _ => Vec::new(),
+            Some(_) => vec![self.children_list(&state, work)?],
+            None => Vec::new(),
         };
         let open = state.children(work_id);
         let open = open.filter(|child| !child.status.is_ended());
@@ -1383,6 +1384,17 @@ impl<S: Store> Factory<S> {
         let state = self.state()?;
         let work = known_work(&state, work_id)?;
         let stood = waiting_step(work)?;
+        let mut files = Vec::new();
+        // a restore stopped it as it waited for its child works
+        if work.listing_step().is_some() {
+            // what an open one does would be left behind, and so would the commits that the work has yet to take
+            let mut children = state.children(work_id);
+            if children.any(|child| !child.status.is_ended() || child.uncollected) {
+                let is = "keeps its flow until its child works have ended and their commits are collected";
+                return Err(stale(work, "not-waiting", "work", is));
+            }
+            files.push(self.children_list(&state, work)?);
+        }
         let Some(defined) = state.flow(&work.project, flow) else {
             return Err(Refusal::one(
                 "unknown-flow",
@@ -1420,13 +1432,14 @@ impl<S: Store> Factory<S> {
             child_flows: child_flow_texts(&state, &work.project, &defined.flow),
         };
         self.record(
-            &[],
+            &files,
             &[event],
             &format!("change the flow of {work_id} to {flow}"),
         )
     }
 
-    // Adds a repository of the project to a waiting work, or lets the work write to one that it holds read-only.
+    // Adds a repository of the project to a waiting work, or lets the work write to one that it holds read-only. A child
+    // work gets one of its parent, as the parent recorded it.
     pub fn give_repository(
         &self,
         work_id: &str,
@@ -1437,13 +1450,44 @@ impl<S: Store> Factory<S> {
         let work = known_work(&state, work_id)?;
         waiting_step(work)?;
         let project = known_project(&state, &work.project)?;
-        let Some(known) = project.repository(name) else {
-            return Err(Refusal::one(
-                "unknown-repository",
-                "repository",
-                format!("project `{}` has no repository `{name}`", work.project),
-            ));
+        let parent = work.parent.as_ref().and_then(|id| state.work(id));
+        let known = match parent {
+            Some(parent) => {
+                let mut held = parent.repositories.iter();
+                held.find(|held| held.name == name).cloned()
+            }
+            None => project.repository(name).map(|known| WorkRepository {
+                name: name.into(),
+                writable,
+                address: known.address.clone(),
+                base: known.base.clone(),
+            }),
         };
+        let Some(known) = known else {
+            let lacks = match parent {
+                Some(parent) => format!(
+                    "work `{}`, the parent of `{work_id}`, has no repository `{name}`, and a child work gets none that its parent lacks",
+                    parent.id
+                ),
+                None => format!("project `{}` has no repository `{name}`", work.project),
+            };
+            return Err(Refusal::one("unknown-repository", "repository", lacks));
+        };
+        // the commits of one that stands alone go into a pull request of its own
+        if let Some(parent) = parent
+            && writable
+            && work.uncollected
+            && !parent.writes_to(&known)
+        {
+            return Err(Refusal::one(
+                "not-writable",
+                "repository",
+                format!(
+                    "work `{}`, the parent of `{work_id}`, only reads the repository `{name}`, so it cannot take what `{work_id}` commits there",
+                    parent.id
+                ),
+            ));
+        }
         let held = &work.repositories;
         let (repository, place) = match held.iter().position(|held| held.name == name) {
             Some(_) if !writable => {
@@ -1479,15 +1523,17 @@ impl<S: Store> Factory<S> {
                 (writable, place)
             }
             None => {
-                let added = WorkRepository {
-                    name: name.into(),
-                    writable,
-                    address: known.address.clone(),
-                    base: known.base.clone(),
+                let added = WorkRepository { writable, ..known };
+                // the work keeps its own order, which may be another one: ahead of the first that the project has behind
+                // it, and that a child work has from its parent
+                let order = |name: &str| match parent {
+                    Some(parent) => {
+                        let mut held = parent.repositories.iter();
+                        held.position(|held| held.name == name)
+                    }
+                    None => project.place(name),
                 };
-                // the work keeps its own order, which may be another one: ahead of the first that the project has behind it
-                let behind =
-                    |held: &WorkRepository| project.place(&held.name) > project.place(name);
+                let behind = |held: &WorkRepository| order(&held.name) > order(name);
                 let place = held.iter().position(behind);
                 (added, place.unwrap_or(held.len()))
             }
@@ -1517,11 +1563,9 @@ impl<S: Store> Factory<S> {
     ) -> Result<(), Refusal> {
         let state = self.state()?;
         let work = known_work(&state, work_id)?;
-        let stands = match work.status {
+        let stands = match work.listing_step() {
             // each entry is a work of its own by now, and the step that listed them is behind this one
-            Status::WaitingChildren { step } if work.listed.is_empty() => {
-                Some(work.behind_children(step))
-            }
+            Some(step) if work.listed.is_empty() => Some(work.behind_children(step)),
             _ => work.status.step(),
         };
         let Some(stands) = stands else {
@@ -2093,7 +2137,9 @@ impl<S: Store> Factory<S> {
 
     // Records that the store is the backup `file`, restored at `at`, and stops each step it holds as in progress: every
     // one that a work is at or ready for, since the log does not tell whether it ran after the backup. A session that
-    // started by itself would also take away what a newer one left.
+    // started by itself would also take away what a newer one left. A parent that would file its next child work or go on
+    // now stops too, since a session would follow; one that waits for a child work alone goes on by what the owner says
+    // of that.
     pub fn record_restore(&self, at: u64, file: &str, last_work: u64) -> Result<(), Refusal> {
         let state = self.state()?;
         let mut events = vec![Event::Restored {
@@ -2101,10 +2147,10 @@ impl<S: Store> Factory<S> {
             file: file.into(),
             last_work,
         }];
-        events.extend(state.works.iter().filter_map(|work| {
-            let Status::Ready { step } = work.status else {
-                return None;
-            };
+        let ready = |work: &&Work| matches!(work.status, Status::Ready { .. });
+        let ready = state.works.iter().filter(ready);
+        events.extend(ready.chain(state.owed_parents()).filter_map(|work| {
+            let step = work.status.step()?;
             let (work, session) = (work.id.clone(), work.session.is_some());
             Some(if session {
                 Event::StepUnfinished {
@@ -2307,21 +2353,21 @@ pub fn collection(state: &State, parent: &Work) -> Option<Bringing> {
     bringing(parent, child, commits.collect())
 }
 
-// The commits at which a collected child work starts and which its parent recorded, so that they may stand in the files
-// of the parent alone. A start that is one of the parent too stands in the mirror. None once the child work committed
-// something: where its files are lost, that commit is lost with them.
+// The commits on which a collected child work goes on and which the files of its parent may be the only ones to hold:
+// where it committed, its own, which the parent took if the store was restored to a time before that, and elsewhere its
+// start, where the parent recorded that. A start that is one of the parent too stands in the mirror, and so does the head
+// after a merge. They are asked for before each session, which costs little where the child work has them.
 fn from_parent(state: &State, child: &Work) -> Option<Bringing> {
-    let parent = child.parent.as_deref();
-    let parent = parent.filter(|_| child.uncollected && child.written().is_empty())?;
+    let parent = child.parent.as_deref().filter(|_| child.uncollected)?;
     let parent = state.work(parent)?;
-    let starts = child.starts.iter();
-    let starts = starts.filter(|(repository, _)| parent.commits.contains_key(*repository));
-    let commits = starts.map(|(repository, commit)| {
+    let commits = child.starts.iter().filter_map(|(repository, start)| {
+        let commit = child.commits.get(repository).unwrap_or(start);
+        let asks = commit != start || parent.commits.get(repository) == Some(start);
         let commit = RecordedCommit {
             repository: repository.clone(),
             commit: commit.clone(),
         };
-        (commit, None)
+        asks.then_some((commit, None))
     });
     bringing(child, parent, commits.collect())
 }
@@ -3838,6 +3884,94 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_stops_a_parent_that_would_file_or_go_on_by_itself_and_its_retry_files_each_entry_once()
+     {
+        let factory = at_the_consent_on(vec![entry("One.", &[]), entry("Two.", &[])]);
+        factory.consent("w1", true, None, Vec::new(), &[]).unwrap();
+        serve(&factory);
+        let restore = || factory.record_restore(9, "/copy.tar", 0).unwrap();
+        let statuses = || -> Vec<Status> {
+            let state = factory.state().unwrap();
+            assert_eq!(state.fault, None);
+            let works = state.works.iter();
+            works.map(|work| work.status.clone()).collect()
+        };
+        let owes = || factory.state().unwrap().owed_parents().count();
+        let stopped = |step| Status::Stopped {
+            step,
+            reason: StopReason::Restored,
+        };
+        let waits = Status::WaitingChildren { step: 1 };
+
+        // the second entry is no work in the backup
+        restore();
+        assert_eq!(statuses(), [stopped(1), stopped(0)]);
+        assert_eq!(owes(), 0);
+        let refused = factory.change_flow("w1", "slice", None).unwrap_err();
+        assert_eq!(
+            refused,
+            Refusal::one(
+                "not-waiting",
+                "work",
+                "work `w1` keeps its flow until its child works have ended and their commits are collected; it is now stopped Audit 1".into()
+            )
+        );
+        // which it refuses while it waits, though the child works to come get it
+        factory.give_repository("w1", "web", true).unwrap();
+        factory.retry("w1", None).unwrap();
+        assert_eq!(statuses(), [waits.clone(), stopped(0)]);
+        serve(&factory);
+        assert_eq!(owes(), 0);
+        let requests = ["w2", "w3"].map(|work| {
+            let read = factory.read_file(work, REQUEST_FILE, None, None).unwrap();
+            String::from_utf8(read).unwrap()
+        });
+        assert_eq!(requests, ["One.", "Two."]);
+        assert_eq!(factory.state().unwrap().works.len(), 3);
+        assert!(!held(&factory, "w2").contains(&("web".into(), true)));
+        assert!(held(&factory, "w3").contains(&("web".into(), true)));
+
+        // a parent whose child works are all there waits for those that are open, and asks the owner nothing
+        restore();
+        assert_eq!(statuses(), [waits.clone(), stopped(0), stopped(0)]);
+
+        // once they have ended it would go on
+        factory.end("w2").unwrap();
+        factory.end("w3").unwrap();
+        restore();
+        assert_eq!(statuses()[0], stopped(1));
+        // it takes a harness that the steps ahead run on, as while it waits
+        factory.change_harness("w1", "stand-in", false).unwrap();
+        factory.retry("w1", None).unwrap();
+        assert_eq!(statuses()[0], waits);
+        serve(&factory);
+        assert_eq!(statuses()[0], Status::Ready { step: 3 });
+
+        // the owner gives it another flow there, as at every stop, and no child work comes any more
+        let factory = at_the_consent_on(vec![entry("One.", &[]), entry("Two.", &[])]);
+        factory.consent("w1", true, None, Vec::new(), &[]).unwrap();
+        serve(&factory);
+        factory.end("w2").unwrap();
+        factory.record_restore(9, "/copy.tar", 0).unwrap();
+        factory.change_flow("w1", "slice", None).unwrap();
+        let state = factory.state().unwrap();
+        assert_eq!(state.fault, None);
+        assert!(state.owed_parents().next().is_none(), "Two. is no work");
+        assert_eq!(state.works[0].status, Status::Ready { step: 0 });
+        let list = factory.read_file("w1", CHILDREN_FILE, None, None).unwrap();
+        assert_eq!(String::from_utf8(list).unwrap(), "w2 cancelled: One.\n");
+
+        // the owner ends it at the stop, and its folder tells how its child works ended
+        let factory = at_the_consent_on(vec![entry("One.", &[]), entry("Two.", &[])]);
+        factory.consent("w1", true, None, Vec::new(), &[]).unwrap();
+        serve(&factory);
+        factory.record_restore(9, "/copy.tar", 0).unwrap();
+        assert_eq!(factory.end("w1").unwrap(), ["w1", "w2"]);
+        let list = factory.read_file("w1", CHILDREN_FILE, None, None).unwrap();
+        assert_eq!(String::from_utf8(list).unwrap(), "w2 cancelled: One.\n");
+    }
+
+    #[test]
     fn a_work_past_its_list_takes_a_harness_that_its_list_and_the_child_works_do_not_run_on() {
         let factory = at_the_consent_on(vec![entry("Fix the list.", &[])]);
         let refused = |factory: &Factory<Log>| match factory.change_harness("w1", "stand-in", false)
@@ -4308,7 +4442,7 @@ operation merge back=Build
     }
 
     // the repositories of the work, each with whether it writes to it
-    fn held(factory: &Factory<Memory>, work: &str) -> Vec<(String, bool)> {
+    fn held(factory: &Factory<impl Store>, work: &str) -> Vec<(String, bool)> {
         let state = factory.state().unwrap();
         assert_eq!(state.fault, None);
         let held = state.work(work).unwrap().repositories.iter();
@@ -5023,7 +5157,8 @@ operation merge back=Build
     }
 
     #[test]
-    fn a_collected_child_work_needs_what_its_parent_recorded_until_it_committed_and_gives_that() {
+    fn a_collected_child_work_needs_what_its_parent_recorded_or_took_of_it_and_gives_what_it_committed()
+     {
         let factory = bookshop(&SHOP);
         factory
             .add_flow(None, "flow cut\nrounds 1\nsession Cut class=fast\n")
@@ -5088,12 +5223,25 @@ operation merge back=Build
         assert_eq!(asks("w2"), from_w1("w2", &left), "it committed nothing");
         let fixed = [commit("api", "fix"), commit("web", "base")];
         record(handed("w2", asked, &fixed));
-        assert_eq!(asks("w2"), None);
+        // w1 has that too where the store was restored after w1 collected it
+        assert_eq!(asks("w2"), from_w1("w2", &fixed));
         assert_eq!(takes(), None, "it has not ended");
         record(handed("w2", Verdict::Passed { report: None }, &fixed));
         let collected = takes().unwrap();
         let given = [(commit("api", "fix"), Some("audit".to_string()))];
         assert_eq!(collected.commits, given);
+        // restored before the collection w1 takes no other flow, which would leave the commit behind
+        factory.record_restore(9, "/copy.tar", 0).unwrap();
+        assert_eq!(
+            factory.change_flow("w1", "cut", None).unwrap_err(),
+            Refusal::one(
+                "not-waiting",
+                "work",
+                "work `w1` keeps its flow until its child works have ended and their commits are collected; it is now stopped Audit 1".into()
+            )
+        );
+        factory.retry("w1", None).unwrap();
+        assert_eq!(takes().unwrap().commits, given);
         factory.record_collection(&collected, true).unwrap();
         // a second answer to the same order records nothing
         let recorded = factory.store.0.borrow().len();
@@ -5113,6 +5261,8 @@ operation merge back=Build
         let state = factory.state().unwrap();
         assert_eq!(state.works[0].status, Status::Ready { step: 1 });
         assert_eq!(state.works[0].commits["api"], "fix");
+        let api = StepRepository::of(&state.works[0], &state.works[0].repositories[0]);
+        assert_eq!(api.recorded, ["audit", "fix"], "an operation knows both");
 
         // one that stands alone starts from the base branch, which the mirror has
         let children = vec![entry("Fix it.", &[])];
@@ -5123,5 +5273,175 @@ operation merge back=Build
         assert_eq!(state.fault, None);
         assert_eq!(state.work("w5").unwrap().starts["api"], "base");
         assert_eq!(asks("w5"), None);
+    }
+
+    // The factory whose work w1 writes to api and web, of which a merge closed web, and reads docs, once its session
+    // listed these child works by the setting, `children` or `collected`. It committed `audit` in api, and in web before
+    // the merge. The project has moved web since, and has another order.
+    fn past_a_merge(setting: &str, children: Vec<ListedWork>) -> Factory<Memory> {
+        let factory = bookshop(&SHOP);
+        let cut = "flow cut\nrounds 1\nsession Cut class=fast\n";
+        factory.add_flow(None, cut).unwrap();
+        let lists = format!("flow checked\nrounds 1\nsession Audit class=fast {setting}=cut\n");
+        factory.add_flow(None, &lists).unwrap();
+        file(&factory, &[("api", true), ("web", true), ("docs", false)]).unwrap();
+        let commit = |(repository, commit): (&str, &str)| RecordedCommit {
+            repository: repository.into(),
+            commit: commit.into(),
+        };
+        let start = Event::SessionStarted {
+            work: "w1".into(),
+            step: 0,
+            reason: StartReason::FirstRun,
+            starts: ["api", "web", "docs"]
+                .map(|name| commit((name, "base")))
+                .into(),
+            merged: vec![merged("web")],
+            heads: vec![commit(("web", "after"))],
+        };
+        let mut lists = step_ended("w1", 0, Verdict::ChildWorks { children });
+        if let Event::StepEnded { commits, .. } = &mut lists {
+            *commits = [("api", "audit"), ("web", "before")].map(commit).into();
+        }
+        let events = [start, lists];
+        factory.store.record(&[], &[], &events, "").unwrap();
+        let moved = ProjectChange::Repository(ProjectRepository {
+            name: "web".into(),
+            address: "github:owner/pages".into(),
+            base: "trunk".into(),
+        });
+        factory.change_project("bookshop", moved).unwrap();
+        let order = ["docs", "web", "api", "tools"].map(String::from).into();
+        let order = ProjectChange::Order(order);
+        factory.change_project("bookshop", order).unwrap();
+        factory
+    }
+
+    #[test]
+    fn a_child_work_reads_what_a_merge_closed_for_its_parent_and_asks_the_parent_for_no_commit_there()
+     {
+        for (setting, start) in [("children", None), ("collected", Some("audit"))] {
+            // each repository of the parent, and one that the list may not name to write any more
+            for entry in [entry("Fix it.", &[]), entry("Fix it.", &[("web", true)])] {
+                let every = entry.repositories.is_empty();
+                let factory = past_a_merge(setting, vec![entry]);
+                serve(&factory);
+                let repositories = [("api", true), ("web", false), ("docs", false)];
+                let repositories = if every {
+                    &repositories[..]
+                } else {
+                    &repositories[1..2]
+                };
+                assert_eq!(held(&factory, "w2"), named(repositories), "{setting}");
+                let state = factory.state().unwrap();
+                let child = state.work("w2").unwrap();
+                assert_eq!(child.starts["web"], "after", "{setting}");
+                let api = child.starts.get("api").map(String::as_str);
+                assert_eq!(api, start.filter(|_| every), "{setting}");
+                let asks = from_parent(&state, child).into_iter();
+                let asks: Vec<_> = asks
+                    .flat_map(|asks| asks.commits)
+                    .map(|(commit, _)| (commit.repository, commit.commit))
+                    .collect();
+                let from_files = start.filter(|_| every);
+                let from_files = from_files.map(|commit| ("api".to_string(), commit.to_string()));
+                assert_eq!(asks, Vec::from_iter(from_files), "{setting}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_child_work_is_given_only_what_its_parent_has_and_a_collected_one_writes_only_where_that_does()
+     {
+        for collected in [false, true] {
+            let setting = if collected { "collected" } else { "children" };
+            let list = vec![entry("Fix it.", &[("docs", false)])];
+            let factory = past_a_merge(setting, list);
+            serve(&factory);
+            let questions = Vec::new();
+            let asks = step_ended("w2", 0, Verdict::Question { questions });
+            factory.store.record(&[], &[], &[asks], "").unwrap();
+            let refused = |name: &str, writable| {
+                let refused = factory.give_repository("w2", name, writable);
+                let Err(Refusal::Problems(problems)) = refused else {
+                    panic!("{name}: {refused:?}");
+                };
+                assert_eq!(problems[0].field, Some("repository"));
+                (problems[0].code, problems[0].description.clone())
+            };
+            // one of the project, and one of nobody
+            for (name, writable) in [("tools", true), ("tools", false), ("mail", true)] {
+                let told = format!(
+                    "work `w1`, the parent of `w2`, has no repository `{name}`, and a child work gets none that its parent lacks"
+                );
+                assert_eq!(refused(name, writable), ("unknown-repository", told));
+            }
+            if collected {
+                for name in ["web", "docs"] {
+                    let told = format!(
+                        "work `w1`, the parent of `w2`, only reads the repository `{name}`, so it cannot take what `w2` commits there"
+                    );
+                    assert_eq!(refused(name, true), ("not-writable", told));
+                }
+            }
+            factory.give_repository("w2", "web", false).unwrap();
+            factory.give_repository("w2", "api", true).unwrap();
+            // in the order of the parent, and with what that recorded of it
+            let holds = [("api", true), ("web", false), ("docs", false)];
+            assert_eq!(held(&factory, "w2"), named(&holds), "{setting}");
+            let state = factory.state().unwrap();
+            let child = state.work("w2").unwrap();
+            let web = &child.repositories[1];
+            let web = (web.address.as_str(), web.base.as_str());
+            assert_eq!(web, ("github:owner/web", "main"));
+            assert_eq!(child.starts["web"], "after");
+            if !collected {
+                // it has a branch and a pull request of its own
+                factory.give_repository("w2", "docs", true).unwrap();
+            }
+        }
+
+        // so it also writes where a merge closed the repository for its parent, from the base branch as it is by then
+        let factory = past_a_merge("children", vec![entry("Fix it.", &[("docs", false)])]);
+        serve(&factory);
+        let questions = Vec::new();
+        let asks = step_ended("w2", 0, Verdict::Question { questions });
+        factory.store.record(&[], &[], &[asks], "").unwrap();
+        factory.give_repository("w2", "web", true).unwrap();
+        let holds = [("web", true), ("docs", false)];
+        assert_eq!(held(&factory, "w2"), named(&holds));
+        let state = factory.state().unwrap();
+        assert_eq!(state.work("w2").unwrap().starts.get("web"), None);
+    }
+
+    #[test]
+    fn a_collected_child_work_gets_the_commit_of_a_repository_given_to_it_beside_its_own() {
+        let list = vec![entry("Fix it.", &[("docs", false)])];
+        let factory = past_a_merge("collected", list);
+        serve(&factory);
+        let commit = |repository: &str, commit: &str| RecordedCommit {
+            repository: repository.into(),
+            commit: commit.into(),
+        };
+        let asked = |commits: Vec<RecordedCommit>| {
+            let questions = Vec::new();
+            let mut asks = step_ended("w2", 0, Verdict::Question { questions });
+            if let Event::StepEnded { commits: held, .. } = &mut asks {
+                *held = commits;
+            }
+            factory.store.record(&[], &[], &[asks], "").unwrap();
+        };
+        let asks = || {
+            let state = factory.state().unwrap();
+            let asks = from_parent(&state, state.work("w2").unwrap());
+            asks.map(|asks| asks.commits)
+        };
+        // no child work commits in docs, which its parent only reads; what counts is that this one committed somewhere
+        asked(vec![commit("docs", "one")]);
+        let own = (commit("docs", "one"), None);
+        assert_eq!(asks(), Some(vec![own.clone()]));
+        factory.give_repository("w2", "api", true).unwrap();
+        let start = (commit("api", "audit"), None);
+        assert_eq!(asks(), Some(vec![start, own]));
     }
 }

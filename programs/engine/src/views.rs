@@ -110,7 +110,7 @@ pub fn status_view(
         Status::Stopped { step, reason } => StatusView::Stopped {
             step: name(*step),
             stop: reason.id().into(),
-            reason: stop_reason(work, reason),
+            reason: reason_now(work, reason),
             commands: reason.takes().iter().map(|c| c.id().into()).collect(),
         },
         Status::WaitingChildren { step } => match waiting {
@@ -518,6 +518,14 @@ fn cost_view(cost: Cost) -> CostView {
     }
 }
 
+// why the work is stopped now
+fn reason_now(work: &Work, reason: &StopReason) -> String {
+    match work.listing_step() {
+        Some(_) => WAITED.into(),
+        None => stop_reason(work, reason),
+    }
+}
+
 fn stop_reason(work: &Work, reason: &StopReason) -> String {
     match reason {
         StopReason::ConflictReturned { repository, base } => {
@@ -559,6 +567,7 @@ fn stop_reason(work: &Work, reason: &StopReason) -> String {
 
 const UNREADABLE: &str = "the harness asked a question the adapter cannot read";
 const UNKNOWN_END: &str = "the session ended with no known reason";
+const WAITED: &str = "the work waited for its child works in the restored backup";
 
 fn with_cause(work: &Work, sentence: &str) -> String {
     match last_unfinished(work) {
@@ -641,7 +650,12 @@ fn entry_view(work: &Work, entry: &Entry) -> EntryView {
             session: session_view(session),
         },
         Entry::Remark { file, .. } => EntryView::Remark { file: file.clone() },
-        Entry::Stop { step, reason, .. } => EntryView::Stop {
+        Entry::Stop {
+            step,
+            reason,
+            waited,
+            ..
+        } => EntryView::Stop {
             step: step.clone(),
             stop: reason.id().into(),
             // the reason of an unfinished step stands in the entry before this one
@@ -649,6 +663,7 @@ fn entry_view(work: &Work, entry: &Entry) -> EntryView {
                 StopReason::Unfinished => "the step did not finish".into(),
                 StopReason::UnreadableQuestion => UNREADABLE.into(),
                 StopReason::UnknownEnd => UNKNOWN_END.into(),
+                StopReason::Restored if *waited => WAITED.into(),
                 other => stop_reason(work, other),
             },
         },
@@ -818,7 +833,7 @@ pub fn pending(work: &Work) -> Option<PendingDecision> {
             ],
         ),
         Status::Stopped { step, reason } => (
-            format!("stopped at {}: {}", name(*step), stop_reason(work, reason)),
+            format!("stopped at {}: {}", name(*step), reason_now(work, reason)),
             reason
                 .takes()
                 .iter()
