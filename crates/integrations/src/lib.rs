@@ -634,7 +634,6 @@ fn pull_of(pull: &Value) -> Result<PullRequest, HostingError> {
         conflicts: pull["mergeable"].as_bool().map(|mergeable| !mergeable),
         // the hosting has `null` for none
         body: pull["body"].as_str().unwrap_or_default().to_string(),
-        updated: pull["updated_at"].as_str().unwrap_or_default().to_string(),
     })
 }
 
@@ -1339,15 +1338,11 @@ mod tests {
     fn a_merged_closed_and_conflicting_pull_request_read_as_such() {
         let merged = json!({"number": 1, "state": "closed", "merged": true, "head": {"sha": "a"}});
         let closed = json!({"number": 1, "state": "closed", "merged": false, "head": {"sha": "a"}});
-        let conflicting = json!({"number": 1, "state": "open", "mergeable": false, "head": {"sha": "a"},
-                "updated_at": "2026-12-01T10:15:00Z"});
+        let conflicting =
+            json!({"number": 1, "state": "open", "mergeable": false, "head": {"sha": "a"}});
         assert_eq!(pull_of(&merged).unwrap().state, PullState::Merged);
         assert_eq!(pull_of(&closed).unwrap().state, PullState::Closed);
         assert_eq!(pull_of(&conflicting).unwrap().conflicts, Some(true));
-        assert_eq!(
-            pull_of(&conflicting).unwrap().updated,
-            "2026-12-01T10:15:00Z"
-        );
 
         // the hosting has `null` for no description
         for (body, read) in [(json!(null), ""), (json!("Two\r\nlines."), "Two\r\nlines.")] {

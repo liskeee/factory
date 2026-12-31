@@ -65,8 +65,6 @@ pub struct PullRequest {
     pub conflicts: Option<bool>,
     // the description as it stands on the hosting
     pub body: String,
-    // the time of its last change, as the hosting writes it
-    pub updated: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -302,8 +300,6 @@ pub struct Remembered {
     asked: BTreeSet<String>,
     // the repositories whose log of red checks failed at a poll past the time limit
     unread: BTreeSet<String>,
-    // the time of the last change of the pull request whose reviews Wait for merge read, by repository
-    reviewed: BTreeMap<String, String>,
 }
 
 pub struct Operations<'a, H, P> {
@@ -579,7 +575,6 @@ impl<H: Hosting, P: Publisher> Operations<'_, H, P> {
                 head: commit.clone(),
                 conflicts: None,
                 body: String::new(),
-                updated: String::new(),
             }),
             remerges: repository
                 .closed
@@ -1063,19 +1058,13 @@ impl<H: Hosting, P: Publisher> Operations<'_, H, P> {
         let mut reviews = Vec::new();
         for (target, pull) in open {
             let hosted = &target.hosted;
-            // shortcut: a review that only comments moves the time of the last change some ten seconds after the list of reviews has it, and one that requests changes was not measured; read the reviews at every poll once the hosting shows one that does not move it
-            if self.remembered.reviewed.get(&hosted.name) == Some(&pull.updated) {
-                continue;
-            }
+            // at every poll, since the hosting moves `updated_at` of the pull request for some reviews and not for others
             match self.review(target, &pull) {
                 Ok(Some((report, found))) => {
                     reports.push(report);
                     reviews.extend(found);
                 }
-                Ok(None) => {
-                    let reviewed = &mut self.remembered.reviewed;
-                    reviewed.insert(hosted.name.clone(), pull.updated);
-                }
+                Ok(None) => {}
                 Err(error) => return Ok(self.failed(hosted, &error)),
             }
         }
@@ -1849,7 +1838,6 @@ mod tests {
             head: head.into(),
             conflicts: Some(false),
             body: String::new(),
-            updated: "2026-12-01T10:15:00Z".into(),
         }
     }
 
@@ -3953,22 +3941,19 @@ Remark 5.
     }
 
     #[test]
-    fn wait_for_merge_reads_the_reviews_at_its_first_poll_and_where_the_pull_request_changed() {
+    fn wait_for_merge_reads_the_reviews_at_every_poll() {
         let hosting = FakeHosting {
-            // the first read of the reviews of web
-            fails_at: Some(4),
+            // the first read of the comments
+            fails_at: Some(5),
             ..hosting_two(open(COMMIT), open(WEB_COMMIT))
         };
         let request = request_two(Operation::WaitForMerge);
         let turn = || run(&hosting, &mut FakePublisher::default(), 0, &request);
-        // those of api were read before, and a review that changes nothing of the pull request is not looked for
-        for requests in [4, 3, 2] {
-            assert_eq!((turn(), hosting.requests.take()), (NOT_YET, requests));
+        for _ in 0..2 {
+            assert_eq!((turn(), hosting.requests.take()), (NOT_YET, 4));
         }
+        // nothing else of the pull request tells that a review came
         reviewing(&hosting, "web", vec![review(5, "jan", true)]);
-        assert_eq!((turn(), hosting.requests.take()), (NOT_YET, 2));
-        hosting.listed.borrow_mut().get_mut("web").unwrap().updated = "2026-12-01T11:00:00Z".into();
-        // the comments of the review fail for a while
         assert_eq!(turn(), NOT_YET);
         let end = turn();
         assert_eq!(reports(&end), ["reviews/web.md"]);
@@ -4322,9 +4307,9 @@ Remark 5.
         // the owner merges #7 of api by hand and leaves #9 of web open
         let hosting = hosting_two(open(COMMIT), open(WEB_COMMIT));
         let request = request_two(Operation::WaitForMerge);
-        assert_eq!(requests_of_polls(&hosting, &request), [4, 2]);
+        assert_eq!(requests_of_polls(&hosting, &request), [4, 4]);
         hosting.listed.borrow_mut().get_mut("api").unwrap().state = PullState::Merged;
-        assert_eq!(requests_of_polls(&hosting, &request), [2, 2]);
+        assert_eq!(requests_of_polls(&hosting, &request), [3, 3]);
     }
 
     #[test]
@@ -4342,7 +4327,7 @@ Remark 5.
             (first(Operation::OpenPullRequest), vec![(3, 8)]),
             // the read of the pull request and its checks, and at the poll that judges them its reviews
             (request_two(Operation::WaitForChecks), vec![(3, 6), (4, 8)]),
-            (request_two(Operation::WaitForMerge), vec![(2, 4), (1, 2)]),
+            (request_two(Operation::WaitForMerge), vec![(2, 4)]),
             // the read, the reviews and the merge
             (request_two(Operation::Merge), vec![(3, 6)]),
         ] {

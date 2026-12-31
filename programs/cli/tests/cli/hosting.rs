@@ -126,7 +126,7 @@ impl Sandbox {
             .lines()
             .filter_map(|line| line.split_once("refs/heads/"))
             .map(|(_, branch)| branch.to_string())
-            .filter(|branch| branch.contains(&self.run) || branch.starts_with(&self.branch_of("")))
+            .filter(|branch| *branch == self.base() || branch.starts_with(&self.branch_of("")))
             .collect())
     }
 
@@ -152,8 +152,8 @@ impl Sandbox {
         })
     }
 
-    // closes and deletes what the run made, and tells what is left of it
-    fn clear(&self) -> String {
+    // closes and deletes what the run made, and tells the open pull requests and the branches that are left of it
+    fn clear(&self) -> [Result<Vec<String>, String>; 2] {
         for number in self.listed().unwrap_or_default() {
             let _ = Command::new("gh")
                 .args(["pr", "close", &number, "--repo", &self.slug])
@@ -169,9 +169,7 @@ impl Sandbox {
                 ])
                 .output();
         }
-        let left = self.remote_branches();
-        let open = self.listed();
-        format!("open pull requests of the run: {open:?}\nremote branches of the run: {left:?}")
+        [self.listed(), self.remote_branches()]
     }
 }
 
@@ -195,12 +193,31 @@ struct Run25 {
 }
 
 // A panic here during the unwind of a failed scenario would abort the test process and take the
-// teardown of every other scenario with it.
+// teardown of every other scenario with it. A test process that is killed runs no teardown: stop the engine and the
+// executor that it leaves, which publish and merge on, and delete its `t25-*-base` and `factory/t*/w*` in both sandboxes.
 impl Drop for Run25 {
     fn drop(&mut self) {
-        for sandbox in iter::once(&self.sandbox).chain(&self.second) {
-            self.factory.attach("teardown", &sandbox.clear());
+        // a work that still walks would publish behind the teardown
+        for program in ["factory-engine", "factory-executor"] {
+            self.factory.kill(program);
         }
+        let mut cleared = true;
+        for sandbox in iter::once(&self.sandbox).chain(&self.second) {
+            let left = sandbox.clear();
+            let told = format!(
+                "open pull requests and branches of {} left in {}: {left:?}",
+                sandbox.run, sandbox.slug
+            );
+            self.factory.attach("teardown", &told);
+            if left != [Ok(vec![]), Ok(vec![])] {
+                eprintln!("{told}");
+                cleared = false;
+            }
+        }
+        assert!(
+            cleared || thread::panicking(),
+            "delete by hand what is left"
+        );
     }
 }
 
@@ -1026,6 +1043,7 @@ for name in tiny vast; do git -C "$(repository $name)" rev-parse HEAD > "$scenes
     assert!(show.contains("status: ended\n"), "{show}");
     assert!(show.contains("rounds used: 1 of 3\n"), "{show}");
     assert!(show.contains(", 1 red checks, 0 pull"), "{show}");
+    assert_eq!(show.matches(", checks green\n").count(), 2, "{show}");
     let went_back = "wait-for-checks visit 1: not passed, report factory/checks/vast.md";
     assert!(show.contains(went_back), "{show}");
     assert_eq!(read(&factory.path("scenes/4.reports")), "vast.md\n");

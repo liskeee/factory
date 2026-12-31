@@ -3466,7 +3466,7 @@ case $request in
 */merge*) echo '"state":"closed","merged":true' > $at.state ;;
 *'"DELETE"'*) rm $at.commit ;;
 esac
-pull() { text=$(cat $at.text); printf '%s' "${text%\}},\"number\":$n,\"html_url\":\"https://github.com/owner/${at#*/}/pull/$n\",\"mergeable\":true,\"head\":{\"sha\":\"$(cat $at.commit)\"},\"updated_at\":\"$(kept updated)\",$(cat $at.state)}"; }
+pull() { text=$(cat $at.text); printf '%s' "${text%\}},\"number\":$n,\"html_url\":\"https://github.com/owner/${at#*/}/pull/$n\",\"mergeable\":true,\"head\":{\"sha\":\"$(cat $at.commit)\"},$(cat $at.state)}"; }
 kept() { if [ -e $at.$1 ]; then cat $at.$1; else printf '%s' "$2"; fi; }
 next=
 further() { [ -e $at.more-$1 ] && next='link: <https://api.github.com/2>; rel="next"\r\n'; }
@@ -3801,7 +3801,6 @@ In UTC.
         &[review(8, "ola", "CHANGES_REQUESTED", "Not now.")],
     );
     left("api.comments", &[]);
-    factory.write("scenes/api.updated", "2026-12-01T11:00:00Z");
     let stopped = "status: stopped at wait-for-merge: a step did not pass and the flow names no step to go back to\ntakes: retry, back, end\n";
     let shown = show_until(&factory, stopped);
     let report = "wait-for-merge visit 1: not passed, report factory/reviews/api.md";
