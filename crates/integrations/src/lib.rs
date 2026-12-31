@@ -258,23 +258,18 @@ impl Hosting for GitHub {
         held(self.call("GET", &path, None))
     }
 
-    fn tip(&self, repository: &HostedRepository, branch: &str) -> Result<String, HostingError> {
+    fn tip(
+        &self,
+        repository: &HostedRepository,
+        branch: &str,
+    ) -> Result<Option<String>, HostingError> {
         let named = HostedRepository {
             branch: branch.into(),
             ..repository.clone()
         };
         let Checked { slug, branch, .. } = checked(&named)?;
-        let answer = self.call(
-            "GET",
-            &format!("/repos/{slug}/git/ref/heads/{branch}"),
-            None,
-        )?;
-        match answer.json()?["object"]["sha"].as_str() {
-            Some(commit) => Ok(commit.to_string()),
-            None => Err(HostingError::Transient(
-                "the hosting answered a branch with no commit".into(),
-            )),
-        }
+        let path = format!("/repos/{slug}/git/ref/heads/{branch}");
+        tip_of(self.call("GET", &path, None))
     }
 
     fn checks(
@@ -402,6 +397,19 @@ fn pulls_of(pulls: &[Value], below: &str, since: &str) -> Vec<PublishedPullReque
     pulls.iter().filter_map(pull).collect()
 }
 
+// The commit of a branch, `None` where the hosting answers that it has none of this name.
+fn tip_of(branch: Result<Answer, HostingError>) -> Result<Option<String>, HostingError> {
+    match branch {
+        Err(HostingError::Refused(refusal)) if refusal.contains(" answered 404: ") => Ok(None),
+        branch => match branch?.json()?["object"]["sha"].as_str() {
+            Some(commit) => Ok(Some(commit.to_string())),
+            None => Err(HostingError::Transient(
+                "the hosting answered a branch with no commit".into(),
+            )),
+        },
+    }
+}
+
 // Whether the first side of a comparison holds the second. The hosting answers 404 for a commit that was never pushed.
 fn held(comparison: Result<Answer, HostingError>) -> Result<bool, HostingError> {
     match comparison {
@@ -436,7 +444,7 @@ fn log_from(
     download: impl FnOnce(&str) -> Result<Answer, HostingError>,
 ) -> Result<String, HostingError> {
     let left_out = |error: &HostingError| match error {
-        HostingError::Refused(_) | HostingError::Login(_) => true,
+        HostingError::Refused(_) | HostingError::Lost(_) | HostingError::Login(_) => true,
         HostingError::Transient(_) => last,
         HostingError::Spent { .. } => false,
     };
@@ -993,6 +1001,32 @@ mod tests {
             answered(403, r#"{"message":"Forbidden"}"#),
             Err(HostingError::Refused(_))
         ));
+    }
+
+    #[test]
+    fn a_branch_that_is_not_there_is_told_from_a_refusal_and_from_a_failure_that_passes() {
+        let path = "/repos/o/r/git/ref/heads/factory/main/w1";
+        let answered = |status, body: &str| {
+            let answer = Answer {
+                body: body.into(),
+                ..answer(status, &[])
+            };
+            tip_of(judged("GET", path, answer, 1_000))
+        };
+        let found = r#"{"ref":"refs/heads/factory/main/w1","object":{"sha":"1111"}}"#;
+        assert_eq!(answered(200, found), Ok(Some("1111".into())));
+        assert_eq!(answered(404, r#"{"message":"Not Found"}"#), Ok(None));
+        assert!(matches!(
+            answered(403, r#"{"message":"Forbidden"}"#),
+            Err(HostingError::Refused(_))
+        ));
+        for (status, body) in [(200, "{}"), (502, r#"{"message":"Bad Gateway"}"#)] {
+            let failed = answered(status, body);
+            assert!(
+                matches!(failed, Err(HostingError::Transient(_))),
+                "{failed:?}"
+            );
+        }
     }
 
     #[test]

@@ -1,0 +1,1 @@
+{"ok": {"reply": "works", "works": [{"work": "w7", "project": "bookshop", "flow": "build", "harness": "claude-code", "status": {"state": "stopped", "step": "open-pull-request", "stop": "foreign-commits", "reason": "the branch factory/main/w7 in api holds commits that are not of this work", "commands": ["retry", "end"]}}]}}

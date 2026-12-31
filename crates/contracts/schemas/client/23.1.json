@@ -1279,6 +1279,7 @@
         "pull-request-closed",
         "hosting-refused",
         "merge-incomplete",
+        "foreign-commits",
         "no-commit-identity",
         "toolchain-install-failed",
         "host-tool-missing",

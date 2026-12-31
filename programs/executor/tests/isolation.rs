@@ -911,8 +911,24 @@ fn a_mirror_and_a_push_reach_the_hosting_through_the_mediator_alone_and_tell_a_r
             ..push
         };
         let pushed = push.run().unwrap();
-        assert!(matches!(pushed, Pushed::Rejected(_)), "{pushed:?}");
+        // a push with force would be refused here too, but only because this remote is read-only
+        let refused = |told: &str| remote == gone || told.contains("(non-fast-forward)");
+        assert!(
+            matches!(&pushed, Pushed::Rejected(told) if refused(told)),
+            "{pushed:?}"
+        );
     }
+    // a commit that is not on the machine is told apart, and it asks no remote
+    let lost = "1".repeat(40);
+    let of_lost = Push {
+        verification: &emptied,
+        commit: &lost,
+        mediation: mediation(),
+        ..push
+    };
+    let told = format!("the verified commit {lost} is not on this machine");
+    assert_eq!(of_lost.run().unwrap(), Pushed::Lost(told));
+    assert_eq!(refused(), 4);
     git(&["remote", "set-url", "origin", gone]);
     let refreshed = refresh("work");
     assert!(matches!(refreshed, Fetched::Rejected(_)), "{refreshed:?}");

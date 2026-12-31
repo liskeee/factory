@@ -260,6 +260,11 @@ pub fn push(options: &Options, order: &PushBranch) -> PushReport {
         Ok(Pushed::Done) => PushReport::Pushed,
         Ok(Pushed::Rejected(reason)) => PushReport::Rejected {
             reason: contracts::escaped(&login_said(reason)),
+            lost: None,
+        },
+        Ok(Pushed::Lost(reason)) => PushReport::Rejected {
+            reason: contracts::escaped(&reason),
+            lost: Some(true),
         },
         Ok(Pushed::Failed(reason)) => PushReport::Failed {
             reason: contracts::escaped(&reason),
@@ -279,7 +284,7 @@ fn pushed(options: &Options, order: &PushBranch) -> Result<Pushed, (&'static str
         .filter(|(verification, _)| verification.exists());
     let Some((verification, work)) = handed_over else {
         // the engine tells it where the branch does not hold the commit either
-        return Ok(Pushed::Rejected(format!(
+        return Ok(Pushed::Lost(format!(
             "nothing was pushed, since the recorded commit {} is lost: this machine does not have it, and it was never pushed before or its branch is gone or moved on",
             order.commit
         )));
@@ -694,6 +699,7 @@ mod tests {
             reason: format!(
                 "nothing was pushed, since the recorded commit {commit} is lost: this machine does not have it, and it was never pushed before or its branch is gone or moved on"
             ),
+            lost: Some(true),
         }
     }
 
@@ -1598,15 +1604,16 @@ mod tests {
         ));
 
         // a push of a commit that is not here and one with no login are refused, since neither passes by itself
-        let refused = |options: &Options, order: &PushBranch| {
+        let refused = |options: &Options, order: &PushBranch, is_lost: Option<bool>| {
             let pushed = push(options, order);
-            assert!(matches!(pushed, PushReport::Rejected { .. }), "{pushed:?}");
+            let told = matches!(pushed, PushReport::Rejected { lost, .. } if lost == is_lost);
+            assert!(told, "{pushed:?}");
         };
         let unknown = PushBranch {
             commit: "1".repeat(40),
             ..handed.clone()
         };
-        refused(&options, &unknown);
+        refused(&options, &unknown, Some(true));
 
         // a Git that waits for good, here at a configuration that is a pipe, is ended by force and has told nothing
         let _ = crate::tests::hold_git(&api);
@@ -1625,7 +1632,7 @@ mod tests {
         assert_eq!(push(&options, &handed), failed);
 
         crate::tests::program(Path::new(&bin), "gh", "#!/bin/sh\nexit 1\n");
-        refused(&options, &handed);
+        refused(&options, &handed, None);
         fs::remove_dir_all(&options.state).unwrap();
     }
 

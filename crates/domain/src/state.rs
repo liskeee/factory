@@ -189,6 +189,11 @@ pub enum StopReason {
         repository: String,
         cause: String,
     },
+    // the first push found commits on the branch that no step of the work recorded, and overwrote nothing
+    ForeignCommits {
+        repository: String,
+        branch: String,
+    },
     // the machine of the executor could not prepare the first session of a step
     NoCommitIdentity,
     ToolchainInstallFailed {
@@ -218,6 +223,7 @@ impl StopReason {
             StopReason::PullRequestClosed { .. } => "pull-request-closed",
             StopReason::HostingRefused { .. } => "hosting-refused",
             StopReason::MergeIncomplete { .. } => "merge-incomplete",
+            StopReason::ForeignCommits { .. } => "foreign-commits",
             StopReason::NoCommitIdentity => "no-commit-identity",
             StopReason::ToolchainInstallFailed { .. } => "toolchain-install-failed",
             StopReason::HostToolMissing { .. } => "host-tool-missing",
@@ -241,6 +247,7 @@ impl StopReason {
             | StopReason::UnknownEnd => &[Command::Retry, Command::Back, Command::End],
             StopReason::HostingRefused { .. }
             | StopReason::MergeIncomplete { .. }
+            | StopReason::ForeignCommits { .. }
             | StopReason::NoCommitIdentity
             | StopReason::ToolchainInstallFailed { .. }
             | StopReason::HostToolMissing { .. }
@@ -375,6 +382,8 @@ pub struct Work {
     pub conflicts: BTreeMap<String, String>,
     // the pull request of each repository, with its checks as the last Wait for checks read them on the recorded commit
     pub pull_requests: BTreeMap<String, RecordedPullRequest>,
+    // the repositories in which a stop of the work told of a push that passed
+    pub pushed: BTreeSet<String>,
     pub status: Status,
     // what the cleanup of the ended work left, once it ran
     pub cleanup: Option<Cleanup>,
@@ -408,6 +417,16 @@ impl Work {
             (StepKind::Session { .. }, _) => Some(&self.harness),
             _ => None,
         }
+    }
+
+    // what the steps of the work recorded in its repositories, in order; a session that committed nothing hands the start
+    // commit back
+    pub fn recorded_commits(&self) -> impl Iterator<Item = &RecordedCommit> {
+        let runs = self.history.iter().filter_map(|entry| match entry {
+            Entry::Step(run) => Some(&run.commits),
+            _ => None,
+        });
+        runs.flatten()
     }
 
     // The history without what moved nothing: the remarks sent to the work, the repositories it was
@@ -1123,6 +1142,7 @@ impl State {
                     starts: BTreeMap::new(),
                     conflicts: BTreeMap::new(),
                     pull_requests: BTreeMap::new(),
+                    pushed: BTreeSet::new(),
                     status: Status::Ended { by_owner: false },
                     cleanup: None,
                     red_checks: 0,
@@ -1245,9 +1265,11 @@ impl State {
                 step,
                 reason,
                 pull_requests,
+                pushed,
             } => {
                 let work = self.work_at(&work, step)?;
                 work.session = None;
+                work.pushed.extend(pushed);
                 work.stop(step, reason);
                 if let Some(Entry::Stop { found, .. }) = work.history.last_mut() {
                     *found = pull_requests
@@ -2021,6 +2043,7 @@ mod tests {
                 open: Vec::new(),
             },
             pull_requests,
+            pushed: Vec::new(),
         };
         let api = |merged, green| pull("api", 7, merged, green);
         let mut events = hosted(&[]);
@@ -2054,6 +2077,43 @@ mod tests {
         // a later commit got a pull request of its own
         events.push(stopped(vec![pull("api", 8, false, None)]));
         assert!(!fold(&events).pull_requests["api"].merged);
+    }
+
+    #[test]
+    fn the_pushes_that_a_stop_tells_of_stay_with_the_work() {
+        let stopped = |pushed: &[&str]| Event::StepStopped {
+            work: "w1".into(),
+            step: 1,
+            reason: StopReason::HostingRefused {
+                cause: "no right to open a pull request".into(),
+                open: Vec::new(),
+            },
+            pull_requests: Vec::new(),
+            pushed: pushed.iter().map(|name| name.to_string()).collect(),
+        };
+        let mut events = hosted(&[]);
+        events.push(ended(0, PASSED));
+        // a stop of the format before tells of none and takes none away
+        for (event, known) in [
+            (stopped(&[]), vec![]),
+            (retried(), vec![]),
+            (stopped(&["api"]), vec!["api"]),
+            (retried(), vec!["api"]),
+            (stopped(&[]), vec!["api"]),
+            (retried(), vec!["api"]),
+            (stopped(&["web"]), vec!["api", "web"]),
+            (retried(), vec!["api", "web"]),
+            (ended(1, PASSED), vec!["api", "web"]),
+        ] {
+            events.push(event);
+            let work = fold(&events);
+            assert_eq!(
+                work.pushed.iter().collect::<Vec<_>>(),
+                known,
+                "after {:?}",
+                events.last()
+            );
+        }
     }
 
     #[test]
@@ -2135,8 +2195,14 @@ mod tests {
             repository: "api".into(),
             cause: "no right to merge".into(),
         };
+        let foreign = StopReason::ForeignCommits {
+            repository: "api".into(),
+            branch: "factory/main/w1".into(),
+        };
         assert_eq!(incomplete.takes(), [Retry, End]);
         assert_eq!(incomplete.id(), "merge-incomplete");
+        assert_eq!(foreign.takes(), [Retry, End]);
+        assert_eq!(foreign.id(), "foreign-commits");
         assert_eq!(closed.takes(), [Retry, Back, End]);
         assert_eq!(refused.takes(), [Retry, End]);
         assert_eq!(no_result.takes(), [Retry, Back, Pass, End]);
@@ -2156,6 +2222,7 @@ mod tests {
             step: 2,
             reason: no_result.clone(),
             pull_requests: Vec::new(),
+            pushed: Vec::new(),
         });
         let work = fold(&events);
         assert_eq!(work.status, stopped(2, no_result.clone()));
@@ -2359,6 +2426,7 @@ mod tests {
                 step: 1,
                 reason: StopReason::Restored,
                 pull_requests: Vec::new(),
+                pushed: Vec::new(),
             },
         ]);
         for (step, mut events) in [(0, session), (1, operation)] {
@@ -2815,6 +2883,7 @@ mod tests {
                 cause: "none listed".into(),
             },
             pull_requests: Vec::new(),
+            pushed: Vec::new(),
         });
         events.push(retried());
         let work = fold(&events);
@@ -2860,6 +2929,7 @@ mod tests {
                     step: 0,
                     reason: StopReason::NoCommitIdentity,
                     pull_requests: Vec::new(),
+                    pushed: Vec::new(),
                 },
                 false,
             ),
@@ -3388,6 +3458,7 @@ mod tests {
                     step: 0,
                     reason: stop.clone(),
                     pull_requests: Vec::new(),
+                    pushed: Vec::new(),
                 });
                 assert_eq!(fold(&events).status, stopped(0, stop.clone()));
                 // neither a remark nor a repository nor a change of the harness at the stop parts it from its retry
@@ -3435,6 +3506,7 @@ mod tests {
                 step: 0,
                 reason: StopReason::NoCommitIdentity,
                 pull_requests: Vec::new(),
+                pushed: Vec::new(),
             },
             flow_changed(FIX, 0),
             ended(0, not_passed()),
@@ -3455,6 +3527,7 @@ mod tests {
                 open: Vec::new(),
             },
             pull_requests: Vec::new(),
+            pushed: Vec::new(),
         });
         events.push(retried());
         let work = fold(&events);
@@ -3478,6 +3551,7 @@ mod tests {
             step: 1,
             reason: StopReason::NoWayBack,
             pull_requests: Vec::new(),
+            pushed: Vec::new(),
         });
         events.push(Event::WorkSentBack {
             work: "w1".into(),
@@ -3876,6 +3950,7 @@ mod tests {
             step,
             reason: StopReason::NoWayBack,
             pull_requests: Vec::new(),
+            pushed: Vec::new(),
         };
         let consent = |step| Event::ConsentGiven {
             work: w1(),

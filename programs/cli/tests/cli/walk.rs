@@ -1254,6 +1254,7 @@ fn outcomes_of_the_hosting_outside_the_change_stop_the_work_for_the_owner() {
                 open: Vec::new(),
             },
             pull_requests: Vec::new(),
+            pushed: Vec::new(),
         },
     );
     let run = file_hosted(&factory);
@@ -1287,6 +1288,7 @@ fn outcomes_of_the_hosting_outside_the_change_stop_the_work_for_the_owner() {
                     repository: "api".into(),
                 },
                 pull_requests: Vec::new(),
+                pushed: Vec::new(),
             },
         );
     let run = factory.run(&["work", "retry", "w1", "--wait"]);
@@ -1307,6 +1309,7 @@ fn outcomes_of_the_hosting_outside_the_change_stop_the_work_for_the_owner() {
                 cause: "the checks of api did not end within the limit of 3600 s".into(),
             },
             pull_requests: Vec::new(),
+            pushed: Vec::new(),
         },
     );
     let run = factory.run(&["work", "retry", "w1", "--wait"]);
@@ -1336,6 +1339,74 @@ fn outcomes_of_the_hosting_outside_the_change_stop_the_work_for_the_owner() {
     assert_eq!(run.status, 0, "{}{}", run.stdout, run.stderr);
     assert!(run.stdout.contains("status: ended\n"), "{}", run.stdout);
     assert!(run.stdout.contains("rounds used: 0 of 3"), "{}", run.stdout);
+    assert!(stand_in.script_is_spent());
+}
+
+#[test]
+fn foreign_commits_on_the_branch_stop_the_work_and_its_end_names_what_stayed() {
+    let factory = Factory::start("foreign-commits");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    let stops = || {
+        stand_in.then_end(
+            "open-pull-request",
+            StepEnd::Stopped {
+                reason: StopReason::ForeignCommits {
+                    repository: "api".into(),
+                    branch: "factory/main/w1".into(),
+                },
+                pull_requests: Vec::new(),
+                pushed: Vec::new(),
+            },
+        );
+    };
+    stand_in.then("Build", passed(Vec::new()));
+    stops();
+    let run = file_hosted(&factory);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    let stopped = "stopped at open-pull-request: the branch factory/main/w1 in api holds commits that are not of this work\n";
+    let status = format!("status: {stopped}takes: retry, end\n");
+    assert!(run.stdout.contains(&status), "{}", run.stdout);
+    assert!(run.stdout.contains("rounds used: 0 of 3"), "{}", run.stdout);
+    assert_eq!(
+        factory.ok(&["pending"]),
+        format!("bookshop w1: {stopped}    factory work retry w1\n    factory work end w1\n")
+    );
+    let shown = factory.ok(&["--json", "work", "show", "w1"]);
+    let shown: Value = serde_json::from_str(&shown).unwrap();
+    let status = &shown["ok"]["status"];
+    assert_eq!(status["stop"], "foreign-commits");
+    assert_eq!(status["commands"], json!(["retry", "end"]));
+
+    factory.note("The work goes neither back nor on, and a retry pushes once more.");
+    let back = ["work", "back", "w1", "--to", "Build", "--remark", "Go."];
+    for (command, code) in [(&back[..], "no-back"), (&["work", "pass", "w1"], "no-pass")] {
+        let refused = factory.run(command);
+        assert_eq!(refused.status, 1, "{}{}", refused.stdout, refused.stderr);
+        assert!(refused.stderr.contains(code), "{}", refused.stderr);
+        assert!(
+            refused.stderr.contains("takes retry, end"),
+            "{}",
+            refused.stderr
+        );
+    }
+    stops();
+    let retried = factory.exits(11, &["work", "retry", "w1", "--wait"]);
+    assert!(retried.contains(stopped), "{retried}");
+    assert_eq!(stand_in.last_seen("open-pull-request").visit, 2);
+
+    factory.note("The owner ends the work. What somebody else has on the hosting stays, and the view names it.");
+    let left = [
+        "the pull request https://github.com/owner/api/pull/3 of api stayed open: it holds commits that are not of this work",
+        "the branch factory/main/w1 of api stayed: it holds commits that are not of this work",
+    ];
+    for sentence in left {
+        stand_in.leave(sentence);
+    }
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    let lines = left.map(|sentence| format!("cleanup left: {sentence}\n"));
+    let status = format!("status: ended by the owner\n{}", lines.concat());
+    assert!(ended.contains(&status), "{ended}");
     assert!(stand_in.script_is_spent());
 }
 
@@ -1927,6 +1998,7 @@ fn merge_sends_a_conflict_back_with_no_round_and_a_retry_finishes_an_incomplete_
                 cause: "the branch is protected (repository web)".into(),
             },
             pull_requests: Vec::new(),
+            pushed: Vec::new(),
         },
     );
     let run = factory.run(&[

@@ -463,6 +463,8 @@ impl WorkClone {
 pub enum Pushed {
     Done,
     Rejected(String),
+    // this machine does not have the commit, so the remote was not asked
+    Lost(String),
     Failed(String),
 }
 
@@ -494,7 +496,7 @@ impl Push<'_> {
             sandbox::run(&git, self.limit)
         })?;
         if known.ended.exit != Exit::Code(0) {
-            return Ok(Pushed::Rejected(format!(
+            return Ok(Pushed::Lost(format!(
                 "the verified commit {commit} is not on this machine"
             )));
         }

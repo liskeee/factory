@@ -685,7 +685,11 @@
           "type": "object",
           "properties": {
             "push": { "type": "string", "const": "rejected" },
-            "reason": { "type": "string" }
+            "reason": { "type": "string" },
+            "lost": {
+              "description": "whether the push never reached the hosting, since this machine does not have the commit; absent: no",
+              "type": ["boolean", "null"]
+            }
           },
           "required": ["push", "reason"]
         },

@@ -658,7 +658,10 @@ impl Core {
             StepEnd::Stopped {
                 reason,
                 pull_requests,
-            } => self.factory.stop_step(request, reason, pull_requests),
+                pushed,
+            } => self
+                .factory
+                .stop_step(request, reason, pull_requests, pushed),
             // shortcut: this clock stands still while the machine sleeps, so a work that waits for the request budget
             // comes back late by that sleep; read the time again as for the limit of a harness once an owner meets it
             StepEnd::NotYet { after } => {
@@ -1901,6 +1904,7 @@ exit 1";
                 open: Vec::new(),
             },
             pull_requests: vec![opened.clone()],
+            pushed: vec!["api".into()],
         };
         core.finish(&request, Ok(stopped));
         let Reply::Work { pull_requests, .. } = view(&mut core, "w2").reply else {
@@ -1914,6 +1918,7 @@ exit 1";
         assert_eq!(core.handle(retried), Response::Ok(Reply::Done));
         let request = step(&mut core).expect("open-pull-request is due again");
         assert_eq!(request.repositories[0].pull_request, Some(7));
+        assert!(request.repositories[0].pushed);
         let mut passes = passed();
         if let StepEnd::Handed(outcome) = &mut passes {
             let number = 8;
@@ -1925,6 +1930,7 @@ exit 1";
             panic!("w2 walked its flow to the end");
         };
         assert_eq!(repositories[0].pull_request, Some(8));
+        assert!(repositories[0].pushed);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3104,6 +3110,7 @@ exit 1"
             Ok(StepEnd::Stopped {
                 reason: StopReason::NoCommitIdentity,
                 pull_requests: Vec::new(),
+                pushed: Vec::new(),
             }),
         );
         let retried = Request::Retry {

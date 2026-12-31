@@ -514,6 +514,9 @@ fn stop_reason(work: &Work, reason: &StopReason) -> String {
         StopReason::MergeIncomplete { repository, cause } => {
             format!("the merge stopped after {repository}: {cause}")
         }
+        StopReason::ForeignCommits { repository, branch } => {
+            format!("the branch {branch} in {repository} holds commits that are not of this work")
+        }
         StopReason::NoCommitIdentity => "the machine has no commit identity: set user.name and user.email in the global Git configuration".into(),
         StopReason::ToolchainInstallFailed { toolchain, cause } => {
             format!("the install of {toolchain} failed: {cause}")
@@ -856,7 +859,11 @@ mod tests {
                     repository: "api".into(),
                     cause: cause(),
                 },
-                StopReason::MergeIncomplete { .. } => StopReason::NoCommitIdentity,
+                StopReason::MergeIncomplete { .. } => StopReason::ForeignCommits {
+                    repository: "api".into(),
+                    branch: "factory/main/w1".into(),
+                },
+                StopReason::ForeignCommits { .. } => StopReason::NoCommitIdentity,
                 StopReason::NoCommitIdentity => StopReason::ToolchainInstallFailed {
                     toolchain: "node@22".into(),
                     cause: cause(),

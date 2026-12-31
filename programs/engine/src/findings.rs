@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use contracts::{escaped, utc};
-use domain::{Entry, State, Work, work_number};
+use domain::{State, Work, work_number};
 use workflow::{HeldWork, Machine, Published};
 
 use crate::core::failure;
@@ -163,12 +163,9 @@ fn records(work: &Work, address: &str, number: u64) -> bool {
 
 // whether the store has the commit as one of the work, in whichever repository, since that may have a new address
 fn knows(work: &Work, commit: &str) -> bool {
-    let steps = work.history.iter().filter_map(|entry| match entry {
-        Entry::Step(run) => Some(&run.commits),
-        _ => None,
-    });
+    let mut recorded = work.recorded_commits();
     work.starts.values().any(|known| known == commit)
-        || steps.flatten().any(|known| known.commit == commit)
+        || recorded.any(|known| known.commit == commit)
 }
 
 #[cfg(test)]

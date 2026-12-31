@@ -300,6 +300,9 @@ pub enum Event {
         // those it had found open or merged before, the ones it opened or merged itself among them
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pull_requests: Vec<RecordedPullRequest>,
+        // the repositories in which a push of that visit passed
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pushed: Vec<String>,
     },
     QuestionAnswered {
         work: String,

@@ -60,7 +60,11 @@ impl Sandbox {
 
     // every run is an instance of its own, so its branch meets no pull request of an earlier run
     fn branch(&self) -> String {
-        format!("factory/{}/w1", self.instance)
+        self.branch_of("w1")
+    }
+
+    fn branch_of(&self, work: &str) -> String {
+        format!("factory/{}/{work}", self.instance)
     }
 
     fn gh(&self, arguments: &[&str]) -> String {
@@ -112,7 +116,7 @@ impl Sandbox {
             .lines()
             .filter_map(|line| line.split_once("refs/heads/"))
             .map(|(_, branch)| branch.to_string())
-            .filter(|branch| branch.contains(&self.run) || *branch == self.branch())
+            .filter(|branch| branch.contains(&self.run) || branch.starts_with(&self.branch_of("")))
             .collect())
     }
 }
@@ -705,6 +709,86 @@ fn a_work_the_owner_ends_leaves_its_pull_request_closed_with_a_comment_and_its_b
     assert_eq!(pull, "CLOSED\nThe work w1 was ended in the factory.\n");
     let branches = run.sandbox.remote_branches().unwrap();
     assert!(!branches.contains(&run.sandbox.branch()), "{branches:?}");
+}
+
+#[test]
+fn foreign_commits_on_the_branch_stop_a_first_push_and_stay_until_the_owner_deletes_them() {
+    let Some(run) = start("foreign", "900", None) else {
+        return;
+    };
+    let factory = &run.factory;
+    let slug = &run.sandbox.slug;
+    factory.write(
+        "publishing.flow",
+        "flow publishing\nrounds 1\nsession Build class=fast\noperation open-pull-request\nconsent Approve back=Build\n",
+    );
+    factory.ok(&["flow", "add", "publishing.flow"]);
+    factory.note("Somebody pushed by hand to the branches that w1 and w2 will have, and opened a pull request of the first.");
+    let theirs = run.sandbox.branch();
+    let others = run.sandbox.branch_of("w2");
+    factory.git("hand/tiny", &["checkout", "--quiet", "-b", "theirs"]);
+    factory.write("hand/tiny/theirs.md", "Not of the factory.\n");
+    factory.git("hand/tiny", &["add", "--all"]);
+    factory.git(
+        "hand/tiny",
+        &["commit", "--quiet", "--message", "work by hand"],
+    );
+    for branch in [&theirs, &others] {
+        let to = format!("theirs:refs/heads/{branch}");
+        factory.git("hand/tiny", &["push", "--quiet", "origin", &to]);
+    }
+    let base = run.sandbox.base();
+    let mut create = vec!["pr", "create", "--repo", slug, "--head", &theirs];
+    create.extend(["--base", &base, "--title", "By hand", "--body", ""]);
+    let opened = run.sandbox.gh(&create);
+    let opened = opened.trim();
+    let tip = |branch: &str| {
+        let path = format!("repos/{slug}/git/ref/heads/{branch}");
+        let tip = run.sandbox.gh(&["api", &path, "--jq", ".object.sha"]);
+        tip.trim().to_string()
+    };
+    let by_hand = tip(&theirs);
+
+    let stops = |work: &str| {
+        let branch = run.sandbox.branch_of(work);
+        format!(
+            "status: stopped at open-pull-request: the branch {branch} in tiny holds commits that are not of this work\ntakes: retry, end\n"
+        )
+    };
+    let filing = || {
+        let mut words = vec!["work", "file", "sandbox", "--flow", "publishing"];
+        words.extend(["--harness", "stand-in", "--repository", "tiny", "--wait"]);
+        words.push("Add a greeting file.");
+        factory.exits(11, &words)
+    };
+    scene(factory, 1, &build(false));
+    let filed = filing();
+    assert!(filed.contains(&stops("w1")), "{filed}");
+    let retried = factory.exits(11, &["work", "retry", "w1", "--wait"]);
+    assert!(retried.contains(&stops("w1")), "{retried}");
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    let left = format!(
+        "status: ended by the owner\ncleanup left: the pull request {opened} of tiny stayed open: it holds commits that are not of this work\ncleanup left: the branch {theirs} of tiny stayed: it holds commits that are not of this work\n"
+    );
+    assert!(ended.contains(&left), "{ended}");
+    assert_eq!(tip(&theirs), by_hand);
+    assert_eq!(run.sandbox.pull_requests().len(), 1);
+
+    factory.note(
+        "The owner files the work again, deletes the branch that stands in its way and retries.",
+    );
+    scene(factory, 2, &build(false));
+    let filed = filing();
+    assert!(filed.contains(&stops("w2")), "{filed}");
+    let path = format!("repos/{slug}/git/refs/heads/{others}");
+    run.sandbox.gh(&["api", "--method", "DELETE", &path]);
+    let retried = factory.exits(10, &["work", "retry", "w2", "--wait"]);
+    logs(factory);
+    assert!(retried.contains("pull request: tiny "), "{retried}");
+    assert_ne!(tip(&others), by_hand);
+    let ended = factory.exits(0, &["work", "end", "--wait", "w2"]);
+    assert!(!ended.contains("cleanup left"), "{ended}");
+    assert_eq!(run.sandbox.remote_branches().unwrap().len(), 2);
 }
 
 #[test]

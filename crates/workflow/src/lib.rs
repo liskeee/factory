@@ -35,6 +35,10 @@ pub struct StepRepository {
     // the start commit, once the first session of the work started
     pub start: Option<String>,
     pub commit: Option<String>,
+    // every commit that a step of the work recorded for it, without the start commit
+    pub recorded: Vec<String>,
+    // whether a push of the work is known to have passed there
+    pub pushed: bool,
     // the number of the pull request of the work, once an operation recorded it
     pub pull_request: Option<u64>,
     // the owner answered the stop at a closed pull request, so the operation opens this one again if it is closed
@@ -43,13 +47,20 @@ pub struct StepRepository {
 
 impl StepRepository {
     pub fn of(work: &Work, repository: &WorkRepository) -> StepRepository {
+        let start = work.starts.get(&repository.name);
         StepRepository {
             name: repository.name.clone(),
             writable: repository.writable,
             address: repository.address.clone(),
             base: repository.base.clone(),
-            start: work.starts.get(&repository.name).cloned(),
+            start: start.cloned(),
             commit: work.commits.get(&repository.name).cloned(),
+            recorded: work
+                .recorded_commits()
+                .filter(|known| known.repository == repository.name && Some(&known.commit) != start)
+                .map(|known| known.commit.clone())
+                .collect(),
+            pushed: work.pushed.contains(&repository.name),
             pull_request: work
                 .pull_requests
                 .get(&repository.name)
@@ -133,6 +144,8 @@ pub enum StepEnd {
         reason: StopReason,
         // those the operation had found open or merged before
         pull_requests: Vec<RecordedPullRequest>,
+        // the repositories in which a push of the visit passed
+        pushed: Vec<String>,
     },
     // the aim of an operation does not hold yet, no request is left for it, or the hosting failed for a while at an
     // operation or before a session: the engine comes back to the step after this long
@@ -1675,6 +1688,7 @@ impl<S: Store> Factory<S> {
         request: &StepRequest,
         reason: StopReason,
         pull_requests: Vec<RecordedPullRequest>,
+        pushed: Vec<String>,
     ) -> Result<(), Refusal> {
         let state = self.state()?;
         let step = running_step(known_work(&state, &request.work)?, request)?;
@@ -1690,6 +1704,7 @@ impl<S: Store> Factory<S> {
             step,
             reason,
             pull_requests,
+            pushed,
         };
         self.record(&[], &[event], &message)
     }
@@ -1866,6 +1881,7 @@ impl<S: Store> Factory<S> {
                     step,
                     reason: StopReason::Restored,
                     pull_requests: Vec::new(),
+                    pushed: Vec::new(),
                 }
             })
         }));
@@ -2776,6 +2792,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_operation_knows_each_commit_that_a_step_recorded_and_whether_the_work_pushed() {
+        let names = ["api", "web"];
+        let mut filing = filed("w1", "codex");
+        if let Event::WorkFiled { repositories, .. } = &mut filing {
+            *repositories = names
+                .map(|name| WorkRepository {
+                    name: name.into(),
+                    writable: true,
+                    address: format!("github:owner/{name}"),
+                    base: "main".into(),
+                })
+                .into();
+        }
+        let commit = |repository: &str, commit: &str| RecordedCommit {
+            repository: repository.into(),
+            commit: commit.into(),
+        };
+        let started = |starts: Vec<RecordedCommit>| Event::SessionStarted {
+            work: "w1".into(),
+            step: 0,
+            reason: StartReason::FirstRun,
+            starts,
+        };
+        // a session that committed nothing hands the start commit back
+        let built = |api: &str| {
+            let mut ended = build_ended("w1", Verdict::Passed { report: None });
+            if let Event::StepEnded { commits, .. } = &mut ended {
+                *commits = vec![commit("api", api), commit("web", "base")];
+            }
+            ended
+        };
+        let events = [
+            filing,
+            started(vec![commit("api", "base"), commit("web", "base")]),
+            built("one"),
+            Event::StepStopped {
+                work: "w1".into(),
+                step: 1,
+                reason: StopReason::NoWayBack,
+                pull_requests: Vec::new(),
+                pushed: vec!["api".into()],
+            },
+            Event::WorkSentBack {
+                work: "w1".into(),
+                to: 0,
+                remark: "factory/remarks/1.md".into(),
+            },
+            started(Vec::new()),
+            built("two"),
+        ];
+        let state = state(&events);
+        let work = &state.works[0];
+        let known: Vec<_> = work
+            .repositories
+            .iter()
+            .map(|repository| StepRepository::of(work, repository))
+            .map(|repository| (repository.recorded, repository.pushed))
+            .collect();
+        assert_eq!(
+            known,
+            [
+                (vec!["one".to_string(), "two".into()], true),
+                (vec![], false)
+            ]
+        );
+    }
+
     // the state after these events, each a record of the same second
     fn state(events: &[Event]) -> State {
         let bookshop = Event::ProjectSet(ProjectData {
@@ -3387,6 +3471,7 @@ operation merge back=Build
                 step,
                 reason,
                 pull_requests: found.clone(),
+                pushed: Vec::new(),
             };
             let ended = |verdict| {
                 let session = Event::SessionStarted {

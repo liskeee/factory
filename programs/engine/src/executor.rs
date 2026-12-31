@@ -246,6 +246,7 @@ impl LocalExecutor {
                         },
                     },
                     pull_requests: Vec::new(),
+                    pushed: Vec::new(),
                 })
             }
             PrepareReport::Failed { reason } => {
@@ -409,7 +410,10 @@ impl Publisher for ExecutorPublisher<'_> {
         });
         match self.0.exchange::<PushReport>(order)? {
             PushReport::Pushed => Ok(Ok(())),
-            PushReport::Rejected { reason } => Ok(Err(HostingError::Refused(reason))),
+            PushReport::Rejected { reason, lost } => Ok(Err(match lost {
+                Some(true) => HostingError::Lost(reason),
+                _ => HostingError::Refused(reason),
+            })),
             PushReport::Failed { reason } => Ok(Err(HostingError::Transient(format!(
                 "the push failed for a while: {reason}"
             )))),
@@ -943,6 +947,7 @@ fn escaped_end(mut end: StepEnd) -> StepEnd {
         StepEnd::Stopped {
             reason,
             pull_requests,
+            ..
         } => {
             if let StopReason::HostingRefused { cause, .. }
             | StopReason::ChecksWithoutResult { cause }
@@ -1011,6 +1016,7 @@ mod tests {
         let stopped = |reason| StepEnd::Stopped {
             reason,
             pull_requests: Vec::new(),
+            pushed: Vec::new(),
         };
         let said = stops("bu\u{1b}[2Jild cancelled\ntakes: pass");
         let shown = stops("bu\\u{1b}[2Jild cancelled\\u{a}takes: pass");
@@ -1044,6 +1050,7 @@ mod tests {
             StepEnd::Handed(StepOutcome { pull_requests, .. }) => StepEnd::Stopped {
                 reason: StopReason::NoWayBack,
                 pull_requests,
+                pushed: Vec::new(),
             },
             end => panic!("{end:?}"),
         };
@@ -1705,6 +1712,8 @@ mod tests {
             base: "main".into(),
             start: start.map(String::from),
             commit: None,
+            recorded: Vec::new(),
+            pushed: false,
             pull_request: None,
             reopen: false,
         };
@@ -1783,6 +1792,8 @@ mod tests {
                 base: "main".into(),
                 start: Some("1111".into()),
                 commit: None,
+                recorded: Vec::new(),
+                pushed: false,
                 pull_request: None,
                 reopen: false,
             }];
@@ -1844,10 +1855,16 @@ mod tests {
                 "the push failed for a while: the remote end hung up".into()
             )))
         );
-        assert_eq!(
-            pushed(PushReport::Rejected { reason: reason() }),
-            Ok(Err(HostingError::Refused(reason())))
-        );
+        // a refusal of Git reads as one of the hosting, and what the machine lost as none
+        for (lost, told) in [
+            (None, HostingError::Refused(reason())),
+            (Some(false), HostingError::Refused(reason())),
+            (Some(true), HostingError::Lost(reason())),
+        ] {
+            let reason = reason();
+            let report = PushReport::Rejected { reason, lost };
+            assert_eq!(pushed(report), Ok(Err(told)));
+        }
         // by this error the work waits for an executor
         let failure = Failure {
             code: "executor-failed".into(),
