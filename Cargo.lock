@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "factory"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "factory-contracts",
  "factory-domain",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "factory-contracts"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64",
  "jsonschema 0.64.0",
@@ -167,14 +167,14 @@ dependencies = [
 
 [[package]]
 name = "factory-domain"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "factory-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "factory-contracts",
  "factory-domain",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "factory-executor"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "factory-contracts",
  "factory-repositories",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "factory-integrations"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "factory-workflow",
  "serde_json",
@@ -208,14 +208,14 @@ dependencies = [
 
 [[package]]
 name = "factory-repositories"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "factory-sandbox",
 ]
 
 [[package]]
 name = "factory-sandbox"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "libc",
  "rustix",
@@ -223,7 +223,7 @@ dependencies = [
 
 [[package]]
 name = "factory-sessions"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "factory-sandbox",
  "rustix",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "factory-workflow"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "factory-domain",
  "factory-sessions",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "factory-workspace"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "factory-domain",
  "serde",

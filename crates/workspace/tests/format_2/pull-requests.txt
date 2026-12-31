@@ -1,0 +1,22 @@
+- w9 visits: { "Build": 3, "Review": 2, "open-pull-request": 2, "wait-for-checks": 1, "wait-for-merge": 2, },
+- w9 pull_requests: { "api": RecordedPullRequest { repository: "api", number: 9, url: "https://github.com/example/api/pull/9", green: Some( true, ), }, "web": RecordedPullRequest { repository: "web", number: 4, url: "https://github.com/example/web/pull/4", }, },
+- w9 status: Ready { step: 2, },
+- w9 last_at: 1767253100,
+- w9 last_record: 184,
+- w9 ready_at: 1767253100,
+- w9 ready_record: 184,
+- record: 190,
+- at: 1767253460,
++ w9 Stop { step: "wait-for-merge", reason: HostingRefused { cause: "the token may not read", open: [ "web", ], }, found: [ "api", "web", ], }
++ w9 Command { command: Retry, step: "wait-for-merge", description: "", }
++ w9 Step( StepRun { step: "wait-for-merge", visit: 3, verdict: Passed { }, record: 193, }, )
++ w9 visits: { "Build": 3, "Review": 2, "open-pull-request": 2, "wait-for-checks": 1, "wait-for-merge": 3, },
++ w9 pull_requests: { "api": RecordedPullRequest { repository: "api", number: 9, url: "https://github.com/example/api/pull/9", merged: true, green: Some( true, ), }, "web": RecordedPullRequest { repository: "web", number: 4, url: "https://github.com/example/web/pull/4", merged: true, green: Some( true, ), }, },
++ w9 closed: { "api": None, "web": None, },
++ w9 status: Ended { },
++ w9 last_at: 1767253640,
++ w9 last_record: 193,
++ w9 ready_at: 1767253640,
++ w9 ready_record: 193,
++ record: 193,
++ at: 1767253640,

@@ -8,22 +8,23 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use contracts::{
-    ChannelError, EXECUTOR_STOPPED, EndRefused, EndReport, EndWork, EndWorkOrder, FILE_LIMIT,
-    Failure, HeldReport, ListWorks, ListWorksOrder, MACHINE, MachineStop, Message, Order,
-    PrepareReport, PrepareWork, PrepareWorkOrder, PushBranch, PushBranchOrder, PushReport,
-    ReadUnfinished, ReadUnfinishedOrder, RepositoryAtStep, RepositoryCommit, RepositoryToPrepare,
-    RunSession, RunSessionOrder, SentFile, Service, SessionCause, SessionReport, SessionStart,
-    SessionUsage, StepResult, UnfinishedReport, receive_message, send_message,
+    BringCommits, BringCommitsOrder, BringReport, ChannelError, CommitToBring, EXECUTOR_STOPPED,
+    EndRefused, EndReport, EndWork, EndWorkOrder, FILE_LIMIT, Failure, HeldReport, ListWorks,
+    ListWorksOrder, MACHINE, MachineStop, Message, Order, PrepareReport, PrepareWork,
+    PrepareWorkOrder, PushBranch, PushBranchOrder, PushReport, ReadUnfinished, ReadUnfinishedOrder,
+    RepositoryAtStep, RepositoryCommit, RepositoryToPrepare, RunSession, RunSessionOrder, SentFile,
+    Service, SessionCause, SessionReport, SessionStart, SessionUsage, StepResult, UnfinishedReport,
+    receive_message, send_message,
 };
 use domain::{
-    Asked, Cause, Cleanup, LimitWindow, Operation, REQUEST_FILE, RecordedCommit, STEPS_PART,
-    StepKind, StopReason, Usage, Verdict,
+    Asked, Cause, Cleanup, LimitWindow, ListedRepository, ListedWork, Operation, REQUEST_FILE,
+    RecordedCommit, RecordedPullRequest, STEPS_PART, StepKind, StopReason, Usage, Verdict,
 };
 use integrations::GitHub;
 use workflow::{
-    Budget, FileEntry, HeldWork, HostedRepository, HostingError, Machine, Operations, Published,
-    Publisher, Remembered, RunningTotal, Start, StepEnd, StepOutcome, StepRepository, StepRequest,
-    Stopper, UnfinishedFiles, Waiting,
+    Bringing, Budget, Closed, FileEntry, HeldWork, HostedRepository, HostingError, Learned,
+    Machine, Operations, Published, Publisher, Remembered, RunningTotal, Start, StepEnd,
+    StepOutcome, StepRepository, StepRequest, Stopper, UnfinishedFiles, Waiting,
 };
 
 use crate::core::now;
@@ -161,7 +162,7 @@ impl LocalExecutor {
         .map(escaped_end);
         lock(&self.remembered).insert(visit, remembered);
         // a turn that only waits says nothing new, and a failure has its own line
-        if !matches!(end, Ok(StepEnd::Handed(_) | StepEnd::Stopped(_))) {
+        if !matches!(end, Ok(StepEnd::Handed(_) | StepEnd::Stopped { .. })) {
             return end;
         }
         let rate = github.rate_limit().map_or_else(
@@ -183,6 +184,25 @@ impl LocalExecutor {
         end
     }
 
+    // the pull requests of the work that the owner merged since an operation found them, or the end of the turn
+    fn merges(
+        &self,
+        request: &StepRequest,
+    ) -> Result<Result<Vec<RecordedPullRequest>, StepEnd>, String> {
+        let merges = Operations {
+            hosting: &hosting(),
+            publisher: &mut ExecutorPublisher(&self.place),
+            budget: &self.budget,
+            now: &now,
+            remembered: &mut Remembered::default(),
+            waiting: self.waiting,
+            branch: &self.branch(&request.work),
+            log: &|problem, after| log_failure(request, problem, after),
+        }
+        .merges(request)?;
+        Ok(merges.map(escaped_pulls).map_err(escaped_end))
+    }
+
     // Connects for new work of a step, unless a stop takes its work out of `preparing` meanwhile.
     fn connect(&self, work: &str) -> Result<Connection, String> {
         lock(&self.preparing).insert(work.into(), None);
@@ -198,6 +218,14 @@ impl LocalExecutor {
             None => return Err("the preparation was given up".into()),
         }
         Ok(connection)
+    }
+
+    // The answer to an order of new work of the work, which a stop of that work gives up.
+    fn order<T: Message>(&self, work: &str, order: Order) -> Result<T, String> {
+        let connection = self.connect(work);
+        let report = connection.and_then(|mut open| open.send(order, || ()).map_err(lost_order));
+        lock(&self.preparing).remove(work);
+        report
     }
 
     // The checks of the harness and of the machine and the refresh of the mirrors before a session,
@@ -218,30 +246,36 @@ impl LocalExecutor {
                 .map(|repository| RepositoryToPrepare {
                     name: repository.name.clone(),
                     address: repository.address.clone(),
-                    base: repository.start.is_none().then(|| repository.base.clone()),
+                    base: repository
+                        .read_at()
+                        .is_none()
+                        .then(|| repository.base.clone()),
                 })
                 .collect(),
             toolchains: request.toolchains.clone(),
             host_tools: request.host_tools.clone(),
         });
-        let connection = self.connect(&request.work);
-        let report = connection.and_then(|mut open| open.send(order, || ()).map_err(lost_order));
-        lock(&self.preparing).remove(&request.work);
-        Ok(match report? {
+        Ok(match self.order(&request.work, order)? {
             PrepareReport::Prepared { heads } => Ok(heads),
             PrepareReport::Stopped { stop } => {
                 // a stop added here is added to `before_session` of the fold too, or its retry starts a new visit
-                Err(StepEnd::Stopped(match stop {
-                    MachineStop::NoCommitIdentity => StopReason::NoCommitIdentity,
-                    MachineStop::ToolchainInstallFailed { toolchain, cause } => {
-                        StopReason::ToolchainInstallFailed { toolchain, cause }
-                    }
-                    MachineStop::HostToolMissing { tool } => StopReason::HostToolMissing { tool },
-                    MachineStop::HostingRefused { cause } => StopReason::HostingRefused {
-                        cause,
-                        open: Vec::new(),
+                Err(StepEnd::Stopped {
+                    reason: match stop {
+                        MachineStop::NoCommitIdentity => StopReason::NoCommitIdentity,
+                        MachineStop::ToolchainInstallFailed { toolchain, cause } => {
+                            StopReason::ToolchainInstallFailed { toolchain, cause }
+                        }
+                        MachineStop::HostToolMissing { tool } => {
+                            StopReason::HostToolMissing { tool }
+                        }
+                        MachineStop::HostingRefused { cause } => StopReason::HostingRefused {
+                            cause,
+                            open: Vec::new(),
+                        },
                     },
-                }))
+                    pull_requests: Vec::new(),
+                    pushed: Vec::new(),
+                })
             }
             PrepareReport::Failed { reason } => {
                 let problem = format!("the refresh of a mirror failed for a while: {reason}");
@@ -404,7 +438,10 @@ impl Publisher for ExecutorPublisher<'_> {
         });
         match self.0.exchange::<PushReport>(order)? {
             PushReport::Pushed => Ok(Ok(())),
-            PushReport::Rejected { reason } => Ok(Err(HostingError::Refused(reason))),
+            PushReport::Rejected { reason, lost } => Ok(Err(match lost {
+                Some(true) => HostingError::Lost(reason),
+                _ => HostingError::Refused(reason),
+            })),
             PushReport::Failed { reason } => Ok(Err(HostingError::Transient(format!(
                 "the push failed for a while: {reason}"
             )))),
@@ -544,6 +581,32 @@ impl Machine for LocalExecutor {
         }
     }
 
+    fn bring_commits(&self, bringing: &Bringing) -> Result<bool, String> {
+        let order = Order::BringCommits(BringCommits {
+            order: BringCommitsOrder::BringCommits,
+            work: bringing.work.clone(),
+            filed_at: bringing.filed_at,
+            branch: self.branch(&bringing.work),
+            from: bringing.from.clone(),
+            from_filed_at: bringing.from_filed_at,
+            repositories: bringing
+                .commits
+                .iter()
+                .map(|(commit, start)| CommitToBring {
+                    repository: commit.repository.clone(),
+                    start: start.clone(),
+                    commit: commit.commit.clone(),
+                })
+                .collect(),
+        });
+        match self.order(&bringing.work, order)? {
+            BringReport::Brought => Ok(true),
+            // the log of the executor tells what the commit lacks
+            BringReport::LacksStart { .. } => Ok(false),
+            BringReport::Refused { failure } => Err(failure.description),
+        }
+    }
+
     // no executor is started for files alone, which harm nobody until one runs
     fn remove_files(&self, work: &str, filed_at: u64) -> Result<(), String> {
         remove_files(self.place.reach(false), work, filed_at)
@@ -551,22 +614,63 @@ impl Machine for LocalExecutor {
 
     fn run_step(
         &self,
-        request: StepRequest,
-        started: &mut dyn FnMut(&[RecordedCommit]) -> Result<StepRequest, String>,
+        mut request: StepRequest,
+        started: &mut dyn FnMut(&Learned) -> Result<StepRequest, String>,
     ) -> Result<StepEnd, String> {
-        let (skill, note) = match &request.kind {
-            StepKind::Session { skill, note, .. } => (skill, note),
+        let kind = request.kind.clone();
+        let (skill, note, child_works) = match &kind {
+            StepKind::Session {
+                skill,
+                note,
+                child_works,
+                ..
+            } => (skill, note, child_works),
             StepKind::Operation(operation) => return self.operate(*operation, &request),
             StepKind::Consent => return Err("a consent step runs on no machine".into()),
         };
+        // Where the files of the parent do not have them, the session is sent all the same: the preparation of its clones
+        // tells the lost commit, as it does for every work.
+        // shortcut: a stop that falls between one of these orders and the next, as one before the first, finds no
+        // connection, so the preparation of an ended work runs to its end and no session follows; keep the work in
+        // `preparing` from the hand-out of its step to its session once an owner waits for one
+        if let Some(bringing) = &request.from_parent {
+            // an order brings nothing where one of its commits is lost, and the others may be there
+            for commit in &bringing.commits {
+                self.bring_commits(&Bringing {
+                    commits: vec![commit.clone()],
+                    ..bringing.clone()
+                })?;
+            }
+        }
+        let mut learned = Learned::default();
+        if request.asks_merges {
+            // a try that finds no executor for the session costs no request
+            let reached = self.connect(&request.work);
+            lock(&self.preparing).remove(&request.work);
+            reached?;
+            learned.merged = match self.merges(&request)? {
+                Ok(merged) => merged,
+                Err(end) => return Ok(end),
+            };
+        }
+        // this very session finds them closed
+        for pull in &learned.merged {
+            let mut repositories = request.repositories.iter_mut();
+            if let Some(repository) = repositories.find(|held| held.name == pull.repository) {
+                repository.closed = Some(Closed {
+                    url: pull.url.clone(),
+                    head: None,
+                    remerges: false,
+                });
+            }
+        }
         let heads = match self.prepare(&request)? {
             Ok(heads) => heads,
             Err(end) => return Ok(end),
         };
-        let mut starts = Vec::new();
         let mut repositories = Vec::new();
         for repository in &request.repositories {
-            let start = match &repository.start {
+            let start = match repository.read_at() {
                 Some(start) => start.clone(),
                 None => {
                     let head = heads
@@ -575,7 +679,11 @@ impl Machine for LocalExecutor {
                         .ok_or_else(|| {
                             format!("the executor gave no head of {}", repository.name)
                         })?;
-                    starts.push(RecordedCommit {
+                    let read = match &repository.closed {
+                        Some(_) => &mut learned.heads,
+                        None => &mut learned.starts,
+                    };
+                    read.push(RecordedCommit {
                         repository: head.repository.clone(),
                         commit: head.commit.clone(),
                     });
@@ -584,10 +692,11 @@ impl Machine for LocalExecutor {
             };
             repositories.push(RepositoryAtStep {
                 name: repository.name.clone(),
-                writable: repository.writable,
+                writable: repository.is_open(),
                 address: repository.address.clone(),
                 start,
                 commit: repository.commit.clone(),
+                merged: repository.closed.as_ref().map(|_| true),
             });
         }
         // a session whose start is recorded is one that the executor waits for, also where it drains from here on
@@ -604,7 +713,7 @@ impl Machine for LocalExecutor {
         lock(&self.running).insert(request.work.clone(), session);
         // the order holds the request of the start, with what the owner added meanwhile; the step and the commits
         // of its repositories cannot have moved while it is in flight
-        let sent = started(&starts).map(|request| {
+        let sent = started(&learned).map(|request| {
             let order = Order::RunSession(RunSession {
                 order: RunSessionOrder::RunSession,
                 work: request.work.clone(),
@@ -619,6 +728,7 @@ impl Machine for LocalExecutor {
                 note: note.clone(),
                 skill: skill.clone(),
                 skills: folder_files(&request.skills),
+                child_works: child_works.as_ref().map(|_| true),
                 request: request
                     .folder
                     .iter()
@@ -638,6 +748,8 @@ impl Machine for LocalExecutor {
                 standing_answers: request.standing_answers.clone(),
                 instructions: folder_files(&request.instructions),
                 earlier: folder_files(&request.earlier),
+                parent: some_files(&request.parent),
+                children: some_files(&request.children),
             });
             let ordered = || {
                 if let Some(session) = lock(&self.running).get_mut(&request.work) {
@@ -677,8 +789,13 @@ impl Machine for LocalExecutor {
                 usage,
             } => {
                 log_usage(&request, &usage);
-                let end =
-                    handed_over(&result.0, files, removed, commits).unwrap_or_else(unfinished);
+                let repositories = request.repositories.iter();
+                let repositories: Vec<_> = repositories
+                    .map(|repository| (repository.name.as_str(), repository.is_open()))
+                    .collect();
+                let repositories = child_works.as_ref().map(|_| &repositories[..]);
+                let end = handed_over(&result.0, files, removed, commits, repositories)
+                    .unwrap_or_else(unfinished);
                 Ok(with_usage(end, usage))
             }
             SessionReport::Unfinished {
@@ -764,7 +881,7 @@ fn with_usage(end: StepEnd, usage: SessionUsage) -> StepEnd {
             stop,
             cause,
         },
-        other @ (StepEnd::Stopped(_) | StepEnd::NotYet { .. }) => other,
+        other @ (StepEnd::Stopped { .. } | StepEnd::NotYet { .. }) => other,
     }
 }
 
@@ -818,11 +935,17 @@ fn folder_files(files: &[FileEntry]) -> Vec<SentFile> {
         .collect()
 }
 
+// a list that the order leaves out where it is empty
+fn some_files(files: &[FileEntry]) -> Option<Vec<SentFile>> {
+    (!files.is_empty()).then(|| folder_files(files))
+}
+
 fn handed_over(
     result: &[u8],
     files: Vec<SentFile>,
     removed: Vec<String>,
     commits: Vec<contracts::RepositoryCommit>,
+    repositories: Option<&[(&str, bool)]>,
 ) -> Result<StepEnd, String> {
     let mut entries = Vec::new();
     for file in files {
@@ -862,7 +985,11 @@ fn handed_over(
             "the report `{report}` is not a file of steps"
         ))),
     };
-    let verdict = match StepResult::read(result).map_err(invalid)? {
+    let result = StepResult::read(result).map_err(invalid)?;
+    if let Some(problem) = result.list_fault(repositories) {
+        return Err(invalid(problem));
+    }
+    let verdict = match result {
         StepResult::Passed { report } => Verdict::Passed {
             report: report.map(in_steps).transpose()?,
         },
@@ -881,6 +1008,23 @@ fn handed_over(
                 })
                 .collect(),
         },
+        // a request becomes that of a work, so it is escaped only where it is shown
+        StepResult::ChildWorks { children } => Verdict::ChildWorks {
+            children: children
+                .into_iter()
+                .map(|child| ListedWork {
+                    request: child.request,
+                    repositories: child
+                        .repositories
+                        .into_iter()
+                        .map(|named| ListedRepository {
+                            name: named.name,
+                            writable: named.writable,
+                        })
+                        .collect(),
+                })
+                .collect(),
+        },
     };
     Ok(StepEnd::Handed(StepOutcome {
         verdict,
@@ -894,6 +1038,7 @@ fn handed_over(
             })
             .collect(),
         conflicts: Vec::new(),
+        reviews: Vec::new(),
         pull_requests: Vec::new(),
         usage: None,
     }))
@@ -901,20 +1046,32 @@ fn handed_over(
 
 // The hosting's answers reach the owner's terminal with the reason of a stop and the address of a pull request.
 fn escaped_end(mut end: StepEnd) -> StepEnd {
-    match &mut end {
-        StepEnd::Stopped(
-            StopReason::HostingRefused { cause, .. }
+    let pulls = match &mut end {
+        StepEnd::Stopped {
+            reason,
+            pull_requests,
+            ..
+        } => {
+            if let StopReason::HostingRefused { cause, .. }
             | StopReason::ChecksWithoutResult { cause }
-            | StopReason::MergeIncomplete { cause, .. },
-        ) => *cause = contracts::escaped(cause),
-        StepEnd::Handed(outcome) => {
-            for pull in &mut outcome.pull_requests {
-                pull.url = contracts::escaped(&pull.url);
+            | StopReason::MergeIncomplete { cause, .. } = reason
+            {
+                *cause = contracts::escaped(cause);
             }
+            pull_requests
         }
-        _ => {}
-    }
+        StepEnd::Handed(outcome) => &mut outcome.pull_requests,
+        StepEnd::Unfinished { .. } | StepEnd::NotYet { .. } => return end,
+    };
+    *pulls = escaped_pulls(std::mem::take(pulls));
     end
+}
+
+fn escaped_pulls(mut pulls: Vec<RecordedPullRequest>) -> Vec<RecordedPullRequest> {
+    for pull in &mut pulls {
+        pull.url = contracts::escaped(&pull.url);
+    }
+    pulls
 }
 
 fn invalid(problem: String) -> String {
@@ -943,7 +1100,7 @@ mod tests {
     use std::process::Command;
 
     use contracts::{Bytes, EndRefusedEnd, EndRemoved, EndRemovedEnd};
-    use domain::RecordedPullRequest;
+    use domain::{ChildWorks, RecordedPullRequest};
 
     use super::*;
 
@@ -964,10 +1121,15 @@ mod tests {
                 },
             ]
         };
+        let stopped = |reason| StepEnd::Stopped {
+            reason,
+            pull_requests: Vec::new(),
+            pushed: Vec::new(),
+        };
         let said = stops("bu\u{1b}[2Jild cancelled\ntakes: pass");
         let shown = stops("bu\\u{1b}[2Jild cancelled\\u{a}takes: pass");
         for (said, shown) in said.into_iter().zip(shown) {
-            assert_eq!(escaped_end(StepEnd::Stopped(said)), StepEnd::Stopped(shown));
+            assert_eq!(escaped_end(stopped(said)), stopped(shown));
         }
         let waits = StepEnd::NotYet {
             after: Duration::from_secs(30),
@@ -979,7 +1141,7 @@ mod tests {
     fn the_address_of_a_pull_request_is_escaped_as_it_reaches_the_engine() {
         let opened = |url: &str| {
             let result = br#"{"verdict":"passed"}"#;
-            let end = handed_over(result, Vec::new(), Vec::new(), Vec::new()).unwrap();
+            let end = handed_over(result, Vec::new(), Vec::new(), Vec::new(), None).unwrap();
             let StepEnd::Handed(mut outcome) = end else {
                 panic!("{end:?}");
             };
@@ -987,14 +1149,23 @@ mod tests {
                 repository: "api".into(),
                 number: 7,
                 url: url.into(),
+                merged: false,
                 green: None,
             });
             StepEnd::Handed(outcome)
         };
-        assert_eq!(
-            escaped_end(opened("https://hosting/7\u{1b}[2J\nstatus: ended")),
-            opened("https://hosting/7\\u{1b}[2J\\u{a}status: ended")
-        );
+        let stopped = |url| match opened(url) {
+            StepEnd::Handed(StepOutcome { pull_requests, .. }) => StepEnd::Stopped {
+                reason: StopReason::NoWayBack,
+                pull_requests,
+                pushed: Vec::new(),
+            },
+            end => panic!("{end:?}"),
+        };
+        let said = "https://hosting/7\u{1b}[2J\nstatus: ended";
+        let shown = "https://hosting/7\\u{1b}[2J\\u{a}status: ended";
+        assert_eq!(escaped_end(opened(said)), opened(shown));
+        assert_eq!(escaped_end(stopped(said)), stopped(shown));
     }
 
     #[test]
@@ -1002,11 +1173,83 @@ mod tests {
         for verdict in ["passed", "not-passed", "flow-proposal"] {
             let result = format!(r#"{{"verdict":"{verdict}","report":"factory/request.md"}}"#);
             assert_eq!(
-                handed_over(result.as_bytes(), Vec::new(), Vec::new(), Vec::new()),
+                handed_over(result.as_bytes(), Vec::new(), Vec::new(), Vec::new(), None),
                 Err("the result file is not valid: the report `factory/request.md` is not a file of steps".into()),
                 "{verdict}"
             );
         }
+    }
+
+    #[test]
+    fn a_question_is_handed_on_with_its_control_characters_escaped_but_for_its_line_breaks() {
+        let result = br#"{"verdict":"question","questions":[{"question":"Split at\n\u0000 or \u0001?","recommendation":"\u0000"}]}"#;
+        let end = handed_over(result, Vec::new(), Vec::new(), Vec::new(), None).unwrap();
+        let StepEnd::Handed(outcome) = end else {
+            panic!("{end:?}");
+        };
+        let asked = Asked {
+            question: "Split at\n\\u{0} or \\u{1}?".into(),
+            recommendation: Some("\\u{0}".into()),
+        };
+        let questions = vec![asked];
+        assert_eq!(outcome.verdict, Verdict::Question { questions });
+    }
+
+    #[test]
+    fn a_list_of_child_works_is_judged_after_the_handover_too_and_kept_as_the_session_wrote_it() {
+        let ended = |children: &str, repositories| {
+            let result = format!(r#"{{"verdict":"child-works","children":{children}}}"#);
+            let nothing = (Vec::new(), Vec::new(), Vec::new());
+            handed_over(
+                result.as_bytes(),
+                nothing.0,
+                nothing.1,
+                nothing.2,
+                repositories,
+            )
+        };
+        let held = [("api", true), ("web", false)];
+        let bad = |children: &str, repositories, problem: &str| {
+            assert_eq!(
+                ended(children, repositories),
+                Err(format!("the result file is not valid: {problem}"))
+            );
+        };
+        let one = r#"[{"request":"Fix it."}]"#;
+        bad(one, None, "the step names no flow for child works");
+        for (children, problem) in [
+            ("[]", "invalid length 0, expected one or more child works"),
+            (r#"[{"request":" "}]"#, "child work 1 has an empty request"),
+            (
+                r#"[{"request":"Fix it.","repositories":[{"name":"m\u001bobile","writable":true}]}]"#,
+                r"child work 1 names the repository `m\u{1b}obile`, which this work lacks",
+            ),
+            (
+                r#"[{"request":"Fix it.","repositories":[{"name":"web","writable":true}]}]"#,
+                "child work 1 names the repository `web`, which this work holds read-only",
+            ),
+        ] {
+            bad(children, Some(&held), problem);
+        }
+
+        let listed = r#"[{"request":"Fix it:\n\tthe route.\n"},{"request":"Read it.","repositories":[{"name":"api","writable":false}]}]"#;
+        let Ok(StepEnd::Handed(outcome)) = ended(listed, Some(&held)) else {
+            panic!("the list was refused");
+        };
+        let children = vec![
+            ListedWork {
+                request: "Fix it:\n\tthe route.\n".into(),
+                repositories: Vec::new(),
+            },
+            ListedWork {
+                request: "Read it.".into(),
+                repositories: vec![ListedRepository {
+                    name: "api".into(),
+                    writable: false,
+                }],
+            },
+        ];
+        assert_eq!(outcome.verdict, Verdict::ChildWorks { children });
     }
 
     #[test]
@@ -1134,6 +1377,7 @@ mod tests {
             Order::PrepareWork(order) => order.filed_at,
             Order::RunSession(order) => order.filed_at,
             Order::PushBranch(order) => order.filed_at,
+            Order::BringCommits(order) => order.filed_at,
             Order::EndWork(order) => order.filed_at,
             Order::ReadUnfinished(order) => order.filed_at,
             Order::ListWorks(_) => return Some(order),
@@ -1165,11 +1409,13 @@ mod tests {
                 skills: Vec::new(),
                 requires: Default::default(),
                 note: None,
+                child_works: None,
             },
             visit: 1,
             start: Start::First,
             start_reason: domain::StartReason::FirstRun,
             sessions: vec![1],
+            from_parent: None,
             waited: Duration::ZERO,
             reason: None,
             answered: Vec::new(),
@@ -1180,15 +1426,26 @@ mod tests {
             standing_answers: String::new(),
             instructions: Vec::new(),
             earlier: Vec::new(),
+            parent: Vec::new(),
+            children: Vec::new(),
             skills: Vec::new(),
+            asks_merges: false,
         }
     }
 
     // the end of a step whose session the executor answers with the report
     fn ended_by(name: &str, report: SessionReport) -> Result<StepEnd, String> {
+        reported(name, request("w1"), report)
+    }
+
+    fn reported(
+        name: &str,
+        request: StepRequest,
+        report: SessionReport,
+    ) -> Result<StepEnd, String> {
         let mut lines = Vec::new();
         send_message(&mut lines, report).unwrap();
-        answered(name, request("w1"), |session| {
+        answered(name, request, |session| {
             assert!(received(&mut BufReader::new(&*session)).is_some());
             session.write_all(&lines).unwrap();
         })
@@ -1336,21 +1593,30 @@ mod tests {
     #[test]
     fn an_executor_of_another_component_or_version_gets_no_order_and_the_reason_names_it() {
         let right = || MACHINE.hello("factory-executor", VERSION);
-        let (mut major, mut package, mut component) = (right(), right(), right());
+        let (mut major, mut minor, mut package, mut component) =
+            (right(), right(), right(), right());
         major.protocol.major = 21;
-        package.version = "0.2.9".into();
+        // the contract of the factory before this one, and below its package
+        (minor.protocol.min, minor.protocol.max) = (0, 0);
+        package.version = "0.3.0".into();
         component.component = "factory-ui".into();
         for (own, told) in [
             (
                 major,
                 format!(
-                    "factory-executor {VERSION} speaks the machine contract 21.0..21.0, factory-engine {VERSION} asked for 20.0..20.0"
+                    "factory-executor {VERSION} speaks the machine contract 21.1..21.1, factory-engine {VERSION} asked for 20.1..20.1"
+                ),
+            ),
+            (
+                minor,
+                format!(
+                    "factory-executor {VERSION} speaks the machine contract 20.0..20.0, factory-engine {VERSION} asked for 20.1..20.1"
                 ),
             ),
             (
                 package,
                 format!(
-                    "factory-engine {VERSION} works with factory-executor >=0.3.0 <1.0.0 and not with 0.2.9"
+                    "factory-engine {VERSION} works with factory-executor >=0.4.0 <1.0.0 and not with 0.3.0"
                 ),
             ),
             (
@@ -1563,19 +1829,94 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_preparation_asks_for_the_head_of_a_base_only_where_no_start_commit_is_recorded() {
-        let (root, listener, executor) = played("bases");
-        let repository = |name: &str, start: Option<&str>| StepRepository {
+    fn repository(name: &str, start: Option<&str>) -> StepRepository {
+        StepRepository {
             name: name.into(),
             writable: true,
             address: format!("github:owner/{name}"),
             base: "main".into(),
             start: start.map(String::from),
             commit: None,
+            recorded: Vec::new(),
+            pushed: false,
             pull_request: None,
             reopen: false,
+            reviews: Vec::new(),
+            closed: None,
+        }
+    }
+
+    #[test]
+    fn a_closed_repository_is_read_at_the_head_after_its_merge_which_is_asked_for_once() {
+        let closed_at = |name: &str, head: Option<&str>| StepRepository {
+            commit: Some("4444".into()),
+            closed: Some(Closed {
+                url: "https://github.com/owner/web/pull/9".into(),
+                head: head.map(String::from),
+                remerges: false,
+            }),
+            ..repository(name, Some("1111"))
         };
+        let mut request = request("w1");
+        request.repositories = vec![
+            repository("api", Some("1111")),
+            closed_at("web", None),
+            closed_at("docs", Some("5555")),
+        ];
+        let (root, listener, executor) = played("closed-repository");
+        let learned = Mutex::new(Learned::default());
+        let [prepared, session] = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                executor.run_step(request.clone(), &mut |found| {
+                    *lock(&learned) = found.clone();
+                    Ok(request.clone())
+                })
+            });
+            let mut stream = welcomed(&listener);
+            let prepared = received(&mut BufReader::new(&stream)).unwrap();
+            let heads = vec![RepositoryCommit {
+                repository: "web".into(),
+                commit: "7777".into(),
+            }];
+            send_message(&mut stream, PrepareReport::Prepared { heads }).unwrap();
+            let stream = welcomed(&listener);
+            [prepared, received(&mut BufReader::new(&stream)).unwrap()]
+        });
+        let _ = std::fs::remove_dir_all(root);
+        let (Order::PrepareWork(prepared), Order::RunSession(session)) = (prepared, session) else {
+            panic!("other orders");
+        };
+        let bases = prepared.repositories.into_iter().map(|of| of.base);
+        assert_eq!(
+            bases.collect::<Vec<_>>(),
+            [None, Some("main".to_string()), None]
+        );
+        let found = session.repositories.iter();
+        let found = found.map(|of| (of.writable, of.start.as_str(), of.merged));
+        assert_eq!(
+            found.collect::<Vec<_>>(),
+            [
+                (true, "1111", None),
+                (false, "7777", Some(true)),
+                (false, "5555", Some(true))
+            ]
+        );
+        let heads = vec![RecordedCommit {
+            repository: "web".into(),
+            commit: "7777".into(),
+        }];
+        assert_eq!(
+            learned.into_inner().unwrap(),
+            Learned {
+                heads,
+                ..Learned::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_preparation_asks_for_the_head_of_a_base_only_where_no_start_commit_is_recorded() {
+        let (root, listener, executor) = played("bases");
         let mut request = request("w1");
         request.repositories = vec![repository("api", Some("1111")), repository("web", None)];
         let bases: Vec<_> = std::thread::scope(|scope| {
@@ -1625,6 +1966,57 @@ mod tests {
     }
 
     #[test]
+    fn a_list_the_executor_let_through_is_judged_by_the_step_and_the_repositories_of_the_work() {
+        let listed = SessionReport::HandedOver {
+            result: Bytes(
+                br#"{"verdict":"child-works","children":[{"request":"Fix it.","repositories":[{"name":"web","writable":true}]}]}"#
+                    .to_vec(),
+            ),
+            files: Vec::new(),
+            removed: Vec::new(),
+            commits: Vec::new(),
+            usage: SessionUsage::default(),
+        };
+        let ended = |names_flow: bool, writable| {
+            let mut request = request("w1");
+            if let StepKind::Session { child_works, .. } = &mut request.kind {
+                *child_works = names_flow.then(|| ChildWorks {
+                    flow: "fix".into(),
+                    collected: false,
+                });
+            }
+            request.repositories = vec![StepRepository {
+                name: "web".into(),
+                writable,
+                address: "github:owner/web".into(),
+                base: "main".into(),
+                start: Some("1111".into()),
+                commit: None,
+                recorded: Vec::new(),
+                pushed: false,
+                pull_request: None,
+                reopen: false,
+                reviews: Vec::new(),
+                closed: None,
+            }];
+            reported("listed", request, listed.clone())
+        };
+        assert_eq!(
+            ended(false, true),
+            Ok(refused(
+                "the result file is not valid: the step names no flow for child works"
+            ))
+        );
+        assert_eq!(
+            ended(true, false),
+            Ok(refused(
+                "the result file is not valid: child work 1 names the repository `web`, which this work holds read-only"
+            ))
+        );
+        assert!(matches!(ended(true, true), Ok(StepEnd::Handed(_))));
+    }
+
+    #[test]
     fn a_refresh_that_fails_for_a_while_ends_the_turn_before_a_session_starts() {
         let (root, listener, mut executor) = played("refresh");
         let after = Duration::from_millis(1);
@@ -1665,10 +2057,16 @@ mod tests {
                 "the push failed for a while: the remote end hung up".into()
             )))
         );
-        assert_eq!(
-            pushed(PushReport::Rejected { reason: reason() }),
-            Ok(Err(HostingError::Refused(reason())))
-        );
+        // a refusal of Git reads as one of the hosting, and what the machine lost as none
+        for (lost, told) in [
+            (None, HostingError::Refused(reason())),
+            (Some(false), HostingError::Refused(reason())),
+            (Some(true), HostingError::Lost(reason())),
+        ] {
+            let reason = reason();
+            let report = PushReport::Rejected { reason, lost };
+            assert_eq!(pushed(report), Ok(Err(told)));
+        }
         // by this error the work waits for an executor
         let failure = Failure {
             code: "executor-failed".into(),
@@ -1781,6 +2179,7 @@ mod tests {
                 panic!("another order came");
             };
             assert_eq!(order.folder[0].content, content);
+            assert_eq!((order.parent, order.children), (None, None));
             assert!(closed(&mut session), "the session is not stopped");
             let report = SessionReport::Unfinished {
                 reason: "stopped".into(),
@@ -1813,6 +2212,152 @@ mod tests {
             assert!(end.is_err(), "{end:?}");
         });
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    // the commit `one` in api of w1, filed at 5, which w2, filed at 7, is to have
+    fn bringing(start: Option<&str>) -> Bringing {
+        let commit = RecordedCommit {
+            repository: "api".into(),
+            commit: "one".into(),
+        };
+        Bringing {
+            work: "w2".into(),
+            filed_at: 7,
+            from: "w1".into(),
+            from_filed_at: 5,
+            commits: vec![(commit, start.map(String::from))],
+        }
+    }
+
+    fn refuses_to_bring() -> BringReport {
+        BringReport::Refused {
+            failure: Failure {
+                code: "executor-failed".into(),
+                description: "api is damaged".into(),
+                retry_safe: true,
+                problems: Vec::new(),
+            },
+        }
+    }
+
+    // takes the order that brings the commit and gives the connection on which it came
+    fn asked_to_bring(listener: &UnixListener, start: Option<&str>) -> UnixStream {
+        asked_to_bring_of(listener, "api", start)
+    }
+
+    fn asked_to_bring_of(
+        listener: &UnixListener,
+        repository: &str,
+        start: Option<&str>,
+    ) -> UnixStream {
+        let stream = welcomed(listener);
+        let order = received(&mut BufReader::new(&stream));
+        let expected = Order::BringCommits(BringCommits {
+            order: BringCommitsOrder::BringCommits,
+            work: "w2".into(),
+            filed_at: 7,
+            branch: "factory/main/w2".into(),
+            from: "w1".into(),
+            from_filed_at: 5,
+            repositories: vec![CommitToBring {
+                repository: repository.into(),
+                start: start.map(String::from),
+                commit: "one".into(),
+            }],
+        });
+        assert_eq!(order, Some(expected));
+        stream
+    }
+
+    #[test]
+    fn a_collection_tells_a_commit_that_lacks_its_start_from_an_order_that_failed() {
+        let lacks = BringReport::LacksStart {
+            repository: "api".into(),
+        };
+        for (report, end) in [
+            (Some(BringReport::Brought), Ok(true)),
+            (Some(lacks), Ok(false)),
+            (Some(refuses_to_bring()), Err("api is damaged")),
+            (None, Err("the connection to the executor was lost")),
+        ] {
+            let (root, listener, executor) = played("collected-report");
+            let collection = bringing(Some("audit"));
+            let brought = std::thread::scope(|scope| {
+                let brings = scope.spawn(|| executor.bring_commits(&collection));
+                let mut stream = asked_to_bring(&listener, Some("audit"));
+                if let Some(report) = report {
+                    send_message(&mut stream, report).unwrap();
+                }
+                drop(stream);
+                brings.join().unwrap()
+            });
+            std::fs::remove_dir_all(root).unwrap();
+            match (&brought, &end) {
+                (Err(told), Err(starts)) => assert!(told.starts_with(starts), "{told}"),
+                _ => assert_eq!(brought.as_ref().ok(), end.as_ref().ok(), "{brought:?}"),
+            }
+            assert!(lock(&executor.preparing).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_commits_of_a_parent_are_asked_for_before_the_preparation_which_tells_those_that_are_lost()
+     {
+        let mut from_parent = bringing(None);
+        let web = RecordedCommit {
+            repository: "web".into(),
+            commit: "one".into(),
+        };
+        from_parent.commits.push((web, None));
+        let child = StepRequest {
+            from_parent: Some(from_parent),
+            ..request("w2")
+        };
+        // a preparation that ends the turn, behind each answer that lets it come
+        let reason = String::from("no login");
+        let lacks = BringReport::LacksStart {
+            repository: "api".into(),
+        };
+        for report in [BringReport::Brought, lacks] {
+            let (root, listener, executor) = played("collected-from-parent");
+            let end = std::thread::scope(|scope| {
+                let step = scope.spawn(|| executor.run_step(child.clone(), &mut |_| panic!()));
+                send_message(&mut asked_to_bring(&listener, None), report).unwrap();
+                // one that is lost in a repository holds up none of another
+                let mut web = asked_to_bring_of(&listener, "web", None);
+                send_message(&mut web, BringReport::Brought).unwrap();
+                let held = PrepareReport::Held {
+                    reason: reason.clone(),
+                };
+                send_message(&mut ordered(&listener), held).unwrap();
+                step.join().unwrap()
+            });
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(matches!(end, Ok(StepEnd::Unfinished { .. })), "{end:?}");
+        }
+
+        // a refusal and a lost executor bring the work back later, and a stop gives the order up
+        for ends in ["refused", "lost", "stopped"] {
+            let (root, listener, executor) = played("collected-from-parent-fails");
+            std::thread::scope(|scope| {
+                let step = scope.spawn(|| executor.run_step(child.clone(), &mut |_| panic!()));
+                let mut stream = asked_to_bring(&listener, None);
+                match ends {
+                    "refused" => send_message(&mut stream, refuses_to_bring()).unwrap(),
+                    "lost" => drop(stream),
+                    _ => {
+                        Machine::stopper(&executor)("w2");
+                        assert!(closed(&mut stream), "the order goes on");
+                    }
+                }
+                let end = step.join().unwrap();
+                assert!(end.is_err(), "{ends}: {end:?}");
+            });
+            // nothing else was ordered
+            listener.set_nonblocking(true).unwrap();
+            assert!(listener.accept().is_err(), "{ends}");
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

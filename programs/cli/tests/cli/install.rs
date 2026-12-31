@@ -39,9 +39,9 @@ fn build(factory: &Factory, directory: &str, word: &str) {
     }
 }
 
-// A version that this one does not work with, nor it with this one. It takes the place of this version in the file of a
-// program, so it is as long.
-pub const OTHER: &str = "0.0.1";
+// The version before this one, that of the factory of stage 3, with which this one does not work. It takes the place of
+// this version in the file of a program, so it is as long.
+pub const OTHER: &str = "0.3.0";
 
 // a directory of a build with the real programs, without the greater part of them that only a debugger reads; with
 // `other` they are of that version, and work with each other

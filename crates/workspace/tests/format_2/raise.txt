@@ -1,0 +1,6 @@
+- record: 190,
+- at: 1767253460,
++ ( "0000000000000000000000000000003e", ( 1767253520, Receipt { identity: "0000000000000000000000000000003e", authority: "owner", command: "suspend", precondition: "", digest: "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b", }, ), )
++ suspended: true,
++ record: 191,
++ at: 1767253520,

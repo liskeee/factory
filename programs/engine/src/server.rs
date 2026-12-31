@@ -197,13 +197,15 @@ fn failed_connection(error: &io::Error) {
 
 // Starts every task that can start now on a thread of its own. It looks again at each request of a client but the
 // polled view, at the end of each task, when a work comes back to its step or to a record that the store refused, when
-// the limit of a harness passes and a while after a look that failed. It returns once an engine that stops has ended.
+// the limit of a harness passes, behind each record that a parent was owed for its child works and a while after a look
+// that failed. It returns once an engine that stops has ended.
 fn dispatch(shared: &Arc<Shared>, machine: &Arc<impl Machine + 'static>) {
     let mut core = lock(&shared.core);
     loop {
         while let Some(task) = core.next_task() {
             let work = match &task {
                 Task::Step(request) => &request.work,
+                Task::Collect(collection) => &collection.work,
                 Task::CleanUp { work, .. } | Task::RemoveFiles { work, .. } => work,
             }
             .clone();
@@ -243,12 +245,18 @@ fn carry_out(shared: &Shared, machine: &impl Machine, task: Task) {
     match task {
         Task::Step(request) => {
             let end = catch_unwind(AssertUnwindSafe(|| {
-                machine.run_step((*request).clone(), &mut |starts| {
-                    lock(&shared.core).record_start(&request, starts)
+                machine.run_step((*request).clone(), &mut |learned| {
+                    lock(&shared.core).record_start(&request, learned)
                 })
             }))
             .unwrap_or_else(|death| Err(format!("the thread of the step died: {}", said(death))));
             lock(&shared.core).finish(&request, end);
+        }
+        Task::Collect(collection) => {
+            let bring = || machine.bring_commits(&collection);
+            let contained = catch_unwind(AssertUnwindSafe(bring))
+                .unwrap_or_else(|death| Err(format!("its thread died: {}", said(death))));
+            lock(&shared.core).collected(&collection, contained);
         }
         Task::CleanUp {
             work,
@@ -496,8 +504,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc;
 
-    use domain::RecordedCommit;
-    use workflow::{StepEnd, StepRequest, Stopper};
+    use workflow::{Learned, StepEnd, StepRequest, Stopper};
 
     use super::*;
     use crate::LocalExecutor;
@@ -565,7 +572,7 @@ mod tests {
             fn run_step(
                 &self,
                 _: StepRequest,
-                _: &mut dyn FnMut(&[RecordedCommit]) -> Result<StepRequest, String>,
+                _: &mut dyn FnMut(&Learned) -> Result<StepRequest, String>,
             ) -> Result<StepEnd, String> {
                 while self.0.load(Ordering::SeqCst) < 3 {
                     thread::sleep(Duration::from_millis(20));

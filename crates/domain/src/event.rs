@@ -52,12 +52,23 @@ pub struct Conflict {
     pub commit: String,
 }
 
+// A review on the hosting that requests changes, handed back to the work with its remarks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedReview {
+    pub repository: String,
+    // the number that the hosting gave it
+    pub review: u64,
+}
+
 // A pull request of a work, as an operation read it on the hosting.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordedPullRequest {
     pub repository: String,
     pub number: u64,
     pub url: String,
+    // whoever merged it
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merged: bool,
     // whether its checks are green, where Wait for checks read a result of them
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub green: Option<bool>,
@@ -90,6 +101,7 @@ pub enum Verdict {
     NotPassed { report: String },
     Question { questions: Vec<Asked> },
     FlowProposal { report: String },
+    ChildWorks { children: Vec<ListedWork> },
 }
 
 // One question of a question result, with the answer the session recommends.
@@ -97,6 +109,22 @@ pub enum Verdict {
 pub struct Asked {
     pub question: String,
     pub recommendation: Option<String>,
+}
+
+// One entry of a list of child works. The request is that of a work, so it stands as the session wrote it, and what shows
+// it to the owner escapes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedWork {
+    pub request: String,
+    // none: every repository of the parent in the mode the parent holds it
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<ListedRepository>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedRepository {
+    pub name: String,
+    pub writable: bool,
 }
 
 // The questions of one result as one text: one stands as asked, several as numbered lines.
@@ -218,6 +246,12 @@ pub enum Event {
         repositories: Vec<WorkRepository>,
         // the toolchains of the project when the work was filed
         toolchains: Vec<String>,
+        // the text of each flow that a step of the flow names for its child works, as it was checked with the filing
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        child_flows: Vec<String>,
+        // the work whose list this child work comes from, as its next entry
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
     },
     StepEnded {
         work: String,
@@ -228,10 +262,13 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         removed: Vec<String>,
         commits: Vec<RecordedCommit>,
-        // an operation that did not pass for a conflict alone, which uses no round
+        // those that an operation which did not pass handed back; they use no round unless red checks stand beside them
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         conflicts: Vec<Conflict>,
-        // those Open pull request opened or found, and those whose checks Wait for checks read
+        // the requests for changes that an operation which did not pass handed back
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reviews: Vec<RecordedReview>,
+        // those the operation found open or merged, the ones it opened or merged itself among them
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pull_requests: Vec<RecordedPullRequest>,
         // the usage the report of the session carried; none for an operation
@@ -246,6 +283,12 @@ pub enum Event {
         // the start commits, which the executor read before the first session of the work
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         starts: Vec<RecordedCommit>,
+        // those that the hosting showed merged as it was asked before the session
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        merged: Vec<RecordedPullRequest>,
+        // the head of the base branch of each repository closed for the work, read before the first session after its merge
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        heads: Vec<RecordedCommit>,
     },
     // a session ended with no valid result; `known` reasons start the step fresh, unless the owner ended the work first
     StepUnfinished {
@@ -271,6 +314,12 @@ pub enum Event {
         work: String,
         step: usize,
         reason: StopReason,
+        // those it had found open or merged before, the ones it opened or merged itself among them
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pull_requests: Vec<RecordedPullRequest>,
+        // the repositories in which a push of that visit passed
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pushed: Vec<String>,
     },
     QuestionAnswered {
         work: String,
@@ -303,6 +352,7 @@ pub enum Event {
         to: String,
         files: Vec<String>,
     },
+    // the owner ended the work; where it waited for its child works, the record brings the list of `ChildrenEnded` too
     WorkEnded {
         work: String,
     },
@@ -319,6 +369,27 @@ pub enum Event {
         work: String,
         flow: String,
         at: usize,
+        // as with a filing, those of the new flow
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        child_flows: Vec<String>,
+    },
+    // The owner gave a waiting work a repository. One that it held read-only it writes to from then on, at the start commit
+    // that it has. `place` is the one among the repositories of the work.
+    RepositoryGiven {
+        work: String,
+        repository: WorkRepository,
+        place: usize,
+    },
+    // The commits of a child work that walked to its end are those of the work, its parent, from now on: one in each
+    // repository in which it committed something. The executor brought them before this record.
+    ChildCollected {
+        work: String,
+        child: String,
+        commits: Vec<RecordedCommit>,
+    },
+    // every child work of the work has ended, and it goes on; the record brings the list of how each one ended
+    ChildrenEnded {
+        work: String,
     },
     // the owner put every step of the work on this harness, the checking ones too
     HarnessChanged {
@@ -330,6 +401,9 @@ pub enum Event {
         step: usize,
         passed: bool,
         remark: Option<String>,
+        // the numbers of the entries of the list of child works that the owner struck, counted from 1, in order
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        struck: Vec<u32>,
     },
     // The store is a restored backup from this record on. Its fields are what the marker of the restore said, and the
     // highest number of a work that is known from before the restore, 0 where none is.

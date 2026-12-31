@@ -911,8 +911,24 @@ fn a_mirror_and_a_push_reach_the_hosting_through_the_mediator_alone_and_tell_a_r
             ..push
         };
         let pushed = push.run().unwrap();
-        assert!(matches!(pushed, Pushed::Rejected(_)), "{pushed:?}");
+        // a push with force would be refused here too, but only because this remote is read-only
+        let refused = |told: &str| remote == gone || told.contains("(non-fast-forward)");
+        assert!(
+            matches!(&pushed, Pushed::Rejected(told) if refused(told)),
+            "{pushed:?}"
+        );
     }
+    // a commit that is not on the machine is told apart, and it asks no remote
+    let lost = "1".repeat(40);
+    let of_lost = Push {
+        verification: &emptied,
+        commit: &lost,
+        mediation: mediation(),
+        ..push
+    };
+    let told = format!("the verified commit {lost} is not on this machine");
+    assert_eq!(of_lost.run().unwrap(), Pushed::Lost(told));
+    assert_eq!(refused(), 4);
     git(&["remote", "set-url", "origin", gone]);
     let refreshed = refresh("work");
     assert!(matches!(refreshed, Fetched::Rejected(_)), "{refreshed:?}");
@@ -937,6 +953,73 @@ fn a_mirror_and_a_push_reach_the_hosting_through_the_mediator_alone_and_tell_a_r
     for error in [push.run().unwrap_err(), refreshed.unwrap_err()] {
         assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
     }
+}
+
+#[test]
+fn one_push_of_a_parent_brings_the_commits_of_its_collected_child_works_to_the_hosting() {
+    let Some(root) = root("collected-push") else {
+        return;
+    };
+    // a hosting inside the execution, which has to hold the commits of every work behind the push
+    let roles = roles(
+        &root,
+        r#"git init --quiet --bare /tmp/api
+"$@"
+pushed=$(git -C /tmp/api log --format=%s factory/main/w1)
+[ "$pushed" = "$(printf 'of w3\nof w2\nof w1')" ]"#,
+    );
+    let git = |work: &str, arguments: &[&str]| {
+        let mut git = Command::new("git");
+        git.args(arguments).current_dir(root.path(work)).envs([
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_AUTHOR_NAME", "test"),
+            ("GIT_AUTHOR_EMAIL", "test@localhost"),
+            ("GIT_COMMITTER_NAME", "test"),
+            ("GIT_COMMITTER_EMAIL", "test@localhost"),
+        ]);
+        let ran = sandbox::run_unisolated(&mut git).unwrap();
+        let told = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "{told}");
+        String::from_utf8(ran.stdout).unwrap().trim().to_string()
+    };
+    for work in ["w1", "w2", "w3"] {
+        fs::create_dir(root.path(work)).unwrap();
+        git(work, &["init", "--quiet", "--bare"]);
+    }
+    let bring = |from: &str, to: &str, commit: &str| {
+        let branch = format!("factory/main/{to}");
+        repositories::bring(&root.path(from), &root.path(to), &branch, commit, SILENCE).unwrap();
+    };
+    let tree = git("w1", &["hash-object", "-w", "-t", "tree", "/dev/null"]);
+    let mut commit = git("w1", &["commit-tree", &tree, "-m", "of w1"]);
+    for child in ["w2", "w3"] {
+        // each starts at the commit of the parent and gives it its own, and then its files go
+        bring("w1", child, &commit);
+        let message = format!("of {child}");
+        commit = git(
+            child,
+            &["commit-tree", &tree, "-p", &commit, "-m", &message],
+        );
+        bring(child, "w1", &commit);
+        fs::remove_dir_all(root.path(child)).unwrap();
+    }
+
+    let push = Push {
+        verification: &root.path("w1"),
+        commit: &commit,
+        remote: "/tmp/api",
+        branch: "factory/main/w1",
+        token: "token",
+        mediation: Mediation {
+            roles,
+            runtime: root.path("run"),
+            refused: Vec::new(),
+        },
+        limit: SILENCE,
+    };
+    let pushed = push.run().unwrap();
+    assert!(matches!(pushed, Pushed::Done), "{pushed:?}");
 }
 
 #[test]

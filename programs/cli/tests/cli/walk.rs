@@ -4,10 +4,11 @@ use domain::{Conflict, RecordedCommit, RecordedPullRequest, StartReason, StopRea
 use serde_json::{Value, json};
 use workflow::{StepEnd, StepOutcome};
 
-use crate::executor::{origin, show_work_until};
+use crate::executor::{origin, show_until, show_work_until};
 use crate::harnesses::KILO;
 use crate::support::{
-    Factory, file, holds, identified, not_passed, passed, proposal, question, questions, read, used,
+    Factory, file, holds, identified, listed, not_passed, passed, proposal, question, questions,
+    read, used,
 };
 
 const SPECIFICATION_FLOW: &str = "flow specification
@@ -968,6 +969,79 @@ fn a_step_proposes_a_change_of_the_flow_the_owner_declines_it_and_then_changes_t
 }
 
 #[test]
+fn the_audit_flow_ends_with_the_child_works_of_the_list_that_the_owner_passed() {
+    let factory = Factory::start("child-works");
+    set_up(&factory);
+    factory.add_skills(&["audit", "fix"]);
+    let stand_in = &factory.stand_in;
+    let audit = || vec![file("audit.md", "Two pages read the price twice.\n")];
+    stand_in.then(
+        "Audit",
+        listed(&["Fix the list.", "Fix the page."], audit()),
+    );
+
+    factory.note("The audit flow of the library: Audit leaves a report and ends with a list of child works, and Approve is the step behind it.");
+    let filing = [
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "audit",
+        "--harness",
+        "stand-in",
+        "--wait",
+        "Audit the price pages.",
+    ];
+    let shown = factory.exits(10, &filing);
+    for line in [
+        "status: waiting for the owner's consent at Approve\n",
+        "  Audit visit 1: child works (steps/audit.md); session strong, first, ",
+        "rounds used: 0 of 3\n",
+    ] {
+        assert!(shown.contains(line), "{line} in {shown}");
+    }
+    let view = factory.exits(0, &["--json", "work", "show", "w1"]);
+    let view: Value = serde_json::from_str(&view).unwrap();
+    let entry = &view["ok"]["history"][0];
+    assert_eq!(entry["verdict"], json!("child works"));
+    assert_eq!(entry["report"], Value::Null);
+
+    factory.note("The owner sends the work back, which uses no round as from any consent, and passes the second list.");
+    stand_in.then("Audit", listed(&["Fix the list."], Vec::new()));
+    let back = [
+        "consent",
+        "w1",
+        "fail",
+        "--remark",
+        "The page is fine.",
+        "--wait",
+    ];
+    let shown = factory.exits(10, &back);
+    assert!(shown.contains("rounds used: 0 of 3\n"), "{shown}");
+    let asks = question("Which list?", "the long one");
+    stand_in.of("w2").then("Build", asks);
+    factory.ok(&["consent", "w1", "pass"]);
+    show_until(&factory, "status: waiting for child works at Audit\n");
+
+    factory.note("The child work runs the fix flow. It is the last thing the audit waits for, also where the owner ends it.");
+    let fix = "w2  bookshop  fix  stand-in  waiting for the owner's answer at Build\n";
+    show_work_until(
+        &factory,
+        "w2",
+        "status: waiting for the owner's answer at Build",
+    );
+    let list = factory.ok(&["work", "list"]);
+    assert!(list.contains(fix), "{list}");
+    factory.ok(&["work", "end", "w2"]);
+    let ended = show_until(&factory, "status: ended\n");
+    assert!(
+        ended.contains("  Audit visit 2: child works; session strong, round, "),
+        "{ended}"
+    );
+    assert!(stand_in.script_is_spent());
+}
+
+#[test]
 fn a_change_of_flow_goes_on_at_the_step_of_the_same_name_and_at_the_step_the_owner_names() {
     let factory = Factory::start("flow-at");
     set_up(&factory);
@@ -1174,10 +1248,14 @@ fn outcomes_of_the_hosting_outside_the_change_stop_the_work_for_the_owner() {
     let stand_in = &factory.stand_in;
     stand_in.then("Build", passed(Vec::new())).then_end(
         "open-pull-request",
-        StepEnd::Stopped(StopReason::HostingRefused {
-            cause: "the branch is protected (repository api)".into(),
-            open: Vec::new(),
-        }),
+        StepEnd::Stopped {
+            reason: StopReason::HostingRefused {
+                cause: "the branch is protected (repository api)".into(),
+                open: Vec::new(),
+            },
+            pull_requests: Vec::new(),
+            pushed: Vec::new(),
+        },
     );
     let run = file_hosted(&factory);
     assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
@@ -1205,9 +1283,13 @@ fn outcomes_of_the_hosting_outside_the_change_stop_the_work_for_the_owner() {
         .then("open-pull-request", passed(Vec::new()))
         .then_end(
             "wait-for-checks",
-            StepEnd::Stopped(StopReason::PullRequestClosed {
-                repository: "api".into(),
-            }),
+            StepEnd::Stopped {
+                reason: StopReason::PullRequestClosed {
+                    repository: "api".into(),
+                },
+                pull_requests: Vec::new(),
+                pushed: Vec::new(),
+            },
         );
     let run = factory.run(&["work", "retry", "w1", "--wait"]);
     assert!(
@@ -1222,9 +1304,13 @@ fn outcomes_of_the_hosting_outside_the_change_stop_the_work_for_the_owner() {
     factory.note("The owner retries: the factory opens the pull request again, and its checks give no result.");
     stand_in.then_end(
         "wait-for-checks",
-        StepEnd::Stopped(StopReason::ChecksWithoutResult {
-            cause: "the checks of api did not end within the limit of 3600 s".into(),
-        }),
+        StepEnd::Stopped {
+            reason: StopReason::ChecksWithoutResult {
+                cause: "the checks of api did not end within the limit of 3600 s".into(),
+            },
+            pull_requests: Vec::new(),
+            pushed: Vec::new(),
+        },
     );
     let run = factory.run(&["work", "retry", "w1", "--wait"]);
     assert!(
@@ -1257,6 +1343,74 @@ fn outcomes_of_the_hosting_outside_the_change_stop_the_work_for_the_owner() {
 }
 
 #[test]
+fn foreign_commits_on_the_branch_stop_the_work_and_its_end_names_what_stayed() {
+    let factory = Factory::start("foreign-commits");
+    set_up(&factory);
+    let stand_in = &factory.stand_in;
+    let stops = || {
+        stand_in.then_end(
+            "open-pull-request",
+            StepEnd::Stopped {
+                reason: StopReason::ForeignCommits {
+                    repository: "api".into(),
+                    branch: "factory/main/w1".into(),
+                },
+                pull_requests: Vec::new(),
+                pushed: Vec::new(),
+            },
+        );
+    };
+    stand_in.then("Build", passed(Vec::new()));
+    stops();
+    let run = file_hosted(&factory);
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    let stopped = "stopped at open-pull-request: the branch factory/main/w1 in api holds commits that are not of this work\n";
+    let status = format!("status: {stopped}takes: retry, end\n");
+    assert!(run.stdout.contains(&status), "{}", run.stdout);
+    assert!(run.stdout.contains("rounds used: 0 of 3"), "{}", run.stdout);
+    assert_eq!(
+        factory.ok(&["pending"]),
+        format!("bookshop w1: {stopped}    factory work retry w1\n    factory work end w1\n")
+    );
+    let shown = factory.ok(&["--json", "work", "show", "w1"]);
+    let shown: Value = serde_json::from_str(&shown).unwrap();
+    let status = &shown["ok"]["status"];
+    assert_eq!(status["stop"], "foreign-commits");
+    assert_eq!(status["commands"], json!(["retry", "end"]));
+
+    factory.note("The work goes neither back nor on, and a retry pushes once more.");
+    let back = ["work", "back", "w1", "--to", "Build", "--remark", "Go."];
+    for (command, code) in [(&back[..], "no-back"), (&["work", "pass", "w1"], "no-pass")] {
+        let refused = factory.run(command);
+        assert_eq!(refused.status, 1, "{}{}", refused.stdout, refused.stderr);
+        assert!(refused.stderr.contains(code), "{}", refused.stderr);
+        assert!(
+            refused.stderr.contains("takes retry, end"),
+            "{}",
+            refused.stderr
+        );
+    }
+    stops();
+    let retried = factory.exits(11, &["work", "retry", "w1", "--wait"]);
+    assert!(retried.contains(stopped), "{retried}");
+    assert_eq!(stand_in.last_seen("open-pull-request").visit, 2);
+
+    factory.note("The owner ends the work. What somebody else has on the hosting stays, and the view names it.");
+    let left = [
+        "the pull request https://github.com/owner/api/pull/3 of api stayed open: it holds commits that are not of this work",
+        "the branch factory/main/w1 of api stayed: it holds commits that are not of this work",
+    ];
+    for sentence in left {
+        stand_in.leave(sentence);
+    }
+    let ended = factory.exits(0, &["work", "end", "--wait", "w1"]);
+    let lines = left.map(|sentence| format!("cleanup left: {sentence}\n"));
+    let status = format!("status: ended by the owner\n{}", lines.concat());
+    assert!(ended.contains(&status), "{ended}");
+    assert!(stand_in.script_is_spent());
+}
+
+#[test]
 fn a_work_shows_its_branch_and_its_pull_request_with_the_checks_of_the_recorded_commit() {
     let factory = Factory::start("pull-request-views");
     set_up(&factory);
@@ -1278,6 +1432,7 @@ consent Approve back=Build
                 repository: repository.into(),
                 number,
                 url: format!("https://github.com/owner/{repository}/pull/{number}"),
+                merged: false,
                 green,
             })
             .collect(),
@@ -1420,6 +1575,370 @@ consent Approve back=Build
 }
 
 #[test]
+fn a_closed_repository_is_shown_read_only_and_the_work_goes_on_in_the_other_alone() {
+    let factory = Factory::start("closed-repository-views");
+    set_up(&factory);
+    let flow = "flow closing
+rounds 1
+session Build class=standard
+operation open-pull-request back=Build
+operation wait-for-checks back=Build
+consent Approve back=Build
+";
+    factory.write("closing.flow", flow);
+    factory.ok(&["flow", "add", "closing.flow"]);
+    let reading = |web_merged: bool, green: Option<bool>, outcome| StepOutcome {
+        pull_requests: [("api", 7, false, green), ("web", 9, web_merged, None)]
+            .map(|(repository, number, merged, green)| RecordedPullRequest {
+                repository: repository.into(),
+                number,
+                url: format!("https://github.com/owner/{repository}/pull/{number}"),
+                merged,
+                green,
+            })
+            .into(),
+        ..outcome
+    };
+    let built = |commits: &[(&str, &str)]| StepOutcome {
+        commits: commits
+            .iter()
+            .map(|(repository, commit)| RecordedCommit {
+                repository: repository.to_string(),
+                commit: commit.repeat(40),
+            })
+            .collect(),
+        ..passed(Vec::new())
+    };
+    let red = || {
+        not_passed(
+            "checks/api.md",
+            vec![file("checks/api.md", "lint failed\n")],
+        )
+    };
+    let stand_in = &factory.stand_in;
+
+    factory.note("The owner merges the pull request of web while the checks of api are red. The next Build commits in api alone.");
+    stand_in
+        .then("Build", built(&[("api", "1"), ("web", "3")]))
+        .then(
+            "open-pull-request",
+            reading(false, None, passed(Vec::new())),
+        )
+        .then("wait-for-checks", reading(true, Some(false), red()))
+        .then("Build", built(&[("api", "2")]))
+        .then("open-pull-request", reading(true, None, passed(Vec::new())))
+        .then(
+            "wait-for-checks",
+            reading(true, Some(true), passed(Vec::new())),
+        );
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "closing"];
+    filing.extend(["--harness", "stand-in", "--wait", REQUEST]);
+    let shown = factory.exits(10, &filing);
+    let repositories = "\nrepositories: api (write), web (read-only)\n";
+    assert!(shown.contains(repositories), "{shown}");
+    let commits = format!(
+        "\nrecorded commit: api {}\nrecorded commit: web {}\n",
+        "2".repeat(40),
+        "3".repeat(40)
+    );
+    assert!(shown.contains(&commits), "{shown}");
+    let shown = factory.ok(&["--json", "work", "show", "w1"]);
+    let shown: Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(
+        shown["ok"]["repositories"],
+        json!([{"name": "api", "writable": true}, {"name": "web", "writable": false}])
+    );
+    let told = stand_in.last_seen("Build").repositories;
+    let closed: Vec<_> = told.iter().map(|told| told.closed.is_some()).collect();
+    assert_eq!(closed, [false, true]);
+    assert!(stand_in.script_is_spent());
+
+    factory.note("The work can be given web no more.");
+    let refused = |arguments: &[&str], told: &str| {
+        let run = factory.run(&[&["work", "repository", "w1", "web"], arguments].concat());
+        assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+        assert!(run.stderr.contains(told), "{told} in {}", run.stderr);
+    };
+    let closed = "(already-writable): the pull request https://github.com/owner/web/pull/9 of work `w1` was merged, so the repository `web` is closed for it, and a further change there goes into a new work";
+    refused(&[], closed);
+    let holds = "(already-held): work `w1` holds the repository `web` already";
+    refused(&["--read-only"], holds);
+}
+
+#[test]
+fn a_work_moves_the_recorded_commit_of_each_repository_through_a_question_a_consent_and_a_way_back()
+{
+    let factory = Factory::start("two-repositories");
+    set_up(&factory);
+    let flow = "flow reviewed
+rounds 1
+session Build class=standard
+session Review class=strong back=Build
+consent Approve back=Build
+";
+    factory.write("reviewed.flow", flow);
+    factory.ok(&["flow", "add", "reviewed.flow"]);
+    let committed = |[api, web]: [&str; 2], outcome| StepOutcome {
+        commits: [("api", api), ("web", web)]
+            .map(|(repository, commit)| RecordedCommit {
+                repository: repository.into(),
+                commit: commit.repeat(40),
+            })
+            .into(),
+        ..outcome
+    };
+    let stand_in = &factory.stand_in;
+    // what the last session of the step was sent, by the first digit of each commit
+    let sent = |step: &str| {
+        let seen = stand_in.last_seen(step);
+        let digit = |commit: Option<String>| commit.map(|commit| commit[..1].to_string());
+        let sent = seen.repositories.into_iter();
+        sent.map(|repository| {
+            (
+                repository.name,
+                repository.writable,
+                digit(repository.commit),
+            )
+        })
+        .collect::<Vec<_>>()
+    };
+    let each = |api: Option<&str>, web: Option<&str>| {
+        [("api", api), ("web", web)]
+            .map(|(name, commit)| (name.to_string(), true, commit.map(String::from)))
+    };
+    let shows = |shown: &str, [api, web]: [&str; 2]| {
+        let (api, web) = (api.repeat(40), web.repeat(40));
+        let lines = format!("\nrecorded commit: api {api}\nrecorded commit: web {web}\n");
+        assert!(shown.contains(&lines), "{lines} in {shown}");
+    };
+
+    factory.note("The owner names no repository, so the work writes to both. Build asks once it has committed in each.");
+    stand_in.then("Build", committed(["1", "2"], question("a or b?", "a")));
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "reviewed"];
+    filing.extend(["--harness", "stand-in", "--wait", REQUEST]);
+    shows(&factory.exits(10, &filing), ["1", "2"]);
+    assert_eq!(sent("Build"), each(None, None));
+
+    factory.note("Review changes both and sends the work back, and Build commits in web alone.");
+    let review = || vec![file("review.md", "No price is shown.\n")];
+    stand_in
+        .then("Build", committed(["3", "2"], passed(Vec::new())))
+        .then(
+            "Review",
+            committed(["8", "9"], not_passed("steps/review.md", review())),
+        )
+        .then("Build", committed(["3", "4"], passed(Vec::new())))
+        .then("Review", committed(["8", "9"], passed(Vec::new())));
+    let shown = factory.exits(10, &["answer", "--wait", "w1", "a"]);
+    shows(&shown, ["3", "4"]);
+    assert_eq!(sent("Build"), each(Some("3"), Some("2")), "of the round");
+    assert_eq!(sent("Review"), each(Some("3"), Some("4")));
+
+    factory.note("The consent is not passed, and Build commits in api alone.");
+    stand_in
+        .then("Build", committed(["5", "4"], passed(Vec::new())))
+        .then("Review", committed(["8", "9"], passed(Vec::new())));
+    let back = ["consent", "--remark", "In euros.", "--wait", "w1", "fail"];
+    let shown = factory.exits(10, &back);
+    shows(&shown, ["5", "4"]);
+    assert_eq!(
+        sent("Build"),
+        each(Some("3"), Some("4")),
+        "after the consent"
+    );
+    let run = factory.run(&["consent", "--wait", "w1", "pass"]);
+    assert_eq!(run.status, 0, "{}{}", run.stdout, run.stderr);
+    shows(&run.stdout, ["5", "4"]);
+    assert!(stand_in.script_is_spent());
+}
+
+#[test]
+fn a_work_is_given_a_repository_wherever_it_waits_for_the_owner_and_nowhere_else() {
+    let factory = Factory::start("repository-given");
+    set_up(&factory);
+    let adding = ["project", "repository", "bookshop", "--base", "trunk"];
+    factory.ok(&[&adding[..], &["docs=github:owner/docs"]].concat());
+    factory.ok(&["project", "order", "bookshop", "web", "docs", "api"]);
+    let flow = "flow given
+rounds 1
+session Build class=standard
+consent Approve back=Build
+operation open-pull-request back=Build
+";
+    factory.write("given.flow", flow);
+    factory.ok(&["flow", "add", "given.flow"]);
+    let stand_in = &factory.stand_in;
+    let refused = |arguments: &[&str], told: &str| {
+        let run = factory.run(&[&["work", "repository"], arguments].concat());
+        assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+        let line = format!("factory: refused {told}\n");
+        assert!(run.stderr.starts_with(&line), "{line} in {}", run.stderr);
+    };
+    // gives the repository, and tells what the work shows then: its repositories and the last entry of its history
+    let given = |arguments: &[&str]| {
+        let said = factory.ok(&[&["work", "repository"], arguments].concat());
+        let name = arguments.iter().find(|word| {
+            let word: &str = word;
+            ["api", "web", "docs"].contains(&word)
+        });
+        assert_eq!(said, format!("gave w1 the repository {}\n", name.unwrap()));
+        let shown = factory.ok(&["work", "show", "w1"]);
+        let line = |start: &str| {
+            let mut lines = shown.lines().rev();
+            let line = lines.find(|line| line.starts_with(start));
+            line.unwrap_or_else(|| panic!("{start} in {shown}"))
+                .to_string()
+        };
+        [line("repositories: "), line("  owner: gave ")]
+    };
+    // the repositories that the last turn of the step was sent, each with its base branch
+    let sent = |step| {
+        let repositories = stand_in.last_seen(step).repositories.into_iter();
+        repositories
+            .map(|sent| (sent.name, sent.writable, sent.base))
+            .collect::<Vec<_>>()
+    };
+    let expected = |repositories: &[(&str, bool, &str)]| {
+        let repositories = repositories.iter();
+        repositories
+            .map(|&(name, writable, base)| (name.to_string(), writable, base.to_string()))
+            .collect::<Vec<_>>()
+    };
+
+    factory.note("A work that walks takes no repository. Then its Build asks.");
+    stand_in.then("Build", question("a or b?", "a"));
+    stand_in.hold();
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "given"];
+    filing.extend(["--harness", "stand-in", "--repository", "api", REQUEST]);
+    factory.ok(&filing);
+    stand_in.wait_running("Build");
+    let walks = "(not-waiting): work `w1` does not wait for the owner; it is now at Build 1";
+    refused(&["w1", "web"], walks);
+    refused(&["w9", "web"], "(unknown-work): no work `w9`");
+    stand_in.release();
+    show_until(&factory, "waiting for the owner's answer at Build");
+    refused(
+        &["w1", "shop"],
+        "(unknown-repository): project `bookshop` has no repository `shop`",
+    );
+    refused(
+        &["w1", "api"],
+        "(already-writable): work `w1` writes to the repository `api` already",
+    );
+    let holds = "(already-held): work `w1` holds the repository `api` already";
+    refused(&["w1", "api", "--read-only"], holds);
+    assert_eq!(
+        given(&["w1", "docs", "--read-only"]),
+        [
+            "repositories: docs (read-only), api (write)",
+            "  owner: gave the repository docs (read-only) at Build"
+        ]
+    );
+    let shown: Value =
+        serde_json::from_str(&factory.ok(&["--json", "work", "show", "w1"])).unwrap();
+    let entry = json!({"entry": "command", "command": "repository", "step": "Build",
+        "description": "docs (read-only)"});
+    assert_eq!(shown["ok"]["history"][1], entry, "{shown}");
+    let holds = "(already-held): work `w1` holds the repository `docs` already";
+    refused(&["w1", "--read-only", "docs"], holds);
+
+    factory.note(
+        "The answer reaches the next session of the same visit, which proposes another flow.",
+    );
+    let report = || vec![file("report.md", "It is a specification.\n")];
+    stand_in.then("Build", proposal("report.md", report()));
+    factory.exits(10, &["answer", "--wait", "w1", "a"]);
+    let seen = stand_in.last_seen("Build");
+    assert_eq!(seen.visit, 1);
+    assert_eq!(seen.answered, ["Question: a or b?\n\nAnswer: a\n"]);
+    assert_eq!(
+        sent("Build"),
+        expected(&[("docs", false, "trunk"), ("api", true, "main")])
+    );
+    assert_eq!(
+        given(&["w1", "docs"]),
+        [
+            "repositories: docs (write), api (write)",
+            "  owner: gave the repository docs (write) at Build"
+        ]
+    );
+
+    factory.note("The owner declines the proposal, and Build does not pass.");
+    stand_in.then("Build", not_passed("steps/report.md", report()));
+    factory.exits(11, &["answer", "--wait", "w1", "Go on."]);
+    assert_eq!(stand_in.last_seen("Build").answered.len(), 2);
+    assert_eq!(
+        given(&["w1", "web", "--read-only"]),
+        [
+            "repositories: web (read-only), docs (write), api (write)",
+            "  owner: gave the repository web (read-only) at Build"
+        ]
+    );
+
+    factory.note("The owner retries the step, which commits in both repositories.");
+    let commit = |repository: &str, digit: &str| RecordedCommit {
+        repository: repository.into(),
+        commit: digit.repeat(40),
+    };
+    let built = StepOutcome {
+        commits: vec![commit("docs", "2"), commit("api", "1")],
+        ..passed(Vec::new())
+    };
+    stand_in.then("Build", built);
+    factory.exits(10, &["work", "retry", "--wait", "w1"]);
+    assert_eq!(
+        sent("Build"),
+        expected(&[
+            ("web", false, "main"),
+            ("docs", true, "trunk"),
+            ("api", true, "main")
+        ])
+    );
+    assert_eq!(
+        given(&["w1", "web"]),
+        [
+            "repositories: web (write), docs (write), api (write)",
+            "  owner: gave the repository web (write) at Approve"
+        ]
+    );
+
+    factory.note("The pull requests and the commits stand in the order of the repositories of the work, and a work that has ended takes none.");
+    let pull = |repository: &str, number| RecordedPullRequest {
+        repository: repository.into(),
+        number,
+        url: format!("https://github.com/owner/{repository}/pull/{number}"),
+        merged: false,
+        green: None,
+    };
+    let opened = StepOutcome {
+        pull_requests: vec![pull("api", 7), pull("docs", 9)],
+        ..passed(Vec::new())
+    };
+    stand_in.then("open-pull-request", opened);
+    let ended = factory.ok(&["consent", "--wait", "w1", "pass"]);
+    assert_eq!(
+        sent("open-pull-request"),
+        expected(&[
+            ("web", true, "main"),
+            ("docs", true, "trunk"),
+            ("api", true, "main")
+        ])
+    );
+    let lines = format!(
+        "\npull request: docs https://github.com/owner/docs/pull/9, checks unknown
+pull request: api https://github.com/owner/api/pull/7, checks unknown
+recorded commit: docs {}
+recorded commit: api {}\n",
+        "2".repeat(40),
+        "1".repeat(40)
+    );
+    assert!(ended.contains(&lines), "{lines} in {ended}");
+    let gone = "(not-waiting): work `w1` does not wait for the owner; it is now ended";
+    refused(&["w1", "web"], gone);
+    assert!(stand_in.script_is_spent());
+}
+
+#[test]
 fn a_named_instance_stands_in_the_branch_of_its_works() {
     let started = Factory::start_instance("instance-branch", Some("trial"), &[], &[]);
     let Some(factory) = started else {
@@ -1459,6 +1978,16 @@ fn wait_for_merge_lets_the_walker_go_between_its_polls_until_the_pull_request_is
         }],
         ..passed(Vec::new())
     };
+    let opened = StepOutcome {
+        pull_requests: vec![RecordedPullRequest {
+            repository: "api".into(),
+            number: 7,
+            url: "https://github.com/owner/api/pull/7".into(),
+            merged: false,
+            green: None,
+        }],
+        ..passed(Vec::new())
+    };
     let not_yet = |after| StepEnd::NotYet { after };
     let file_merging = |wait: bool| {
         let mut arguments = vec![
@@ -1480,7 +2009,7 @@ fn wait_for_merge_lets_the_walker_go_between_its_polls_until_the_pull_request_is
     factory.note("The owner merges the pull request by hand after two polls of Wait for merge.");
     stand_in
         .then("Build", built())
-        .then("open-pull-request", passed(Vec::new()))
+        .then("open-pull-request", opened)
         .then_end("wait-for-merge", not_yet(Duration::from_millis(50)))
         .then_end("wait-for-merge", not_yet(Duration::from_millis(50)))
         .then("wait-for-merge", passed(Vec::new()));
@@ -1564,10 +2093,14 @@ fn merge_sends_a_conflict_back_with_no_round_and_a_retry_finishes_an_incomplete_
     green();
     stand_in.then_end(
         "merge",
-        StepEnd::Stopped(StopReason::MergeIncomplete {
-            repository: "api".into(),
-            cause: "the branch is protected (repository web)".into(),
-        }),
+        StepEnd::Stopped {
+            reason: StopReason::MergeIncomplete {
+                repository: "api".into(),
+                cause: "the branch is protected (repository web)".into(),
+            },
+            pull_requests: Vec::new(),
+            pushed: Vec::new(),
+        },
     );
     let run = factory.run(&[
         "work",

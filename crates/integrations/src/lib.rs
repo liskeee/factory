@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 use workflow::{
     Checks, HostedRepository, Hosting, HostingError, Published, PublishedPullRequest, PullRequest,
-    PullState,
+    PullState, RedCheck, Review, ReviewComment,
 };
 
 const API: &str = "https://api.github.com";
@@ -218,6 +218,20 @@ impl Hosting for GitHub {
         pull_of(&answer.json()?)
     }
 
+    fn describe_pull_request(
+        &self,
+        repository: &HostedRepository,
+        number: u64,
+        body: &str,
+    ) -> Result<(), HostingError> {
+        self.call(
+            "PATCH",
+            &format!("/repos/{}/pulls/{number}", checked(repository)?.slug),
+            Some(json!({"body": body})),
+        )
+        .map(|_| ())
+    }
+
     fn merge_pull_request(
         &self,
         repository: &HostedRepository,
@@ -233,31 +247,32 @@ impl Hosting for GitHub {
         .map(|_| ())
     }
 
-    fn tip(&self, repository: &HostedRepository, branch: &str) -> Result<String, HostingError> {
+    fn on_base(&self, repository: &HostedRepository, commit: &str) -> Result<bool, HostingError> {
+        let named = HostedRepository {
+            branch: repository.base.clone(),
+            ..repository.clone()
+        };
+        let Checked { slug, branch, .. } = checked(&named)?;
+        let commit = commit_id(commit)?;
+        let path = format!("/repos/{slug}/compare/{branch}...{commit}?per_page=1");
+        held(self.call("GET", &path, None))
+    }
+
+    fn tip(
+        &self,
+        repository: &HostedRepository,
+        branch: &str,
+    ) -> Result<Option<String>, HostingError> {
         let named = HostedRepository {
             branch: branch.into(),
             ..repository.clone()
         };
         let Checked { slug, branch, .. } = checked(&named)?;
-        let answer = self.call(
-            "GET",
-            &format!("/repos/{slug}/git/ref/heads/{branch}"),
-            None,
-        )?;
-        match answer.json()?["object"]["sha"].as_str() {
-            Some(commit) => Ok(commit.to_string()),
-            None => Err(HostingError::Transient(
-                "the hosting answered a branch with no commit".into(),
-            )),
-        }
+        let path = format!("/repos/{slug}/git/ref/heads/{branch}");
+        tip_of(self.call("GET", &path, None))
     }
 
-    fn checks(
-        &self,
-        repository: &HostedRepository,
-        commit: &str,
-        last: bool,
-    ) -> Result<Checks, HostingError> {
+    fn checks(&self, repository: &HostedRepository, commit: &str) -> Result<Checks, HostingError> {
         let slug = checked(repository)?.slug;
         let commit = commit_id(commit)?;
         let mut runs = Vec::new();
@@ -297,26 +312,47 @@ impl Hosting for GitHub {
             Seen::NoResult(checks) => return Ok(Checks::NoResult { checks }),
             Seen::Red(red) => red,
         };
+        let checks = red.into_iter().map(red_check).collect();
+        Ok(Checks::Red { checks })
+    }
+
+    fn red_log(
+        &self,
+        repository: &HostedRepository,
+        checks: &[RedCheck],
+        last: bool,
+    ) -> Result<String, HostingError> {
+        let slug = checked(repository)?.slug;
         let mut log = String::new();
-        for check in red {
-            if let Some(context) = check["context"].as_str() {
-                log.push_str(&status_section(context, check));
-                continue;
+        for check in checks {
+            log.push_str(&check.section);
+            if let Some(job) = check.job {
+                let told = self.log_of(&slug, job, last)?;
+                log.push_str(&format!("```\n{told}\n```\n\n"));
             }
-            log.push_str(&format!(
-                "## {} ({})\n\n{}\n{}\n\n```\n{}\n```\n\n",
-                check["name"].as_str().unwrap_or("check"),
-                check["conclusion"].as_str().unwrap_or_default(),
-                check["html_url"].as_str().unwrap_or_default(),
-                check["output"]["title"].as_str().unwrap_or_default(),
-                check["id"]
-                    .as_u64()
-                    .map(|job| self.log_of(&slug, job, last))
-                    .transpose()?
-                    .unwrap_or_default()
-            ));
         }
-        Ok(Checks::Red { log })
+        Ok(log)
+    }
+
+    fn reviews(
+        &self,
+        repository: &HostedRepository,
+        number: u64,
+    ) -> Result<Vec<Review>, HostingError> {
+        let slug = checked(repository)?.slug;
+        let list = format!("/repos/{slug}/pulls/{number}/reviews?");
+        Ok(reviews_of(&self.listed(&list, |_| true)?))
+    }
+
+    fn review_comments(
+        &self,
+        repository: &HostedRepository,
+        number: u64,
+    ) -> Result<Vec<ReviewComment>, HostingError> {
+        let slug = checked(repository)?.slug;
+        // the list of one review alone does not promise the line of a comment
+        let list = format!("/repos/{slug}/pulls/{number}/comments?");
+        Ok(comments_of(&self.listed(&list, |_| true)?))
     }
 
     fn close_pull_request(
@@ -377,6 +413,32 @@ fn pulls_of(pulls: &[Value], below: &str, since: &str) -> Vec<PublishedPullReque
     pulls.iter().filter_map(pull).collect()
 }
 
+// The commit of a branch, `None` where the hosting answers that it has none of this name.
+fn tip_of(branch: Result<Answer, HostingError>) -> Result<Option<String>, HostingError> {
+    match branch {
+        Err(HostingError::Refused(refusal)) if refusal.contains(" answered 404: ") => Ok(None),
+        branch => match branch?.json()?["object"]["sha"].as_str() {
+            Some(commit) => Ok(Some(commit.to_string())),
+            None => Err(HostingError::Transient(
+                "the hosting answered a branch with no commit".into(),
+            )),
+        },
+    }
+}
+
+// Whether the first side of a comparison holds the second. The hosting answers 404 for a commit that was never pushed.
+fn held(comparison: Result<Answer, HostingError>) -> Result<bool, HostingError> {
+    match comparison {
+        Err(HostingError::Refused(refusal)) if refusal.contains(" answered 404: ") => Ok(false),
+        comparison => match comparison?.json()?["ahead_by"].as_u64() {
+            Some(ahead) => Ok(ahead == 0),
+            None => Err(HostingError::Transient(
+                "the hosting answered a comparison with no number of commits".into(),
+            )),
+        },
+    }
+}
+
 // A branch that is gone already is deleted. The hosting answers 422 for a branch it protects too.
 fn deleted(answer: Result<Answer, HostingError>) -> Result<(), HostingError> {
     match answer {
@@ -398,7 +460,7 @@ fn log_from(
     download: impl FnOnce(&str) -> Result<Answer, HostingError>,
 ) -> Result<String, HostingError> {
     let left_out = |error: &HostingError| match error {
-        HostingError::Refused(_) | HostingError::Login(_) => true,
+        HostingError::Refused(_) | HostingError::Lost(_) | HostingError::Login(_) => true,
         HostingError::Transient(_) => last,
         HostingError::Spent { .. } => false,
     };
@@ -431,6 +493,77 @@ fn status_section(context: &str, status: &Value) -> String {
         status["target_url"].as_str().unwrap_or_default(),
         status["description"].as_str().unwrap_or_default(),
     )
+}
+
+fn red_check(check: &Value) -> RedCheck {
+    if let Some(context) = check["context"].as_str() {
+        return RedCheck {
+            section: status_section(context, check),
+            job: None,
+        };
+    }
+    RedCheck {
+        section: format!(
+            "## {} ({})\n\n{}\n{}\n\n",
+            check["name"].as_str().unwrap_or("check"),
+            check["conclusion"].as_str().unwrap_or_default(),
+            check["html_url"].as_str().unwrap_or_default(),
+            check["output"]["title"].as_str().unwrap_or_default(),
+        ),
+        job: check["id"].as_u64(),
+    }
+}
+
+// The reviews that decide on a pull request. One that only comments, or that is not submitted yet, changes nothing of
+// what its reviewer decided before, and one that was dismissed asks for nothing more.
+fn reviews_of(reviews: &[Value]) -> Vec<Review> {
+    let review = |review: &Value| {
+        let requests_changes = match review["state"].as_str()? {
+            "CHANGES_REQUESTED" => true,
+            "APPROVED" | "DISMISSED" => false,
+            _ => return None,
+        };
+        let relation = review["author_association"].as_str();
+        Some(Review {
+            id: review["id"].as_u64()?,
+            // the hosting has `null` for an account that is gone and shows it by this name
+            reviewer: one_line(review["user"]["login"].as_str().unwrap_or("ghost")),
+            requests_changes,
+            trusted: matches!(relation, Some("OWNER" | "MEMBER" | "COLLABORATOR")),
+            text: remark_of(review),
+        })
+    };
+    reviews.iter().filter_map(review).collect()
+}
+
+fn comments_of(comments: &[Value]) -> Vec<ReviewComment> {
+    let comment = |comment: &Value| {
+        // a line that changed since has the number that it had in the review alone
+        let line = comment["line"]
+            .as_u64()
+            .or(comment["original_line"].as_u64());
+        Some(ReviewComment {
+            review: comment["pull_request_review_id"].as_u64()?,
+            path: one_line(comment["path"].as_str()?),
+            line: line.filter(|_| comment["subject_type"] != "file"),
+            text: remark_of(comment),
+        })
+    };
+    comments.iter().filter_map(comment).collect()
+}
+
+fn remark_of(said: &Value) -> String {
+    let text = said["body"].as_str().unwrap_or_default();
+    text.replace("\r\n", "\n").trim_end().into()
+}
+
+// A name in a report, which no character of it leads out of its line.
+fn one_line(name: &str) -> String {
+    let shown = |letter: char| match letter.is_control() {
+        true => letter.escape_unicode().to_string(),
+        false => letter.into(),
+    };
+    name.chars().map(shown).collect()
 }
 
 #[derive(Debug, PartialEq)]
@@ -499,6 +632,8 @@ fn pull_of(pull: &Value) -> Result<PullRequest, HostingError> {
         state,
         head: pull["head"]["sha"].as_str().unwrap_or_default().to_string(),
         conflicts: pull["mergeable"].as_bool().map(|mergeable| !mergeable),
+        // the hosting has `null` for none
+        body: pull["body"].as_str().unwrap_or_default().to_string(),
     })
 }
 
@@ -933,6 +1068,55 @@ mod tests {
     }
 
     #[test]
+    fn a_base_holds_a_commit_that_is_not_ahead_of_it_and_none_that_the_hosting_does_not_know() {
+        let path = "/repos/o/r/compare/release/1.0...1111";
+        let answered = |status, body: &str| {
+            let answer = Answer {
+                body: body.into(),
+                ..answer(status, &[])
+            };
+            held(judged("GET", path, answer, 1_000))
+        };
+        assert_eq!(answered(200, r#"{"ahead_by":0,"behind_by":2}"#), Ok(true));
+        assert_eq!(answered(200, r#"{"ahead_by":1,"behind_by":0}"#), Ok(false));
+        assert_eq!(answered(404, r#"{"message":"Not Found"}"#), Ok(false));
+        assert!(matches!(
+            answered(200, "{}"),
+            Err(HostingError::Transient(_))
+        ));
+        assert!(matches!(
+            answered(403, r#"{"message":"Forbidden"}"#),
+            Err(HostingError::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn a_branch_that_is_not_there_is_told_from_a_refusal_and_from_a_failure_that_passes() {
+        let path = "/repos/o/r/git/ref/heads/factory/main/w1";
+        let answered = |status, body: &str| {
+            let answer = Answer {
+                body: body.into(),
+                ..answer(status, &[])
+            };
+            tip_of(judged("GET", path, answer, 1_000))
+        };
+        let found = r#"{"ref":"refs/heads/factory/main/w1","object":{"sha":"1111"}}"#;
+        assert_eq!(answered(200, found), Ok(Some("1111".into())));
+        assert_eq!(answered(404, r#"{"message":"Not Found"}"#), Ok(None));
+        assert!(matches!(
+            answered(403, r#"{"message":"Forbidden"}"#),
+            Err(HostingError::Refused(_))
+        ));
+        for (status, body) in [(200, "{}"), (502, r#"{"message":"Bad Gateway"}"#)] {
+            let failed = answered(status, body);
+            assert!(
+                matches!(failed, Err(HostingError::Transient(_))),
+                "{failed:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_log_of_a_red_check_is_left_out_for_a_refusal_and_at_the_last_read_for_a_failure() {
         let path = "/repos/o/r/actions/jobs/1/logs";
         let signed = "https://logs.example/1?signature=s";
@@ -1022,6 +1206,95 @@ mod tests {
     }
 
     #[test]
+    fn a_red_check_run_names_the_job_of_its_log_and_a_red_commit_status_none() {
+        let run = json!({"id": 202, "name": "test", "conclusion": "failure",
+            "html_url": "https://hosting/job/202", "output": {"title": "2 failed"}});
+        let section = "## test (failure)\n\nhttps://hosting/job/202\n2 failed\n\n".into();
+        let job = Some(202);
+        assert_eq!(red_check(&run), RedCheck { section, job });
+        let status = json!({"id": 3, "context": "ci/deploy", "state": "failure"});
+        assert_eq!(red_check(&status).job, None);
+    }
+
+    #[test]
+    fn a_review_counts_as_what_it_decides_and_as_whose_it_is() {
+        let said = |id: u64, state: &str, relation: &str| {
+            json!({"id": id, "user": {"login": "jan"}, "state": state,
+                "author_association": relation, "body": "Name it.\r\n\r\nOr drop it.\r\n"})
+        };
+        let mut gone = said(6, "CHANGES_REQUESTED", "NONE");
+        gone["user"] = Value::Null;
+        gone["body"] = Value::Null;
+        let mut forged = said(7, "CHANGES_REQUESTED", "OWNER");
+        forged["user"]["login"] = json!("eve\n# api\u{1b}[2J");
+        let listed = [
+            said(1, "CHANGES_REQUESTED", "COLLABORATOR"),
+            said(2, "APPROVED", "MEMBER"),
+            // neither decides anything
+            said(3, "COMMENTED", "OWNER"),
+            said(4, "PENDING", "OWNER"),
+            said(5, "DISMISSED", "CONTRIBUTOR"),
+            gone,
+            forged,
+        ];
+        let review = |id, reviewer: &str, requests_changes, trusted, text: &str| Review {
+            id,
+            reviewer: reviewer.into(),
+            requests_changes,
+            trusted,
+            text: text.into(),
+        };
+        let text = "Name it.\n\nOr drop it.";
+        assert_eq!(
+            reviews_of(&listed),
+            [
+                review(1, "jan", true, true, text),
+                review(2, "jan", false, true, text),
+                review(5, "jan", false, false, text),
+                review(6, "ghost", true, false, ""),
+                review(7, "eve\\u{a}# api\\u{1b}[2J", true, true, text),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_comment_of_a_review_names_its_file_and_its_line_where_it_has_one() {
+        let said = |of: Value| {
+            let mut comment = json!({"pull_request_review_id": 5, "path": "src/a b.rs",
+                "body": "Name it.", "subject_type": "line", "line": 12, "original_line": 10});
+            comment
+                .as_object_mut()
+                .unwrap()
+                .extend(of.as_object().unwrap().clone());
+            comment
+        };
+        let listed = [
+            said(json!({})),
+            // the line changed since
+            said(json!({"line": null})),
+            said(json!({"subject_type": "file", "line": null, "original_line": 1})),
+            said(json!({"path": "a\nb.rs", "body": "One.\r\nTwo."})),
+            // of no review
+            said(json!({"pull_request_review_id": null})),
+        ];
+        let comment = |path: &str, line, text: &str| ReviewComment {
+            review: 5,
+            path: path.into(),
+            line,
+            text: text.into(),
+        };
+        assert_eq!(
+            comments_of(&listed),
+            [
+                comment("src/a b.rs", Some(12), "Name it."),
+                comment("src/a b.rs", Some(10), "Name it."),
+                comment("src/a b.rs", None, "Name it."),
+                comment("a\\u{a}b.rs", Some(12), "One.\nTwo."),
+            ]
+        );
+    }
+
+    #[test]
     fn what_works_published_is_told_from_the_branches_of_others_and_from_what_is_older() {
         let reference = |name: &str| json!({"ref": name, "object": {"sha": "3f2a"}});
         let listed = [
@@ -1070,6 +1343,12 @@ mod tests {
         assert_eq!(pull_of(&merged).unwrap().state, PullState::Merged);
         assert_eq!(pull_of(&closed).unwrap().state, PullState::Closed);
         assert_eq!(pull_of(&conflicting).unwrap().conflicts, Some(true));
+
+        // the hosting has `null` for no description
+        for (body, read) in [(json!(null), ""), (json!("Two\r\nlines."), "Two\r\nlines.")] {
+            let described = json!({"number": 1, "state": "open", "body": body});
+            assert_eq!(pull_of(&described).unwrap().body, read);
+        }
     }
 
     #[test]

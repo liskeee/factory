@@ -1,0 +1,7 @@
+{"record":191,"at":1767253520,"events":[{"event":"session-started","work":"w10","step":1,"reason":"after-limit"}]}
+{"record":192,"at":1767253580,"events":[{"event":"step-ended","work":"w10","step":1,"verdict":{"verdict":"passed","report":null},"files":[],"commits":[]}]}
+{"record":193,"at":1767253640,"events":[{"event":"step-stopped","work":"w10","step":2,"reason":{"stop":"foreign-commits","repository":"api","branch":"factory/main/w10"}}]}
+{"record":194,"at":1767253700,"events":[{"event":"work-retried","work":"w10","rounds":null}]}
+{"record":195,"at":1767253760,"events":[{"event":"step-stopped","work":"w10","step":2,"reason":{"stop":"hosting-refused","cause":"the token may not open a pull request"},"pushed":["api"]}]}
+{"record":196,"at":1767253820,"events":[{"event":"work-ended","work":"w10"}]}
+{"record":197,"at":1767253880,"events":[{"event":"work-cleaned-up","work":"w10","left":[]}]}

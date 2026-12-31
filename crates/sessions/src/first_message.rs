@@ -2,9 +2,12 @@ use std::path::{Path, PathBuf};
 
 pub const REMINDER: &str = "Your turn ended and the result file is missing. If you started anything in the background, wait for it in this turn. Write the result file as your first message says; the step ends only with it.";
 
+#[derive(Clone)]
 pub struct SessionRepository {
     pub name: String,
     pub writable: bool,
+    // whether it is only read since its pull request was merged
+    pub merged: bool,
     pub path: PathBuf,
 }
 
@@ -30,6 +33,8 @@ pub struct FirstMessage<'a> {
     // the one of the work, on which alone a commit is handed over
     pub branch: &'a str,
     pub result_file: &'a Path,
+    // whether the step may end with a list of child works
+    pub child_works: bool,
     pub interrupted: Option<&'a str>,
     // whether what the session before left is still there
     pub kept: bool,
@@ -46,7 +51,7 @@ impl FirstMessage<'_> {
         if let Some(reason) = self.interrupted {
             text.push_str(&format!("This step was interrupted: {reason}."));
             text.push_str(match self.kept {
-                true => " The files under steps/ in the work folder and the repositories are as the interrupted session left them.\n",
+                true => " The files under steps/ in the work folder and the repositories that the interrupted session could write to are as it left them.\n",
                 false => "\n",
             });
         }
@@ -63,7 +68,7 @@ impl FirstMessage<'_> {
             }
             // a fresh start says above which session left them
             if self.interrupted.is_none() && self.kept {
-                text.push_str("The work folder and the repositories are as the session that asked left them, with its unfinished work.\n");
+                text.push_str("The work folder and the repositories that the session which asked could write to are as it left them, with its unfinished work.\n");
             }
         }
         text.push_str(&format!("\nRequest:\n{}\n\n", self.request.trim_end()));
@@ -90,6 +95,8 @@ impl FirstMessage<'_> {
         for repository in self.repositories {
             let access = match repository.writable {
                 true => format!("write, only commits on the branch {} pass", self.branch),
+                // whoever lacks a change there cannot tell the cause from the mode alone
+                false if repository.merged => "read-only, since its pull request was merged; a further change there needs a question to the owner and goes into a new work".into(),
                 false => "read-only".into(),
             };
             text.push_str(&format!(
@@ -110,6 +117,13 @@ impl FirstMessage<'_> {
             r#"{"verdict":"flow-proposal","report":"steps/<file>"}."#,
             "\n"
         ));
+        if self.child_works {
+            text.push_str(concat!(
+                "This step may end with a list of child works, each with its request: ",
+                r#"{"verdict":"child-works","children":[{"request":"<request>"},{"request":"<request>"}]}."#,
+                "\n"
+            ));
+        }
         text.push_str("If you cannot do what the step asks, do not pass it: end with a question to the owner and say what stopped you.\n");
         text
     }
@@ -126,6 +140,7 @@ mod tests {
             SessionRepository {
                 name: name.into(),
                 writable,
+                merged: false,
                 path,
             }
         });
@@ -139,6 +154,9 @@ mod tests {
                 "answer",
             ),
         ];
+        // one that is closed for the work since its pull request was merged
+        let mut closed = repositories.clone();
+        closed[1].merged = true;
         let answered = [
             "Question: hello.txt or hi.txt?\n\nAnswer: hello.txt\n".to_string(),
             "Question: hello or hi?\n\nAnswer: hi\n".to_string(),
@@ -156,6 +174,7 @@ mod tests {
             repositories: &repositories,
             branch: "factory/main/w1",
             result_file: Path::new("/state/works/w1/result.json"),
+            child_works: false,
             interrupted: Some("the session exited with status 3"),
             kept: true,
             reason: Some(
@@ -166,7 +185,7 @@ mod tests {
         let message = start.text();
         for line in [
             "You run the step Build of the work w1, visit 2.",
-            "This step was interrupted: the session exited with status 3. The files under steps/ in the work folder and the repositories are as the interrupted session left them.\n",
+            "This step was interrupted: the session exited with status 3. The files under steps/ in the work folder and the repositories that the interrupted session could write to are as it left them.\n",
             "Add price alerts.",
             "Work folder: /state/works/w1/folder",
             "Why this run of the step began: The owner did not pass the consent step Approve and remarked:\nNo emoji.\n",
@@ -183,13 +202,35 @@ mod tests {
             assert!(message.contains(line), "{line} missing from {message}");
         }
 
-        let as_asked = "The work folder and the repositories are as the session that asked left them, with its unfinished work.\n";
+        // directly after the sentence on the result file, and every other message stays as it is
+        let result_file = r#"{"verdict":"flow-proposal","report":"steps/<file>"}."#;
+        let (before, after) = message.split_once(&format!("{result_file}\n")).unwrap();
+        start.child_works = true;
+        assert_eq!(
+            start.text(),
+            format!(
+                "{before}{result_file}\n{}\n{after}",
+                r#"This step may end with a list of child works, each with its request: {"verdict":"child-works","children":[{"request":"<request>"},{"request":"<request>"}]}."#
+            )
+        );
+        start.child_works = false;
+
+        let as_asked = "The work folder and the repositories that the session which asked could write to are as it left them, with its unfinished work.\n";
         assert!(!message.contains(as_asked), "{message}");
         start.interrupted = None;
         let message = start.text();
         assert!(
             message.contains(&format!("Answer: hi\n{as_asked}")),
             "{message}"
+        );
+
+        start.repositories = &closed;
+        assert_eq!(
+            start.text(),
+            message.replace(
+                "\nRepository web (read-only): ",
+                "\nRepository web (read-only, since its pull request was merged; a further change there needs a question to the owner and goes into a new work): "
+            )
         );
 
         start.kept = false;

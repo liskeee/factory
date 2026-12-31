@@ -21,7 +21,7 @@ use crate::lifecycle::{
 use crate::receipts::{ONE, OTHER, last_events, log, look_up, receipt, refusal, under};
 use crate::restored::next_second;
 use crate::session_limit::{filing, set_up};
-use crate::store::{ENGINE_CHANNEL, STORE, aside};
+use crate::store::{ENGINE_CHANNEL, STORE, aside, of_format_1};
 use crate::support::{Factory, identified, read};
 
 // A bundle waits until the scenario writes `scenes/go`, and fails after half a minute: a request of the scenario that
@@ -202,7 +202,7 @@ fn a_backup_holds_the_store_up_to_one_record_and_the_configuration_while_works_w
             &manifest["store_format"],
             &manifest["record"]
         ],
-        [&json!(1), &json!("main"), &json!(1), &json!(records)]
+        [&json!(1), &json!("main"), &json!(2), &json!(records)]
     );
     // the time of the boundary, which is taken right before the record of the command
     let made = manifest["made"].as_str().unwrap();
@@ -978,12 +978,14 @@ fn a_backup_that_is_not_whole_or_not_for_this_factory_is_refused_and_touches_not
     assert_eq!(tree(&factory), before);
 
     factory.note("It is one of a newer factory, or of another instance.");
-    for (field, form, store) in [("format", 2, 1), ("store_format", 1, 2)] {
-        let field = format!("\"{field}\": ");
-        let newer = told(&whole, &format!("{field}1"), &format!("{field}2"));
+    for (newer, form, store) in [
+        ([r#""format": 1"#, r#""format": 2"#], 2, 2),
+        ([r#""store_format": 2"#, r#""store_format": 3"#], 1, 3),
+    ] {
+        let newer = told(&whole, newer[0], newer[1]);
         fs::write(factory.path("bad.tar"), newer).unwrap();
         let told = format!(
-            "`bad.tar` is of a newer factory: its format is {form} and that of its store {store}, and this one reads 1 and 1: update the engine first"
+            "`bad.tar` is of a newer factory: its format is {form} and that of its store {store}, and this one reads format 1 with a store of format 1 or 2: update the engine first"
         );
         refused("bad.tar", "backup-too-new", &told);
     }
@@ -1211,27 +1213,34 @@ fn a_work_goes_on_from_a_restored_backup_once_the_owner_answers_and_resumes_the_
 }
 
 #[test]
-fn the_backup_made_before_an_update_brings_the_works_back_from_a_store_of_a_later_format() {
+fn a_backup_of_format_1_brings_the_works_back_from_a_store_of_a_later_format() {
     let Some(mut factory) = started("restore-format") else {
         return;
     };
     scene_of(&factory, "w1", 1, PASSED);
     factory.ok(&filing("quick", "stand-in", false));
     let stood = show_work_until(&factory, "w1", AT_APPROVE);
+    factory.ok(&["engine", "stop", "--wait"]);
+    of_format_1(&factory, STORE);
+    factory.start_again(ENGINE);
+    // the copy is of the record before that of the command, which raises the store
     factory.ok(&["backup", "copy.tar"]);
+    let (manifest, _) = opened(&factory.path("copy.tar"));
+    assert_eq!(manifest["store_format"], 1);
+    assert_eq!(read(&factory.path(&format!("{STORE}/format"))), "2\n");
     for program in ["engine", "executor"] {
         factory.ok(&[program, "stop", "--wait"]);
     }
 
-    factory.note("The engine of the update raised the format of the store and was stopped. The one of the build before it reads the older format alone.");
-    factory.write(&format!("{STORE}/format"), "2\n");
+    factory.note("The engine of an update raised the format of the store and was stopped. The one of the build before it does not read that format.");
+    factory.write(&format!("{STORE}/format"), "3\n");
     let commit = ["commit", "--quiet", "--all", "--message", "record 5: later"];
     factory.git(STORE, &commit);
     let before = tree(&factory);
     let refused = factory.program(ENGINE).output().unwrap();
     assert_eq!(refused.status.code(), Some(1));
     let told = format!(
-        "factory-engine: cannot open the store at {}: its format is 2, and this engine reads 1: update the engine, or restore a backup of format 1 with `factory restore <file>`; {}\n",
+        "factory-engine: cannot open the store at {}: its format is 3, and this engine reads 1 and 2: update the engine, or restore a backup of format 1 or 2 with `factory restore <file>`; {}\n",
         factory.path(STORE).display(),
         aside(&factory, STORE, "old")
     );
@@ -1242,8 +1251,10 @@ fn the_backup_made_before_an_update_brings_the_works_back_from_a_store_of_a_late
     let replaced = restored(&factory, "copy.tar");
     assert_eq!(
         read(&factory.path(&format!("{}/format", replaced[0]))),
-        "2\n"
+        "3\n"
     );
+    let format = || read(&factory.path(&format!("{STORE}/format")));
+    assert_eq!(format(), "1\n");
     factory.start_again(EXECUTOR);
     factory.ok(&["executor", "resume"]);
     factory.start_again(ENGINE);
@@ -1269,6 +1280,7 @@ more='link: <https://api.github.com/2>; rel="next"\r\n'
 next=
 case $request in
 *owner/web/*) found='[]' ;;
+*/compare/main...*) found='{"ahead_by":1}' ;;
 *matching-refs/heads/factory/main*page=2*) found=$(cat scenes/more-branches) ;;
 *matching-refs/heads/factory/main*) found=$(cat scenes/branches); next=$more ;;
 *sort=created*page=3*) found='[]' ;;

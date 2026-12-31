@@ -121,20 +121,24 @@ impl Work {
             Entry::Command { command, .. } => *command == Command::Back,
             _ => false,
         });
-        // every repository with a commit beyond its start commit has its pull request once Open pull request passed
-        let published = self
-            .commits
-            .iter()
-            .filter(|(repository, commit)| self.starts.get(*repository) != Some(*commit))
-            .count();
+        // a repository in which the work took in a moved base and committed nothing has none
         match merged && !fixed {
-            true => published as u64,
+            true => self.pull_requests.len() as u64,
             false => 0,
         }
     }
 }
 
 impl State {
+    // the known tokens of a parent and of its child works, and `None` for a work that has none
+    pub fn tokens_with_children(&self, work: &Work) -> Option<u64> {
+        // the times of a usage do not count here
+        let tokens = |work: &Work| work.usage(0).tokens;
+        let children = self.children(&work.id).map(tokens);
+        let children = children.reduce(u64::saturating_add)?;
+        Some(children.saturating_add(tokens(work)))
+    }
+
     // The works behind the usual cost of a flow for one project and one harness, and the cost from three of them. Each
     // harness counts tokens its own way, so a work counts only where its sessions ran on the harnesses that those of a
     // work filed now would run on.
@@ -229,7 +233,7 @@ fn spread(mut values: Vec<u64>) -> Option<Spread> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{Event, ProjectData, Usage};
+    use crate::event::{Event, ProjectData, RecordedPullRequest, Usage};
 
     const FLOW: &str = "flow build\nrounds 2\nsession Build class=standard\nsession Review class=strong back=Build\n";
 
@@ -250,6 +254,8 @@ mod tests {
             step,
             reason,
             starts: Vec::new(),
+            merged: Vec::new(),
+            heads: Vec::new(),
         };
         let end = |step, verdict, tokens| Event::StepEnded {
             work: w(),
@@ -259,6 +265,7 @@ mod tests {
             removed: Vec::new(),
             commits: Vec::new(),
             conflicts: Vec::new(),
+            reviews: Vec::new(),
             pull_requests: Vec::new(),
             usage: usage(tokens),
         };
@@ -274,6 +281,8 @@ mod tests {
                     earlier: None,
                     repositories: Vec::new(),
                     toolchains: Vec::new(),
+                    child_flows: Vec::new(),
+                    parent: None,
                 },
             ),
             (at + 5, start(0, StartReason::FirstRun)),
@@ -334,6 +343,68 @@ mod tests {
         assert_eq!(session.usage.context_at_start, Some(3));
     }
 
+    // w1 lists two child works of the flow `build` in one session of 1000 tokens, and w2 and w3 walk them
+    fn family(tokens: [[Option<u64>; 3]; 2]) -> Vec<(u64, Event)> {
+        let entry = crate::event::ListedWork {
+            request: "Build it.".into(),
+            repositories: Vec::new(),
+        };
+        let lists = Verdict::ChildWorks {
+            children: vec![entry; 2],
+        };
+        let mut records = work("w1", 0, [None, Some(1000), None]);
+        // its filing, the one start and the end of its session
+        records.drain(5..);
+        records.drain(2..4);
+        if let Event::WorkFiled { flow, .. } = &mut records[0].1 {
+            *flow = "flow audit\nrounds 1\nsession Audit class=strong children=build\n".into();
+        }
+        if let Event::StepEnded { verdict, .. } = &mut records[2].1 {
+            *verdict = lists;
+        }
+        for (id, tokens) in ["w2", "w3"].into_iter().zip(tokens) {
+            let mut child = work(id, 100, tokens);
+            if let Event::WorkFiled { parent, .. } = &mut child[0].1 {
+                *parent = Some("w1".into());
+            }
+            records.extend(child);
+        }
+        records.push((200, Event::ChildrenEnded { work: "w1".into() }));
+        records
+    }
+
+    #[test]
+    fn a_parent_shows_the_known_tokens_of_its_child_works_with_its_own_in_a_number_apart() {
+        let known = [Some(30), Some(50), Some(70)];
+        let state = fold(&family([known, [None, Some(5), Some(7)]]));
+        assert_eq!(state.fault, None);
+        let with_children = |id: &str| state.tokens_with_children(state.work(id).unwrap());
+        assert_eq!(with_children("w1"), Some(1000 + 150 + 12));
+        assert_eq!(state.works[0].usage(0).tokens, 1000);
+        assert_eq!([with_children("w2"), with_children("w3")], [None, None]);
+
+        let most = [Some(u64::MAX), None, None];
+        let state = fold(&family([most, known]));
+        assert_eq!(state.tokens_with_children(&state.works[0]), Some(u64::MAX));
+    }
+
+    #[test]
+    fn a_parent_counts_in_the_usual_cost_with_its_own_sessions_and_a_child_work_for_its_own_flow() {
+        let known = [Some(30), Some(50), Some(70)];
+        let mut records = family([known, known]);
+        records.extend(work("w4", 300, known));
+        let state = fold(&records);
+        assert_eq!(state.fault, None);
+        assert_eq!(state.usual_cost("shop", "claude-code", "audit"), (1, None));
+        let (works, cost) = state.usual_cost("shop", "claude-code", "build");
+        let tokens = Spread {
+            median: 150,
+            min: 150,
+            max: 150,
+        };
+        assert_eq!((works, cost.unwrap().tokens), (3, Some(tokens)));
+    }
+
     #[test]
     fn a_session_started_after_a_limit_counts_among_the_repeated_ones() {
         let mut records = work("w1", 100, [Some(30), Some(50), Some(70)]);
@@ -372,13 +443,28 @@ mod tests {
             },
             files: Vec::new(),
             removed: Vec::new(),
-            // Build commits in api alone: web keeps its start commit and gets no pull request
+            // Build commits in api alone: docs keeps its start commit and web takes in the moved base, so neither gets a
+            // pull request
             commits: match step {
-                0 => vec![recorded("api", "built"), recorded("web", "base")],
+                0 => vec![
+                    recorded("api", "built"),
+                    recorded("docs", "base"),
+                    recorded("web", "moved"),
+                ],
                 _ => Vec::new(),
             },
             conflicts: Vec::new(),
-            pull_requests: Vec::new(),
+            reviews: Vec::new(),
+            pull_requests: match (step, passed) {
+                (1, true) => vec![RecordedPullRequest {
+                    repository: "api".into(),
+                    number: 7,
+                    url: "https://hosting/api/pull/7".into(),
+                    merged: false,
+                    green: None,
+                }],
+                _ => Vec::new(),
+            },
             usage: None,
         };
         let consent = |passed| Event::ConsentGiven {
@@ -386,6 +472,7 @@ mod tests {
             step: 3,
             passed,
             remark: None,
+            struck: Vec::new(),
         };
         let merged = |events: Vec<Event>| {
             let mut records = vec![
@@ -400,6 +487,8 @@ mod tests {
                         earlier: None,
                         repositories: Vec::new(),
                         toolchains: Vec::new(),
+                        child_flows: Vec::new(),
+                        parent: None,
                     },
                 ),
                 (
@@ -408,7 +497,11 @@ mod tests {
                         work: "w1".into(),
                         step: 0,
                         reason: StartReason::FirstRun,
-                        starts: vec![recorded("api", "base"), recorded("web", "base")],
+                        starts: ["api", "docs", "web"]
+                            .map(|name| recorded(name, "base"))
+                            .into(),
+                        merged: Vec::new(),
+                        heads: Vec::new(),
                     },
                 ),
             ];
@@ -609,6 +702,7 @@ mod tests {
             work: "w3".into(),
             flow: plain.clone(),
             at: 1,
+            child_flows: Vec::new(),
         };
         moved.push((350, change));
         moved.extend(review);

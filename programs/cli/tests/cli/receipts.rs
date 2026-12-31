@@ -5,7 +5,8 @@ use std::process::Stdio;
 use std::thread;
 
 use contracts::{
-    CLIENT, Reply, RepositorySetting, Request, RequestRefusal, Response, SentFile, SentRequest,
+    CLIENT, Reply, RepositoryChoice, RepositorySetting, Request, RequestRefusal, Response,
+    SentFile, SentRequest,
 };
 use serde_json::{Value, json};
 
@@ -55,6 +56,7 @@ fn consent() -> Request {
         passed: true,
         remark: None,
         attachments: Vec::new(),
+        strike: None,
     }
 }
 
@@ -174,10 +176,15 @@ fn a_command_sent_twice_is_carried_out_once_and_answered_with_its_receipt_then()
     if let Request::Consent { passed, .. } = &mut changed {
         *passed = false;
     }
+    let mut struck = consent();
+    if let Request::Consent { strike, .. } = &mut struck {
+        *strike = Some(vec![1]);
+    }
     for (identity, request, kept) in [
         (ONE, filing("Add price alarms."), "file-work w1"),
         (ONE, consent(), "file-work w1"),
         (OTHER, changed, "consent w1"),
+        (OTHER, struck, "consent w1"),
     ] {
         let failure = refusal(factory.send(under(identity, request)));
         assert_eq!(failure.code, "identity-reused");
@@ -195,6 +202,66 @@ fn a_command_sent_twice_is_carried_out_once_and_answered_with_its_receipt_then()
     assert_eq!(shown["target"], Value::Null);
     let skill = factory.path("data/factory/workspace/skills/review/SKILL.md");
     assert_eq!(read(&skill), "one");
+}
+
+#[test]
+fn a_new_order_and_a_given_repository_have_receipts_and_a_second_copy_of_each_changes_nothing() {
+    let factory = Factory::start("receipts-repositories");
+    set_up(&factory);
+    let adding = ["project", "repository", "bookshop", "--base", "main"];
+    factory.ok(&[&adding[..], &["web=github:owner/web"]].concat());
+    let stand_in = &factory.stand_in;
+    stand_in.then("Build", question("Which price?", "the lowest"));
+    let mut filing = filing("Add price alerts.");
+    if let Request::FileWork { repositories, .. } = &mut filing {
+        repositories.push(RepositoryChoice {
+            name: "api".into(),
+            writable: true,
+            base: None,
+        });
+    }
+    factory.exchange(filing);
+    show_until(&factory, "waiting for the owner's answer at Build");
+    let order = Request::SetRepositoryOrder {
+        project: "bookshop".into(),
+        repositories: vec!["web".into(), "api".into()],
+    };
+    let given = Request::GiveRepository {
+        work: "w1".into(),
+        repository: "web".into(),
+        writable: false,
+    };
+    for (identity, request, command, target, precondition, event) in [
+        (
+            ONE,
+            order,
+            "set-repository-order",
+            "bookshop",
+            "",
+            "project-set",
+        ),
+        (
+            OTHER,
+            given,
+            "give-repository",
+            "w1",
+            "waiting-answer Build 1",
+            "repository-given",
+        ),
+    ] {
+        let send = || factory.send(under(identity, request.clone()));
+        assert_eq!(send(), Response::Ok(Reply::Done));
+        assert_eq!(last_events(&factory), ["command-received", event]);
+        let before = log(&factory);
+        let (shown, ..) = receipt(send());
+        assert_eq!(
+            shown,
+            json!({"reply": "receipt", "identity": identity, "authority": "owner", "command": command,
+                "target": target, "precondition": precondition, "state": "completed",
+                "retry_safe": false, "failure": null})
+        );
+        assert_eq!(log(&factory), before);
+    }
 }
 
 #[test]
@@ -407,7 +474,7 @@ fn a_command_whose_identity_the_engine_called_unknown_is_refused_when_it_arrives
 #[test]
 fn each_command_that_changes_the_store_needs_an_identity_and_a_time_and_no_other_request_takes_one()
 {
-    const CHANGES: [&str; 30] = [
+    const CHANGES: [&str; 32] = [
         "add-flow",
         "add-harness",
         "add-project",
@@ -421,6 +488,7 @@ fn each_command_that_changes_the_store_needs_an_identity_and_a_time_and_no_other
         "consent",
         "end",
         "file-work",
+        "give-repository",
         "pass",
         "remark",
         "remove-standing-answer",
@@ -436,6 +504,7 @@ fn each_command_that_changes_the_store_needs_an_identity_and_a_time_and_no_other
         "set-instructions",
         "set-owner-default-flow",
         "set-repository",
+        "set-repository-order",
         "set-toolchains",
         "suspend",
     ];
@@ -445,12 +514,15 @@ fn each_command_that_changes_the_store_needs_an_identity_and_a_time_and_no_other
     let hello = CLIENT.hello("factory", env!("CARGO_PKG_VERSION"));
     let hello = serde_json::to_string(&hello).unwrap();
     let time = "2026-12-01T10:15:00Z";
-    let examples = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../crates/contracts/examples/client/23.0/valid"
-    );
+    let major = CLIENT.protocol.major;
+    // a minor without a new request has none of them
+    let examples = (0..=CLIENT.protocol.max).filter_map(|minor| {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let examples = "../../crates/contracts/examples/client";
+        fs::read_dir(format!("{root}/{examples}/{major}.{minor}/valid")).ok()
+    });
     let mut met = Vec::new();
-    for file in fs::read_dir(examples).unwrap() {
+    for file in examples.flatten() {
         let file = file.unwrap().path();
         let name = file.file_name().unwrap().to_str().unwrap();
         if !name.starts_with("Request.") {

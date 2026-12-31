@@ -8,11 +8,11 @@ use std::time::Duration;
 use contracts::{CLIENT, Request};
 use serde_json::{Value, json};
 
-use crate::executor::show_until;
+use crate::executor::{show_until, show_work_until};
 use crate::hold::{cut, no_login, seconds_ahead};
 use crate::receipts::kept;
 use crate::session_limit::SOLO;
-use crate::support::{Factory, Run, file, identified, not_passed, passed, question};
+use crate::support::{Factory, Run, file, identified, listed, not_passed, passed, question};
 
 const QUICK_FLOW: &str = "flow quick
 rounds 3
@@ -547,4 +547,55 @@ fn ending_a_running_work_stops_its_session_and_end_wait_returns_after_the_cleanu
             && shown.ends_with(" s, tokens unknown\n"),
         "{shown}"
     );
+}
+
+#[test]
+fn the_waiting_end_of_a_parent_returns_behind_the_cleanup_of_every_child_work() {
+    let factory = Factory::start("wait-end-of-parent");
+    set_up(&factory);
+    for (name, step) in [
+        ("mend", "session Build class=standard"),
+        ("listing", "session Audit class=strong children=mend"),
+    ] {
+        factory.write(name, &format!("flow {name}\nrounds 1\n{step}\n"));
+        factory.ok(&["flow", "add", name]);
+    }
+    let stand_in = &factory.stand_in;
+    let requests = ["Fix the list.", "Fix the page."];
+    stand_in
+        .of("w1")
+        .then("Audit", listed(&requests, Vec::new()));
+    let [first, second] = ["w2", "w3"].map(|work| stand_in.of(work));
+    first.then("Build", question("Which list?", "the long one"));
+    second.hold();
+    let filing = ["work", "file", "bookshop", "--flow", "listing"];
+    factory.ok(&[&filing[..], &["--harness", "stand-in", "Audit it."]].concat());
+    let asks = "status: waiting for the owner's answer at Build\n";
+    show_work_until(&factory, "w2", asks);
+    first.hold();
+    let mut answers = factory.begin(&["answer", "w2", "The long one.", "--wait"]);
+    answers.accepted();
+    show_work_until(&factory, "w2", "status: running Build");
+    show_work_until(&factory, "w3", "status: running Build");
+
+    factory.note("The owner ends the parent while both of its child works run, and waits until all is cleaned up.");
+    stand_in.hold_cleanups(true);
+    let mut ends = factory.begin(&["work", "end", "w1", "--wait"]);
+    assert_eq!(ends.accepted(), "ended w1\n");
+    let run = answers.finish(&factory);
+    assert_eq!(run.status, 13, "{}{}", run.stdout, run.stderr);
+    for work in ["w2", "w3"] {
+        assert_eq!(stand_in.cancelled(work), Some(true), "{work}");
+        assert!(stand_in.stopped(work), "{work}");
+    }
+    // the cleanups of both run, and the parent has had none
+    let shown = factory.ok(&["work", "show", "w1"]);
+    assert!(shown.contains("status: ended by the owner"), "{shown}");
+    assert_eq!(stand_in.cleaned_up().len(), 2);
+    stand_in.hold_cleanups(false);
+    let run = ends.finish(&factory);
+    assert_eq!(run.status, 0, "{}{}", run.stdout, run.stderr);
+    let cleaned = stand_in.cleaned_up();
+    assert_eq!(cleaned[2..], ["w1"], "its own is the last");
+    assert_eq!(stand_in.faults(), [""; 0]);
 }

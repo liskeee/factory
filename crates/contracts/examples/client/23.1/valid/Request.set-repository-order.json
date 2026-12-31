@@ -1,0 +1,1 @@
+{"command": "set-repository-order", "project": "bookshop", "repositories": ["web", "api"]}

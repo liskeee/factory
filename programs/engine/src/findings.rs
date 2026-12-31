@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use contracts::{escaped, utc};
-use domain::{Entry, State, Work, work_number};
+use domain::{State, Work, work_number};
 use workflow::{HeldWork, Machine, Published};
 
 use crate::core::failure;
@@ -128,7 +128,10 @@ fn published(state: &State, address: &str, until: &str, found: Published) -> Vec
                 "{repository} has the branch {branch} of {id}, a work the restored store does not know"
             ));
         };
-        (!knows(work, &tip)).then(|| {
+        // a collected child work may have ended with the commit that the work is still to take
+        let mut children = state.children(&id);
+        let known = knows(work, &tip) || children.any(|child| knows(child, &tip));
+        (!known).then(|| {
             format!("{repository} has the branch {branch} at {tip}, a commit the restored store does not know")
         })
     };
@@ -163,12 +166,9 @@ fn records(work: &Work, address: &str, number: u64) -> bool {
 
 // whether the store has the commit as one of the work, in whichever repository, since that may have a new address
 fn knows(work: &Work, commit: &str) -> bool {
-    let steps = work.history.iter().filter_map(|entry| match entry {
-        Entry::Step(run) => Some(&run.commits),
-        _ => None,
-    });
+    let mut recorded = work.recorded_commits();
     work.starts.values().any(|known| known == commit)
-        || steps.flatten().any(|known| known.commit == commit)
+        || recorded.any(|known| known.commit == commit)
 }
 
 #[cfg(test)]
@@ -180,7 +180,7 @@ mod tests {
         Event, ProjectData, ProjectRepository, RecordedCommit, RecordedPullRequest, StartReason,
         Verdict, WorkRepository,
     };
-    use workflow::{HostingError, PublishedPullRequest, StepEnd, StepRequest, Stopper};
+    use workflow::{HostingError, Learned, PublishedPullRequest, StepEnd, StepRequest, Stopper};
 
     use super::*;
 
@@ -204,6 +204,8 @@ mod tests {
                 base: "main".into(),
             }],
             toolchains: Vec::new(),
+            child_flows: Vec::new(),
+            parent: None,
         }
         };
         let commits = |commit: &str| {
@@ -218,6 +220,7 @@ mod tests {
             removed: Vec::new(),
             commits: commits(commit),
             conflicts: Vec::new(),
+            reviews: Vec::new(),
             pull_requests,
             usage: None,
         };
@@ -235,11 +238,14 @@ mod tests {
             step: 0,
             reason: StartReason::FirstRun,
             starts: commits("a"),
+            merged: Vec::new(),
+            heads: Vec::new(),
         };
         let opened = RecordedPullRequest {
             repository: "api".into(),
             number: 1,
             url: "https://hosting/1".into(),
+            merged: false,
             green: None,
         };
         let restored = Event::Restored {
@@ -291,7 +297,7 @@ mod tests {
         fn run_step(
             &self,
             _: StepRequest,
-            _: &mut dyn FnMut(&[RecordedCommit]) -> Result<StepRequest, String>,
+            _: &mut dyn FnMut(&Learned) -> Result<StepRequest, String>,
         ) -> Result<StepEnd, String> {
             Err("this machine runs nothing".into())
         }
@@ -453,6 +459,84 @@ mod tests {
                 "owner/api has the branch factory/main/w2 at a, a commit the restored store does not know",
                 "owner/api has the pull request https://hosting/2 from factory/main/w1, which the restored store does not know",
                 "owner/api has the pull request https://hosting/1 from factory/main/w2, which the restored store does not know",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_commit_that_a_work_collected_from_a_child_work_is_no_finding() {
+        let filed = |work: &str, flow: &str, more: &str| {
+            format!(
+                r#"{{"event":"work-filed","work":"{work}","project":"bookshop","flow":"{flow}","harness":"stand-in","checking_harness":null,"earlier":null,"repositories":[{{"name":"api","writable":true,"address":"{API}","base":"main"}}],"toolchains":[]{more}}}"#
+            )
+        };
+        let commits = |commit: &str| format!(r#"[{{"repository":"api","commit":"{commit}"}}]"#);
+        let ended = |work: &str, verdict: &str, commit: &str| {
+            format!(
+                r#"{{"event":"step-ended","work":"{work}","step":0,"verdict":{verdict},"files":[],"commits":{}}}"#,
+                commits(commit)
+            )
+        };
+        let took = |child: &str, commit: &str| {
+            format!(
+                r#"{{"event":"child-collected","work":"w1","child":"{child}","commits":{}}}"#,
+                commits(commit)
+            )
+        };
+        let cut = "flow cut\\nrounds 1\\nsession Cut class=fast\\n";
+        let child = |work: &str| filed(work, cut, r#","parent":"w1""#);
+        let lists =
+            r#"{"verdict":"child-works","children":[{"request":"One."},{"request":"Two."}]}"#;
+        let passed = r#"{"verdict":"passed","report":null}"#;
+        let events = [
+            r#"{"event":"project-set","project":"bookshop","repositories":[],"forbidden":[],"toolchains":[],"host_tools":[],"harness":null,"checking_harness":null,"default_flow":null}"#.into(),
+            filed(
+                "w1",
+                "flow audit\\nrounds 1\\nsession Audit class=fast collected=cut\\n",
+                &format!(r#","child_flows":["{cut}"]"#),
+            ),
+            ended("w1", lists, "a"),
+            child("w2"),
+            ended("w2", passed, "b"),
+            took("w2", "b"),
+            child("w3"),
+            ended("w3", passed, "c"),
+            took("w3", "c"),
+        ];
+        let events = events.map(|event| serde_json::from_str::<Event>(&event).unwrap());
+        let events = events.map(|event| (1, event));
+        let state = folded(&events);
+        assert_eq!(state.fault, None);
+        let branches = |work: &str, tips: &[&str]| {
+            let named = tips.iter();
+            let named = named.map(|tip| (format!("factory/main/{work}"), tip.to_string()));
+            named.collect::<Vec<_>>()
+        };
+        let found = Published {
+            branches: [
+                branches("w1", &["a", "b", "c", "d"]),
+                // where a collected child work started
+                branches("w3", &["b"]),
+            ]
+            .concat(),
+            pull_requests: Vec::new(),
+        };
+        assert_eq!(
+            published(&state, API, &utc(20), found),
+            [
+                "owner/api has the branch factory/main/w1 at d, a commit the restored store does not know"
+            ]
+        );
+        // a backup that holds the end of a child work and not yet its collection has the commit with the child work
+        let state = folded(&events[..5]);
+        let found = Published {
+            branches: branches("w1", &["b", "c"]),
+            pull_requests: Vec::new(),
+        };
+        assert_eq!(
+            published(&state, API, &utc(20), found),
+            [
+                "owner/api has the branch factory/main/w1 at c, a commit the restored store does not know"
             ]
         );
     }

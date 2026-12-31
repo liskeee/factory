@@ -1,0 +1,1 @@
+{"ok": {"reply": "works", "works": [{"work": "w1", "project": "bookshop", "flow": "audit", "harness": "claude-code", "status": {"state": "waiting-for-children", "step": "Audit"}}, {"work": "w2", "project": "bookshop", "flow": "fix", "harness": "claude-code", "parent": "w1", "status": {"state": "running", "step": "Build"}}]}}

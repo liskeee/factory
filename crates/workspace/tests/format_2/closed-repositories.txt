@@ -1,0 +1,28 @@
+- w9 visits: { "Build": 3, "Review": 2, "open-pull-request": 2, "wait-for-checks": 1, "wait-for-merge": 2, },
+- w9 sessions: [ 1767242720, 1767244820, 1767252200, 1767252320, 1767252500, 1767252620, 1767252980, ],
+- w9 pull_requests: { "api": RecordedPullRequest { repository: "api", number: 9, url: "https://github.com/example/api/pull/9", green: Some( true, ), }, "web": RecordedPullRequest { repository: "web", number: 4, url: "https://github.com/example/web/pull/4", }, },
+- w9 status: Ready { step: 2, },
+- w9 last_at: 1767253100,
+- w9 last_record: 184,
+- w9 ready_at: 1767253100,
+- w9 ready_record: 184,
+- record: 190,
+- at: 1767253460,
++ w9 Step( StepRun { step: "wait-for-merge", visit: 2, verdict: NotPassed { report: "factory/reviews/api.md", }, files: [ "factory/reviews/api.md", ], reviews: [ RecordedReview { repository: "api", review: 4120, }, ], record: 191, }, )
++ w9 Stop { step: "wait-for-merge", reason: NoWayBack, }
++ w9 Command { command: Back, step: "wait-for-merge", description: "to Build", }
++ w9 Remark { file: "factory/remarks/1.md", }
++ w9 Step( StepRun { step: "Build", visit: 4, verdict: Passed { }, record: 194, session: Some( Session { harness: "kilo", class: "standard", reason: OwnerCommand, seconds: 60, ended: 1767253700, usage: Usage { }, }, ), }, )
++ w9 Step( StepRun { step: "open-pull-request", visit: 3, verdict: Passed { }, files: [ "factory/pull-requests.md", ], record: 195, }, )
++ w9 Step( StepRun { step: "wait-for-merge", visit: 3, verdict: Passed { }, record: 196, }, )
++ w9 visits: { "Build": 4, "Review": 2, "open-pull-request": 3, "wait-for-checks": 1, "wait-for-merge": 3, },
++ w9 sessions: [ 1767242720, 1767244820, 1767252200, 1767252320, 1767252500, 1767252620, 1767252980, 1767253640, ],
++ w9 pull_requests: { "api": RecordedPullRequest { repository: "api", number: 9, url: "https://github.com/example/api/pull/9", merged: true, green: Some( true, ), }, "web": RecordedPullRequest { repository: "web", number: 4, url: "https://github.com/example/web/pull/4", merged: true, }, },
++ w9 closed: { "api": Some( "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", ), "web": Some( "ffffffffffffffffffffffffffffffffffffffff", ), },
++ w9 status: Ended { },
++ w9 last_at: 1767253820,
++ w9 last_record: 196,
++ w9 ready_at: 1767253820,
++ w9 ready_record: 196,
++ record: 196,
++ at: 1767253820,

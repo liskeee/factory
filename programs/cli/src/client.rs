@@ -344,11 +344,15 @@ mod tests {
 
     #[test]
     fn the_requests_that_show_something_are_the_views_and_no_other_is() {
-        let examples = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../crates/contracts/examples/client/23.0/valid"
-        );
-        for file in fs::read_dir(examples).unwrap() {
+        let major = CLIENT.protocol.major;
+        // a minor without a new request has none of them
+        let examples = (0..=CLIENT.protocol.max).filter_map(|minor| {
+            let root = env!("CARGO_MANIFEST_DIR");
+            let examples = "../../crates/contracts/examples/client";
+            fs::read_dir(format!("{root}/{examples}/{major}.{minor}/valid")).ok()
+        });
+        let mut met = 0;
+        for file in examples.flatten() {
             let file = file.unwrap().path();
             let name = file.file_name().unwrap().to_str().unwrap();
             if !name.starts_with("Request.") {
@@ -369,7 +373,9 @@ mod tests {
                 .contains(&command);
             let request = serde_json::from_slice(&example).unwrap();
             assert_eq!(changes_nothing(&request), view, "{command}");
+            met += 1;
         }
+        assert_ne!(met, 0, "no example of a request was found");
     }
 
     #[test]

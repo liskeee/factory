@@ -5,20 +5,20 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 
 pub use client::{
-    Asked, ClassEntry, ClassView, ConsentView, ContextSpread, CostView, EngineView, EntryView,
-    ExecutorSession, ExecutorView, FileView, FlowView, HarnessView, HeldHarness,
-    InterruptedSession, Keep, LimitWindowView, LimitsView, OutcomeView, PendingDecision,
-    ProjectRepositoryView, PullRequestView, ReadinessCheck, ReceiptView, Reply, ReportView,
-    RepositoryChoice, RepositorySetting, Request, RequestRefusal, Response, RunningSessionView,
-    SentRequest, SessionView, SkillView, Spread, StandingAnswerView, StatusView, TokensSpread,
-    UsageView, WorkLine, WorkRepositoryView,
+    Asked, ChildView, ClassEntry, ClassView, ConsentView, ContextSpread, CostView, EngineView,
+    EntryView, ExecutorSession, ExecutorView, FileView, FlowView, HarnessView, HeldHarness,
+    InterruptedSession, Keep, LimitWindowView, LimitsView, ListedWorkView, OutcomeView,
+    PendingDecision, ProjectRepositoryView, PullRequestView, ReadinessCheck, ReceiptView, Reply,
+    ReportView, RepositoryChoice, RepositorySetting, Request, RequestRefusal, Response,
+    RunningSessionView, SentRequest, SessionView, SkillView, Spread, StandingAnswerView,
+    StatusView, TokensSpread, UsageView, WorkLine, WorkRepositoryView,
 };
 
 // The types of the opening, a failure and a commit serve both contracts and come from the document of the other one. The
 // words stay text: the document holds them where they come in, and a test of the engine those that go out.
 mod client {
     typify::import_types!(
-        schema = "schemas/client/23.0.json",
+        schema = "schemas/client/23.1.json",
         derives = [PartialEq, Eq],
         replace = {
             Bytes = crate::Bytes,
@@ -59,6 +59,7 @@ impl Request {
         match self {
             Request::AddProject { .. }
             | Request::SetRepository { .. }
+            | Request::SetRepositoryOrder { .. }
             | Request::SetForbidden { .. }
             | Request::SetToolchains { .. }
             | Request::SetHostTools { .. }
@@ -79,6 +80,7 @@ impl Request {
             | Request::Pass { .. }
             | Request::End { .. }
             | Request::ChangeFlow { .. }
+            | Request::GiveRepository { .. }
             | Request::ChangeHarness { .. }
             | Request::AddHarness { .. }
             | Request::ResumeHarness { .. }

@@ -4,11 +4,12 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+use crate::children;
 use crate::executor::{
     COMMITTED, ONE_PULL_REQUEST, PASSED, program, scene_of, set_up, show_work_until, wait_for_file,
 };
 use crate::session_limit;
-use crate::store::{ENGINE_CHANNEL, STORE, at_next, signal};
+use crate::store::{ENGINE_CHANNEL, STORE, at_next, of_format_1, signal};
 use crate::support::{Factory, identified, read};
 
 const COPY: &str = "data/copy";
@@ -162,6 +163,8 @@ cd "$(repository api)"
     assert!(file("quick", &["--wait"]).contains(consent));
     factory.kill("factory-engine");
     factory.kill("factory-executor");
+    // the backup is one of the engine before this one
+    of_format_1(&factory, COPY);
     let marker = r#"{"at":1798005300,"file":"/backups/factory.tar"}"#;
     restore(&factory, marker);
     // a request that was on its way as the engine was killed is written down by then
@@ -231,6 +234,13 @@ cd "$(repository api)"
     factory.kill("factory-engine");
     factory.start_again("factory-engine");
     assert_eq!(log(&factory), before);
+    let raises = ["log", "--format=%s", "--", "format"];
+    let raises = factory.git(STORE, &raises);
+    let raise = raises.lines().next().unwrap();
+    assert!(
+        raise.ends_with(": the store was restored from a backup"),
+        "{raises}"
+    );
     let [restored] = &restores(&factory)[..] else {
         panic!("not one restore in the log");
     };
@@ -305,6 +315,7 @@ fn an_engine_killed_before_it_removed_the_marker_records_the_restore_once() {
     factory.ok(&filing);
     back_up(&factory);
     factory.kill("factory-engine");
+    of_format_1(&factory, COPY);
     restore(&factory, r#"{"at":1798005300,"file":"/backups/1.tar"}"#);
 
     factory.note("The engine is killed once the restore is recorded, and starts again.");
@@ -517,7 +528,7 @@ git commit --quiet --message mail
     factory.note("The sessions of w1 and w3 start from the recorded commit and are told of nothing that was left. That of w2 gets what the one that asked left.");
     factory.ok(&host_tools("sh"));
     let answer = |work| ["answer", work, "By SMS.", "--wait"];
-    let told = "are as the session that asked left them, with its unfinished work.\n";
+    let told = "that the session which asked could write to are as it left them, with its unfinished work.\n";
     for (work, command, found, holds, left) in [
         ("w1", answer("w1"), "base\n", "Answer: By SMS.\n", false),
         (
@@ -758,4 +769,201 @@ fn an_engine_takes_no_other_store_for_the_restored_one() {
     signal(engine, "-CONT");
     refused(started);
     assert!(!log.exists(), "the empty store is no restored one");
+}
+
+const RESTORED: &str = r#"{"at":1798005300,"file":"/backups/factory.tar"}"#;
+
+#[test]
+fn a_restored_child_work_waits_for_the_owner_and_its_parent_only_for_the_child_work() {
+    let Some(mut factory) = Factory::start_processes("parent-restored-waiting") else {
+        return;
+    };
+    set_up(&factory);
+    children::add_flows(&factory);
+    scene_of(&factory, "w1", 1, children::LISTS);
+    scene_of(&factory, "w1", 2, PASSED);
+    let runs = "touch \"$scenes/runs\"\nread -r -t 60 _\n";
+    scene_of(&factory, "w2", 1, runs);
+    let commits = format!("{}{PASSED}", children::COMMITS);
+    scene_of(&factory, "w2", 2, &commits);
+    scene_of(&factory, "w3", 1, &commits);
+
+    factory.note(
+        "The backup is made while the parent waits for the session of its first child work, and restored where the machine holds no files of works.",
+    );
+    // it writes to web too, and commits nothing there
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "collecting"];
+    filing.extend(["--harness", "stand-in", "Audit it."]);
+    factory.ok(&filing);
+    wait_for_file(&factory, "w2/runs");
+    back_up(&factory);
+    factory.kill("factory-engine");
+    factory.kill("factory-executor");
+    restore(&factory, RESTORED);
+    fs::remove_dir_all(factory.path("state/factory/works")).unwrap();
+    next_second();
+    factory.start_again("factory-executor");
+    factory.start_again("factory-engine");
+
+    factory.note("The owner is asked once, for the child work, and its parent waits on.");
+    let stopped = "status: stopped at Build: the step was in progress in the restored backup\n";
+    let shown = factory.ok(&["work", "show", "w2"]);
+    assert!(shown.contains(stopped), "{shown}");
+    let shown = factory.ok(&["work", "show", "w1"]);
+    assert!(shown.contains(children::WAITS), "{shown}");
+    let pending = factory.ok(&["pending"]);
+    assert!(pending.contains("factory work retry w2"), "{pending}");
+    assert!(!pending.contains("w1"), "{pending}");
+
+    factory.note("The retry of the child work leads all to their ends. The second one starts from the commit of the first, which the parent holds, though its files have nothing of web.");
+    factory.exits(0, &["work", "retry", "w2", "--wait"]);
+    let ended = show_work_until(&factory, "w1", "status: ended\n");
+    assert!(ended.contains("  Report visit 1: passed"), "{ended}");
+    assert!(!ended.contains("Audit visit 2"), "{ended}");
+    assert_eq!(children::works(&factory), ["w1", "w2", "w3"]);
+    let history = read(&factory.path("scenes/w3/1.api"));
+    assert_eq!(history, "fix of w2\nbase\n");
+}
+
+#[test]
+fn a_restored_child_work_goes_on_from_its_commit_which_its_parent_has_since_collected() {
+    let Some(mut factory) = Factory::start_processes("child-restored-collected") else {
+        return;
+    };
+    set_up(&factory);
+    for (name, steps) in [
+        (
+            "patch",
+            "session Build class=standard\nsession Check class=fast\n",
+        ),
+        (
+            "patching",
+            "session Audit class=strong collected=patch\nsession Report class=fast\n",
+        ),
+    ] {
+        factory.write(name, &format!("flow {name}\nrounds 1\n{steps}"));
+        factory.ok(&["flow", "add", name]);
+    }
+    let lists = r#"printf '%s' '{"verdict":"child-works","children":[{"request":"Fix the alert."}]}' > "$result""#;
+    scene_of(&factory, "w1", 1, lists);
+    let runs = "touch \"$scenes/$session.runs\"\nread -r -t 60 _\n";
+    scene_of(&factory, "w1", 2, runs);
+    scene_of(&factory, "w1", 3, PASSED);
+    let commits = format!("{}{PASSED}", children::COMMITS);
+    scene_of(&factory, "w2", 1, &commits);
+    let waits = "touch \"$scenes/2.runs\"\nwhile [ ! -e \"$scenes/2.go\" ]; do sleep 0.05; done\n";
+    scene_of(&factory, "w2", 2, &format!("{waits}{PASSED}"));
+    let looks = "git -C \"$(repository api)\" log --format=%s > \"$scenes/3.api\"\n";
+    scene_of(&factory, "w2", 3, &format!("{looks}{PASSED}"));
+
+    factory.note("The backup holds a child work at its second step, with the commit of the first.");
+    children::file_work(&factory, "patching");
+    wait_for_file(&factory, "w2/2.runs");
+    let commit = children::recorded(&factory.ok(&["work", "show", "w2"])).to_string();
+    back_up(&factory);
+
+    factory.note("After it the child work ends, its parent takes the commit, and its files go.");
+    factory.write("scenes/w2/2.go", "");
+    wait_for_file(&factory, "w1/2.runs");
+    assert_eq!(children::handed_over(&factory, "w1"), commit);
+    wait_until_gone(&factory, "w2");
+    factory.kill("factory-engine");
+    factory.kill("factory-executor");
+    restore(&factory, RESTORED);
+    next_second();
+    factory.start_again("factory-executor");
+    factory.start_again("factory-engine");
+
+    factory.note("Its retry goes on from the commit, which only the files of its parent hold.");
+    factory.exits(0, &["work", "retry", "w2", "--wait"]);
+    let history = read(&factory.path("scenes/w2/3.api"));
+    assert_eq!(history, "fix of w2\nbase\n");
+    let ended = show_work_until(&factory, "w1", "status: ended\n");
+    assert_eq!(children::recorded(&ended), commit);
+}
+
+// waits until the executor has removed the files of the work
+fn wait_until_gone(factory: &Factory, work: &str) {
+    let files = factory.path(&children::files_of(work));
+    let gone = (0..500).any(|_| {
+        thread::sleep(Duration::from_millis(20));
+        !files.exists()
+    });
+    assert!(gone, "the files of {work} stay");
+}
+
+#[test]
+fn a_parent_restored_between_two_child_works_files_nothing_before_its_retry_which_makes_no_new_list()
+ {
+    let Some(mut factory) = Factory::start_processes("parent-restored-between") else {
+        return;
+    };
+    set_up(&factory);
+    children::add_flows(&factory);
+    scene_of(&factory, "w1", 1, children::LISTS);
+    let looks = "git -C \"$(repository api)\" log --format=%s > \"$scenes/2.api\"\n";
+    scene_of(&factory, "w1", 2, &format!("{looks}{PASSED}"));
+    for work in ["w2", "w4"] {
+        let commits = format!("{}{PASSED}", children::COMMITS);
+        scene_of(&factory, work, 1, &commits);
+    }
+    let runs = "touch \"$scenes/runs\"\nread -r -t 60 _\n";
+    scene_of(&factory, "w3", 1, runs);
+
+    factory.note(
+        "The backup holds the end of the first child work and not that its parent took the commit.",
+    );
+    children::refuse(&factory, "collect w2");
+    children::file_work(&factory, "collecting");
+    show_work_until(&factory, "w1", "status: waiting for an executor at Audit: ");
+    let shown = factory.ok(&["work", "show", "w2"]);
+    let commit = children::recorded(&shown).to_string();
+    back_up(&factory);
+
+    factory.note("After it the parent takes the commit, the files of the child work go, and the second one starts.");
+    children::refuse(&factory, "nothing");
+    wait_for_file(&factory, "w3/runs");
+    assert_eq!(children::handed_over(&factory, "w1"), commit);
+    wait_until_gone(&factory, "w2");
+    factory.kill("factory-engine");
+    factory.kill("factory-executor");
+    restore(&factory, RESTORED);
+    next_second();
+    factory.start_again("factory-executor");
+    factory.start_again("factory-engine");
+
+    factory.note("The parent stops where it waited, and nothing goes on by itself.");
+    let waited = "stopped at Audit: the work waited for its child works in the restored backup\n";
+    let stopped = format!("status: {waited}takes: retry, end\n");
+    // time enough for a child work, had one been owed
+    thread::sleep(Duration::from_millis(300));
+    let shown = factory.ok(&["work", "show", "w1"]);
+    assert!(shown.contains(&stopped), "{shown}");
+    assert_ne!(children::recorded(&shown), commit);
+    assert_eq!(children::works(&factory), ["w1", "w2"]);
+    let pending = factory.ok(&["pending"]);
+    let told = format!("bookshop w1: {waited}");
+    assert!(pending.contains(&told), "{pending}");
+    for command in ["retry", "end"] {
+        let command = format!("factory work {command} w1");
+        assert!(pending.contains(&command), "{pending}");
+    }
+
+    factory.note("Its retry takes the commit from what the executor holds of the parent and files the second entry, under a number that the machine does not know.");
+    factory.ok(&["work", "retry", "w1"]);
+    let ended = show_work_until(&factory, "w1", "status: ended\n");
+    assert_eq!(children::works(&factory), ["w1", "w2", "w4"]);
+    let last = factory.ok(&["work", "show", "w4"]);
+    assert_eq!(children::recorded(&ended), children::recorded(&last));
+    let history = read(&factory.path("scenes/w1/2.api"));
+    assert_eq!(history, "fix of w4\nfix of w2\nbase\n");
+    let list = factory.ok(&["work", "read", "w1", "factory/children.md"]);
+    assert_eq!(
+        list,
+        "w2 finished: Fix the alert.\nw4 finished: Fix the mail.\n"
+    );
+    assert!(ended.contains(&format!("  {waited}")), "{ended}");
+    assert!(ended.contains("  Report visit 1: passed"), "{ended}");
+    assert!(ended.contains("; session fast, first, "), "{ended}");
+    assert!(!ended.contains("Audit visit 2"), "{ended}");
 }

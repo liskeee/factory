@@ -20,7 +20,7 @@ fn skill(factory: &Factory, directory: &str, files: &[(&str, &str)]) {
 }
 
 #[test]
-fn a_work_gets_the_skills_its_step_names_from_the_store_and_the_library_starts_with_three_flows() {
+fn a_work_gets_the_skills_its_step_names_from_the_store_and_the_library_starts_with_four_flows() {
     let factory = Factory::start("library");
     factory.ok(&[
         "project",
@@ -33,16 +33,20 @@ fn a_work_gets_the_skills_its_step_names_from_the_store_and_the_library_starts_w
     ]);
     factory.ok(&["project", "harness", "bookshop", "stand-in"]);
 
-    factory.note("The owner's library starts with the specification, build and fix flows.");
+    factory.note("The owner's library starts with the specification, build, fix and audit flows.");
     assert_eq!(
         factory.ok(&["flow", "list"]),
-        "build (owner)\nfix (owner)\nspecification (owner)\n"
+        "audit (owner)\nbuild (owner)\nfix (owner)\nspecification (owner)\n"
     );
     assert_eq!(
         factory.ok(&["flow", "show", "specification"]),
         "flow specification\nrounds 3\nsession Specification class=strong skill=specification skills=grilling\nconsent Approve back=Specification\n"
     );
-    refused(&factory, &["flow", "show", "audit"], "unknown-flow");
+    assert_eq!(
+        factory.ok(&["flow", "show", "audit"]),
+        "flow audit\nrounds 3\nsession Audit class=strong skill=audit children=fix\nconsent Approve back=Audit\n"
+    );
+    refused(&factory, &["flow", "show", "release"], "unknown-flow");
 
     factory.note("With no default flow anywhere a filing needs `--flow`.");
     refused(
@@ -50,14 +54,14 @@ fn a_work_gets_the_skills_its_step_names_from_the_store_and_the_library_starts_w
         &["work", "file", "bookshop", "Draft it."],
         "no-flow",
     );
-    refused(&factory, &["flow", "default", "audit"], "unknown-flow");
+    refused(&factory, &["flow", "default", "release"], "unknown-flow");
     assert_eq!(
         factory.ok(&["flow", "default", "specification"]),
         "set the default flow\n"
     );
     assert_eq!(
         factory.ok(&["flow", "list"]),
-        "build (owner)\nfix (owner)\nspecification (owner, default)\n"
+        "audit (owner)\nbuild (owner)\nfix (owner)\nspecification (owner, default)\n"
     );
 
     factory.note("A filing is refused for each skill its flow names and the store lacks.");
@@ -71,6 +75,20 @@ fn a_work_gets_the_skills_its_step_names_from_the_store_and_the_library_starts_w
             && missing.contains("step `Specification` names the skill `grilling`, which project `bookshop` does not know: add it with `factory skill add <directory>`"),
         "{missing}"
     );
+
+    factory.note("One by the audit flow is refused for those of its own step and for those of the fix flow, which its child works run. A flow of that name of the owner's own replaces it.");
+    let audit = ["work", "file", "bookshop", "Audit it.", "--flow", "audit"];
+    let missing = refused(&factory, &audit, "unknown-skill");
+    for step in [
+        "step `Audit` names the skill `audit`, which project `bookshop` does not know",
+        "step `Build` of flow `fix` names the skill `fix`, which project `bookshop` does not know",
+    ] {
+        assert!(missing.contains(step), "{step} in {missing}");
+    }
+    let own = "flow audit\nrounds 1\nsession Look class=fast\n";
+    factory.write("audit.flow", own);
+    factory.ok(&["flow", "add", "audit.flow"]);
+    assert_eq!(factory.ok(&["flow", "show", "audit"]), own);
 
     factory.note("The owner adds the skills: the owner's grilling and specification, and a specification of the project.");
     skill(&factory, "loose", &[("README.md", "no skill here\n")]);

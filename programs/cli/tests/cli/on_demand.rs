@@ -230,12 +230,14 @@ fn an_engine_that_cannot_come_up_is_told_within_seconds_and_in_words() {
         "The store is of a later format. The journal says so, with the command that the owner gives.",
     );
     let store = "data/factory/workspace";
-    factory.write(&format!("{store}/format"), "2\n");
+    factory.write(&format!("{store}/format"), "3\n");
     factory.git(store, &["add", "--all"]);
     factory.git(store, &["commit", "--quiet", "--message", "a record"]);
     let start = ["engine", "start"];
     assert_refused(&factory, &start, "engine-unreachable", &failed("engine"));
     let journal = fs::read_to_string(factory.path("factory-engine.log")).unwrap();
+    let later = "its format is 3, and this engine reads 1 and 2: ";
+    assert!(journal.contains(later), "{journal}");
     let end = format!("{}\n", aside(&factory, store, "old"));
     assert!(journal.ends_with(&end), "{journal}");
     let command = end.split('`').nth(1).unwrap();
@@ -332,15 +334,18 @@ fn a_service_that_systemd_starts_or_ends_itself_gets_no_start() {
     factory.kill_service(ENGINE);
     put(&factory, ENGINE, "activating");
     let pending = factory.begin(&["pending"]);
-    fs::remove_file(looked(ENGINE, "activating")).unwrap();
+    looked(ENGINE, "activating");
+    // the program runs and does not answer yet, or not any more: a start that comes once it has ended counts too
+    fs::remove_file(looked(ENGINE, "active")).unwrap();
     let run = pending.finish(&factory);
     assert_eq!(run.status, 0, "{}", run.stderr);
 
     factory.note("The same with the executor, whose service then ends and has failed.");
     put(&factory, EXECUTOR, "activating");
     factory.ok(&filing("quick", "stand-in", false));
-    looked(EXECUTOR, "activating");
-    looked(EXECUTOR, "deactivating");
+    for state in ["activating", "active", "deactivating"] {
+        looked(EXECUTOR, state);
+    }
     let state = put(&factory, EXECUTOR, "failed");
     show_work_until(&factory, "w1", &failed("executor"));
     assert_eq!(factory.starts(EXECUTOR), 0);
@@ -350,29 +355,22 @@ fn a_service_that_systemd_starts_or_ends_itself_gets_no_start() {
 }
 
 #[test]
-fn a_start_that_meets_the_end_of_the_old_program_is_sent_again() {
+fn a_program_that_serves_no_more_is_started_again_once_it_has_ended() {
     let factory = Factory::without_programs("demand-again");
     factory.serve(ENGINE, &[]);
-    factory.note(
-        "The old engine serves no more, and its service still counts as active until the second start.",
-    );
+    factory.note("The old engine serves no more, and its service still counts as active.");
     let mut old = Command::new("sleep");
     let mut old = old.arg("1000").current_dir(&factory.root).spawn().unwrap();
     let pid = format!("services/{}.pid", factory.unit(ENGINE));
     factory.write(&pid, &format!("{}\n", old.id()));
-    let log = factory.path("systemctl.log");
-    let ends = thread::spawn(move || {
-        let twice = (0..1500).any(|_| {
-            thread::sleep(Duration::from_millis(20));
-            let called = fs::read_to_string(&log).unwrap_or_default();
-            called.matches(&start_of(ENGINE)).count() > 1
-        });
-        old.kill().unwrap();
-        old.wait().unwrap();
-        twice
-    });
-    assert_eq!(factory.ok(&["engine", "start"]), "started the engine\n");
-    assert!(ends.join().unwrap(), "{}", calls(&factory));
+    let starts = factory.begin(&["engine", "start"]);
+    let called = called_until(&factory, &asks_failed(ENGINE), 2);
+    assert!(!called.contains(&start_of(ENGINE)), "{called}");
+    old.kill().unwrap();
+    old.wait().unwrap();
+    let run = starts.finish(&factory);
+    let told = (run.status, run.stdout.as_str());
+    assert_eq!(told, (0, "started the engine\n"), "{}", run.stderr);
     assert_eq!(factory.starts(ENGINE), 1);
 }
 
@@ -688,7 +686,9 @@ fn an_executor_that_never_comes_up_is_started_every_30_seconds_and_holds_no_stop
         let took = asked.elapsed();
         assert!(took < Duration::from_secs(5), "returned after {took:?}");
     };
-    factory.serve_with(EXECUTOR, "exec sleep 1000\n");
+    // the first one ends at once, and the second one runs and answers nobody
+    let program = "[ -e ended ] && exec sleep 1000\ntouch ended\n";
+    factory.serve_with(EXECUTOR, program);
     factory.ok(&filing("quick", "stand-in", false));
     let first = started_again(1);
     let runs = "status: running Build\n";
@@ -703,7 +703,6 @@ fn an_executor_that_never_comes_up_is_started_every_30_seconds_and_holds_no_stop
     show_work_until(&factory, "w1", runs);
     let apart = started_again(2) - first;
     assert!(apart > Duration::from_secs(29), "again after {apart:?}");
-    assert_eq!(factory.starts(EXECUTOR), 1);
 
     factory.note("The engine stops while the step waits, and starts no executor any more.");
     let asked = Instant::now();
@@ -711,6 +710,7 @@ fn an_executor_that_never_comes_up_is_started_every_30_seconds_and_holds_no_stop
     soon(asked);
     factory.service_ended(ENGINE);
     assert_eq!(calls(&factory).matches(&start).count(), 2);
+    assert_eq!(factory.starts(EXECUTOR), 2);
 
     factory.note("The owner stops the executor too, which answers nobody yet.");
     assert!(factory.served(EXECUTOR).is_some());

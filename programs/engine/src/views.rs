@@ -1,15 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use contracts::{
-    ClassView, ConsentView, ContextSpread, CostView, EntryView, Failure, FieldProblem, FileView,
-    FlowView, HarnessView, HeldHarness, LimitWindowView, LimitsView, OutcomeView, PendingDecision,
-    ProjectRepositoryView, PullRequestView, Reply, ReportView, RepositoryCommit,
-    RunningSessionView, SessionView, Spread, StatusView, TokensSpread, UsageView, WorkLine,
-    WorkRepositoryView, utc,
+    ChildView, ClassView, ConsentView, ContextSpread, CostView, EntryView, Failure, FieldProblem,
+    FileView, FlowView, HarnessView, HeldHarness, LimitWindowView, LimitsView, ListedWorkView,
+    OutcomeView, PendingDecision, ProjectRepositoryView, PullRequestView, Reply, ReportView,
+    RepositoryCommit, RunningSessionView, SessionView, Spread, StatusView, TokensSpread, UsageView,
+    WorkLine, WorkRepositoryView, utc,
 };
 use domain::{
-    Asked, CLASSES, Cleanup, Command, Cost, Entry, Origin, Project, Receipt, Session, StartReason,
-    State, Status, StepKind, StopReason, Verdict, Work,
+    Asked, CHILDREN_FILE, CLASSES, Cleanup, Command, Cost, Entry, Origin, Project, Receipt,
+    Session, StartReason, State, Status, StepKind, StopReason, Verdict, Work,
 };
 use workflow::Wait;
 
@@ -43,8 +43,7 @@ pub fn work_line(work: &Work, status: StatusView) -> WorkLine {
         project: work.project.clone(),
         flow: work.flow.name.clone(),
         harness: work.harness.clone(),
-        // shortcut: no child works yet; they come with stage 4
-        parent: None,
+        parent: work.parent.clone(),
         status,
     }
 }
@@ -60,12 +59,14 @@ pub fn status_view(
     wait: Option<Wait>,
 ) -> StatusView {
     let name = |step: usize| work.flow.steps[step].name.clone();
-    // Git alone goes to the hosting for a session, and it spends no request
-    let operates = |step: usize| matches!(work.flow.steps[step].kind, StepKind::Operation(_));
+    // for any other session Git alone goes to the hosting, and it spends no request
+    let asks = |step: usize| {
+        matches!(work.flow.steps[step].kind, StepKind::Operation(_)) || workflow::asks_merges(work)
+    };
     match &work.status {
         // nothing else that ends helps the work while the suspension lasts
         Status::Ready { step } if suspended => StatusView::Suspended { step: name(*step) },
-        Status::Ready { step } => match (waiting, budget.filter(|_| operates(*step)), wait) {
+        Status::Ready { step } => match (waiting, budget.filter(|_| asks(*step)), wait) {
             // whatever ended the try before, the next one waits for the reset
             (_, Some(resets_at), _) => StatusView::WaitingForBudget {
                 step: name(*step),
@@ -109,8 +110,15 @@ pub fn status_view(
         Status::Stopped { step, reason } => StatusView::Stopped {
             step: name(*step),
             stop: reason.id().into(),
-            reason: stop_reason(work, reason),
+            reason: reason_now(work, reason),
             commands: reason.takes().iter().map(|c| c.id().into()).collect(),
+        },
+        Status::WaitingChildren { step } => match waiting {
+            Some(reason) => StatusView::WaitingForExecutor {
+                step: name(*step),
+                reason: reason.into(),
+            },
+            None => StatusView::WaitingForChildren { step: name(*step) },
         },
         Status::Ended { by_owner } => StatusView::Ended {
             outcome: if *by_owner { "cancelled" } else { "walked" }.into(),
@@ -182,16 +190,16 @@ pub fn receipt_state(receipt: &Receipt) -> &'static str {
     }
 }
 
-// `asked_again` is why the last try left the files of the ended work on the executor, `tokens` the running total of the
-// running session, `now` the engine's time in seconds
+// `status` gives that of the work and of each child work, `asked_again` is why the last try left the files of the ended
+// work on the executor, `tokens` the running total of the running session, `now` the engine's time in seconds
 pub fn work_view(
+    state: &State,
     work: &Work,
     branch: String,
-    status: StatusView,
+    status: impl Fn(&Work) -> StatusView,
     asked_again: Option<&str>,
     tokens: Option<u64>,
     now: u64,
-    harnesses: &[sessions::Description],
 ) -> Reply {
     let consent = match work.status {
         Status::WaitingConsent { step } => Some(consent_view(work, step)),
@@ -203,23 +211,27 @@ pub fn work_view(
         flow: work.flow.name.clone(),
         harness: work.harness.clone(),
         earlier: work.earlier.clone(),
+        parent: work.parent.clone(),
         repositories: work
             .repositories
             .iter()
             .map(|repository| WorkRepositoryView {
                 name: repository.name.clone(),
-                writable: repository.writable,
+                // one closed by its merge is only read from then on
+                writable: repository.writable && !work.closed.contains_key(&repository.name),
             })
             .collect(),
-        status,
+        status: status(work),
         rounds_used: work.rounds_used,
         round_limit: work.flow.rounds,
         commits: work
-            .commits
+            .repositories
             .iter()
-            .map(|(repository, commit)| RepositoryCommit {
-                repository: repository.clone(),
-                commit: commit.clone(),
+            .filter_map(|repository| {
+                Some(RepositoryCommit {
+                    repository: repository.name.clone(),
+                    commit: work.commits.get(&repository.name)?.clone(),
+                })
             })
             .collect(),
         history: work
@@ -228,6 +240,15 @@ pub fn work_view(
             .map(|entry| entry_view(work, entry))
             .collect(),
         consent,
+        children: Some(
+            state
+                .children(&work.id)
+                .map(|child| ChildView {
+                    work: child.id.clone(),
+                    status: status(child),
+                })
+                .collect(),
+        ),
         cleanup_left: work
             .cleanup
             .as_ref()
@@ -242,8 +263,7 @@ pub fn work_view(
                 repeated_tokens: usage.repeated_tokens,
                 session_seconds: usage.session_seconds,
                 work_seconds: usage.work_seconds,
-                // shortcut: no child works yet; they come with stage 4
-                tokens_with_children: None,
+                tokens_with_children: state.tokens_with_children(work),
             }
         },
         outcome: {
@@ -261,8 +281,9 @@ pub fn work_view(
             .any(|repository| repository.writable)
             .then_some(branch),
         pull_requests: work
-            .pull_requests
-            .values()
+            .repositories
+            .iter()
+            .filter_map(|repository| work.pull_requests.get(&repository.name))
             .map(|pull| PullRequestView {
                 repository: pull.repository.clone(),
                 url: pull.url.clone(),
@@ -274,7 +295,7 @@ pub fn work_view(
                 .into(),
             })
             .collect(),
-        warnings: harnesses
+        warnings: workflow::harness_descriptions(state)
             .iter()
             .filter_map(|harness| {
                 let installed = work
@@ -497,6 +518,14 @@ fn cost_view(cost: Cost) -> CostView {
     }
 }
 
+// why the work is stopped now
+fn reason_now(work: &Work, reason: &StopReason) -> String {
+    match work.listing_step() {
+        Some(_) => WAITED.into(),
+        None => stop_reason(work, reason),
+    }
+}
+
 fn stop_reason(work: &Work, reason: &StopReason) -> String {
     match reason {
         StopReason::ConflictReturned { repository, base } => {
@@ -509,6 +538,9 @@ fn stop_reason(work: &Work, reason: &StopReason) -> String {
         StopReason::HostingRefused { cause, .. } => format!("the hosting refused: {cause}"),
         StopReason::MergeIncomplete { repository, cause } => {
             format!("the merge stopped after {repository}: {cause}")
+        }
+        StopReason::ForeignCommits { repository, branch } => {
+            format!("the branch {branch} in {repository} holds commits that are not of this work")
         }
         StopReason::NoCommitIdentity => "the machine has no commit identity: set user.name and user.email in the global Git configuration".into(),
         StopReason::ToolchainInstallFailed { toolchain, cause } => {
@@ -526,12 +558,16 @@ fn stop_reason(work: &Work, reason: &StopReason) -> String {
         StopReason::UnreadableQuestion => with_cause(work, UNREADABLE),
         // the entry of the session names the signal and quotes the end of the log, where the harness has one
         StopReason::UnknownEnd => with_cause(work, UNKNOWN_END),
+        StopReason::ChildLacksStart { child } => {
+            format!("the commit of child work {child} does not contain the commit it started from")
+        }
         StopReason::Restored => "the step was in progress in the restored backup".into(),
     }
 }
 
 const UNREADABLE: &str = "the harness asked a question the adapter cannot read";
 const UNKNOWN_END: &str = "the session ended with no known reason";
+const WAITED: &str = "the work waited for its child works in the restored backup";
 
 fn with_cause(work: &Work, sentence: &str) -> String {
     match last_unfinished(work) {
@@ -561,6 +597,7 @@ fn verdict_name(verdict: &Verdict) -> &'static str {
         Verdict::NotPassed { .. } => "not passed",
         Verdict::Question { .. } => "question",
         Verdict::FlowProposal { .. } => "flow proposal",
+        Verdict::ChildWorks { .. } => "child works",
     }
 }
 
@@ -568,7 +605,7 @@ fn report_of(verdict: &Verdict) -> Option<String> {
     match verdict {
         Verdict::Passed { report } => report.clone(),
         Verdict::NotPassed { report } | Verdict::FlowProposal { report } => Some(report.clone()),
-        _ => None,
+        Verdict::Question { .. } | Verdict::ChildWorks { .. } => None,
     }
 }
 
@@ -613,7 +650,12 @@ fn entry_view(work: &Work, entry: &Entry) -> EntryView {
             session: session_view(session),
         },
         Entry::Remark { file, .. } => EntryView::Remark { file: file.clone() },
-        Entry::Stop { step, reason } => EntryView::Stop {
+        Entry::Stop {
+            step,
+            reason,
+            waited,
+            ..
+        } => EntryView::Stop {
             step: step.clone(),
             stop: reason.id().into(),
             // the reason of an unfinished step stands in the entry before this one
@@ -621,6 +663,7 @@ fn entry_view(work: &Work, entry: &Entry) -> EntryView {
                 StopReason::Unfinished => "the step did not finish".into(),
                 StopReason::UnreadableQuestion => UNREADABLE.into(),
                 StopReason::UnknownEnd => UNKNOWN_END.into(),
+                StopReason::Restored if *waited => WAITED.into(),
                 other => stop_reason(work, other),
             },
         },
@@ -653,6 +696,13 @@ fn consent_view(work: &Work, consent: usize) -> ConsentView {
         .collect();
     let walked = work.since_last_consent();
     let mut touched = BTreeSet::new();
+    // the list of child works came at the end of a wait, which may lie behind the consent on the visit that led to it
+    let before = work.history.len() - walked.len();
+    if work.history.iter().any(|entry| {
+        matches!(entry, Entry::Step(run) if run.children_file.is_some_and(|(_, at)| at >= before))
+    }) {
+        touched.insert(CHILDREN_FILE.to_string());
+    }
     for entry in walked {
         match entry {
             Entry::Step(run) => touched.extend(run.files.iter().chain(&run.removed).cloned()),
@@ -678,7 +728,7 @@ fn consent_view(work: &Work, consent: usize) -> ConsentView {
             // a way back the round limit held uses a round only once the owner retries it
             Entry::Step(run)
                 if position(&run.step).is_some_and(|index| steps[index].back.is_some())
-                    && run.conflicts.is_empty()
+                    && run.uses_round()
                     && matches!(run.verdict, Verdict::NotPassed { .. })
                     && (!matches!(history.get(index + 1), Some(Entry::Stop { .. }))
                         || matches!(
@@ -708,6 +758,16 @@ fn consent_view(work: &Work, consent: usize) -> ConsentView {
         rounds_used_by,
         changed_files,
         deleted_files,
+        child_works: Some(
+            work.listed
+                .iter()
+                .zip(1..)
+                .map(|(listed, entry)| ListedWorkView {
+                    entry,
+                    request: contracts::escaped_lines(&listed.request),
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -755,8 +815,13 @@ pub fn pending(work: &Work) -> Option<PendingDecision> {
         Status::WaitingConsent { step } => (
             format!("consent at {}", name(*step)),
             vec![format!(
-                "factory consent {} pass|fail [--remark <remark>]",
-                work.id
+                "factory consent {} pass|fail [--remark <remark>]{}",
+                work.id,
+                if work.listed.is_empty() {
+                    ""
+                } else {
+                    " [--strike <entry>]..."
+                }
             )],
         ),
         Status::WaitingProposal { step, proposal } => (
@@ -768,7 +833,7 @@ pub fn pending(work: &Work) -> Option<PendingDecision> {
             ],
         ),
         Status::Stopped { step, reason } => (
-            format!("stopped at {}: {}", name(*step), stop_reason(work, reason)),
+            format!("stopped at {}: {}", name(*step), reason_now(work, reason)),
             reason
                 .takes()
                 .iter()
@@ -811,6 +876,7 @@ pub fn held_harnesses(state: &State) -> Vec<HeldHarness> {
 mod tests {
     use std::iter::successors;
 
+    use domain::{Event, ListedWork, ProjectData};
     use serde_json::Value;
 
     use super::*;
@@ -819,7 +885,7 @@ mod tests {
     // leads to the next in a match, which does not compile while one that `domain` has is missing.
     #[test]
     fn the_document_holds_every_word_that_domain_gives_and_no_other() {
-        let document = include_str!("../../../crates/contracts/schemas/client/23.0.json");
+        let document = include_str!("../../../crates/contracts/schemas/client/23.1.json");
         let document: Value = serde_json::from_str(document).unwrap();
         let held = |list: &str, given: Vec<String>| {
             let words = document["definitions"][list]["enum"].as_array().unwrap();
@@ -851,7 +917,11 @@ mod tests {
                     repository: "api".into(),
                     cause: cause(),
                 },
-                StopReason::MergeIncomplete { .. } => StopReason::NoCommitIdentity,
+                StopReason::MergeIncomplete { .. } => StopReason::ForeignCommits {
+                    repository: "api".into(),
+                    branch: "factory/main/w1".into(),
+                },
+                StopReason::ForeignCommits { .. } => StopReason::NoCommitIdentity,
                 StopReason::NoCommitIdentity => StopReason::ToolchainInstallFailed {
                     toolchain: "node@22".into(),
                     cause: cause(),
@@ -861,7 +931,8 @@ mod tests {
                 },
                 StopReason::HostToolMissing { .. } => StopReason::UnreadableQuestion,
                 StopReason::UnreadableQuestion => StopReason::UnknownEnd,
-                StopReason::UnknownEnd => StopReason::Restored,
+                StopReason::UnknownEnd => StopReason::ChildLacksStart { child: "w2".into() },
+                StopReason::ChildLacksStart { .. } => StopReason::Restored,
                 StopReason::Restored => return None,
             })
         });
@@ -873,7 +944,8 @@ mod tests {
                 Command::Back => Command::Pass,
                 Command::Pass => Command::End,
                 Command::End => Command::Flow,
-                Command::Flow => Command::Harness,
+                Command::Flow => Command::Repository,
+                Command::Repository => Command::Harness,
                 Command::Harness => return None,
             })
         });
@@ -902,7 +974,10 @@ mod tests {
                     questions: Vec::new(),
                 },
                 Verdict::Question { .. } => Verdict::FlowProposal { report: report() },
-                Verdict::FlowProposal { .. } => return None,
+                Verdict::FlowProposal { .. } => Verdict::ChildWorks {
+                    children: Vec::new(),
+                },
+                Verdict::ChildWorks { .. } => return None,
             })
         });
         held(
@@ -913,6 +988,57 @@ mod tests {
         );
 
         held("ClassName", CLASSES.map(String::from).to_vec());
+    }
+
+    #[test]
+    fn a_consent_shows_the_requests_of_a_list_escaped_with_their_line_breaks_kept() {
+        let project = Event::ProjectSet(ProjectData {
+            project: "shop".into(),
+            ..ProjectData::default()
+        });
+        let filed = Event::WorkFiled {
+            work: "w1".into(),
+            project: "shop".into(),
+            flow: "flow audit\nrounds 1\nsession Audit class=strong children=fix\nconsent Approve back=Audit\n"
+                .into(),
+            harness: "stand-in".into(),
+            checking_harness: None,
+            earlier: None,
+            repositories: Vec::new(),
+            toolchains: Vec::new(),
+            child_flows: Vec::new(),
+            parent: None,
+        };
+        let entry = |request: &str| ListedWork {
+            request: request.into(),
+            repositories: Vec::new(),
+        };
+        let children = vec![
+            entry("Fix it:\n\u{1b}[2J\tthe route.\r\n"),
+            entry("Read it."),
+        ];
+        let listed = Event::StepEnded {
+            work: "w1".into(),
+            step: 0,
+            verdict: Verdict::ChildWorks { children },
+            files: Vec::new(),
+            removed: Vec::new(),
+            commits: Vec::new(),
+            conflicts: Vec::new(),
+            pull_requests: Vec::new(),
+            reviews: Vec::new(),
+            usage: None,
+        };
+        let events = [project, filed, listed];
+        let state = State::fold(events.iter().zip(0..).map(|(event, at)| (at, 0, event)));
+        let consent = consent_view(&state.works[0], 1);
+        let shown: Vec<_> = consent.child_works.into_iter().flatten().collect();
+        let shown: Vec<_> = shown
+            .iter()
+            .map(|listed| (listed.entry, listed.request.as_str()))
+            .collect();
+        let first = "Fix it:\n\\u{1b}[2J\\u{9}the route.\\u{d}\n";
+        assert_eq!(shown, [(1, first), (2, "Read it.")]);
     }
 
     #[test]

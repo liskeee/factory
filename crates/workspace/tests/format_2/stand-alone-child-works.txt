@@ -1,0 +1,237 @@
+- last_work: 10,
+- record: 190,
+- at: 1767253460,
++ w11 Step( StepRun { step: "Audit", visit: 1, verdict: ChildWorks { children: [ ListedWork { request: "Round the price in api.\n", }, ListedWork { request: "Show it in web.", repositories: [ ListedRepository { name: "web", }, ListedRepository { name: "api", writable: true, }, ], }, ], }, files: [ "steps/audit.md", ], record: 193, children_file: Some( ( 203, 2, ), ), session: Some( Session { harness: "kilo", class: "strong", reason: FirstRun, seconds: 60, ended: 1767253640, usage: Usage { }, }, ), }, )
++ w11 Consent { step: "Approve", passed: true, }
++ w11 Work {
++ w11 id: "w11",
++ w11 project: "shop",
++ w11 flow: Flow { name: "audit", rounds: 3, steps: [ Step { name: "Audit", kind: Session { class: "strong", child_works: Some( ChildWorks { flow: "fix", }, ), }, }, Step { name: "Approve", kind: Consent, back: Some( 0, ), }, ], },
++ w11 harness: "kilo",
++ w11 checking_harness: Some( "claude-code", ),
++ w11 repositories: [ WorkRepository { name: "api", writable: true, address: "github:example/api", base: "main", }, WorkRepository { name: "web", address: "github:example/web", base: "trunk", }, ],
++ w11 toolchains: [ "node@22.23.5", ],
++ w11 child_flows: [ DefinedFlow { flow: Flow { name: "fix", rounds: 1, steps: [ Step { name: "Build", kind: Session { class: "standard", }, }, Step { name: "Review", kind: Session { class: "strong", }, back: Some( 0, ), }, Step { name: "Approve", kind: Consent, back: Some( 0, ), }, ], }, text: "flow fix\nrounds 1\nsession Build class=standard\nsession Review class=strong back=Build\nconsent Approve back=Build\n", }, ],
++ w11 visits: { "Approve": 1, "Audit": 1, },
++ w11 sessions: [ 1767253580, ],
++ w11 starts: { "api": "1111111111111111111111111111111111111111", },
++ w11 status: Ended { },
++ w11 filed_at: 1767253520,
++ w11 last_at: 1767254240,
++ w11 last_record: 203,
++ w11 ready_at: 1767254240,
++ w11 ready_record: 203,
++ w11 }
++ w12 Step( StepRun { step: "Build", visit: 1, verdict: Passed { }, record: 198, session: Some( Session { harness: "kilo", class: "standard", reason: FirstRun, seconds: 60, ended: 1767253940, usage: Usage { }, }, ), }, )
++ w12 Step( StepRun { step: "Review", visit: 1, verdict: Passed { }, record: 201, session: Some( Session { harness: "claude-code", class: "strong", reason: FirstRun, seconds: 60, ended: 1767254120, usage: Usage { }, }, ), }, )
++ w12 Consent { step: "Approve", passed: true, }
++ w12 Work {
++ w12 id: "w12",
++ w12 project: "shop",
++ w12 flow: Flow { name: "fix", rounds: 1, steps: [ Step { name: "Build", kind: Session { class: "standard", }, }, Step { name: "Review", kind: Session { class: "strong", }, back: Some( 0, ), }, Step { name: "Approve", kind: Consent, back: Some( 0, ), }, ], },
++ w12 harness: "kilo",
++ w12 checking_harness: Some( "claude-code", ),
++ w12 repositories: [ WorkRepository { name: "api", writable: true, address: "github:example/api", base: "main", }, WorkRepository { name: "web", address: "github:example/web", base: "trunk", }, ],
++ w12 toolchains: [ "node@22.23.5", ],
++ w12 parent: Some( "w11", ),
++ w12 visits: { "Approve": 1, "Build": 1, "Review": 1, },
++ w12 sessions: [ 1767253880, 1767254060, ],
++ w12 starts: { "api": "1111111111111111111111111111111111111111", },
++ w12 status: Ended { },
++ w12 filed_at: 1767253760,
++ w12 last_at: 1767254180,
++ w12 last_record: 202,
++ w12 ready_at: 1767254180,
++ w12 ready_record: 202,
++ w12 }
++ w13 Command { command: End, step: "Build", description: "", }
++ w13 Work {
++ w13 id: "w13",
++ w13 project: "shop",
++ w13 flow: Flow { name: "fix", rounds: 1, steps: [ Step { name: "Build", kind: Session { class: "standard", }, }, Step { name: "Review", kind: Session { class: "strong", }, back: Some( 0, ), }, Step { name: "Approve", kind: Consent, back: Some( 0, ), }, ], },
++ w13 harness: "kilo",
++ w13 checking_harness: Some( "claude-code", ),
++ w13 repositories: [ WorkRepository { name: "api", writable: true, address: "github:example/api", base: "main", }, WorkRepository { name: "web", address: "github:example/web", base: "trunk", }, ],
++ w13 toolchains: [ "node@22.23.5", ],
++ w13 parent: Some( "w11", ),
++ w13 visits: { "Build": 1, },
++ w13 status: Ended { by_owner: true, },
++ w13 filed_at: 1767253820,
++ w13 last_at: 1767254000,
++ w13 last_record: 199,
++ w13 ready_at: 1767253820,
++ w13 ready_record: 196,
++ w13 }
++ w14 Step( StepRun { step: "Split", visit: 1, verdict: ChildWorks { children: [ ListedWork { request: "Fix page 1.", }, ListedWork { request: "Fix page 2.", }, ListedWork { request: "Fix page 3.", }, ListedWork { request: "Fix page 4.", }, ListedWork { request: "Fix page 5.", }, ListedWork { request: "Fix page 6.", }, ListedWork { request: "Fix page 7.", }, ], }, record: 206, session: Some( Session { harness: "kilo", class: "strong", reason: FirstRun, seconds: 60, ended: 1767254420, usage: Usage { }, }, ), }, )
++ w14 Remark { file: "factory/remarks/1.md", sent: true, }
++ w14 Command { command: Harness, step: "Split", description: "to claude-code", }
++ w14 Work {
++ w14 id: "w14",
++ w14 project: "shop",
++ w14 flow: Flow { name: "split", rounds: 2, steps: [ Step { name: "Split", kind: Session { class: "strong", child_works: Some( ChildWorks { flow: "fix", }, ), }, }, Step { name: "Report", kind: Session { class: "fast", }, }, ], },
++ w14 harness: "claude-code",
++ w14 repositories: [ WorkRepository { name: "api", writable: true, address: "github:example/api", base: "main", }, ],
++ w14 toolchains: [ "node@22.23.5", ],
++ w14 child_flows: [ DefinedFlow { flow: Flow { name: "fix", rounds: 1, steps: [ Step { name: "Build", kind: Session { class: "standard", }, }, Step { name: "Review", kind: Session { class: "strong", }, back: Some( 0, ), }, Step { name: "Approve", kind: Consent, back: Some( 0, ), }, ], }, text: "flow fix\nrounds 1\nsession Build class=standard\nsession Review class=strong back=Build\nconsent Approve back=Build\n", }, ],
++ w14 listed: [ ListedWork { request: "Fix page 7.", }, ],
++ w14 visits: { "Split": 1, },
++ w14 sessions: [ 1767254360, ],
++ w14 starts: { "api": "1111111111111111111111111111111111111111", },
++ w14 status: WaitingChildren { },
++ w14 filed_at: 1767254300,
++ w14 last_at: 1767255560,
++ w14 last_record: 225,
++ w14 ready_at: 1767254300,
++ w14 ready_record: 204,
++ w14 }
++ w15 Work {
++ w15 id: "w15",
++ w15 project: "shop",
++ w15 flow: Flow { name: "fix", rounds: 1, steps: [ Step { name: "Build", kind: Session { class: "standard", }, }, Step { name: "Review", kind: Session { class: "strong", }, back: Some( 0, ), }, Step { name: "Approve", kind: Consent, back: Some( 0, ), }, ], },
++ w15 harness: "kilo",
++ w15 checking_harness: Some( "claude-code", ),
++ w15 repositories: [ WorkRepository { name: "api", writable: true, address: "github:example/api", base: "main", }, ],
++ w15 toolchains: [ "node@22.23.5", ],
++ w15 parent: Some( "w14", ),
++ w15 visits: { "Build": 1, },
++ w15 session: Some( Running { reason: FirstRun, at: 1767254840, record: 213, }, ),
++ w15 sessions: [ 1767254840, ],
++ w15 starts: { "api": "1111111111111111111111111111111111111111", },
++ w15 status: Ready { },
++ w15 filed_at: 1767254480,
++ w15 last_at: 1767254840,
++ w15 last_record: 213,
++ w15 ready_at: 1767254480,
++ w15 ready_record: 207,
++ w15 }
++ w16 Work {
++ w16 id: "w16",
++ w16 project: "shop",
++ w16 flow: Flow { name: "fix", rounds: 1, steps: [ Step { name: "Build", kind: Session { class: "standard", }, }, Step { name: "Review", kind: Session { class: "strong", }, back: Some( 0, ), }, Step { name: "Approve", kind: Consent, back: Some( 0, ), }, ], },
++ w16 harness: "kilo",
++ w16 checking_harness: Some( "claude-code", ),
++ w16 repositories: [ WorkRepository { name: "api", writable: true, address: "github:example/api", base: "main", }, ],
++ w16 toolchains: [ "node@22.23.5", ],
++ w16 parent: Some( "w14", ),
++ w16 visits: { "Build": 1, },
++ w16 status: Ready { },
++ w16 filed_at: 1767254540,
++ w16 last_at: 1767254540,
++ w16 last_record: 208,
++ w16 ready_at: 1767254540,
++ w16 ready_record: 208,
++ w16 }
++ w17 Step( StepRun { step: "Build", visit: 1, verdict: Question { questions: [ Asked { question: "Which page?", }, ], }, record: 218, session: Some( Session { harness: "kilo", class: "standard", reason: FirstRun, seconds: 240, ended: 1767255140, usage: Usage { }, }, ), }, )
++ w17 Work {
++ w17 id: "w17",
++ w17 project: "shop",
++ w17 flow: Flow { name: "fix", rounds: 1, steps: [ Step { name: "Build", kind: Session { class: "standard", }, }, Step { name: "Review", kind: Session { class: "strong", }, back: Some( 0, ), }, Step { name: "Approve", kind: Consent, back: Some( 0, ), }, ], },
++ w17 harness: "kilo",
++ w17 checking_harness: Some( "claude-code", ),
++ w17 repositories: [ WorkRepository { name: "api", writable: true, address: "github:example/api", base: "main", }, ],
++ w17 toolchains: [ "node@22.23.5", ],
++ w17 parent: Some( "w14", ),
++ w17 visits: { "Build": 1, },
++ w17 sessions: [ 1767254900, ],
++ w17 starts: { "api": "1111111111111111111111111111111111111111", },
++ w17 status: WaitingAnswer { questions: [ Asked { question: "Which page?", }, ], },
++ w17 filed_at: 1767254600,
++ w17 last_at: 1767255140,
++ w17 last_record: 218,
++ w17 ready_at: 1767254600,
++ w17 ready_record: 209,
++ w17 }
++ w18 Step( StepRun { step: "Build", visit: 1, verdict: Passed { }, record: 219, session: Some( Session { harness: "kilo", class: "standard", reason: FirstRun, seconds: 240, ended: 1767255200, usage: Usage { }, }, ), }, )
++ w18 Step( StepRun { step: "Review", visit: 1, verdict: Passed { }, record: 221, session: Some( Session { harness: "claude-code", class: "strong", reason: FirstRun, seconds: 60, ended: 1767255320, usage: Usage { }, }, ), }, )
++ w18 Work {
++ w18 id: "w18",
++ w18 project: "shop",
++ w18 flow: Flow { name: "fix", rounds: 1, steps: [ Step { name: "Build", kind: Session { class: "standard", }, }, Step { name: "Review", kind: Session { class: "strong", }, back: Some( 0, ), }, Step { name: "Approve", kind: Consent, back: Some( 0, ), }, ], },
++ w18 harness: "kilo",
++ w18 checking_harness: Some( "claude-code", ),
++ w18 repositories: [ WorkRepository { name: "api", writable: true, address: "github:example/api", base: "main", }, ],
++ w18 toolchains: [ "node@22.23.5", ],
++ w18 parent: Some( "w14", ),
++ w18 visits: { "Approve": 1, "Build": 1, "Review": 1, },
++ w18 sessions: [ 1767254960, 1767255260, ],
++ w18 starts: { "api": "1111111111111111111111111111111111111111", },
++ w18 status: WaitingConsent { step: 2, },
++ w18 filed_at: 1767254660,
++ w18 last_at: 1767255320,
++ w18 last_record: 221,
++ w18 ready_at: 1767255320,
++ w18 ready_record: 221,
++ w18 }
++ w19 Step( StepRun { step: "Build", visit: 1, verdict: FlowProposal { report: "steps/proposal.md", }, files: [ "steps/proposal.md", ], record: 222, session: Some( Session { harness: "kilo", class: "standard", reason: FirstRun, seconds: 360, ended: 1767255380, usage: Usage { }, }, ), }, )
++ w19 Work {
++ w19 id: "w19",
++ w19 project: "shop",
++ w19 flow: Flow { name: "fix", rounds: 1, steps: [ Step { name: "Build", kind: Session { class: "standard", }, }, Step { name: "Review", kind: Session { class: "strong", }, back: Some( 0, ), }, Step { name: "Approve", kind: Consent, back: Some( 0, ), }, ], },
++ w19 harness: "kilo",
++ w19 checking_harness: Some( "claude-code", ),
++ w19 repositories: [ WorkRepository { name: "api", writable: true, address: "github:example/api", base: "main", }, ],
++ w19 toolchains: [ "node@22.23.5", ],
++ w19 parent: Some( "w14", ),
++ w19 visits: { "Build": 1, },
++ w19 sessions: [ 1767255020, ],
++ w19 starts: { "api": "1111111111111111111111111111111111111111", },
++ w19 status: WaitingProposal { proposal: "steps/proposal.md", },
++ w19 filed_at: 1767254720,
++ w19 last_at: 1767255380,
++ w19 last_record: 222,
++ w19 ready_at: 1767254720,
++ w19 ready_record: 211,
++ w19 }
++ w20 Step( StepRun { step: "Build", visit: 1, verdict: NotPassed { report: "steps/build.md", }, files: [ "steps/build.md", ], record: 223, session: Some( Session { harness: "kilo", class: "standard", reason: FirstRun, seconds: 360, ended: 1767255440, usage: Usage { }, }, ), }, )
++ w20 Stop { step: "Build", reason: NoWayBack, }
++ w20 Work {
++ w20 id: "w20",
++ w20 project: "shop",
++ w20 flow: Flow { name: "fix", rounds: 1, steps: [ Step { name: "Build", kind: Session { class: "standard", }, }, Step { name: "Review", kind: Session { class: "strong", }, back: Some( 0, ), }, Step { name: "Approve", kind: Consent, back: Some( 0, ), }, ], },
++ w20 harness: "kilo",
++ w20 checking_harness: Some( "claude-code", ),
++ w20 repositories: [ WorkRepository { name: "api", writable: true, address: "github:example/api", base: "main", }, ],
++ w20 toolchains: [ "node@22.23.5", ],
++ w20 parent: Some( "w14", ),
++ w20 visits: { "Build": 1, },
++ w20 sessions: [ 1767255080, ],
++ w20 starts: { "api": "1111111111111111111111111111111111111111", },
++ w20 status: Stopped { reason: NoWayBack, },
++ w20 filed_at: 1767254780,
++ w20 last_at: 1767255440,
++ w20 last_record: 223,
++ w20 ready_at: 1767254780,
++ w20 ready_record: 212,
++ w20 }
++ w21 Step( StepRun { step: "Audit", visit: 1, verdict: ChildWorks { children: [ ListedWork { request: "Fix page 8.", }, ], }, record: 228, session: Some( Session { harness: "kilo", class: "strong", reason: FirstRun, seconds: 60, ended: 1767255740, usage: Usage { }, }, ), }, )
++ w21 Work {
++ w21 id: "w21",
++ w21 project: "shop",
++ w21 flow: Flow { name: "audit", rounds: 3, steps: [ Step { name: "Audit", kind: Session { class: "strong", child_works: Some( ChildWorks { flow: "fix", }, ), }, }, Step { name: "Approve", kind: Consent, back: Some( 0, ), }, ], },
++ w21 harness: "kilo",
++ w21 checking_harness: Some( "claude-code", ),
++ w21 repositories: [ WorkRepository { name: "api", writable: true, address: "github:example/api", base: "main", }, ],
++ w21 toolchains: [ "node@22.23.5", ],
++ w21 child_flows: [ DefinedFlow { flow: Flow { name: "fix", rounds: 1, steps: [ Step { name: "Build", kind: Session { class: "standard", }, }, Step { name: "Review", kind: Session { class: "strong", }, back: Some( 0, ), }, Step { name: "Approve", kind: Consent, back: Some( 0, ), }, ], }, text: "flow fix\nrounds 1\nsession Build class=standard\nsession Review class=strong back=Build\nconsent Approve back=Build\n", }, ],
++ w21 listed: [ ListedWork { request: "Fix page 8.", }, ],
++ w21 visits: { "Approve": 1, "Audit": 1, },
++ w21 sessions: [ 1767255680, ],
++ w21 starts: { "api": "1111111111111111111111111111111111111111", },
++ w21 status: WaitingConsent { step: 1, },
++ w21 filed_at: 1767255620,
++ w21 last_at: 1767255740,
++ w21 last_record: 228,
++ w21 ready_at: 1767255740,
++ w21 ready_record: 228,
++ w21 }
++ ( "0000000000000000000000000000003e", ( 1767253520, Receipt { identity: "0000000000000000000000000000003e", authority: "owner", command: "file-work", target: Some( "w11", ), precondition: "", digest: "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b", }, ), )
++ ( "0000000000000000000000000000003f", ( 1767253700, Receipt { identity: "0000000000000000000000000000003f", authority: "owner", command: "consent", target: Some( "w11", ), precondition: "waiting-consent Approve 1", digest: "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b", }, ), )
++ ( "00000000000000000000000000000040", ( 1767254000, Receipt { identity: "00000000000000000000000000000040", authority: "owner", command: "end", target: Some( "w13", ), precondition: "running Build 1", digest: "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b", }, ), )
++ ( "00000000000000000000000000000041", ( 1767254180, Receipt { identity: "00000000000000000000000000000041", authority: "owner", command: "consent", target: Some( "w12", ), precondition: "waiting-consent Approve 1", digest: "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b", }, ), )
++ ( "00000000000000000000000000000042", ( 1767254300, Receipt { identity: "00000000000000000000000000000042", authority: "owner", command: "file-work", target: Some( "w14", ), precondition: "", digest: "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b", }, ), )
++ ( "00000000000000000000000000000043", ( 1767255500, Receipt { identity: "00000000000000000000000000000043", authority: "owner", command: "remark", target: Some( "w14", ), precondition: "waiting-for-children Split 1", digest: "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b", }, ), )
++ ( "00000000000000000000000000000044", ( 1767255560, Receipt { identity: "00000000000000000000000000000044", authority: "owner", command: "change-harness", target: Some( "w14", ), precondition: "waiting-for-children Split 1", digest: "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b", }, ), )
++ ( "00000000000000000000000000000045", ( 1767255620, Receipt { identity: "00000000000000000000000000000045", authority: "owner", command: "file-work", target: Some( "w21", ), precondition: "", digest: "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b", }, ), )
++ last_work: 21,
++ record: 228,
++ at: 1767255740,

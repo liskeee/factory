@@ -5,10 +5,10 @@ use std::process::{Command, Output};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use contracts::{
-    AskedFile, Bytes, EndRefused, EndRefusedEnd, EndRemoved, EndRemovedEnd, EndReport, EndWork,
-    FOLDER_LIMIT, Failure, HeldReport, HeldWork, MachineStop, PrepareReport, PrepareWork,
-    PushBranch, PushReport, ReadUnfinished, RepositoryCommit, UNRESOLVED_EXECUTION,
-    UnfinishedReport,
+    AskedFile, BringCommits, BringReport, Bytes, EndRefused, EndRefusedEnd, EndRemoved,
+    EndRemovedEnd, EndReport, EndWork, FOLDER_LIMIT, Failure, HeldReport, HeldWork, MachineStop,
+    PrepareReport, PrepareWork, PushBranch, PushReport, ReadUnfinished, RepositoryCommit,
+    UNRESOLVED_EXECUTION, UnfinishedReport,
 };
 use repositories::{Fetched, Push, Pushed};
 use sandbox::Mediation;
@@ -260,6 +260,11 @@ pub fn push(options: &Options, order: &PushBranch) -> PushReport {
         Ok(Pushed::Done) => PushReport::Pushed,
         Ok(Pushed::Rejected(reason)) => PushReport::Rejected {
             reason: contracts::escaped(&login_said(reason)),
+            lost: None,
+        },
+        Ok(Pushed::Lost(reason)) => PushReport::Rejected {
+            reason: contracts::escaped(&reason),
+            lost: Some(true),
         },
         Ok(Pushed::Failed(reason)) => PushReport::Failed {
             reason: contracts::escaped(&reason),
@@ -279,7 +284,7 @@ fn pushed(options: &Options, order: &PushBranch) -> Result<Pushed, (&'static str
         .filter(|(verification, _)| verification.exists());
     let Some((verification, work)) = handed_over else {
         // the engine tells it where the branch does not hold the commit either
-        return Ok(Pushed::Rejected(format!(
+        return Ok(Pushed::Lost(format!(
             "nothing was pushed, since the recorded commit {} is lost: this machine does not have it, and it was never pushed before or its branch is gone or moved on",
             order.commit
         )));
@@ -324,6 +329,123 @@ fn pushed(options: &Options, order: &PushBranch) -> Result<Pushed, (&'static str
         order.work, order.commit, order.branch, order.slug, outcome
     ));
     Ok(outcome)
+}
+
+// The two works of an order that brings commits, that with the lower number first: every order takes the locks in this
+// order, so no two wait for each other. It is asked before the first lock, since an order whose names lead to one
+// place would wait for itself for good.
+pub fn both_works(order: &BringCommits) -> Result<[&str; 2], Failure> {
+    let both = single(&order.work).and_then(|work| Ok([work, single(&order.from)?]));
+    let mut both = both.map_err(refusal)?;
+    if order.work == order.from {
+        let same = format!("refused to bring the commits of {} to itself", order.work);
+        return Err(refusal(same));
+    }
+    both.sort_by_key(|work| (work.len(), *work));
+    Ok(both)
+}
+
+// Brings commits of one work to another, those of a parent to its child or those of the child back, with the locks of
+// both works held.
+pub fn bring(options: &Options, order: &BringCommits) -> BringReport {
+    let (work, from) = (&order.work, &order.from);
+    match brought(options, order) {
+        Ok(Ok(())) => {
+            let commits = order.repositories.iter();
+            let commits = commits.map(|of| format!(" {} {}", of.repository, of.commit));
+            let commits: String = commits.collect();
+            contracts::log(&format!(
+                "factory-executor: {work} has the commits of {from}:{commits}"
+            ));
+            BringReport::Brought
+        }
+        Ok(Err((repository, cause))) => {
+            contracts::log(&format!(
+                "factory-executor: {work} gets no commit of {from}: {cause}"
+            ));
+            BringReport::LacksStart { repository }
+        }
+        Err(error) => BringReport::Refused {
+            failure: failure(error),
+        },
+    }
+}
+
+// The inner error names the repository whose commit does not contain its start, or is nowhere, and says which.
+type Brought = Result<(), (String, String)>;
+
+fn brought(options: &Options, order: &BringCommits) -> Result<Brought, (&'static str, String)> {
+    let other = |description: String| ("executor-failed", description);
+    if !branch(&order.branch) {
+        return Err(other(format!(
+            "refused the branch {}",
+            contracts::escaped(&order.branch)
+        )));
+    }
+    readiness::gate()
+        .map_err(|error| failed(&order.work, readiness::NO_EXECUTION.into(), &error))?;
+    // the work that gets the commits first, which has them where the order comes again
+    let works = [
+        (&order.work, order.filed_at),
+        (&order.from, order.from_filed_at),
+    ];
+    let mut places = Vec::new();
+    for (work, filed_at) in works {
+        if let Some(directory) = held(options, work, filed_at).map_err(other)? {
+            places.push((work, directory));
+        }
+    }
+    // each commit is found and checked before the first is brought
+    let mut found = Vec::new();
+    for asked in &order.repositories {
+        let repository = component(&asked.repository).map_err(other)?;
+        let mut source = None;
+        for (work, directory) in &places {
+            let verification = repositories::verification(directory, repository);
+            let start = asked.start.as_deref();
+            let limit = options.git_limit;
+            let contains = repositories::contains(&verification, &asked.commit, start, limit)
+                .map_err(|error| {
+                    let context = format!("cannot look for the commit of {repository} in {work}");
+                    failed(&order.work, context, &error)
+                })?;
+            if let Some(contains) = contains {
+                source = Some((verification, contains));
+                break;
+            }
+        }
+        let lacks = |cause: String| {
+            let commit = format!("the commit {} of {repository}", asked.commit);
+            Ok(Err((asked.repository.clone(), format!("{commit} {cause}"))))
+        };
+        let (work, from) = (&order.work, &order.from);
+        match source {
+            Some((verification, true)) => found.push((repository, &asked.commit, verification)),
+            Some((_, false)) => {
+                let start = asked.start.as_deref().unwrap_or_default();
+                return lacks(format!("does not contain {start}"));
+            }
+            None => {
+                let nowhere = match places.iter().any(|(work, _)| *work == from) {
+                    true => format!("neither {from} nor {work} has it"),
+                    false => format!("it has no files of {from}, and {work} does not have it"),
+                };
+                return lacks(format!("is not on this machine: {nowhere}"));
+            }
+        }
+    }
+    let directory = claimed(options, &order.work, order.filed_at).map_err(other)?;
+    for (repository, commit, source) in found {
+        let verification = repositories::verification(&directory, repository);
+        let limit = options.git_limit;
+        repositories::bring(&source, &verification, &order.branch, commit, limit).map_err(
+            |error| {
+                let context = format!("cannot bring the commit of {repository}");
+                failed(&order.work, context, &error)
+            },
+        )?;
+    }
+    Ok(Ok(()))
 }
 
 pub fn end(options: &Options, order: &EndWork) -> EndReport {
@@ -541,7 +663,10 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    use contracts::{PrepareWorkOrder, PushBranchOrder, ReadUnfinishedOrder, RepositoryToPrepare};
+    use contracts::{
+        BringCommitsOrder, CommitToBring, PrepareWorkOrder, PushBranchOrder, ReadUnfinishedOrder,
+        RepositoryToPrepare,
+    };
 
     use super::*;
 
@@ -574,6 +699,7 @@ mod tests {
             reason: format!(
                 "nothing was pushed, since the recorded commit {commit} is lost: this machine does not have it, and it was never pushed before or its branch is gone or moved on"
             ),
+            lost: Some(true),
         }
     }
 
@@ -656,6 +782,241 @@ mod tests {
             assert!(!work.exists());
             fs::remove_dir_all(&options.state).unwrap();
         }
+    }
+
+    // the order that brings the commits of w2, filed at 2, to w1, filed at 1; each is a repository, a start and a commit
+    fn bringing(commits: &[(&str, Option<&str>, &str)]) -> BringCommits {
+        BringCommits {
+            order: BringCommitsOrder::BringCommits,
+            work: "w1".into(),
+            filed_at: 1,
+            branch: "factory/main/w1".into(),
+            from: "w2".into(),
+            from_filed_at: 2,
+            repositories: commits
+                .iter()
+                .map(|(repository, start, commit)| CommitToBring {
+                    repository: repository.to_string(),
+                    start: start.map(str::to_string),
+                    commit: commit.to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    // the verification repository of a work with the branch of the work at the last of three commits, which it gives
+    fn handed_over(options: &Options, work: &str, repository: &str) -> (PathBuf, [String; 3]) {
+        let directory = options.state.join("works").join(work);
+        let verification = repositories::verification(&directory, repository);
+        fs::create_dir_all(&verification).unwrap();
+        fs::write(directory.join(FILED), &work[1..]).unwrap();
+        // no two repositories have a commit in common
+        let made = crate::tests::shell(
+            &verification,
+            &format!(
+                "git init --quiet --bare .; tree=$(git mktree < /dev/null); last=; for said in start build review; do last=$(git commit-tree -m \"{work} {repository} $said\" ${{last:+-p $last}} $tree); echo $last; done; git update-ref refs/handed/factory/main/{work} $last"
+            ),
+        );
+        let commits: Vec<_> = made.lines().map(str::to_string).collect();
+        (verification, commits.try_into().unwrap())
+    }
+
+    fn references(verification: &Path) -> String {
+        let list = "git for-each-ref --format='%(objectname) %(refname)'";
+        crate::tests::shell(verification, list)
+    }
+
+    #[test]
+    fn commits_are_brought_of_every_repository_or_of_none_and_again_once_the_first_work_is_gone() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let options = crate::tests::options("bring");
+        let nowhere = "1".repeat(40);
+        if std::env::var_os("FACTORY_TEST_ONCE_MORE").is_none() {
+            fs::create_dir_all(&options.state).unwrap();
+            let name = "operation::tests::commits_are_brought_of_every_repository_or_of_none_and_again_once_the_first_work_is_gone";
+            let told = crate::tests::once_more(&options.state, name);
+            // the report names the repository alone, so the log tells why
+            for cause in [
+                "neither w2 nor w1 has it",
+                "it has no files of w2, and w1 does not have it",
+            ] {
+                let line = format!(
+                    "factory-executor: w1 gets no commit of w2: the commit {nowhere} of web is not on this machine: {cause}\n"
+                );
+                assert!(told.contains(&line), "{told}");
+            }
+            return fs::remove_dir_all(&options.state).unwrap();
+        }
+        let (from_api, [api_start, _, api]) = handed_over(&options, "w2", "api");
+        let (from_web, [web_start, web_built, web]) = handed_over(&options, "w2", "web");
+        let (to_api, [_, own_built, own]) = handed_over(&options, "w1", "api");
+        let left = [&from_api, &from_web].map(|of| references(of));
+        let held = listing(&options.state.join("works/w1"));
+        let lacks_start = |repository: &str| BringReport::LacksStart {
+            repository: repository.into(),
+        };
+
+        // of two repositories the second lacks its start: it is a commit of another history, or one that is nowhere
+        for (start, commit) in [(&api_start, &web), (&web, &web_built)] {
+            let order = bringing(&[
+                ("api", Some(&api_start), &api),
+                ("web", Some(start), commit),
+            ]);
+            let cause = format!("the commit {commit} of web does not contain {start}");
+            let lacking = Ok(Err(("web".to_string(), cause)));
+            assert_eq!(brought(&options, &order), lacking);
+            assert_eq!(bring(&options, &order), lacks_start("web"));
+        }
+        // and so it is for a commit that the work itself has
+        let order = bringing(&[("api", Some(&own), &own_built)]);
+        assert_eq!(bring(&options, &order), lacks_start("api"));
+        let order = bringing(&[("api", None, &api), ("web", None, &nowhere)]);
+        assert_eq!(bring(&options, &order), lacks_start("web"));
+        assert_eq!(listing(&options.state.join("works/w1")), held);
+
+        let order = bringing(&[
+            ("api", Some(&api_start), &api),
+            ("web", Some(&web_start), &web),
+        ]);
+        let to_web = repositories::verification(&options.state.join("works/w1"), "web");
+        let in_w1 = |commit: &str| format!("{commit} refs/handed/factory/main/w1\n");
+        assert_eq!(references(&to_api), in_w1(&own));
+        for _ in 0..2 {
+            assert_eq!(bring(&options, &order), BringReport::Brought);
+            assert_eq!(
+                [&to_api, &to_web].map(|of| references(of)),
+                [in_w1(&api), in_w1(&web)]
+            );
+        }
+        assert_eq!([&from_api, &from_web].map(|of| references(of)), left);
+
+        let cleanup = EndWork {
+            order: contracts::EndWorkOrder::EndWork,
+            work: "w2".into(),
+            filed_at: 2,
+        };
+        assert!(matches!(end(&options, &cleanup), EndReport::Removed(_)));
+        assert_eq!(bring(&options, &order), BringReport::Brought);
+        let order = bringing(&[("web", Some(&web_start), &nowhere)]);
+        assert_eq!(bring(&options, &order), lacks_start("web"));
+        fs::remove_dir_all(&options.state).unwrap();
+    }
+
+    #[test]
+    fn no_commit_is_brought_out_of_the_files_of_another_filing_or_into_them() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let options = crate::tests::options("bring-filing");
+        let (_, [start, _, commit]) = handed_over(&options, "w2", "api");
+        let (to, _) = handed_over(&options, "w1", "api");
+        let order = bringing(&[("api", Some(&start), &commit)]);
+        let works = options.state.join("works");
+        let left = listing(&works);
+
+        // the files of another filing count as not there for the work that gives, as for a push
+        let other = BringCommits {
+            from_filed_at: 3,
+            ..order.clone()
+        };
+        let repository = "api".into();
+        assert_eq!(
+            bring(&options, &other),
+            BringReport::LacksStart { repository }
+        );
+        assert_eq!(listing(&works), left);
+
+        // those in the place of the work that gets them are set aside, as at a preparation
+        let filed = works.join("w1").join(FILED);
+        fs::write(&filed, "7").unwrap();
+        let own = references(&to);
+        assert_eq!(bring(&options, &order), BringReport::Brought);
+        assert_eq!(fs::read_to_string(&filed).unwrap(), "1");
+        let brought = format!("{commit} refs/handed/factory/main/w1\n");
+        assert_eq!(references(&to), brought);
+        let names = fs::read_dir(&works).unwrap();
+        let mut places = names.map(|entry| entry.unwrap().path());
+        let aside = places.find(|place| place.to_string_lossy().contains("w1.replaced-"));
+        let aside = repositories::verification(&aside.unwrap(), "api");
+        assert_eq!(references(&aside), own);
+
+        // a filing that cannot be read may be the one of the order
+        for work in ["w1", "w2"] {
+            let filed = works.join(work).join(FILED);
+            let told = fs::read(&filed).unwrap();
+            fs::remove_file(&filed).unwrap();
+            fs::create_dir(&filed).unwrap();
+            let report = bring(&options, &order);
+            assert!(
+                matches!(&report, BringReport::Refused { failure } if failure.description.starts_with("cannot read ")),
+                "{report:?}"
+            );
+            fs::remove_dir(&filed).unwrap();
+            fs::write(&filed, told).unwrap();
+        }
+        assert_eq!(references(&to), brought);
+        fs::remove_dir_all(&options.state).unwrap();
+    }
+
+    #[test]
+    fn a_git_that_fails_and_an_order_that_names_no_plain_things_are_refused() {
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        let options = crate::tests::options("bring-refused");
+        let (from, [start, built, commit]) = handed_over(&options, "w2", "api");
+        let refused = |order: &BringCommits| match bring(&options, order) {
+            BringReport::Refused { failure } => failure.description,
+            report => panic!("{order:?}: {report:?}"),
+        };
+        let order = bringing(&[("api", Some(&start), &commit)]);
+        let none = BringCommits {
+            branch: "main:evil".into(),
+            ..order.clone()
+        };
+        assert_eq!(refused(&none), "refused the branch main:evil");
+        for (repository, start, commit) in [
+            ("../api", None, &*commit),
+            ("api", Some("--all"), &commit),
+            ("api", None, "--all"),
+        ] {
+            refused(&bringing(&[(repository, start, commit)]));
+        }
+        // an object that a loss of power emptied: the start, the one between the two, and the commit itself
+        let object = |id: &str| from.join("objects").join(&id[..2]).join(&id[2..]);
+        for lost in [&start, &built, &commit] {
+            let object = object(lost);
+            let whole = fs::read(&object).unwrap();
+            fs::remove_file(&object).unwrap();
+            fs::write(&object, "").unwrap();
+            let told = refused(&order);
+            let looked = "cannot look for the commit of api in w2: git ";
+            assert!(told.starts_with(looked), "{told}");
+            fs::write(&object, whole).unwrap();
+        }
+        // a directory that cannot be entered may hold the commit
+        let verification = from.parent().unwrap();
+        let mode =
+            |mode| fs::set_permissions(verification, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o000);
+        let told = refused(&order);
+        mode(0o755);
+        assert!(
+            told.starts_with("cannot look for the commit of api in w2: "),
+            "{told}"
+        );
+        assert!(!options.state.join("works/w1").exists());
+        // an object that is gone and that only the fetch asks for
+        fs::remove_file(object(&built)).unwrap();
+        let told = refused(&bringing(&[("api", None, &commit)]));
+        let fetched = "cannot bring the commit of api: git ";
+        assert!(told.starts_with(fetched), "{told}");
+        fs::remove_dir_all(&options.state).unwrap();
     }
 
     #[test]
@@ -1243,15 +1604,16 @@ mod tests {
         ));
 
         // a push of a commit that is not here and one with no login are refused, since neither passes by itself
-        let refused = |options: &Options, order: &PushBranch| {
+        let refused = |options: &Options, order: &PushBranch, is_lost: Option<bool>| {
             let pushed = push(options, order);
-            assert!(matches!(pushed, PushReport::Rejected { .. }), "{pushed:?}");
+            let told = matches!(pushed, PushReport::Rejected { lost, .. } if lost == is_lost);
+            assert!(told, "{pushed:?}");
         };
         let unknown = PushBranch {
             commit: "1".repeat(40),
             ..handed.clone()
         };
-        refused(&options, &unknown);
+        refused(&options, &unknown, Some(true));
 
         // a Git that waits for good, here at a configuration that is a pipe, is ended by force and has told nothing
         let _ = crate::tests::hold_git(&api);
@@ -1270,7 +1632,7 @@ mod tests {
         assert_eq!(push(&options, &handed), failed);
 
         crate::tests::program(Path::new(&bin), "gh", "#!/bin/sh\nexit 1\n");
-        refused(&options, &handed);
+        refused(&options, &handed, None);
         fs::remove_dir_all(&options.state).unwrap();
     }
 

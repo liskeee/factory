@@ -1,0 +1,38 @@
+- w9 status: Ready { step: 2, },
+- w9 last_at: 1767253100,
+- w9 last_record: 184,
+- w10 visits: { "Build": 1, "Review": 1, },
+- w10 sessions: [ 1767242780, 1767244700, 1767244880, ],
+- w10 commits: { "api": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", },
+- w10 status: Ready { step: 1, },
+- w10 last_at: 1767245000,
+- w10 last_record: 168,
+- w10 ready_at: 1767244760,
+- w10 ready_record: 164,
+- record: 190,
+- at: 1767253460,
++ w9 Step( StepRun { step: "wait-for-merge", visit: 2, verdict: NotPassed { report: "factory/reviews/web.md", }, files: [ "factory/reviews/web.md", ], reviews: [ RecordedReview { repository: "web", review: 4115, }, ], record: 201, }, )
++ w9 Stop { step: "wait-for-merge", reason: NoWayBack, }
++ w9 status: Stopped { step: 2, reason: NoWayBack, },
++ w9 last_at: 1767254120,
++ w9 last_record: 201,
++ w10 Step( StepRun { step: "Review", visit: 1, verdict: Passed { }, record: 192, session: Some( Session { harness: "claude-code", class: "strong", reason: AfterLimit, seconds: 60, ended: 1767253580, usage: Usage { }, }, ), }, )
++ w10 Step( StepRun { step: "open-pull-request", visit: 1, verdict: Passed { }, files: [ "factory/pull-requests.md", ], record: 193, }, )
++ w10 Step( StepRun { step: "wait-for-checks", visit: 1, verdict: NotPassed { report: "factory/reviews/api.md", }, files: [ "factory/reviews/api.md", ], reviews: [ RecordedReview { repository: "api", review: 4102, }, RecordedReview { repository: "api", review: 4107, }, ], record: 194, }, )
++ w10 Step( StepRun { step: "Build", visit: 2, verdict: Passed { }, commits: [ RecordedCommit { repository: "api", commit: "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2", }, ], record: 196, session: Some( Session { harness: "codex", class: "standard", reason: Round, seconds: 60, ended: 1767253820, usage: Usage { }, }, ), }, )
++ w10 Step( StepRun { step: "Review", visit: 2, verdict: Passed { }, record: 198, session: Some( Session { harness: "claude-code", class: "strong", reason: Round, seconds: 60, ended: 1767253940, usage: Usage { }, }, ), }, )
++ w10 Step( StepRun { step: "open-pull-request", visit: 2, verdict: Passed { }, files: [ "factory/pull-requests.md", ], record: 199, }, )
++ w10 Step( StepRun { step: "wait-for-checks", visit: 2, verdict: NotPassed { report: "factory/checks/api.md", }, files: [ "factory/checks/api.md", "factory/reviews/api.md", ], reviews: [ RecordedReview { repository: "api", review: 4110, }, ], record: 200, }, )
++ w10 visits: { "Build": 3, "Review": 2, "open-pull-request": 2, "wait-for-checks": 2, },
++ w10 rounds_used: 1,
++ w10 sessions: [ 1767242780, 1767244700, 1767244880, 1767253520, 1767253760, 1767253880, ],
++ w10 commits: { "api": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2", },
++ w10 pull_requests: { "api": RecordedPullRequest { repository: "api", number: 12, url: "https://github.com/example/api/pull/12", green: Some( false, ), }, },
++ w10 status: Ready { },
++ w10 red_checks: 1,
++ w10 last_at: 1767254060,
++ w10 last_record: 200,
++ w10 ready_at: 1767254060,
++ w10 ready_record: 200,
++ record: 201,
++ at: 1767254120,

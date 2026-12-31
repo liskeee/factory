@@ -1,5 +1,5 @@
 use crate::harnesses::KILO;
-use crate::support::{Factory, identified, passed};
+use crate::support::{Factory, Run, identified, passed};
 
 fn refused(factory: &Factory, arguments: &[&str], code: &str) {
     let run = factory.run(arguments);
@@ -207,6 +207,84 @@ default flow: quick
         ],
         "repository-twice",
     );
+}
+
+#[test]
+fn the_owner_orders_the_repositories_of_a_project_and_one_added_later_stands_at_the_end() {
+    let factory = Factory::start("project-order");
+    let mut adding = vec!["project", "add", "bookshop"];
+    for repository in ["api", "web", "docs"].map(|name| format!("{name}=github:owner/{name}")) {
+        adding.extend(["--repository", repository.leak(), "--base", "main"]);
+    }
+    factory.ok(&adding);
+    let order = |names: &[&str]| factory.run(&[&["project", "order", "bookshop"], names].concat());
+    let shows = |names: &[&str]| {
+        let shown = factory.ok(&["project", "show", "bookshop"]);
+        let listed = shown.lines().filter(|line| line.contains(" github:owner/"));
+        let listed: Vec<_> = listed.map(|line| line.split(' ').nth(3).unwrap()).collect();
+        assert_eq!(listed, names, "{shown}");
+    };
+    let said = order(&["docs", "api", "web"]);
+    assert_eq!(
+        (said.status, said.stdout.as_str()),
+        (0, "set the order of the repositories of bookshop\n"),
+        "{}",
+        said.stderr
+    );
+    shows(&["docs", "api", "web"]);
+
+    // every fault at once, each told once
+    let faults = order(&["web", "shop", "web", "shop", "web"]);
+    assert_eq!(faults.status, 1, "{}", faults.stdout);
+    let told: Vec<&str> = faults.stderr.lines().skip(1).collect();
+    assert_eq!(
+        told,
+        [
+            "  repositories: the order of project `bookshop` names `shop`, which it does not have (order-incomplete)",
+            "  repositories: the order of project `bookshop` names `web` twice (order-incomplete)",
+            "  repositories: the order of project `bookshop` names `shop` twice (order-incomplete)",
+            "  repositories: the order of project `bookshop` leaves out `docs` (order-incomplete)",
+            "  repositories: the order of project `bookshop` leaves out `api` (order-incomplete)",
+        ]
+    );
+    refused_alone(&order(&["web", "api"]), "leaves out `docs`");
+    refused_alone(
+        &order(&["web", "docs", "api", "docs"]),
+        "names `docs` twice",
+    );
+    let unknown = order(&["web", "docs", "api", "shop"]);
+    refused_alone(&unknown, "names `shop`, which it does not have");
+    let bare = order(&[]);
+    assert_eq!(bare.status, 2, "{}", bare.stdout);
+    assert!(
+        bare.stderr.starts_with("factory: expected a repository\n"),
+        "{}",
+        bare.stderr
+    );
+    let shop = ["project", "order", "shop", "api"];
+    refused(&factory, &shop, "unknown-project");
+    shows(&["docs", "api", "web"]);
+
+    let adding = ["project", "repository", "bookshop", "--base", "main"];
+    factory.ok(&[&adding[..], &["app=github:owner/app"]].concat());
+    // one that is replaced keeps its place
+    factory.ok(&[&adding[..], &["api=github:owner/books"]].concat());
+    let shown = factory.ok(&["project", "show", "bookshop"]);
+    let block = "repositories:
+  1. docs github:owner/docs, base main, instructions none
+  2. api github:owner/books, base main, instructions none
+  3. web github:owner/web, base main, instructions none
+  4. app github:owner/app, base main, instructions none
+";
+    assert!(shown.contains(block), "{shown}");
+}
+
+// a new order that is refused for this fault and no other
+fn refused_alone(run: &Run, fault: &str) {
+    let line = format!(
+        "factory: refused (order-incomplete): the order of project `bookshop` {fault}\n  repositories: the order of project `bookshop` {fault} (order-incomplete)\n"
+    );
+    assert_eq!((run.status, run.stderr.as_str()), (1, line.as_str()));
 }
 
 #[test]

@@ -10,12 +10,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: The contracts on main stay as they are
+      - name: The contracts and the samples of the store on main stay as they are
         run: |
           git fetch --quiet --depth=1 origin main
-          changed=$(git diff --no-renames --diff-filter=a --name-only FETCH_HEAD HEAD -- crates/contracts/schemas crates/contracts/examples)
+          changed=$(git diff --no-renames --diff-filter=a --name-only FETCH_HEAD HEAD -- crates/contracts/schemas crates/contracts/examples 'crates/workspace/tests/*.jsonl')
           if [ -n "$changed" ]; then
-            printf 'on main, so never changed: make a new version of the contract with its own files\n%s\n' "$changed"
+            printf 'on main, so never changed: make a new version of the contract, or another sample of the store, with its own files\n%s\n' "$changed"
             exit 1
           fi
       - name: Tools the isolation needs

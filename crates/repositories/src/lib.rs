@@ -113,7 +113,6 @@ impl WorkClone {
     // Git ended by force leaves would pass for a clone. It holds the commit, which only the verification repository
     // has where it was not pushed.
     pub fn draft(&self, commit: &str) -> io::Result<WorkClone> {
-        let commit = object_id(commit)?;
         let draft = WorkClone {
             path: self.verification.with_extension("clone"),
             ..self.clone()
@@ -123,39 +122,46 @@ impl WorkClone {
             Access::WriteFromOrigin,
             &["clone", "--quiet", "--no-hardlinks", ORIGIN, CLONE],
         )?;
-        let object = format!("{commit}^{{commit}}");
-        let known = draft.git_output(Access::Read, &["cat-file", "-e", &object])?;
-        if known.ended.exit != Exit::Code(0) {
-            let fetched = in_verification(&self.verification, self.limit, || {
-                draft.git_output(
-                    Access::WriteFromVerification,
-                    &[
-                        "fetch",
-                        "--quiet",
-                        "--no-tags",
-                        "--no-write-fetch-head",
-                        VERIFICATION,
-                        &commit,
-                    ],
-                )
-            })?;
-            if fetched.ended.exit != Exit::Code(0) {
-                // Each recorded commit was handed over there. One that holds objects and does not give the commit is
-                // damaged, for which Git has the same words, and may still have it.
-                let objects = vec![self.verification.join("objects")];
-                let holds_nothing = !files(objects).any(|(_, found)| found.is_file());
-                return Err(io::Error::other(match holds_nothing {
-                    true => format!(
-                        "the recorded commit {commit} is lost: neither the hosting nor this machine has it, so it was never pushed or its branch is gone"
-                    ),
-                    false => format!(
-                        "neither the mirror nor the verification repository gave the recorded commit {commit}: {}",
-                        String::from_utf8_lossy(&fetched.stderr).trim()
-                    ),
-                }));
-            }
-        }
+        draft.take(commit)?;
         Ok(draft)
+    }
+
+    // Takes the commit from the verification repository where the clone lacks it.
+    pub fn take(&self, commit: &str) -> io::Result<()> {
+        let commit = object_id(commit)?;
+        let object = format!("{commit}^{{commit}}");
+        if is_there(&self.git_output(Access::Read, &["cat-file", "-e", &object])?)? {
+            return Ok(());
+        }
+        let fetched = in_verification(&self.verification, self.limit, || {
+            self.git_output(
+                Access::WriteFromVerification,
+                &[
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    VERIFICATION,
+                    &commit,
+                ],
+            )
+        })?;
+        if fetched.ended.exit == Exit::Code(0) {
+            return Ok(());
+        }
+        // Each recorded commit was handed over there. One that holds objects and does not give the commit is
+        // damaged, for which Git has the same words, and may still have it.
+        let objects = vec![self.verification.join("objects")];
+        let holds_nothing = !files(objects).any(|(_, found)| found.is_file());
+        Err(io::Error::other(match holds_nothing {
+            true => format!(
+                "the recorded commit {commit} is lost: neither the hosting nor this machine has it, so it was never pushed or its branch is gone"
+            ),
+            false => format!(
+                "neither the mirror nor the verification repository gave the recorded commit {commit}: {}",
+                String::from_utf8_lossy(&fetched.stderr).trim()
+            ),
+        }))
     }
 
     pub fn path(&self) -> &Path {
@@ -164,7 +170,61 @@ impl WorkClone {
 
     pub fn put_back(&self, branch: &str, commit: &str) -> io::Result<()> {
         let commit = object_id(commit)?;
-        end_in_progress(&self.path.join(".git"))?;
+        self.put_at(&["-B", branch, &commit])?;
+        // a handover takes the whole history, of which the checkout reads the last commit alone, and that of the base
+        // where the session merged it
+        // shortcut: a file of an older commit is looked for and not read, so a damaged one still refuses each handover;
+        // make a bundle here, as a handover does, once one is seen
+        self.git(
+            Access::Read,
+            &[
+                "rev-list",
+                "--quiet",
+                "--objects",
+                &commit,
+                "--remotes=origin",
+            ],
+        )
+        .map(|_| ())
+    }
+
+    // The same for a repository that is only read, which has no branch of the work, also where sessions wrote to it.
+    pub fn put_back_read_only(&self, branch: &str, commit: &str) -> io::Result<()> {
+        let commit = object_id(commit)?;
+        self.put_at(&["--detach", &commit])?;
+        // no fault where there is none
+        let reference = format!("refs/heads/{branch}");
+        self.git(Access::Write, &["update-ref", "-d", &reference])
+            .map(|_| ())
+    }
+
+    // Whether the clone stands as `put_back_read_only` left it: on no branch, and without that of the work.
+    // shortcut: a session that wrote to it, left its branch and deleted it looks the same; compare the files with the
+    // commit too once one does that
+    pub fn is_only_read(&self, branch: &str) -> io::Result<bool> {
+        let reference = format!("refs/heads/{branch}");
+        let has = |arguments: &[&str]| {
+            let ran = self.git_output(Access::Read, arguments)?;
+            answer(arguments, &ran)
+        };
+        Ok(!has(&["symbolic-ref", "--quiet", "HEAD"])?
+            && !has(&["show-ref", "--verify", "--quiet", &reference])?)
+    }
+
+    // Checks out with these arguments, of which the last is the commit, and takes away what a dropped session left.
+    // shortcut: the settings and the hooks of a dropped session stay, since the installation of a project writes some
+    // too, such as `core.hooksPath` or a filter, and nothing would write them again beside its ignored files; make the
+    // whole Git directory anew once such a setting is seen to spoil a later session
+    fn put_at(&self, at: &[&str]) -> io::Result<()> {
+        let git = self.path.join(".git");
+        // The checkout tells a changed file by its times, so it passes over one that Git wrote under attributes which the
+        // session put here, and it stays converted once they are gone. So the index is made anew, and that before they go,
+        // or a put back that is cut short in between would leave the next one no sign of it.
+        let attributes = git.join("info/attributes").symlink_metadata();
+        if !attributes.is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+            self.git(Access::Write, &["read-tree", "--empty"])?;
+        }
+        clear_git_directory(&git)?;
         let sparse = [
             "config",
             "--type=bool",
@@ -191,36 +251,14 @@ impl WorkClone {
         // The checkout goes by the attributes that it finds in the files: under those of the dropped session they come out
         // converted.
         self.remove_untracked(&[":(glob)**/.gitattributes"])?;
-        let checkout = ["checkout", "--quiet", "--force", "-B", branch, &commit];
-        self.git(Access::Write, &checkout)?;
+        self.git(
+            Access::Write,
+            &[&["checkout", "--quiet", "--force"], at].concat(),
+        )?;
         // after the checkout, since it makes a stash of the changes that a merge had put aside
         self.git(Access::Write, &["stash", "clear"])?;
         // the rule files first, since one of the dropped session may name with a `!` what a recorded rule ignores
         self.remove_untracked(&[":(glob)**/.gitignore"])?;
-        self.remove_untracked(&[])?;
-        // a handover takes the whole history, of which the checkout reads the last commit alone, and that of the base
-        // where the session merged it
-        // shortcut: a file of an older commit is looked for and not read, so a damaged one still refuses each handover;
-        // make a bundle here, as a handover does, once one is seen
-        self.git(
-            Access::Read,
-            &[
-                "rev-list",
-                "--quiet",
-                "--objects",
-                &commit,
-                "--remotes=origin",
-            ],
-        )
-        .map(|_| ())
-    }
-
-    pub fn put_back_read_only(&self, commit: &str) -> io::Result<()> {
-        let commit = object_id(commit)?;
-        self.git(
-            Access::Write,
-            &["checkout", "--quiet", "--force", "--detach", &commit],
-        )?;
         self.remove_untracked(&[])
     }
 
@@ -262,18 +300,8 @@ impl WorkClone {
                 &format!("{handed_reference}^{{commit}}"),
             ],
         )?)?;
-        let start_object = format!("{start}^{{commit}}");
-        let known = self.git_output(Access::Verify, &["cat-file", "-e", &start_object])?;
-        let arguments = ["merge-base", "--is-ancestor", &start, &commit];
-        let descends = known.ended.exit == Exit::Code(0) && {
-            let ran = self.git_output(Access::Verify, &arguments)?;
-            match ran.ended.exit {
-                Exit::Code(0) => true,
-                Exit::Code(1) => false,
-                _ => return Err(failure(&arguments, &ran.stderr)),
-            }
-        };
-        Ok(if descends {
+        let git = |arguments: &[&str]| self.git_output(Access::Verify, arguments);
+        Ok(if descends(git, &start, &commit)? {
             Handed::Descends(commit)
         } else {
             Handed::Refused(format!(
@@ -433,6 +461,8 @@ impl WorkClone {
 pub enum Pushed {
     Done,
     Rejected(String),
+    // this machine does not have the commit, so the remote was not asked
+    Lost(String),
     Failed(String),
 }
 
@@ -463,8 +493,8 @@ impl Push<'_> {
         let known = in_verification(self.verification, self.limit, || {
             sandbox::run(&git, self.limit)
         })?;
-        if known.ended.exit != Exit::Code(0) {
-            return Ok(Pushed::Rejected(format!(
+        if !is_there(&known)? {
+            return Ok(Pushed::Lost(format!(
                 "the verified commit {commit} is not on this machine"
             )));
         }
@@ -578,16 +608,12 @@ fn emptied(mirror: &Path) -> bool {
 // The head of a base branch in a mirror, which is the start commit of a work.
 pub fn base_head(mirror: &Path, base: &str, limit: Duration) -> io::Result<Option<String>> {
     let reference = format!("refs/heads/{base}^{{commit}}");
-    let git = isolated_git(
-        ORIGIN,
-        &["rev-parse", "--verify", "--quiet", &reference],
-        vec![Grant::read_only(mirror, ORIGIN)],
-        None,
-    );
-    let ran = sandbox::run(&git, limit)?;
-    match ran.ended.exit {
-        Exit::Code(0) => object_id(&String::from_utf8_lossy(&ran.stdout)).map(Some),
-        _ => Ok(None),
+    let arguments = ["rev-parse", "--verify", "--quiet", &reference];
+    let grants = vec![Grant::read_only(mirror, ORIGIN)];
+    let ran = sandbox::run(&isolated_git(ORIGIN, &arguments, grants, None), limit)?;
+    match answer(&arguments, &ran)? {
+        true => object_id(&String::from_utf8_lossy(&ran.stdout)).map(Some),
+        false => Ok(None),
     }
 }
 
@@ -662,6 +688,115 @@ fn in_verification(
     git()
 }
 
+// Whether a commit contains the one that it must start from, told by a verification repository that has the commit.
+// `None` where it does not have it. The caller sees to it that no other Git writes there meanwhile.
+pub fn contains(
+    verification: &Path,
+    commit: &str,
+    start: Option<&str>,
+    limit: Duration,
+) -> io::Result<Option<bool>> {
+    let commit = object_id(commit)?;
+    let start = start.map(object_id).transpose()?;
+    if !verification.try_exists()? {
+        return Ok(None);
+    }
+    let git = |arguments: &[&str]| {
+        let grants = vec![Grant::read_only(verification, VERIFICATION)];
+        sandbox::run(&isolated_git(VERIFICATION, arguments, grants, None), limit)
+    };
+    let looked = |arguments: &[&str]| in_verification(verification, limit, || git(arguments));
+    if !has_commit(looked, &commit)? {
+        return Ok(None);
+    }
+    match start {
+        Some(start) => descends(git, &start, &commit).map(Some),
+        None => Ok(Some(true)),
+    }
+}
+
+// Whether the repository of this Git has a commit. With `--ignore-missing` one that is not there is an answer of Git, for
+// which a verification repository is not made anew.
+fn has_commit(git: impl Fn(&[&str]) -> io::Result<sandbox::Ran>, commit: &str) -> io::Result<bool> {
+    let arguments = ["rev-list", "--ignore-missing", "--no-walk", commit];
+    let ran = git(&arguments)?;
+    let found = String::from_utf8_lossy(&ran.stdout).trim() == commit;
+    // Git passes over a commit that it cannot read too, and only says so
+    if ran.ended.exit != Exit::Code(0) || !found && !ran.stderr.is_empty() {
+        return Err(failure(&arguments, &ran.stderr));
+    }
+    Ok(found)
+}
+
+// Whether the start stands in the history of a commit, asked with this Git in a repository that has the commit.
+fn descends(
+    git: impl Fn(&[&str]) -> io::Result<sandbox::Ran>,
+    start: &str,
+    commit: &str,
+) -> io::Result<bool> {
+    if !has_commit(&git, start)? {
+        return Ok(false);
+    }
+    let arguments = ["merge-base", "--is-ancestor", start, commit];
+    answer(&arguments, &git(&arguments)?)
+}
+
+// The answer of a Git that ends with 0 for yes and with 1 for no.
+fn answer(arguments: &[&str], ran: &sandbox::Ran) -> io::Result<bool> {
+    match ran.ended.exit {
+        Exit::Code(0) => Ok(true),
+        // a bubblewrap that failed ends so too, and says why
+        Exit::Code(1) if ran.stderr.is_empty() => Ok(false),
+        _ => Err(failure(arguments, &ran.stderr)),
+    }
+}
+
+// Whether `cat-file -e` found a commit. Git ends with 128 where there is none and where it cannot read it, and a
+// bubblewrap that failed ends with 1.
+fn is_there(ran: &sandbox::Ran) -> io::Result<bool> {
+    match ran.ended.exit {
+        Exit::Code(0) => Ok(true),
+        Exit::Code(128) => Ok(false),
+        _ => Err(failure(&["cat-file", "-e"], &ran.stderr)),
+    }
+}
+
+// Takes a commit with its history from the verification repository of one work into that of another, under the reference
+// to which a handover of the branch goes, so that no maintenance removes it there. Both may be the same repository,
+// which then has the commit and gets the reference. The caller sees to it that no other Git writes in either meanwhile.
+pub fn bring(
+    from: &Path,
+    to: &Path,
+    branch: &str,
+    commit: &str,
+    limit: Duration,
+) -> io::Result<()> {
+    let commit = object_id(commit)?;
+    remove_locks(to);
+    let arguments = [
+        // as a pack, which Git syncs and puts there whole, and not as loose objects, which it does not sync: the files of
+        // the first work may go once the commit is recorded
+        "-c",
+        "fetch.unpackLimit=1",
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        ORIGIN,
+        &format!("+{commit}:refs/handed/{branch}"),
+    ];
+    let grants = vec![
+        Grant::writable(to, VERIFICATION),
+        Grant::read_only(from, ORIGIN),
+    ];
+    let git = isolated_git(VERIFICATION, &arguments, grants, None);
+    let fetched = in_verification(to, limit, || sandbox::run(&git, limit))?;
+    match fetched.ended.exit {
+        Exit::Code(0) => Ok(()),
+        _ => Err(failure(&arguments, &fetched.stderr)),
+    }
+}
+
 fn fresh_directory(directory: &Path) -> io::Result<()> {
     match sandbox::remove_tree(directory) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
@@ -684,23 +819,25 @@ pub fn remove_locks(git: &Path) {
     }
 }
 
-// Ends the rebase, the sequence of picks and the bisect that a session left in progress in a Git directory. A checkout
-// ends a merge alone, and `git rebase --abort` would bring back the commits that are dropped. No link is followed here
-// either, and what is no directory is told by the next Git.
-fn end_in_progress(git: &Path) -> io::Result<()> {
+// Ends the rebase, the sequence of picks and the bisect that a session left in progress in a Git directory, and empties
+// `info`, whose rules and attributes no `git status` shows. A checkout ends a merge alone, and `git rebase --abort`
+// would bring back the commits that are dropped. No link is followed here either, and what is no directory is told by
+// the next Git.
+fn clear_git_directory(git: &Path) -> io::Result<()> {
     if !git.symlink_metadata().is_ok_and(|found| found.is_dir()) {
         return Ok(());
     }
     for entry in fs::read_dir(git)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if ["rebase-merge", "rebase-apply", "sequencer"].contains(&name.as_str())
+        if ["info", "rebase-merge", "rebase-apply", "sequencer"].contains(&name.as_str())
             || name.starts_with("BISECT_")
         {
             sandbox::remove_tree(&entry.path())?;
         }
     }
-    Ok(())
+    // a program that adds a rule finds the directory in every clone
+    fs::create_dir(git.join("info"))
 }
 
 // What is no directory at the paths and below them. No link is followed, also not one in place of a path itself.
@@ -772,6 +909,7 @@ fn failure(arguments: &[&str], stderr: &[u8]) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     use super::*;
@@ -1181,8 +1319,10 @@ mod tests {
         fs::remove_dir_all(&info).unwrap();
         std::os::unix::fs::symlink(&other, &info).unwrap();
         put_back();
-        fs::remove_file(&info).unwrap();
-        fs::create_dir(&info).unwrap();
+        assert!(
+            other.join("sparse-checkout").exists(),
+            "a link was followed"
+        );
 
         for mark in ["--skip-worktree", "--assume-unchanged"] {
             let hide = || {
@@ -1214,6 +1354,109 @@ mod tests {
         git(&["sparse-checkout", "set", "src"]).unwrap();
         assert!(git(&["merge", "other"]).is_err());
         put_back();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_clone_that_sessions_wrote_to_turns_read_only_with_the_given_commit_and_nothing_of_theirs()
+    {
+        let Some(root) = root("turns-read-only") else {
+            return;
+        };
+        let origin = origin(&root);
+        for file in ["src/main", "docs/guide"] {
+            fs::create_dir_all(origin.join(file).parent().unwrap()).unwrap();
+            fs::write(origin.join(file), "base\n").unwrap();
+        }
+        commit_all(&origin, "directories");
+        let clone = clone_of(&origin, &root);
+        let start = base_head(&origin, "main", LIMIT).unwrap().unwrap();
+        let git = |arguments: &[&str]| host_git(clone.path(), arguments);
+        let guide = clone.path().join("docs/guide");
+        for branch in ["factory/w1-other", "factory/w1"] {
+            clone.put_back(branch, &start).unwrap();
+            fs::write(&guide, branch).unwrap();
+            commit_all(clone.path(), branch);
+        }
+        assert!(!clone.is_only_read("factory/w1").unwrap());
+        fs::write(clone.path().join("src/main"), "stashed\n").unwrap();
+        git(&["stash"]).unwrap();
+        assert!(git(&["merge", "factory/w1-other"]).is_err());
+        let ignored = clone.path().join("cache/kept");
+        fs::create_dir(ignored.parent().unwrap()).unwrap();
+        fs::write(&ignored, "ignored\n").unwrap();
+        let turned = |left: &str| {
+            clone.put_back_read_only("factory/w1", &start).unwrap();
+            assert_eq!(git(&["rev-parse", "HEAD"]).unwrap().trim(), start, "{left}");
+            assert!(clone.is_only_read("factory/w1").unwrap(), "{left}");
+            assert!(git(&["merge", "--abort"]).is_err(), "{left}");
+            assert_eq!(git(&["stash", "list"]).unwrap(), "", "{left}");
+            assert_eq!(git(&UNTRACKED).unwrap(), "", "{left}");
+            assert_eq!(fs::read_to_string(&guide).unwrap(), "base\n", "{left}");
+            let files = git(&["ls-files", "-v"]).unwrap();
+            assert!(files.lines().all(|file| file.starts_with("H ")), "{files}");
+            assert!(git(&["sparse-checkout", "list"]).is_err(), "{left}");
+            assert!(ignored.exists(), "{left}");
+        };
+        turned("a merge in progress and a stash");
+        for mark in ["--skip-worktree", "--assume-unchanged"] {
+            git(&["update-index", mark, "docs/guide"]).unwrap();
+            fs::write(&guide, "hidden\n").unwrap();
+            add_rules(clone.path());
+            turned(mark);
+        }
+        git(&["sparse-checkout", "set", "src"]).unwrap();
+        assert!(!guide.exists());
+        turned("a sparse checkout");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_a_dropped_session_wrote_into_the_info_directory_of_git_hides_and_converts_nothing() {
+        let Some(root) = root("info") else {
+            return;
+        };
+        let origin = origin(&root);
+        let clone = clone_of(&origin, &root);
+        let start = base_head(&origin, "main", LIMIT).unwrap().unwrap();
+        let git = |arguments: &[&str]| host_git(clone.path(), arguments);
+        clone.put_back("factory/w1", &start).unwrap();
+        let readme = clone.path().join("readme.md");
+        let recorded = fs::read_to_string(&readme).unwrap();
+        // as the installation of a project sets it for its hooks
+        git(&["config", "core.hooksPath", ".husky"]).unwrap();
+        let info = clone.path().join(".git/info");
+        let write_rules = || {
+            fs::write(info.join("exclude"), "local\n").unwrap();
+            fs::write(info.join("attributes"), "* text eol=crlf\n").unwrap();
+            fs::write(clone.path().join("local"), "left\n").unwrap();
+            // Git writes the file under the rule, and an index younger than the file takes it for unchanged by its times
+            fs::remove_file(&readme).unwrap();
+            git(&["checkout", "--quiet", "--", "readme.md"]).unwrap();
+            assert!(fs::read_to_string(&readme).unwrap().ends_with("\r\n"));
+            let file = fs::File::options().append(true).open(&readme).unwrap();
+            let before = std::time::SystemTime::now() - Duration::from_secs(60);
+            file.set_modified(before).unwrap();
+            git(&["update-index", "--refresh"]).unwrap();
+        };
+        let holds_none = |mode: &str| {
+            assert!(
+                !clone.path().join("local").exists(),
+                "{mode}: a rule hid a file"
+            );
+            assert_eq!(fs::read_to_string(&readme).unwrap(), recorded, "{mode}");
+        };
+        write_rules();
+        clone.put_back_read_only("factory/w1", &start).unwrap();
+        holds_none("read-only");
+        write_rules();
+        clone.put_back("factory/w1", &start).unwrap();
+        holds_none("write");
+        fs::write(clone.path().join("local"), "of the next session\n").unwrap();
+        assert_eq!(git(&UNTRACKED).unwrap(), "?? local\n");
+        assert!(info.is_dir(), "a program that adds a rule there needs it");
+        let hooks = git(&["config", "--local", "core.hooksPath"]).unwrap();
+        assert_eq!(hooks, ".husky\n");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1391,14 +1634,17 @@ mod tests {
         let origin = origin(&root);
         let clone = clone_of(&origin, &root);
         let base = base_head(&origin, "main", LIMIT).unwrap().unwrap();
-        fs::write(clone.path().join(".git/info/attributes"), "* filter=loud\n").unwrap();
+        fs::write(clone.path().join(".git/loud"), "* filter=loud\n").unwrap();
         for (key, value) in [
-            ("clean", "cat"),
-            ("smudge", "head --bytes=1000000 /dev/zero >&2; false"),
-            ("required", "true"),
+            ("core.attributesFile", "/factory/clone/.git/loud"),
+            ("filter.loud.clean", "cat"),
+            (
+                "filter.loud.smudge",
+                "head --bytes=1000000 /dev/zero >&2; false",
+            ),
+            ("filter.loud.required", "true"),
         ] {
-            let key = format!("filter.loud.{key}");
-            host_git(clone.path(), &["config", &key, value]).unwrap();
+            host_git(clone.path(), &["config", key, value]).unwrap();
         }
         fs::remove_file(clone.path().join("readme.md")).unwrap();
         let refused = clone.put_back("factory/w1", &base).unwrap_err().to_string();
@@ -1598,6 +1844,153 @@ mod tests {
 
     fn plain_git_says_it_descends(clone: &WorkClone, start: &str, commit: &str) -> bool {
         plain_git(clone, &["merge-base", "--is-ancestor", start, commit])
+    }
+
+    #[test]
+    fn a_commit_is_brought_from_the_verification_repository_of_one_work_into_that_of_another_and_stays()
+     {
+        let Some(root) = root("bring") else {
+            return;
+        };
+        let origin = origin(&root);
+        let clone = clone_of(&origin, &root);
+        let base = base_head(&origin, "main", LIMIT).unwrap().unwrap();
+        clone.put_back("factory/w2", &base).unwrap();
+        fs::write(clone.path().join("readme.md"), "built\n").unwrap();
+        commit_all(clone.path(), "build");
+        let built = clone.branch_commit("factory/w2").unwrap();
+        let handed = clone.handed_back("factory/w2", &base).unwrap();
+        assert_eq!(handed, Handed::Descends(built.clone()));
+        let from = verification(&root.join("work"), "api");
+        let to = verification(&root.join("parent"), "api");
+        let listing = || -> Vec<_> {
+            let mut files: Vec<_> = files(vec![from.clone()])
+                .map(|(path, _)| (fs::read(&path).unwrap(), path))
+                .collect();
+            files.sort();
+            files
+        };
+        let left = listing();
+        let whole = |of: &Path| contains(of, &built, Some(&base), LIMIT).unwrap();
+
+        assert_eq!((whole(&from), whole(&to)), (Some(true), None));
+        assert!(!to.exists(), "a look made a repository");
+        bring(&from, &to, "factory/w1", &built, LIMIT).unwrap();
+
+        let references = || host_git(&to, &["for-each-ref"]).unwrap();
+        let brought = format!("{built} commit\trefs/handed/factory/w1\n");
+        assert_eq!(references(), brought);
+        assert_eq!(listing(), left);
+        // Git syncs a pack and no loose object
+        let objects = host_git(&to, &["count-objects"]).unwrap();
+        assert!(objects.starts_with("0 objects"), "{objects}");
+        fs::remove_dir_all(&from).unwrap();
+        let maintained = || host_git(&to, &["gc", "--quiet", "--prune=now"]).unwrap();
+        maintained();
+        assert_eq!(whole(&to), Some(true));
+        // a loss of power empties it, and the look that makes it anew takes the references away
+        fs::write(to.join("HEAD"), "").unwrap();
+        assert_eq!(whole(&to), Some(true));
+        assert_eq!(references(), "");
+        // as an order that comes again, with nothing left of the first work
+        bring(&to, &to, "factory/w1", &built, LIMIT).unwrap();
+        assert_eq!(references(), brought);
+        maintained();
+        assert_eq!(whole(&to), Some(true));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_verification_repository_tells_a_commit_it_lacks_from_one_without_its_start_and_keeps_its_references()
+     {
+        let Some((root, clone, built, orphan)) = rewritten_history("contains") else {
+            return;
+        };
+        let handed = clone.handed_back("factory/w1", &built).unwrap();
+        assert!(matches!(handed, Handed::Refused(_)), "{handed:?}");
+        let verification = verification(&root.join("work"), "api");
+        let of = |commit: &str, start| contains(&verification, commit, start, LIMIT);
+        let references = || host_git(&verification, &["for-each-ref"]).unwrap();
+        let handed = references();
+        let unknown = "1".repeat(40);
+        assert_eq!(of(&orphan, None).unwrap(), Some(true));
+        assert_eq!(of(&orphan, Some(&orphan)).unwrap(), Some(true));
+        // one that it has and that is no ancestor, and one that it lacks
+        for start in [&built, &unknown] {
+            assert_eq!(of(&orphan, Some(start)).unwrap(), Some(false));
+        }
+        assert_eq!(of(&unknown, None).unwrap(), None);
+        assert_eq!(references(), handed);
+        for no_id in ["", "--all", "main"] {
+            assert!(of(no_id, None).is_err() && of(&orphan, Some(no_id)).is_err());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_git_that_failed_tells_nothing_of_a_commit_and_its_start() {
+        let (start, commit) = ("1".repeat(40), "2".repeat(40));
+        let ran = |exit, stdout: &str, stderr: &str| sandbox::Ran {
+            ended: sandbox::Ended { exit, lost: None },
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        };
+        // what the look for the start gives, and then the look at the history
+        let told = |looked: &dyn Fn() -> sandbox::Ran, compared: &dyn Fn() -> sandbox::Ran| {
+            let git = |arguments: &[&str]| {
+                Ok(match arguments[0] {
+                    "merge-base" => compared(),
+                    _ => looked(),
+                })
+            };
+            descends(git, &start, &commit).ok()
+        };
+        let found = || ran(Exit::Code(0), &start, "");
+        // one that is ended by force, and a bubblewrap that fails on a machine with no more tasks
+        for (exit, said) in [
+            (Exit::Signal(9), ""),
+            (Exit::Code(1), "bwrap: Can't fork for pid 1"),
+        ] {
+            let failed = || ran(exit, "", said);
+            assert_eq!(told(&failed, &found), None, "{exit}");
+            assert_eq!(told(&found, &failed), None, "{exit}");
+            assert!(is_there(&failed()).is_err(), "{exit}");
+        }
+        assert_eq!(told(&found, &found), Some(true));
+        // the answers of Git that there is no such commit, and that it is no ancestor
+        assert_eq!(told(&|| ran(Exit::Code(0), "", ""), &found), Some(false));
+        assert_eq!(told(&found, &|| ran(Exit::Code(1), "", "")), Some(false));
+        let none = ran(Exit::Code(128), "", "fatal: Not a valid object name");
+        assert!(!is_there(&none).unwrap());
+    }
+
+    #[test]
+    fn a_git_that_could_not_run_tells_nothing_of_a_clone_a_mirror_or_a_commit() {
+        let Some(root) = root("could-not-run") else {
+            return;
+        };
+        let origin = origin(&root);
+        let clone = clone_of(&origin, &root);
+        let base = base_head(&origin, "main", LIMIT).unwrap().unwrap();
+        clone.put_back("factory/w1", &base).unwrap();
+        // bubblewrap enters no directory without the search permission, and ends with the status of an answer that is no
+        let search = |mode| {
+            for place in [clone.path(), &origin] {
+                fs::set_permissions(place, fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        search(0o644);
+        let told = [
+            clone.is_only_read("factory/w1").map(|_| ()),
+            base_head(&origin, "main", LIMIT).map(|_| ()),
+            clone.take(&base),
+        ];
+        search(0o755);
+        for told in told {
+            let told = told.map_err(|error| error.to_string()).unwrap_err();
+            assert!(told.contains("bwrap: Can't chdir to "), "{told}");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

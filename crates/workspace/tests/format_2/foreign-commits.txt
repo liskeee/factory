@@ -1,0 +1,25 @@
+- w10 visits: { "Build": 1, "Review": 1, },
+- w10 sessions: [ 1767242780, 1767244700, 1767244880, ],
+- w10 status: Ready { step: 1, },
+- w10 last_at: 1767245000,
+- w10 last_record: 168,
+- w10 ready_at: 1767244760,
+- w10 ready_record: 164,
+- record: 190,
+- at: 1767253460,
++ w10 Step( StepRun { step: "Review", visit: 1, verdict: Passed { }, record: 192, session: Some( Session { harness: "claude-code", class: "strong", reason: AfterLimit, seconds: 60, ended: 1767253580, usage: Usage { }, }, ), }, )
++ w10 Stop { step: "open-pull-request", reason: ForeignCommits { repository: "api", branch: "factory/main/w10", }, }
++ w10 Command { command: Retry, step: "open-pull-request", description: "", }
++ w10 Stop { step: "open-pull-request", reason: HostingRefused { cause: "the token may not open a pull request", }, }
++ w10 Command { command: End, step: "open-pull-request", description: "", }
++ w10 visits: { "Build": 1, "Review": 1, "open-pull-request": 2, },
++ w10 sessions: [ 1767242780, 1767244700, 1767244880, 1767253520, ],
++ w10 pushed: { "api", },
++ w10 status: Ended { by_owner: true, },
++ w10 cleanup: Some( Cleanup { }, ),
++ w10 last_at: 1767253820,
++ w10 last_record: 196,
++ w10 ready_at: 1767253700,
++ w10 ready_record: 194,
++ record: 197,
++ at: 1767253880,

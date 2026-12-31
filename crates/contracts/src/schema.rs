@@ -12,14 +12,14 @@ use serde::{Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
-    EndReport, FieldProblem, Greeting, HeldReport, Hello, Order, PrepareReport, ProtocolRange,
-    PushReport, Reply, Request, Response, SelectedVersion, SentFile, SentRequest, SessionReport,
-    UnfinishedReport,
+    BringReport, EndReport, FieldProblem, Greeting, HeldReport, Hello, Order, PrepareReport,
+    ProtocolRange, PushReport, Reply, Request, Response, SelectedVersion, SentFile, SentRequest,
+    SessionReport, UnfinishedReport,
 };
 
 // The package versions that each program works with in its peers. The lowest one rises by hand, where an older peer no
 // longer fits.
-const REQUIRES: &str = ">=0.3.0 <1.0.0";
+const REQUIRES: &str = ">=0.4.0 <1.0.0";
 
 // The length up to which every fault of a line is told, and of a longer one the first alone: the validator gathers all
 // of them before it gives one, and a line of 3 MB with a million faults took 1 GB.
@@ -33,17 +33,17 @@ const NAME: usize = 100;
 
 pub static CLIENT: LazyLock<Contract> = LazyLock::new(|| Contract {
     name: "client contract",
-    protocol: only(23),
+    protocol: only(23, 1),
     too_large: "invalid-request",
-    document: document(include_str!("../schemas/client/23.0.json")),
+    document: document(include_str!("../schemas/client/23.1.json")),
     validators: Mutex::default(),
 });
 
 pub static MACHINE: LazyLock<Contract> = LazyLock::new(|| Contract {
     name: "machine contract",
-    protocol: only(20),
+    protocol: only(20, 1),
     too_large: "invalid-order",
-    document: document(include_str!("../schemas/machine/20.0.json")),
+    document: document(include_str!("../schemas/machine/20.1.json")),
     validators: Mutex::default(),
 });
 
@@ -113,12 +113,17 @@ impl Message for Order {
 
     fn files(&mut self) -> Vec<(&'static str, &mut Vec<SentFile>)> {
         match self {
-            Order::RunSession(order) => vec![
-                ("earlier", &mut order.earlier),
-                ("folder", &mut order.folder),
-                ("instructions", &mut order.instructions),
-                ("skills", &mut order.skills),
-            ],
+            Order::RunSession(order) => [
+                ("children", order.children.as_mut()),
+                ("earlier", Some(&mut order.earlier)),
+                ("folder", Some(&mut order.folder)),
+                ("instructions", Some(&mut order.instructions)),
+                ("parent", order.parent.as_mut()),
+                ("skills", Some(&mut order.skills)),
+            ]
+            .into_iter()
+            .filter_map(|(list, files)| Some((list, files?)))
+            .collect(),
             _ => Vec::new(),
         }
     }
@@ -144,6 +149,10 @@ impl Message for PushReport {
     const DEFINITION: &'static str = "PushReport";
 }
 
+impl Message for BringReport {
+    const DEFINITION: &'static str = "BringReport";
+}
+
 impl Message for EndReport {
     const DEFINITION: &'static str = "EndReport";
 }
@@ -156,8 +165,8 @@ impl Message for HeldReport {
     const DEFINITION: &'static str = "HeldReport";
 }
 
-fn only(major: u32) -> ProtocolRange {
-    let (min, max) = (0, 0);
+fn only(major: u32, minor: u32) -> ProtocolRange {
+    let (min, max) = (minor, minor);
     ProtocolRange { major, min, max }
 }
 
@@ -560,7 +569,7 @@ mod tests {
     use crate::{Asked, ExecutorView, StatusView, WorkLine};
 
     // the definitions that are messages, and whether one is sent to ask or to answer
-    const MESSAGES: [(&str, bool); 14] = [
+    const MESSAGES: [(&str, bool); 15] = [
         ("Hello", true),
         ("Greeting", false),
         ("SentRequest", true),
@@ -571,6 +580,7 @@ mod tests {
         ("PrepareReport", false),
         ("SessionReport", false),
         ("PushReport", false),
+        ("BringReport", false),
         ("EndReport", false),
         ("UnfinishedReport", false),
         ("HeldReport", false),
@@ -603,6 +613,7 @@ mod tests {
             "PrepareReport" => contract.read::<PrepareReport>(line).map(written),
             "SessionReport" => contract.read::<SessionReport>(line).map(written),
             "PushReport" => contract.read::<PushReport>(line).map(written),
+            "BringReport" => contract.read::<BringReport>(line).map(written),
             "EndReport" => contract.read::<EndReport>(line).map(written),
             "UnfinishedReport" => contract.read::<UnfinishedReport>(line).map(written),
             "HeldReport" => contract.read::<HeldReport>(line).map(written),
@@ -615,7 +626,7 @@ mod tests {
     }
 
     fn hello() -> Value {
-        let hello = CLIENT.hello("factory", "0.3.0");
+        let hello = CLIENT.hello("factory", "0.4.0");
         serde_json::to_value(hello).unwrap()
     }
 
@@ -936,9 +947,9 @@ mod tests {
         let right = hello().to_string();
         let twice = right.replacen('{', r#"{"version":"hunter2","#, 1);
         // the column where the second one ends
-        let again = twice.rfind(r#":"0.3.0""#).unwrap();
+        let again = twice.rfind(r#":"0.4.0""#).unwrap();
         let again = format!("an object names a field twice at line 1 column {again}");
-        let fraction = right.replace(r#""min":0"#, r#""min":0.0"#);
+        let fraction = right.replace(r#""min":1"#, r#""min":1.0"#);
         let deep = "[".repeat(100_000);
         for (line, told) in [
             ("", "EOF while parsing a value at line 1 column 0"),
@@ -954,7 +965,7 @@ mod tests {
             assert_eq!(CLIENT.read::<Hello>(line.as_bytes()), Err(vec![fault]));
         }
         let read = CLIENT.read::<Hello>(right.as_bytes()).unwrap();
-        assert_eq!(read, CLIENT.hello("factory", "0.3.0"));
+        assert_eq!(read, CLIENT.hello("factory", "0.4.0"));
     }
 
     #[test]
@@ -1627,25 +1638,34 @@ mod tests {
         }
     }
 
+    // The directories of the examples: that of each minor of the major up to the one this build speaks. One holds only
+    // what is new in its minor, so it may miss.
+    fn examples(contract: &Contract) -> Vec<String> {
+        let name = contract.name.strip_suffix(" contract").unwrap();
+        let ProtocolRange { major, max, .. } = contract.protocol;
+        let directory = concat!(env!("CARGO_MANIFEST_DIR"), "/examples");
+        let minors = 0..=max;
+        minors
+            .map(|minor| format!("{directory}/{name}/{major}.{minor}"))
+            .collect()
+    }
+
     // Every example is a file `<definition>.<name>.json`. A valid one is read and written back, and so is each form of it
     // that the validator of the whole definition takes; the others are refused. One of each kind is whole, so that each
-    // property has such forms. A wrong example has one fault, with whose code its name begins.
+    // property has such forms. A wrong example has one fault, with whose code its name begins. One of an earlier minor
+    // that is read otherwise now shows a change that is none of a minor.
     #[test]
     fn every_kind_of_a_message_has_a_right_and_a_wrong_example_and_each_is_read_or_refused() {
         for contract in [&*CLIENT, &*MACHINE] {
-            let directory = contract.name.strip_suffix(" contract").unwrap();
-            let directory = format!(
-                "{}/examples/{directory}/{}.{}",
-                env!("CARGO_MANIFEST_DIR"),
-                contract.protocol.major,
-                contract.protocol.max
-            );
             let document = &contract.document;
             let definitions = document["definitions"].as_object().unwrap();
             for (part, valid) in [("valid", true), ("invalid", false)] {
                 let forms = forms(document, valid);
                 let mut found = BTreeSet::new();
-                for file in fs::read_dir(Path::new(&directory).join(part)).unwrap() {
+                let directories = examples(contract).into_iter();
+                let files =
+                    directories.filter_map(|of| fs::read_dir(Path::new(&of).join(part)).ok());
+                for file in files.flatten() {
                     let file = file.unwrap().path();
                     let line = fs::read(&file).unwrap();
                     let example: Value = serde_json::from_slice(&line).unwrap();
@@ -1677,7 +1697,7 @@ mod tests {
                     }
                 }
                 let without: Vec<_> = forms.difference(&found).collect();
-                assert_eq!(without, [&("", ""); 0], "{directory}/{part}");
+                assert_eq!(without, [&("", ""); 0], "{part} of the {}", contract.name);
             }
         }
     }
@@ -1712,6 +1732,7 @@ mod tests {
             (&*MACHINE, "PrepareReport", given::<PrepareReport>),
             (&*MACHINE, "SessionReport", given::<SessionReport>),
             (&*MACHINE, "PushReport", given::<PushReport>),
+            (&*MACHINE, "BringReport", given::<BringReport>),
             (&*MACHINE, "EndReport", given::<EndReport>),
             (&*MACHINE, "UnfinishedReport", given::<UnfinishedReport>),
             (&*MACHINE, "HeldReport", given::<HeldReport>),
@@ -1729,14 +1750,12 @@ mod tests {
                     matches!(file, Some("SentFile" | "ExportedFile" | "ReportedFile"))
                 });
                 let lists: Vec<_> = lists.map(|(name, _)| format!("{place}{name}")).collect();
-                let example = format!(
-                    "{}/examples/{}/{}.0/valid/{message}.{}.json",
-                    env!("CARGO_MANIFEST_DIR"),
-                    contract.name.strip_suffix(" contract").unwrap(),
-                    contract.protocol.major,
-                    kind_of(kind).unwrap()
-                );
-                let (given, text) = given(contract, &fs::read(example).unwrap());
+                let example = format!("valid/{message}.{}.json", kind_of(kind).unwrap());
+                // the newest first, which is whole where a later minor gave the kind a field
+                let mut directories = examples(contract).into_iter().rev();
+                let example =
+                    directories.find_map(|of| fs::read(Path::new(&of).join(&example)).ok());
+                let (given, text) = given(contract, &example.unwrap());
                 assert_eq!(given, lists, "{text}");
                 let place = |name| text.find(&format!("\"{name}\":["));
                 assert!(given.is_sorted_by_key(place), "{text}");
