@@ -1235,7 +1235,7 @@ fn input_kind(path: &Path) -> &'static str {
     }
 }
 
-// shortcut: there are no reviewer's remarks and no child works yet, so their kinds are not named; add each with the slice that writes its files.
+// shortcut: there is no list of child works yet, so its kind is not named; add it with the slice that writes the file.
 fn factory_kind(path: &str) -> &'static str {
     match path.split('/').nth(1) {
         Some("answers") => "answer",
@@ -1243,6 +1243,7 @@ fn factory_kind(path: &str) -> &'static str {
         Some("attachments") => "attachment",
         Some("checks") => "log of red checks",
         Some("conflicts") => "conflict report",
+        Some("reviews") => "reviewer's remarks",
         Some("open-pull-request.md") => "report of Open pull request",
         Some("pull-requests.md") => "pull requests",
         _ => "file of the factory",

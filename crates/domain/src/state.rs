@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::event::{
     Asked, ClassEntry, Conflict, Event, ListedWork, ProjectData, ProjectRepository, Receipt,
-    RecordedCommit, RecordedPullRequest, Usage, Verdict, WorkRepository,
+    RecordedCommit, RecordedPullRequest, RecordedReview, Usage, Verdict, WorkRepository,
 };
 use crate::flow::{Flow, LIBRARY, Operation, StepKind};
 
@@ -73,8 +73,18 @@ pub struct StepRun {
     pub removed: Vec<String>,
     pub commits: Vec<RecordedCommit>,
     pub conflicts: Vec<Conflict>,
+    pub reviews: Vec<RecordedReview>,
     pub record: u64,
     pub session: Option<Session>,
+}
+
+impl StepRun {
+    // Whether the way back of one that did not pass uses a round. The cause of a conflict lies outside the work, and the
+    // remarks of a reviewer count as those of the owner, but red checks beside them use one.
+    pub fn uses_round(&self) -> bool {
+        let log = |file: &String| file.starts_with("factory/checks/");
+        self.conflicts.is_empty() && (self.reviews.is_empty() || self.files.iter().any(log))
+    }
 }
 
 // The record of one session: what its report carried and what the engine knew when it ended.
@@ -665,8 +675,8 @@ impl Work {
 
     fn end_step(&mut self, step: usize, run: StepRun) {
         let verdict = run.verdict.clone();
-        let conflict = !run.conflicts.is_empty();
-        if !conflict
+        let uses_round = run.uses_round();
+        if uses_round
             && matches!(verdict, Verdict::NotPassed { .. })
             && self.flow.steps[step].kind == StepKind::Operation(Operation::WaitForChecks)
         {
@@ -724,8 +734,7 @@ impl Work {
             Verdict::NotPassed { .. } => match (returned, self.flow.steps[step].back) {
                 (Some(returned), _) => self.stop(step, returned),
                 (None, None) => self.stop(step, StopReason::NoWayBack),
-                // the cause of a conflict lies outside the work, so it uses no round
-                (None, Some(back)) if conflict => self.enter(back),
+                (None, Some(back)) if !uses_round => self.enter(back),
                 // a limit of N allows N ways back; the work stops at the next step not passed
                 (None, Some(_)) if self.rounds_used >= self.flow.rounds => {
                     self.stop(step, StopReason::RoundLimit)
@@ -1164,6 +1173,7 @@ impl State {
                 removed,
                 commits,
                 conflicts,
+                reviews,
                 pull_requests,
                 usage,
             } => {
@@ -1181,6 +1191,7 @@ impl State {
                         removed,
                         commits,
                         conflicts,
+                        reviews,
                         record,
                         session,
                     },
@@ -1504,6 +1515,7 @@ mod tests {
                 .into_iter()
                 .collect(),
             conflicts: Vec::new(),
+            reviews: Vec::new(),
             pull_requests: Vec::new(),
             usage: None,
         }
@@ -1952,6 +1964,7 @@ mod tests {
                     base: "main".into(),
                     commit: commit.into(),
                 }],
+                reviews: Vec::new(),
                 pull_requests: Vec::new(),
                 usage: None,
             },
@@ -2128,6 +2141,7 @@ mod tests {
             removed: Vec::new(),
             commits: Vec::new(),
             conflicts: Vec::new(),
+            reviews: Vec::new(),
             pull_requests: Vec::new(),
             usage: None,
         });
@@ -2155,6 +2169,44 @@ mod tests {
             "a base that moved again is a new conflict, also at the round limit"
         );
         assert_eq!((work.rounds_used, work.flow.rounds), (1, 1));
+    }
+
+    #[test]
+    fn a_request_for_changes_uses_a_round_only_beside_red_checks() {
+        let review = |review| RecordedReview {
+            repository: "api".into(),
+            review,
+        };
+        let mut events = hosted(&[]);
+        if let Event::WorkFiled { flow, .. } = &mut events[0] {
+            *flow = HOSTED.replace("rounds 1", "rounds 2");
+        }
+        // the last one stands at the round limit
+        for (reports, reviews, used) in [
+            (vec!["reviews/api.md"], vec![review(5)], 0),
+            // as a store of format 1 has it
+            (vec!["checks/api.md"], vec![], 1),
+            (vec!["reviews/api.md"], vec![review(6)], 1),
+            (vec!["checks/web.md", "reviews/api.md"], vec![review(7)], 2),
+            (vec!["reviews/api.md"], vec![review(8)], 2),
+        ] {
+            let mut back = ended(2, not_passed());
+            if let Event::StepEnded {
+                files, reviews: of, ..
+            } = &mut back
+            {
+                *files = reports.iter().map(|r| format!("factory/{r}")).collect();
+                *of = reviews;
+            }
+            events.extend([ended(0, PASSED), ended(1, PASSED), back]);
+            let work = fold(&events);
+            assert_eq!(work.status, Status::Ready { step: 0 }, "{reports:?}");
+            assert_eq!(
+                (work.rounds_used, work.red_checks),
+                (used, used),
+                "{reports:?}"
+            );
+        }
     }
 
     #[test]

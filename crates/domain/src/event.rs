@@ -52,6 +52,14 @@ pub struct Conflict {
     pub commit: String,
 }
 
+// A review on the hosting that requests changes, handed back to the work with its remarks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedReview {
+    pub repository: String,
+    // the number that the hosting gave it
+    pub review: u64,
+}
+
 // A pull request of a work, as an operation read it on the hosting.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordedPullRequest {
@@ -257,6 +265,9 @@ pub enum Event {
         // an operation that did not pass for a conflict alone, which uses no round
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         conflicts: Vec<Conflict>,
+        // the requests for changes that an operation which did not pass handed back
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reviews: Vec<RecordedReview>,
         // those the operation found open or merged, the ones it opened or merged itself among them
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pull_requests: Vec<RecordedPullRequest>,

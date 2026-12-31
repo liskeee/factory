@@ -686,7 +686,7 @@ fn consent_view(work: &Work, consent: usize) -> ConsentView {
             // a way back the round limit held uses a round only once the owner retries it
             Entry::Step(run)
                 if position(&run.step).is_some_and(|index| steps[index].back.is_some())
-                    && run.conflicts.is_empty()
+                    && run.uses_round()
                     && matches!(run.verdict, Verdict::NotPassed { .. })
                     && (!matches!(history.get(index + 1), Some(Entry::Stop { .. }))
                         || matches!(

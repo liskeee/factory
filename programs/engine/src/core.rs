@@ -1759,6 +1759,7 @@ mod tests {
             removed: Vec::new(),
             commits: Vec::new(),
             conflicts: Vec::new(),
+            reviews: Vec::new(),
             pull_requests: Vec::new(),
             usage: None,
         })

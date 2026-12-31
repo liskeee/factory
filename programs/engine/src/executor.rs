@@ -936,6 +936,7 @@ fn handed_over(
             })
             .collect(),
         conflicts: Vec::new(),
+        reviews: Vec::new(),
         pull_requests: Vec::new(),
         usage: None,
     }))
@@ -1716,6 +1717,7 @@ mod tests {
             pushed: false,
             pull_request: None,
             reopen: false,
+            reviews: Vec::new(),
         };
         let mut request = request("w1");
         request.repositories = vec![repository("api", Some("1111")), repository("web", None)];
@@ -1796,6 +1798,7 @@ mod tests {
                 pushed: false,
                 pull_request: None,
                 reopen: false,
+                reviews: Vec::new(),
             }];
             reported("listed", request, listed.clone())
         };

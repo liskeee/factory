@@ -2,7 +2,8 @@ mod operations;
 
 pub use operations::{
     Budget, Checks, HostedRepository, Hosting, HostingError, Operations, PULL_REQUESTS_FILE,
-    Published, PublishedPullRequest, Publisher, PullRequest, PullState, Remembered, Waiting,
+    Published, PublishedPullRequest, Publisher, PullRequest, PullState, RedCheck, Remembered,
+    Review, ReviewComment, Waiting,
 };
 
 use std::cell::RefCell;
@@ -16,8 +17,8 @@ use domain::{
     CLASSES, Cause, ChildWorks, ClassEntry, Cleanup, Command, CommandFailure, CommandProblem,
     Conflict, DefinedFlow, Entry, Event, FACTORY_PART, Flow, OUTCOME_UNKNOWN, Operation, Project,
     ProjectData, ProjectRepository, REQUEST_FILE, Receipt, RecordedCommit, RecordedPullRequest,
-    STEPS_PART, StartReason, State, Status, Step, StepKind, StopReason, Usage, Verdict, Work,
-    WorkRepository,
+    RecordedReview, STEPS_PART, StartReason, State, Status, Step, StepKind, StepRun, StopReason,
+    Usage, Verdict, Work, WorkRepository,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,11 +44,28 @@ pub struct StepRepository {
     pub pull_request: Option<u64>,
     // the owner answered the stop at a closed pull request, so the operation opens this one again if it is closed
     pub reopen: bool,
+    // the numbers of the reviews on the hosting that were handed back to the work before
+    pub reviews: Vec<u64>,
 }
 
 impl StepRepository {
     pub fn of(work: &Work, repository: &WorkRepository) -> StepRepository {
         let start = work.starts.get(&repository.name);
+        let moves = work.moves();
+        // Red checks beside a review may stop the visit, and the owner who answers that stop answers no review: it went
+        // back only where a session ran next, which finds the remarks in the folder, and not where he passed the step.
+        let went_back = |index: usize, run: &StepRun| {
+            let next = moves[index + 1..].iter().find_map(|entry| match entry {
+                Entry::Command {
+                    command: Command::Pass,
+                    step,
+                    ..
+                } if *step == run.step => Some(false),
+                Entry::Step(next) => Some(next.session.is_some()),
+                _ => None,
+            });
+            !run.uses_round() || next == Some(true)
+        };
         StepRepository {
             name: repository.name.clone(),
             writable: repository.writable,
@@ -66,6 +84,17 @@ impl StepRepository {
                 .get(&repository.name)
                 .map(|pull| pull.number),
             reopen: reopens(work, &repository.name),
+            reviews: moves
+                .iter()
+                .enumerate()
+                .filter_map(|(index, entry)| match entry {
+                    Entry::Step(run) if went_back(index, run) => Some(&run.reviews),
+                    _ => None,
+                })
+                .flatten()
+                .filter(|review| review.repository == repository.name)
+                .map(|review| review.review)
+                .collect(),
         }
     }
 }
@@ -121,6 +150,8 @@ pub struct StepOutcome {
     pub commits: Vec<RecordedCommit>,
     // an operation that did not pass for a conflict alone names each one
     pub conflicts: Vec<Conflict>,
+    // the requests for changes that an operation which did not pass hands back, also beside red checks
+    pub reviews: Vec<RecordedReview>,
     // those the operation found open or merged, with the checks that Wait for checks read; none of a session
     pub pull_requests: Vec<RecordedPullRequest>,
     // what the report of a session carried; none for an operation
@@ -1520,17 +1551,7 @@ impl<S: Store> Factory<S> {
                 "The owner did not pass the consent step {consent} and remarked:\n{}",
                 self.said(work, file)?
             )),
-            Some(Entry::Step(run)) => match &run.verdict {
-                Verdict::NotPassed { report } => Some(format!(
-                    "{}; its report is {report} in the work folder.",
-                    if run.step == definition.name {
-                        "This step did not pass and the owner runs it again".to_string()
-                    } else {
-                        format!("The step {} did not pass and sent the work back", run.step)
-                    }
-                )),
-                _ => None,
-            },
+            Some(Entry::Step(run)) => sent_back(run, &definition.name),
             _ => None,
         };
         let start = match moves.last() {
@@ -1677,6 +1698,7 @@ impl<S: Store> Factory<S> {
             removed,
             commits,
             conflicts: outcome.conflicts,
+            reviews: outcome.reviews,
             pull_requests: outcome.pull_requests,
             usage: outcome.usage,
         };
@@ -2745,6 +2767,30 @@ fn known_work<'a>(state: &'a State, work: &str) -> Result<&'a Work, Refusal> {
         .ok_or_else(|| Refusal::one("unknown-work", "work", format!("no work `{work}`")))
 }
 
+// Why the visit of `step` began that followed a run which did not pass.
+fn sent_back(run: &StepRun, step: &str) -> Option<String> {
+    let Verdict::NotPassed { report } = &run.verdict else {
+        return None;
+    };
+    let what = match run.step == step {
+        true => "This step did not pass and the owner runs it again".to_string(),
+        false => format!("The step {} did not pass and sent the work back", run.step),
+    };
+    // an operation that does not pass leaves nothing but reports, and a session names the one it wrote
+    let files = run
+        .files
+        .iter()
+        .filter(|file| file.starts_with(FACTORY_PART));
+    let files: Vec<&str> = files.map(String::as_str).collect();
+    let named = match files.split_last() {
+        Some((last, others)) if !others.is_empty() => {
+            format!("its reports are {} and {last}", others.join(", "))
+        }
+        _ => format!("its report is {report}"),
+    };
+    Some(format!("{what}; {named} in the work folder."))
+}
+
 #[cfg(test)]
 mod tests {
     use domain::{ListedRepository, ListedWork};
@@ -2787,6 +2833,7 @@ mod tests {
             removed: Vec::new(),
             commits: Vec::new(),
             conflicts: Vec::new(),
+            reviews: Vec::new(),
             pull_requests: Vec::new(),
             usage: None,
         }
@@ -3690,6 +3737,53 @@ operation merge back=Build
     }
 
     #[test]
+    fn the_reason_of_a_visit_names_every_report_that_sent_the_work_back() {
+        let after = |files: &[&str]| {
+            let verdict = Verdict::NotPassed {
+                report: files[0].into(),
+            };
+            let mut end = step_ended("w1", 1, verdict);
+            if let Event::StepEnded { files: of, .. } = &mut end {
+                *of = files.iter().map(|file| file.to_string()).collect();
+            }
+            let state = state(&[filed("w1", "codex"), end]);
+            let Some(Entry::Step(run)) = state.works[0].history.first() else {
+                panic!("{:?}", state.works[0].history);
+            };
+            ["Build", "wait-for-checks"].map(|step| sent_back(run, step).unwrap())
+        };
+        let went_back = "The step wait-for-checks did not pass and sent the work back";
+        let again = "This step did not pass and the owner runs it again";
+        for (files, named) in [
+            (
+                vec!["factory/checks/api.md"],
+                "its report is factory/checks/api.md",
+            ),
+            (
+                vec!["factory/checks/api.md", "factory/checks/web.md"],
+                "its reports are factory/checks/api.md and factory/checks/web.md",
+            ),
+            (
+                vec![
+                    "factory/checks/web.md",
+                    "factory/conflicts/api.md",
+                    "factory/reviews/web.md",
+                ],
+                "its reports are factory/checks/web.md, factory/conflicts/api.md and factory/reviews/web.md",
+            ),
+            // a session leaves files that are no reports
+            (
+                vec!["steps/review.md", "steps/notes.md"],
+                "its report is steps/review.md",
+            ),
+        ] {
+            let said =
+                [went_back, again].map(|what| format!("{what}; {named} in the work folder."));
+            assert_eq!(after(&files), said);
+        }
+    }
+
+    #[test]
     fn a_given_repository_comes_with_the_data_and_to_the_place_that_the_project_has_for_it_then() {
         let factory = bookshop(&SHOP);
         let work = asking(&factory, &[("web", false), ("tools", true)]);
@@ -3800,5 +3894,161 @@ operation merge back=Build
             held(&factory, &released),
             named(&[("api", true), ("next", true), ("web", true)])
         );
+    }
+
+    #[test]
+    fn an_operation_is_told_which_reviews_of_a_repository_went_back_before() {
+        let back = |repository: &str, reviews: &[u64]| {
+            let verdict = Verdict::NotPassed {
+                report: format!("factory/reviews/{repository}.md"),
+            };
+            let mut end = step_ended("w1", 1, verdict);
+            if let Event::StepEnded { reviews: of, .. } = &mut end {
+                *of = reviews
+                    .iter()
+                    .map(|review| RecordedReview {
+                        repository: repository.into(),
+                        review: *review,
+                    })
+                    .collect();
+            }
+            end
+        };
+        let retried = Event::WorkRetried {
+            work: "w1".into(),
+            rounds: None,
+            limit: None,
+        };
+        let events = [
+            filed("w1", "codex"),
+            build_ended("w1", Verdict::Passed { report: None }),
+            back("api", &[5, 6]),
+            retried.clone(),
+            back("web", &[7]),
+            retried,
+            back("api", &[8]),
+        ];
+        let state = state(&events);
+        let told = |name: &str| {
+            let repository = WorkRepository {
+                name: name.into(),
+                address: format!("github:owner/{name}"),
+                base: "main".into(),
+                writable: true,
+            };
+            StepRepository::of(&state.works[0], &repository).reviews
+        };
+        assert_eq!([told("api"), told("web")], [vec![5, 6, 8], vec![7]]);
+    }
+
+    #[test]
+    fn a_review_beside_red_checks_that_stopped_the_work_went_back_only_once_a_session_got_it() {
+        let filed_with = |back: &str| {
+            let mut work = filed("w1", "codex");
+            if let Event::WorkFiled { flow, .. } = &mut work {
+                *flow = format!(
+                    "flow limited\nrounds 1\nsession Build class=standard\noperation wait-for-checks{back}\noperation merge back=wait-for-checks\n"
+                );
+            }
+            work
+        };
+        let built = [
+            Event::SessionStarted {
+                work: "w1".into(),
+                step: 0,
+                reason: StartReason::FirstRun,
+                starts: Vec::new(),
+            },
+            build_ended("w1", Verdict::Passed { report: None }),
+        ];
+        let handed = |step: usize, files: &[&str], review: u64| {
+            let report = files[0].to_string();
+            let mut end = step_ended("w1", step, Verdict::NotPassed { report });
+            if let Event::StepEnded {
+                files: left,
+                reviews,
+                ..
+            } = &mut end
+            {
+                *left = files.iter().map(|file| file.to_string()).collect();
+                *reviews = vec![RecordedReview {
+                    repository: "api".into(),
+                    review,
+                }];
+            }
+            end
+        };
+        let beside_red = |review| {
+            let files = ["factory/checks/api.md", "factory/reviews/api.md"];
+            handed(1, &files, review)
+        };
+        let alone = |step, review| handed(step, &["factory/reviews/api.md"], review);
+        let retry = |limit| Event::WorkRetried {
+            work: "w1".into(),
+            rounds: None,
+            limit,
+        };
+        let back = |to| Event::WorkSentBack {
+            work: "w1".into(),
+            to,
+            remark: "factory/remarks/1.md".into(),
+        };
+        let pass = || Event::StepPassedByOwner { work: "w1".into() };
+        let green = || step_ended("w1", 1, Verdict::Passed { report: None });
+        let no_result = Event::StepStopped {
+            work: "w1".into(),
+            step: 1,
+            reason: StopReason::ChecksWithoutResult {
+                cause: "none".into(),
+            },
+            pull_requests: Vec::new(),
+            pushed: Vec::new(),
+        };
+        let stopped_for = |events: &[Event], reason: StopReason| {
+            let status = state(events).works[0].status.clone();
+            assert_eq!(status, Status::Stopped { step: 1, reason });
+        };
+        let told = |before: &[Event], answer: &[Event]| {
+            let repository = WorkRepository {
+                name: "api".into(),
+                address: "github:owner/api".into(),
+                base: "main".into(),
+                writable: true,
+            };
+            let state = state(&[before, answer].concat());
+            StepRepository::of(&state.works[0], &repository).reviews
+        };
+
+        // the round for #5 is used, so #6 stops the work
+        let mut limited = vec![filed_with(" back=Build")];
+        limited.extend(built.clone());
+        limited.push(beside_red(5));
+        limited.extend(built.clone());
+        limited.push(beside_red(6));
+        stopped_for(&limited, StopReason::RoundLimit);
+        for answer in [
+            vec![pass()],
+            vec![back(1)],
+            vec![back(1), green()],
+            vec![back(1), no_result.clone(), pass()],
+        ] {
+            assert_eq!(told(&limited, &answer), [5], "{answer:?}");
+        }
+        for answer in [retry(Some(2)), back(0)] {
+            let answer = [&[answer], &built[..]].concat();
+            assert_eq!(told(&limited, &answer), [5, 6], "{answer:?}");
+        }
+        // the stop that the owner passes last is not that of the visit which handed #6 back
+        let later = [pass(), alone(2, 6), no_result, pass()];
+        assert_eq!(told(&limited, &later), [5, 6]);
+
+        // with no way back the owner answers the request itself where it stands alone
+        let mut nowhere = vec![filed_with("")];
+        nowhere.extend(built);
+        for (end, handed_back) in [(beside_red(5), vec![]), (alone(1, 5), vec![5])] {
+            let stopped = [&nowhere[..], &[end]].concat();
+            stopped_for(&stopped, StopReason::NoWayBack);
+            assert_eq!(told(&stopped, &[retry(None)]), handed_back);
+        }
     }
 }

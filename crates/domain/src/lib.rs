@@ -7,7 +7,7 @@ pub use cost::{COST_LEAST_WORKS, COST_WORKS, Cost, Outcome, Spread, WorkUsage};
 pub use event::{
     Asked, ClassEntry, CommandFailure, CommandProblem, Conflict, Event, LimitWindow,
     ListedRepository, ListedWork, OUTCOME_UNKNOWN, ProjectData, ProjectRepository, Receipt,
-    RecordedCommit, RecordedPullRequest, Usage, Verdict, WorkRepository, numbered,
+    RecordedCommit, RecordedPullRequest, RecordedReview, Usage, Verdict, WorkRepository, numbered,
 };
 pub use flow::{
     CAPABILITIES, CLASSES, ChildWorks, Flow, FlowError, LIBRARY, Operation, Step, StepKind,

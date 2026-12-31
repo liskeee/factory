@@ -3135,6 +3135,7 @@ fn a_log_that_keeps_failing_is_asked_for_until_the_time_limit_of_the_checks_and_
         r#"cat > request
 case $(grep '^url' request) in
 */compare/main...*) found='{"ahead_by":1}' ;;
+*/reviews\?*) found='[]' ;;
 *pulls\?*) found='[{"number":7}]' ;;
 *pulls/7*) found='{"number":7,"state":"open","mergeable":true,"head":{"sha":"'$(cat scenes/commit)'"}}' ;;
 *check-runs*) found='{"total_count":1,"check_runs":[{"id":1,"status":"completed","conclusion":"failure"}]}' ;;
@@ -3198,6 +3199,7 @@ esac
 case $request in
 */compare/main...*) found='{"ahead_by":1}' ;;
 *pulls\?*) found='[{"number":7}]' ;;
+*/reviews\?*) found='[]' ;;
 *pulls/7*) found='{"number":7,"state":"'$(cat scenes/pull)'","mergeable":true,"head":{"sha":"'$(cat scenes/commit)'"}}' ;;
 *check-runs*) found='{"total_count":1,"check_runs":[{"id":1,"status":"'$(cat scenes/check)'","conclusion":"success"}]}' ;;
 */status*) found='{"statuses":[]}' ;;
@@ -3381,6 +3383,7 @@ pull='{"number":'$n',"html_url":"https://hosting/pull/'$n'","head":{"sha":"'$(ca
 case $request in
 */compare/main...*) found='{"ahead_by":1}' ;;
 *pulls\?*) found="[$pull]" ;;
+*/reviews\?*) found='[]' ;;
 *pulls/*) found=$pull ;;
 *heads/main*) found='{"object":{"sha":"2222222222222222222222222222222222222222"}}' ;;
 esac
@@ -3447,7 +3450,8 @@ printf '{"verdict":"passed"}' > "$result"
 
 // a `curl` that plays the hosting of api and of web: each keeps its one pull request with the text that it was sent, in
 // the state of its scene, and its branch on the commit of the session until that is deleted; an answer that the test
-// leaves goes to one change of the text
+// leaves goes to one change of the text. Its one check is green unless the test says otherwise, and its log is on
+// another host. The reviews that the test leaves stand on two pages, and so do the comments of them all.
 const TWO_PULL_REQUESTS: &str = r#"request=$(cat)
 echo "$request" >> asked
 case $request in */repos/owner/web/*) at=scenes/web n=9 ;; *) at=scenes/api n=7 ;; esac
@@ -3461,16 +3465,25 @@ case $request in
 */merge*) echo '"state":"closed","merged":true' > $at.state ;;
 *'"DELETE"'*) rm $at.commit ;;
 esac
-pull() { text=$(cat $at.text); printf '%s' "${text%\}},\"number\":$n,\"html_url\":\"https://github.com/owner/${at#*/}/pull/$n\",\"mergeable\":true,\"head\":{\"sha\":\"$(cat $at.commit)\"},$(cat $at.state)}"; }
+pull() { text=$(cat $at.text); printf '%s' "${text%\}},\"number\":$n,\"html_url\":\"https://github.com/owner/${at#*/}/pull/$n\",\"mergeable\":true,\"head\":{\"sha\":\"$(cat $at.commit)\"},\"updated_at\":\"$(kept updated)\",$(cat $at.state)}"; }
+kept() { if [ -e $at.$1 ]; then cat $at.$1; else printf '%s' "$2"; fi; }
+next=
+further() { [ -e $at.more-$1 ] && next='link: <https://api.github.com/2>; rel="next"\r\n'; }
 case $request in
 */compare/main...*) found='{"ahead_by":1}' ;;
 *pulls\?*) [ -e $at.state ] && found="[{\"number\":$n}]" || found='[]' ;;
-*check-runs*) found='{"total_count":1,"check_runs":[{"id":1,"status":"completed","conclusion":"success"}]}' ;;
+*check-runs*) found='{"total_count":1,"check_runs":[{"id":'$n',"name":"test",'$(kept check '"status":"completed","conclusion":"success"')'}]}' ;;
 */status*) found='{"statuses":[]}' ;;
+*/actions/jobs/$n/logs*) printf 'HTTP/1.1 302 Found\r\nlocation: https://logs.example/%s\r\n\r\n' ${at#*/}; exit ;;
+*logs.example/*) name=${request#*logs.example/}; found="${name%%\"*} is broken" ;;
 */git/ref/*) found='{"object":{"sha":"'$(cat $at.commit)'"}}' ;;
+*/reviews\?*'&page=2"'*) found=$(cat $at.more-reviews) ;;
+*/reviews\?*) found=$(kept reviews '[]'); further reviews ;;
+*/comments\?*'&page=2"'*) found=$(cat $at.more-comments) ;;
+*/comments\?*) found=$(cat $at.comments); further comments ;;
 */pulls*) found=$(pull) ;;
 esac
-printf 'HTTP/1.1 200 OK\r\n\r\n%s' "$found""#;
+printf 'HTTP/1.1 200 OK\r\n%b\r\n%s' "$next" "$found""#;
 
 #[test]
 fn a_work_on_two_repositories_opens_links_and_merges_a_pull_request_in_each() {
@@ -3596,6 +3609,216 @@ printf '# Show the alert\n\nThe page shows it.\n' > "$folder/steps/pull-request/
 }
 
 #[test]
+fn a_work_on_two_repositories_goes_back_once_for_all_red_checks_and_with_no_round_for_a_reviewer() {
+    let root = std::env::temp_dir().join(format!(
+        "factory-executor-judged-once-{}",
+        std::process::id()
+    ));
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let Some(factory) = Factory::start_processes_with(
+        "executor-judged-once",
+        &[],
+        &[("PATH", path), ("FACTORY_POLL_SECONDS", "1".into())],
+    ) else {
+        return;
+    };
+    program(&factory, "gh", "echo token");
+    program(&factory, "curl", TWO_PULL_REQUESTS);
+    set_up(&factory);
+    let flow = "flow judged
+rounds 1
+session Build class=standard
+consent Approve back=Build
+operation open-pull-request back=Build
+operation wait-for-checks back=Build
+operation wait-for-merge
+";
+    factory.write("judged.flow", flow);
+    factory.ok(&["flow", "add", "judged.flow"]);
+    // each session commits in both, leaves what it read and passes
+    let build = r##"for file in $(cd "$folder/factory" && find checks reviews -type f 2>/dev/null | sort); do
+printf '%s\n' "$file" >> "$scenes/$session.reports"
+done
+mkdir -p "$folder/steps/pull-request"
+for repository in api web; do
+cd "$(repository $repository)"
+echo "$session" > round
+git add round
+git commit --quiet --message "round $session"
+git rev-parse HEAD > "$scenes/$repository.commit"
+printf 'Show the alert\n' > "$folder/steps/pull-request/$repository.md"
+done
+printf '{"verdict":"passed"}' > "$result"
+"##;
+    for session in 1..=3 {
+        scene(&factory, session, build);
+    }
+    let consent = ["consent", "w1", "pass"];
+    // no scenario can push, so the hosting holds each commit already and the step passes with none pushed
+    let publish = || {
+        for repository in ["api", "web"] {
+            let handed_over = format!("state/factory/works/w1/verification/{repository}.git");
+            fs::remove_dir_all(factory.path(&handed_over)).unwrap();
+        }
+    };
+
+    factory.note("The checks of api are red while those of web still run, so the work waits.");
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "judged"];
+    filing.extend(["--harness", "stand-in", "--wait", "Show the alert."]);
+    let shown = factory.exits(10, &filing);
+    assert!(shown.contains(AT_CONSENT), "{shown}");
+    publish();
+    let red = r#""status":"completed","conclusion":"failure""#;
+    factory.write("scenes/api.check", red);
+    factory.write("scenes/web.check", r#""status":"in_progress""#);
+    factory.ok(&consent);
+    // the first request may come later than the first look
+    let asked = |part: &str| {
+        fs::read_to_string(factory.path("asked")).map_or(0, |asked| asked.matches(part).count())
+    };
+    let polled = (0..1500).any(|_| {
+        thread::sleep(Duration::from_millis(20));
+        asked("/repos/owner/web/commits/") >= 3
+    });
+    assert!(polled, "the checks of web were not polled three times");
+    assert_eq!(asked("/logs\""), 0, "a log was read that no session gets");
+    let shown = factory.ok(&["work", "show", "w1"]);
+    assert!(
+        shown.contains("status: running wait-for-checks\n"),
+        "{shown}"
+    );
+
+    factory.note("Those of web end red too, and one session gets both logs for one round.");
+    factory.write("scenes/web.check", red);
+    let shown = show_until(&factory, AT_CONSENT);
+    assert!(shown.contains("rounds used: 1 of 1"), "{shown}");
+    assert_eq!(
+        scene_file(&factory, "2.reports"),
+        "checks/api.md\nchecks/web.md\n"
+    );
+    let message = scene_file(&factory, "2.message");
+    let reason = "The step wait-for-checks did not pass and sent the work back; its reports are factory/checks/api.md and factory/checks/web.md in the work folder.";
+    assert!(message.contains(reason), "{message}");
+    let log = factory.ok(&["work", "read", "w1", "factory/checks/web.md"]);
+    let commit = |repository: &str| scene_file(&factory, &format!("{repository}.commit"));
+    assert!(
+        !log.contains(commit("web").trim()),
+        "of the commit before: {log}"
+    );
+    let section = "\n\n## test (failure)\n\n\n\n\n```\nweb is broken\n```\n";
+    assert!(log.ends_with(section), "{log}");
+    assert_eq!(asked("/logs\""), 2);
+
+    factory.note("The fix is green, but a reviewer requests changes in web. The work goes back with the remarks and no round.");
+    for name in ["api.check", "web.check"] {
+        fs::remove_file(factory.path(&format!("scenes/{name}"))).unwrap();
+    }
+    let review = |id: u32, login: &str, state: &str, body: &str| {
+        serde_json::json!({"id": id, "user": {"login": login}, "state": state,
+            "author_association": "COLLABORATOR", "body": body})
+    };
+    let left = |name: &str, entries: &[serde_json::Value]| {
+        let list = serde_json::Value::from(entries.to_vec());
+        factory.write(&format!("scenes/{name}"), &list.to_string());
+    };
+    left(
+        "web.reviews",
+        &[
+            review(3, "ola", "CHANGES_REQUESTED", "Too loud."),
+            review(
+                4,
+                "jan",
+                "CHANGES_REQUESTED",
+                "Show the time too.\r\n\r\nIn UTC.",
+            ),
+        ],
+    );
+    left("web.more-reviews", &[review(5, "ola", "APPROVED", "")]);
+    let comment = |review: u32, line: Option<u32>, body: &str| {
+        serde_json::json!({"pull_request_review_id": review, "path": "index.html",
+            "line": line, "body": body})
+    };
+    left(
+        "web.comments",
+        &[
+            comment(3, Some(2), "Of a review that ola took back."),
+            comment(4, Some(1), "Here."),
+        ],
+    );
+    left(
+        "web.more-comments",
+        &[comment(4, None, "And say so above.")],
+    );
+    publish();
+    factory.ok(&consent);
+    let third = factory.path("scenes/3.message");
+    let went_back = (0..1500).any(|_| {
+        thread::sleep(Duration::from_millis(20));
+        third.exists()
+    });
+    assert!(went_back, "{}", factory.ok(&["work", "show", "w1"]));
+    let shown = show_until(&factory, AT_CONSENT);
+    let used =
+        "  rounds used: 1 of 1\n    wait-for-checks visit 1: factory/checks/api.md\n  branch: ";
+    assert!(shown.contains(used), "{shown}");
+    let went_back = "wait-for-checks visit 2: not passed, report factory/reviews/web.md";
+    assert!(shown.contains(went_back), "{shown}");
+    assert_eq!(scene_file(&factory, "3.reports"), "reviews/web.md\n");
+    let message = scene_file(&factory, "3.message");
+    let reason = "The step wait-for-checks did not pass and sent the work back; its report is factory/reviews/web.md in the work folder.";
+    assert!(message.contains(reason), "{message}");
+    let named = "/factory/folder/factory/reviews/web.md (reviewer's remarks)";
+    assert!(message.contains(named), "{message}");
+    let remarks = factory.ok(&["work", "read", "w1", "factory/reviews/web.md"]);
+    assert_eq!(
+        remarks,
+        "# web: a reviewer requested changes on https://github.com/owner/web/pull/9
+
+## jan
+
+Show the time too.
+
+In UTC.
+
+- index.html:1: Here.
+- index.html: And say so above.
+"
+    );
+
+    factory
+        .note("The fix passes although jan has not approved it, and the work waits for the merge.");
+    publish();
+    factory.ok(&consent);
+    let shown = show_until(&factory, "status: running wait-for-merge\n");
+    assert!(shown.contains("wait-for-checks visit 3: passed"), "{shown}");
+    let files = factory.ok(&["work", "files", "w1"]);
+    assert!(!files.contains("factory/reviews/"), "{files}");
+
+    factory.note("ola requests changes in api. This step names no step to go back to, so the owner decides, and he retries.");
+    left(
+        "api.reviews",
+        &[review(8, "ola", "CHANGES_REQUESTED", "Not now.")],
+    );
+    left("api.comments", &[]);
+    factory.write("scenes/api.updated", "2026-12-01T11:00:00Z");
+    let stopped = "status: stopped at wait-for-merge: a step did not pass and the flow names no step to go back to\ntakes: retry, back, end\n";
+    let shown = show_until(&factory, stopped);
+    let report = "wait-for-merge visit 1: not passed, report factory/reviews/api.md";
+    assert!(shown.contains(report), "{shown}");
+    assert!(shown.contains("rounds used: 1 of 1"), "{shown}");
+    factory.ok(&["work", "retry", "w1"]);
+    show_until(&factory, "status: running wait-for-merge\n");
+    for repository in ["api", "web"] {
+        let merged = r#""state":"closed","merged":true"#;
+        factory.write(&format!("scenes/{repository}.state"), merged);
+    }
+    let shown = show_until(&factory, "status: ended\n");
+    assert!(shown.contains("wait-for-merge visit 2: passed"), "{shown}");
+    let files = factory.ok(&["work", "files", "w1"]);
+    assert!(!files.contains("factory/reviews/"), "{files}");
+}
+
+#[test]
 fn no_work_sends_a_request_before_the_reset_of_a_spent_budget_and_an_end_does_not_wait_for_it() {
     let root = std::env::temp_dir().join(format!("factory-executor-budget-{}", std::process::id()));
     let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
@@ -3623,6 +3846,7 @@ fi
 case $request in
 */compare/main...*) found='{"ahead_by":1}' ;;
 *pulls\?*) found='[{"number":7}]' ;;
+*/reviews\?*) found='[]' ;;
 *pulls/7*) found='{"number":7,"state":"open","mergeable":true,"head":{"sha":"'$(cat scenes/commit)'"}}' ;;
 *check-runs*) found='{"total_count":1,"check_runs":[{"id":1,"status":"completed","conclusion":"success"}]}' ;;
 */status*) found='{"statuses":[]}' ;;
