@@ -131,8 +131,13 @@ impl StepResult {
             return Some("the step names no flow for child works".into());
         };
         let mut faults = children.iter().zip(1..).flat_map(|(child, entry)| {
-            let empty = child.request.trim().is_empty();
-            let empty = empty.then(|| format!("child work {entry} has an empty request"));
+            let request = match child.request.trim() {
+                "" => Some("an empty request"),
+                // no program takes one in an argument, so a harness that gets its first message there would never start
+                request if request.contains('\0') => Some("a NUL character in its request"),
+                _ => None,
+            };
+            let request = request.map(|fault| format!("child work {entry} has {fault}"));
             let named = child.repositories.iter().enumerate();
             let named = named.flat_map(move |(at, named)| {
                 let mut earlier = child.repositories[..at].iter();
@@ -151,7 +156,7 @@ impl StepResult {
                     format!("child work {entry} names the repository `{name}`{fault}")
                 })
             });
-            empty.into_iter().chain(named)
+            request.into_iter().chain(named)
         });
         // the session gets one remark on its result file, so it hears of every fault, and of more than ten the first ten
         // and that there are more
@@ -266,6 +271,11 @@ mod tests {
                 .unwrap()
                 .starts_with("the result file is not valid: missing field `questions`")
         );
+        // the engine escapes a question before it is shown or handed on
+        assert_eq!(
+            fault(r#"{"verdict":"question","questions":[{"question":"Split at \u0000?"}]}"#),
+            None
+        );
         for (asked, problem) in [
             (r#"["a?","b"]"#, "invalid type: sequence, expected a map"),
             (
@@ -352,6 +362,11 @@ mod tests {
             ),
             [entry("Fix it.", vec![named("api", true)])]
         );
+        // each other control character reaches the session of the child work
+        assert_eq!(
+            read(r#"[{"request":"Print \u001b[2J, \u0001 and \u007f."}]"#),
+            [entry("Print \u{1b}[2J, \u{1} and \u{7f}.", Vec::new())]
+        );
         // an empty list counts as left out
         assert_eq!(
             read(r#"[{"request":"Fix it.","repositories":[]}]"#),
@@ -377,6 +392,10 @@ mod tests {
             (
                 r#"[{"request":" \n"}]"#,
                 "child work 1 has an empty request",
+            ),
+            (
+                r#"[{"request":"Fix it."},{"request":"Split the list at \u0000."}]"#,
+                "child work 2 has a NUL character in its request",
             ),
             (
                 r#"[{"request":"Fix it."},{"request":"Fix it.","repositories":[{"name":"mobile","writable":false}]}]"#,

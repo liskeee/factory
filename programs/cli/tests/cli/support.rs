@@ -53,6 +53,7 @@ pub struct StandIn {
     cleanups_held: Arc<AtomicBool>,
     dies_at_cleanup: Arc<AtomicBool>,
     dies_at_collection: Arc<AtomicBool>,
+    collections_held: Arc<AtomicBool>,
     // each collection the engine asked for, and the works whose commits lack their start
     collections: Arc<Mutex<Vec<Bringing>>>,
     lacking: Arc<Mutex<BTreeSet<String>>>,
@@ -138,6 +139,11 @@ impl StandIn {
     // the thread of every collection dies until they die no more
     pub fn die_at_collection(&self, dies: bool) {
         self.dies_at_collection.store(dies, Ordering::SeqCst);
+    }
+
+    // a collection that starts while the collections are held brings its commits once they are held no more
+    pub fn hold_collections(&self, held: bool) {
+        self.collections_held.store(held, Ordering::SeqCst);
     }
 
     // the commits of this child work do not contain those that it started from
@@ -350,6 +356,9 @@ impl Machine for StandIn {
             panic!("the stand-in died at the collection of {child}");
         }
         self.collections.lock().unwrap().push(collection.clone());
+        while self.collections_held.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(10));
+        }
         Ok(!self.lacking.lock().unwrap().contains(child))
     }
 
@@ -606,6 +615,7 @@ impl Drop for Factory {
             // what the scenario still holds ends first, since the stop waits for it
             self.stand_in.held.lock().unwrap().clear();
             self.stand_in.hold_cleanups(false);
+            self.stand_in.hold_collections(false);
             engine.stop();
             let (says, heard) = mpsc::channel();
             let engine = engine.clone();

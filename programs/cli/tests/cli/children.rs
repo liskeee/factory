@@ -915,7 +915,7 @@ fn a_collection_whose_thread_dies_is_tried_again_and_holds_no_other_work() {
 
 #[test]
 fn the_end_of_a_parent_reaches_its_collected_child_work_and_takes_nothing_of_it() {
-    // the child work asks the owner, or it walked to its end and its commit does not come to the parent
+    // the child work asks the owner, or it walked to its end and its commit is on the way to the parent
     for (kind, how) in [("open", "cancelled"), ("walked", "finished")] {
         let factory = Factory::start(&format!("collected-parent-ends-{kind}"));
         set_up(&factory);
@@ -930,18 +930,31 @@ fn the_end_of_a_parent_reaches_its_collected_child_work_and_takes_nothing_of_it(
             child.then("Build", committed(passed(Vec::new()), "one"));
             stand_in.die_at_collection(true);
             factory.exits(12, &[&filing("collecting")[..], &["--wait"]].concat());
+            // the next try would succeed, and is answered only after the end of the parent
+            stand_in.hold_collections(true);
+            stand_in.die_at_collection(false);
+            let asked = (0..500).any(|_| {
+                thread::sleep(Duration::from_millis(10));
+                !stand_in.collections().is_empty()
+            });
+            assert!(asked, "the parent did not ask again");
         }
+        let asked = stand_in.collections();
         assert!(stand_in.cleaned_up().is_empty(), "{kind}");
 
         factory.note("The owner ends the parent. The second entry never becomes a work, and the files of the child work go before those of the parent.");
-        let ended = factory.ok(&["work", "end", "w1", "--wait"]);
+        let ending = factory.begin(&["work", "end", "w1", "--wait"]);
+        assert_eq!(stand_in.cancelled("w2"), Some(how == "cancelled"));
+        stand_in.hold_collections(false);
+        let ended = ending.finish(&factory);
+        assert_eq!((ended.status, ended.stderr.as_str()), (0, ""), "{kind}");
+        let ended = ended.stdout;
         assert!(ended.contains("recorded commit: api audit\n"), "{ended}");
         assert_eq!(works(&factory), ["w1", "w2"], "{kind}");
         assert_eq!(stand_in.cleaned_up(), ["w2", "w1"], "{kind}");
-        assert_eq!(stand_in.cancelled("w2"), Some(how == "cancelled"));
         let list = factory.ok(&["work", "read", "w1", "factory/children.md"]);
         assert_eq!(list, format!("w2 {how}: One.\n"));
-        assert!(stand_in.collections().is_empty(), "{kind}");
+        assert_eq!(stand_in.collections(), asked, "{kind}: it asked once more");
         assert!(stand_in.script_is_spent());
         assert_eq!(stand_in.faults(), NO_FAULTS);
     }

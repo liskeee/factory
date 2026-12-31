@@ -389,6 +389,10 @@ fn a_stop_whose_engine_goes_away_before_its_reply_says_so_and_one_that_stays_has
             let lost = "factory: refused (connection-lost): ";
             assert!(run.stderr.starts_with(lost), "{}", run.stderr);
         }
+        if !goes {
+            // for the next round, since the closed listener may be held a little longer here too
+            fs::remove_file(&channel).unwrap();
+        }
     }
 }
 
@@ -580,6 +584,9 @@ fn a_command_that_meets_the_exit_of_the_executor_finds_it_gone() {
         let run = asks.finish(&factory);
         let said = (run.status, run.stdout.as_str(), run.stderr.as_str());
         assert_eq!((said, intent(&factory)), (told, kept));
+        // the next round binds it again, and a program that another scenario starts in this moment may hold the closed
+        // listener a little longer
+        fs::remove_file(&channel).unwrap();
     }
 }
 

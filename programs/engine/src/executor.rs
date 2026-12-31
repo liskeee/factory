@@ -1181,6 +1181,21 @@ mod tests {
     }
 
     #[test]
+    fn a_question_is_handed_on_with_its_control_characters_escaped_but_for_its_line_breaks() {
+        let result = br#"{"verdict":"question","questions":[{"question":"Split at\n\u0000 or \u0001?","recommendation":"\u0000"}]}"#;
+        let end = handed_over(result, Vec::new(), Vec::new(), Vec::new(), None).unwrap();
+        let StepEnd::Handed(outcome) = end else {
+            panic!("{end:?}");
+        };
+        let asked = Asked {
+            question: "Split at\n\\u{0} or \\u{1}?".into(),
+            recommendation: Some("\\u{0}".into()),
+        };
+        let questions = vec![asked];
+        assert_eq!(outcome.verdict, Verdict::Question { questions });
+    }
+
+    #[test]
     fn a_list_of_child_works_is_judged_after_the_handover_too_and_kept_as_the_session_wrote_it() {
         let ended = |children: &str, repositories| {
             let result = format!(r#"{{"verdict":"child-works","children":{children}}}"#);

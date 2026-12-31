@@ -2491,6 +2491,15 @@ exit 1
         two.prepare(true);
         assert_eq!(two.shell("web", state), on_the_branch);
         assert_eq!(two.shell("api", state), left);
+        // also where Git cannot be asked, since the session took the search permission from the clone
+        let search = |mode| {
+            let api = two.places.join("api");
+            fs::set_permissions(api, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        search(0o644);
+        two.prepare(true);
+        search(0o755);
+        assert_eq!(two.shell("api", state), left);
         // what a session leaves in it from now on stays, also on no branch
         two.shell("web", "git checkout --quiet --detach; echo left > left.txt");
         two.prepare(true);

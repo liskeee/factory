@@ -130,8 +130,7 @@ impl WorkClone {
     pub fn take(&self, commit: &str) -> io::Result<()> {
         let commit = object_id(commit)?;
         let object = format!("{commit}^{{commit}}");
-        let known = self.git_output(Access::Read, &["cat-file", "-e", &object])?;
-        if known.ended.exit == Exit::Code(0) {
+        if is_there(&self.git_output(Access::Read, &["cat-file", "-e", &object])?)? {
             return Ok(());
         }
         let fetched = in_verification(&self.verification, self.limit, || {
@@ -204,13 +203,12 @@ impl WorkClone {
     // commit too once one does that
     pub fn is_only_read(&self, branch: &str) -> io::Result<bool> {
         let reference = format!("refs/heads/{branch}");
-        // the status of an answer that is no, which a Git that fails has not
-        let lacks = |arguments: &[&str]| {
-            self.git_output(Access::Read, arguments)
-                .map(|ran| ran.ended.exit == Exit::Code(1))
+        let has = |arguments: &[&str]| {
+            let ran = self.git_output(Access::Read, arguments)?;
+            answer(arguments, &ran)
         };
-        Ok(lacks(&["symbolic-ref", "--quiet", "HEAD"])?
-            && lacks(&["show-ref", "--verify", "--quiet", &reference])?)
+        Ok(!has(&["symbolic-ref", "--quiet", "HEAD"])?
+            && !has(&["show-ref", "--verify", "--quiet", &reference])?)
     }
 
     // Checks out with these arguments, of which the last is the commit, and takes away what a dropped session left.
@@ -495,7 +493,7 @@ impl Push<'_> {
         let known = in_verification(self.verification, self.limit, || {
             sandbox::run(&git, self.limit)
         })?;
-        if known.ended.exit != Exit::Code(0) {
+        if !is_there(&known)? {
             return Ok(Pushed::Lost(format!(
                 "the verified commit {commit} is not on this machine"
             )));
@@ -610,16 +608,12 @@ fn emptied(mirror: &Path) -> bool {
 // The head of a base branch in a mirror, which is the start commit of a work.
 pub fn base_head(mirror: &Path, base: &str, limit: Duration) -> io::Result<Option<String>> {
     let reference = format!("refs/heads/{base}^{{commit}}");
-    let git = isolated_git(
-        ORIGIN,
-        &["rev-parse", "--verify", "--quiet", &reference],
-        vec![Grant::read_only(mirror, ORIGIN)],
-        None,
-    );
-    let ran = sandbox::run(&git, limit)?;
-    match ran.ended.exit {
-        Exit::Code(0) => object_id(&String::from_utf8_lossy(&ran.stdout)).map(Some),
-        _ => Ok(None),
+    let arguments = ["rev-parse", "--verify", "--quiet", &reference];
+    let grants = vec![Grant::read_only(mirror, ORIGIN)];
+    let ran = sandbox::run(&isolated_git(ORIGIN, &arguments, grants, None), limit)?;
+    match answer(&arguments, &ran)? {
+        true => object_id(&String::from_utf8_lossy(&ran.stdout)).map(Some),
+        false => Ok(None),
     }
 }
 
@@ -744,12 +738,26 @@ fn descends(
         return Ok(false);
     }
     let arguments = ["merge-base", "--is-ancestor", start, commit];
-    let ran = git(&arguments)?;
+    answer(&arguments, &git(&arguments)?)
+}
+
+// The answer of a Git that ends with 0 for yes and with 1 for no.
+fn answer(arguments: &[&str], ran: &sandbox::Ran) -> io::Result<bool> {
     match ran.ended.exit {
         Exit::Code(0) => Ok(true),
         // a bubblewrap that failed ends so too, and says why
         Exit::Code(1) if ran.stderr.is_empty() => Ok(false),
-        _ => Err(failure(&arguments, &ran.stderr)),
+        _ => Err(failure(arguments, &ran.stderr)),
+    }
+}
+
+// Whether `cat-file -e` found a commit. Git ends with 128 where there is none and where it cannot read it, and a
+// bubblewrap that failed ends with 1.
+fn is_there(ran: &sandbox::Ran) -> io::Result<bool> {
+    match ran.ended.exit {
+        Exit::Code(0) => Ok(true),
+        Exit::Code(128) => Ok(false),
+        _ => Err(failure(&["cat-file", "-e"], &ran.stderr)),
     }
 }
 
@@ -901,6 +909,7 @@ fn failure(arguments: &[&str], stderr: &[u8]) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     use super::*;
@@ -1919,7 +1928,7 @@ mod tests {
     }
 
     #[test]
-    fn a_git_that_failed_tells_nothing_of_the_start_of_a_commit() {
+    fn a_git_that_failed_tells_nothing_of_a_commit_and_its_start() {
         let (start, commit) = ("1".repeat(40), "2".repeat(40));
         let ran = |exit, stdout: &str, stderr: &str| sandbox::Ran {
             ended: sandbox::Ended { exit, lost: None },
@@ -1945,11 +1954,43 @@ mod tests {
             let failed = || ran(exit, "", said);
             assert_eq!(told(&failed, &found), None, "{exit}");
             assert_eq!(told(&found, &failed), None, "{exit}");
+            assert!(is_there(&failed()).is_err(), "{exit}");
         }
         assert_eq!(told(&found, &found), Some(true));
         // the answers of Git that there is no such commit, and that it is no ancestor
         assert_eq!(told(&|| ran(Exit::Code(0), "", ""), &found), Some(false));
         assert_eq!(told(&found, &|| ran(Exit::Code(1), "", "")), Some(false));
+        let none = ran(Exit::Code(128), "", "fatal: Not a valid object name");
+        assert!(!is_there(&none).unwrap());
+    }
+
+    #[test]
+    fn a_git_that_could_not_run_tells_nothing_of_a_clone_a_mirror_or_a_commit() {
+        let Some(root) = root("could-not-run") else {
+            return;
+        };
+        let origin = origin(&root);
+        let clone = clone_of(&origin, &root);
+        let base = base_head(&origin, "main", LIMIT).unwrap().unwrap();
+        clone.put_back("factory/w1", &base).unwrap();
+        // bubblewrap enters no directory without the search permission, and ends with the status of an answer that is no
+        let search = |mode| {
+            for place in [clone.path(), &origin] {
+                fs::set_permissions(place, fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        search(0o644);
+        let told = [
+            clone.is_only_read("factory/w1").map(|_| ()),
+            base_head(&origin, "main", LIMIT).map(|_| ()),
+            clone.take(&base),
+        ];
+        search(0o755);
+        for told in told {
+            let told = told.map_err(|error| error.to_string()).unwrap_err();
+            assert!(told.contains("bwrap: Can't chdir to "), "{told}");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
