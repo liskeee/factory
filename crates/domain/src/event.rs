@@ -58,6 +58,9 @@ pub struct RecordedPullRequest {
     pub repository: String,
     pub number: u64,
     pub url: String,
+    // whoever merged it
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merged: bool,
     // whether its checks are green, where Wait for checks read a result of them
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub green: Option<bool>,
@@ -251,7 +254,7 @@ pub enum Event {
         // an operation that did not pass for a conflict alone, which uses no round
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         conflicts: Vec<Conflict>,
-        // those Open pull request opened or found, and those whose checks Wait for checks read
+        // those the operation found open or merged, the ones it opened or merged itself among them
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pull_requests: Vec<RecordedPullRequest>,
         // the usage the report of the session carried; none for an operation
@@ -291,6 +294,9 @@ pub enum Event {
         work: String,
         step: usize,
         reason: StopReason,
+        // those it had found open or merged before, the ones it opened or merged itself among them
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pull_requests: Vec<RecordedPullRequest>,
     },
     QuestionAnswered {
         work: String,

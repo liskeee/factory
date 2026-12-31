@@ -1234,10 +1234,13 @@ fn outcomes_of_the_hosting_outside_the_change_stop_the_work_for_the_owner() {
     let stand_in = &factory.stand_in;
     stand_in.then("Build", passed(Vec::new())).then_end(
         "open-pull-request",
-        StepEnd::Stopped(StopReason::HostingRefused {
-            cause: "the branch is protected (repository api)".into(),
-            open: Vec::new(),
-        }),
+        StepEnd::Stopped {
+            reason: StopReason::HostingRefused {
+                cause: "the branch is protected (repository api)".into(),
+                open: Vec::new(),
+            },
+            pull_requests: Vec::new(),
+        },
     );
     let run = file_hosted(&factory);
     assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
@@ -1265,9 +1268,12 @@ fn outcomes_of_the_hosting_outside_the_change_stop_the_work_for_the_owner() {
         .then("open-pull-request", passed(Vec::new()))
         .then_end(
             "wait-for-checks",
-            StepEnd::Stopped(StopReason::PullRequestClosed {
-                repository: "api".into(),
-            }),
+            StepEnd::Stopped {
+                reason: StopReason::PullRequestClosed {
+                    repository: "api".into(),
+                },
+                pull_requests: Vec::new(),
+            },
         );
     let run = factory.run(&["work", "retry", "w1", "--wait"]);
     assert!(
@@ -1282,9 +1288,12 @@ fn outcomes_of_the_hosting_outside_the_change_stop_the_work_for_the_owner() {
     factory.note("The owner retries: the factory opens the pull request again, and its checks give no result.");
     stand_in.then_end(
         "wait-for-checks",
-        StepEnd::Stopped(StopReason::ChecksWithoutResult {
-            cause: "the checks of api did not end within the limit of 3600 s".into(),
-        }),
+        StepEnd::Stopped {
+            reason: StopReason::ChecksWithoutResult {
+                cause: "the checks of api did not end within the limit of 3600 s".into(),
+            },
+            pull_requests: Vec::new(),
+        },
     );
     let run = factory.run(&["work", "retry", "w1", "--wait"]);
     assert!(
@@ -1338,6 +1347,7 @@ consent Approve back=Build
                 repository: repository.into(),
                 number,
                 url: format!("https://github.com/owner/{repository}/pull/{number}"),
+                merged: false,
                 green,
             })
             .collect(),
@@ -1711,10 +1721,13 @@ fn merge_sends_a_conflict_back_with_no_round_and_a_retry_finishes_an_incomplete_
     green();
     stand_in.then_end(
         "merge",
-        StepEnd::Stopped(StopReason::MergeIncomplete {
-            repository: "api".into(),
-            cause: "the branch is protected (repository web)".into(),
-        }),
+        StepEnd::Stopped {
+            reason: StopReason::MergeIncomplete {
+                repository: "api".into(),
+                cause: "the branch is protected (repository web)".into(),
+            },
+            pull_requests: Vec::new(),
+        },
     );
     let run = factory.run(&[
         "work",

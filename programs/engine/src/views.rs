@@ -614,7 +614,7 @@ fn entry_view(work: &Work, entry: &Entry) -> EntryView {
             session: session_view(session),
         },
         Entry::Remark { file, .. } => EntryView::Remark { file: file.clone() },
-        Entry::Stop { step, reason } => EntryView::Stop {
+        Entry::Stop { step, reason, .. } => EntryView::Stop {
             step: step.clone(),
             stop: reason.id().into(),
             // the reason of an unfinished step stands in the entry before this one

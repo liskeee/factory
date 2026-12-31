@@ -21,9 +21,9 @@ use domain::{
 };
 use integrations::GitHub;
 use workflow::{
-    Budget, FileEntry, HeldWork, HostedRepository, HostingError, Machine, Operations, Published,
-    Publisher, Remembered, RunningTotal, Start, StepEnd, StepOutcome, StepRepository, StepRequest,
-    Stopper, UnfinishedFiles, Waiting,
+    Budget, FileEntry, HeldWork, HostedRepository, HostingError, Learned, Machine, Operations,
+    Published, Publisher, Remembered, RunningTotal, Start, StepEnd, StepOutcome, StepRepository,
+    StepRequest, Stopper, UnfinishedFiles, Waiting,
 };
 
 use crate::core::now;
@@ -161,7 +161,7 @@ impl LocalExecutor {
         .map(escaped_end);
         lock(&self.remembered).insert(visit, remembered);
         // a turn that only waits says nothing new, and a failure has its own line
-        if !matches!(end, Ok(StepEnd::Handed(_) | StepEnd::Stopped(_))) {
+        if !matches!(end, Ok(StepEnd::Handed(_) | StepEnd::Stopped { .. })) {
             return end;
         }
         let rate = github.rate_limit().map_or_else(
@@ -231,17 +231,22 @@ impl LocalExecutor {
             PrepareReport::Prepared { heads } => Ok(heads),
             PrepareReport::Stopped { stop } => {
                 // a stop added here is added to `before_session` of the fold too, or its retry starts a new visit
-                Err(StepEnd::Stopped(match stop {
-                    MachineStop::NoCommitIdentity => StopReason::NoCommitIdentity,
-                    MachineStop::ToolchainInstallFailed { toolchain, cause } => {
-                        StopReason::ToolchainInstallFailed { toolchain, cause }
-                    }
-                    MachineStop::HostToolMissing { tool } => StopReason::HostToolMissing { tool },
-                    MachineStop::HostingRefused { cause } => StopReason::HostingRefused {
-                        cause,
-                        open: Vec::new(),
+                Err(StepEnd::Stopped {
+                    reason: match stop {
+                        MachineStop::NoCommitIdentity => StopReason::NoCommitIdentity,
+                        MachineStop::ToolchainInstallFailed { toolchain, cause } => {
+                            StopReason::ToolchainInstallFailed { toolchain, cause }
+                        }
+                        MachineStop::HostToolMissing { tool } => {
+                            StopReason::HostToolMissing { tool }
+                        }
+                        MachineStop::HostingRefused { cause } => StopReason::HostingRefused {
+                            cause,
+                            open: Vec::new(),
+                        },
                     },
-                }))
+                    pull_requests: Vec::new(),
+                })
             }
             PrepareReport::Failed { reason } => {
                 let problem = format!("the refresh of a mirror failed for a while: {reason}");
@@ -552,7 +557,7 @@ impl Machine for LocalExecutor {
     fn run_step(
         &self,
         request: StepRequest,
-        started: &mut dyn FnMut(&[RecordedCommit]) -> Result<StepRequest, String>,
+        started: &mut dyn FnMut(&Learned) -> Result<StepRequest, String>,
     ) -> Result<StepEnd, String> {
         let (skill, note, child_works) = match &request.kind {
             StepKind::Session {
@@ -568,7 +573,7 @@ impl Machine for LocalExecutor {
             Ok(heads) => heads,
             Err(end) => return Ok(end),
         };
-        let mut starts = Vec::new();
+        let mut learned = Learned::default();
         let mut repositories = Vec::new();
         for repository in &request.repositories {
             let start = match &repository.start {
@@ -580,7 +585,7 @@ impl Machine for LocalExecutor {
                         .ok_or_else(|| {
                             format!("the executor gave no head of {}", repository.name)
                         })?;
-                    starts.push(RecordedCommit {
+                    learned.starts.push(RecordedCommit {
                         repository: head.repository.clone(),
                         commit: head.commit.clone(),
                     });
@@ -609,7 +614,7 @@ impl Machine for LocalExecutor {
         lock(&self.running).insert(request.work.clone(), session);
         // the order holds the request of the start, with what the owner added meanwhile; the step and the commits
         // of its repositories cannot have moved while it is in flight
-        let sent = started(&starts).map(|request| {
+        let sent = started(&learned).map(|request| {
             let order = Order::RunSession(RunSession {
                 order: RunSessionOrder::RunSession,
                 work: request.work.clone(),
@@ -775,7 +780,7 @@ fn with_usage(end: StepEnd, usage: SessionUsage) -> StepEnd {
             stop,
             cause,
         },
-        other @ (StepEnd::Stopped(_) | StepEnd::NotYet { .. }) => other,
+        other @ (StepEnd::Stopped { .. } | StepEnd::NotYet { .. }) => other,
     }
 }
 
@@ -934,18 +939,24 @@ fn handed_over(
 
 // The hosting's answers reach the owner's terminal with the reason of a stop and the address of a pull request.
 fn escaped_end(mut end: StepEnd) -> StepEnd {
-    match &mut end {
-        StepEnd::Stopped(
-            StopReason::HostingRefused { cause, .. }
+    let pulls = match &mut end {
+        StepEnd::Stopped {
+            reason,
+            pull_requests,
+        } => {
+            if let StopReason::HostingRefused { cause, .. }
             | StopReason::ChecksWithoutResult { cause }
-            | StopReason::MergeIncomplete { cause, .. },
-        ) => *cause = contracts::escaped(cause),
-        StepEnd::Handed(outcome) => {
-            for pull in &mut outcome.pull_requests {
-                pull.url = contracts::escaped(&pull.url);
+            | StopReason::MergeIncomplete { cause, .. } = reason
+            {
+                *cause = contracts::escaped(cause);
             }
+            pull_requests
         }
-        _ => {}
+        StepEnd::Handed(outcome) => &mut outcome.pull_requests,
+        StepEnd::Unfinished { .. } | StepEnd::NotYet { .. } => return end,
+    };
+    for pull in pulls {
+        pull.url = contracts::escaped(&pull.url);
     }
     end
 }
@@ -997,10 +1008,14 @@ mod tests {
                 },
             ]
         };
+        let stopped = |reason| StepEnd::Stopped {
+            reason,
+            pull_requests: Vec::new(),
+        };
         let said = stops("bu\u{1b}[2Jild cancelled\ntakes: pass");
         let shown = stops("bu\\u{1b}[2Jild cancelled\\u{a}takes: pass");
         for (said, shown) in said.into_iter().zip(shown) {
-            assert_eq!(escaped_end(StepEnd::Stopped(said)), StepEnd::Stopped(shown));
+            assert_eq!(escaped_end(stopped(said)), stopped(shown));
         }
         let waits = StepEnd::NotYet {
             after: Duration::from_secs(30),
@@ -1020,14 +1035,22 @@ mod tests {
                 repository: "api".into(),
                 number: 7,
                 url: url.into(),
+                merged: false,
                 green: None,
             });
             StepEnd::Handed(outcome)
         };
-        assert_eq!(
-            escaped_end(opened("https://hosting/7\u{1b}[2J\nstatus: ended")),
-            opened("https://hosting/7\\u{1b}[2J\\u{a}status: ended")
-        );
+        let stopped = |url| match opened(url) {
+            StepEnd::Handed(StepOutcome { pull_requests, .. }) => StepEnd::Stopped {
+                reason: StopReason::NoWayBack,
+                pull_requests,
+            },
+            end => panic!("{end:?}"),
+        };
+        let said = "https://hosting/7\u{1b}[2J\nstatus: ended";
+        let shown = "https://hosting/7\\u{1b}[2J\\u{a}status: ended";
+        assert_eq!(escaped_end(opened(said)), opened(shown));
+        assert_eq!(escaped_end(stopped(said)), stopped(shown));
     }
 
     #[test]

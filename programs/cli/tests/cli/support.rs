@@ -14,8 +14,8 @@ use contracts::{CLIENT, Request, Response, SentRequest};
 use domain::{Asked, Cleanup, Event, ListedWork, State, StepKind, Usage, Verdict};
 use serde_json::Value;
 use workflow::{
-    Budget, FileEntry, Machine, RunningTotal, StepEnd, StepOutcome, StepRepository, StepRequest,
-    Stopper,
+    Budget, FileEntry, Learned, Machine, RunningTotal, StepEnd, StepOutcome, StepRepository,
+    StepRequest, Stopper,
 };
 
 // What the stand-in does with the order of a step.
@@ -219,7 +219,7 @@ impl StandIn {
     fn scripted(
         &self,
         request: &StepRequest,
-        started: &mut dyn FnMut(&[domain::RecordedCommit]) -> Result<StepRequest, String>,
+        started: &mut dyn FnMut(&Learned) -> Result<StepRequest, String>,
     ) -> Result<Answer, String> {
         let own = Some(request.work.clone());
         let held = || {
@@ -232,7 +232,7 @@ impl StandIn {
         let seen = match (&request.kind, &answer) {
             (_, Some(Answer::Unstarted(_))) => request.clone(),
             (_, Some(Answer::Ends(end))) if not_yet(end) => request.clone(),
-            (StepKind::Session { .. }, _) => started(&[])?,
+            (StepKind::Session { .. }, _) => started(&Learned::default())?,
             _ => request.clone(),
         };
         self.seen.lock().unwrap().push(seen);
@@ -263,7 +263,7 @@ impl Machine for StandIn {
     fn run_step(
         &self,
         request: StepRequest,
-        started: &mut dyn FnMut(&[domain::RecordedCommit]) -> Result<StepRequest, String>,
+        started: &mut dyn FnMut(&Learned) -> Result<StepRequest, String>,
     ) -> Result<StepEnd, String> {
         let (work, step) = (request.work.clone(), request.step.clone());
         let cleaned = self.cleaned.lock().unwrap().clone();

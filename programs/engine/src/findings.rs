@@ -180,7 +180,7 @@ mod tests {
         Event, ProjectData, ProjectRepository, RecordedCommit, RecordedPullRequest, StartReason,
         Verdict, WorkRepository,
     };
-    use workflow::{HostingError, PublishedPullRequest, StepEnd, StepRequest, Stopper};
+    use workflow::{HostingError, Learned, PublishedPullRequest, StepEnd, StepRequest, Stopper};
 
     use super::*;
 
@@ -241,6 +241,7 @@ mod tests {
             repository: "api".into(),
             number: 1,
             url: "https://hosting/1".into(),
+            merged: false,
             green: None,
         };
         let restored = Event::Restored {
@@ -292,7 +293,7 @@ mod tests {
         fn run_step(
             &self,
             _: StepRequest,
-            _: &mut dyn FnMut(&[RecordedCommit]) -> Result<StepRequest, String>,
+            _: &mut dyn FnMut(&Learned) -> Result<StepRequest, String>,
         ) -> Result<StepEnd, String> {
             Err("this machine runs nothing".into())
         }

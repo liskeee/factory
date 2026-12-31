@@ -243,8 +243,8 @@ fn carry_out(shared: &Shared, machine: &impl Machine, task: Task) {
     match task {
         Task::Step(request) => {
             let end = catch_unwind(AssertUnwindSafe(|| {
-                machine.run_step((*request).clone(), &mut |starts| {
-                    lock(&shared.core).record_start(&request, starts)
+                machine.run_step((*request).clone(), &mut |learned| {
+                    lock(&shared.core).record_start(&request, learned)
                 })
             }))
             .unwrap_or_else(|death| Err(format!("the thread of the step died: {}", said(death))));
@@ -496,8 +496,7 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc;
 
-    use domain::RecordedCommit;
-    use workflow::{StepEnd, StepRequest, Stopper};
+    use workflow::{Learned, StepEnd, StepRequest, Stopper};
 
     use super::*;
     use crate::LocalExecutor;
@@ -565,7 +564,7 @@ mod tests {
             fn run_step(
                 &self,
                 _: StepRequest,
-                _: &mut dyn FnMut(&[RecordedCommit]) -> Result<StepRequest, String>,
+                _: &mut dyn FnMut(&Learned) -> Result<StepRequest, String>,
             ) -> Result<StepEnd, String> {
                 while self.0.load(Ordering::SeqCst) < 3 {
                     thread::sleep(Duration::from_millis(20));

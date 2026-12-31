@@ -144,6 +144,8 @@ pub enum Entry {
     Stop {
         step: String,
         reason: StopReason,
+        // the repositories whose pull request the operation had found open or merged before the stop
+        found: Vec<String>,
     },
     Command {
         command: Command,
@@ -407,7 +409,7 @@ impl Work {
                     command: Command::Harness,
                     ..
                 } => false,
-                Entry::Stop { step, reason } if self.before_session(step, reason) => {
+                Entry::Stop { step, reason, .. } if self.before_session(step, reason) => {
                     stopped = true;
                     false
                 }
@@ -684,8 +686,22 @@ impl Work {
         self.history.push(Entry::Stop {
             step: self.name(step),
             reason: reason.clone(),
+            found: Vec::new(),
         });
         self.status = Status::Stopped { step, reason };
+    }
+
+    // the pull requests as an operation found them
+    fn found(&mut self, pull_requests: Vec<RecordedPullRequest>) {
+        for mut pull in pull_requests {
+            if let Some(known) = self.pull_requests.get(&pull.repository) {
+                // a merge is not undone, but a later commit gets a pull request of its own
+                pull.merged |= known.merged && known.number == pull.number;
+                // only Wait for checks reads checks
+                pull.green = pull.green.or(known.green);
+            }
+            self.pull_requests.insert(pull.repository.clone(), pull);
+        }
     }
 
     fn command(&mut self, command: Command, step: usize, description: String) {
@@ -1065,12 +1081,7 @@ impl State {
             } => {
                 let (record, at) = (self.record, self.at);
                 let work = self.work_at(&work, step)?;
-                for mut pull in pull_requests {
-                    let known = work.pull_requests.get(&pull.repository);
-                    // Open pull request reads no checks
-                    pull.green = pull.green.or(known.and_then(|known| known.green));
-                    work.pull_requests.insert(pull.repository.clone(), pull);
-                }
+                work.found(pull_requests);
                 let session = work.end_session(step, usage, at);
                 work.end_step(
                     step,
@@ -1161,10 +1172,22 @@ impl State {
                     self.limited(harness, resets_at, spent);
                 }
             }
-            Event::StepStopped { work, step, reason } => {
+            Event::StepStopped {
+                work,
+                step,
+                reason,
+                pull_requests,
+            } => {
                 let work = self.work_at(&work, step)?;
                 work.session = None;
                 work.stop(step, reason);
+                if let Some(Entry::Stop { found, .. }) = work.history.last_mut() {
+                    *found = pull_requests
+                        .iter()
+                        .map(|pull| pull.repository.clone())
+                        .collect();
+                }
+                work.found(pull_requests);
             }
             // an answer at a proposal declines it
             Event::QuestionAnswered { work, file } => {
@@ -1477,7 +1500,8 @@ mod tests {
             work.history.last(),
             Some(&Entry::Stop {
                 step: "Review".into(),
-                reason: StopReason::RoundLimit
+                reason: StopReason::RoundLimit,
+                found: Vec::new(),
             })
         );
     }
@@ -1843,6 +1867,7 @@ mod tests {
                     repository: "api".into(),
                     number,
                     url: format!("https://hosting/pull/{number}"),
+                    merged: false,
                     green,
                 });
             }
@@ -1882,6 +1907,58 @@ mod tests {
             let pulls: Vec<_> = pulls.values().map(|p| (p.number, p.green)).collect();
             assert_eq!(pulls, known, "after {:?}", events.last());
         }
+    }
+
+    #[test]
+    fn a_stop_keeps_the_pull_requests_it_carries_and_a_merged_one_stays_merged() {
+        let pull = |repository: &str, number, merged, green| RecordedPullRequest {
+            repository: repository.into(),
+            number,
+            url: format!("https://hosting/pull/{number}"),
+            merged,
+            green,
+        };
+        let stopped = |pull_requests| Event::StepStopped {
+            work: "w1".into(),
+            step: 1,
+            reason: StopReason::HostingRefused {
+                cause: "no right to push".into(),
+                open: Vec::new(),
+            },
+            pull_requests,
+        };
+        let api = |merged, green| pull("api", 7, merged, green);
+        let mut events = hosted(&[]);
+        events.push(ended(0, PASSED));
+        for (found, known) in [
+            (vec![], vec![]),
+            (vec![api(false, None)], vec![api(false, None)]),
+            // a stop of the format before carries none and takes none away
+            (vec![], vec![api(false, None)]),
+            (vec![api(false, Some(true))], vec![api(false, Some(true))]),
+            (
+                vec![api(true, None), pull("web", 9, false, None)],
+                vec![api(true, Some(true)), pull("web", 9, false, None)],
+            ),
+            (
+                vec![api(false, None)],
+                vec![api(true, Some(true)), pull("web", 9, false, None)],
+            ),
+        ] {
+            let names: Vec<_> = found.iter().map(|pull| pull.repository.clone()).collect();
+            events.push(stopped(found));
+            let work = fold(&events);
+            assert_eq!(work.pull_requests.into_values().collect::<Vec<_>>(), known);
+            let Some(Entry::Stop { found, .. }) = work.history.last() else {
+                panic!("the work stopped");
+            };
+            assert_eq!(*found, names);
+            events.push(retried());
+        }
+
+        // a later commit got a pull request of its own
+        events.push(stopped(vec![pull("api", 8, false, None)]));
+        assert!(!fold(&events).pull_requests["api"].merged);
     }
 
     #[test]
@@ -1983,6 +2060,7 @@ mod tests {
             work: "w1".into(),
             step: 2,
             reason: no_result.clone(),
+            pull_requests: Vec::new(),
         });
         let work = fold(&events);
         assert_eq!(work.status, stopped(2, no_result.clone()));
@@ -1991,7 +2069,8 @@ mod tests {
             work.history.last(),
             Some(&Entry::Stop {
                 step: "wait-for-checks".into(),
-                reason: no_result
+                reason: no_result,
+                found: Vec::new(),
             })
         );
 
@@ -2184,6 +2263,7 @@ mod tests {
                 work: "w1".into(),
                 step: 1,
                 reason: StopReason::Restored,
+                pull_requests: Vec::new(),
             },
         ]);
         for (step, mut events) in [(0, session), (1, operation)] {
@@ -2511,6 +2591,7 @@ mod tests {
             reason: StopReason::ChecksWithoutResult {
                 cause: "none listed".into(),
             },
+            pull_requests: Vec::new(),
         });
         events.push(retried());
         let work = fold(&events);
@@ -2555,6 +2636,7 @@ mod tests {
                     work: work(),
                     step: 0,
                     reason: StopReason::NoCommitIdentity,
+                    pull_requests: Vec::new(),
                 },
                 false,
             ),
@@ -3082,6 +3164,7 @@ mod tests {
                     work: "w1".into(),
                     step: 0,
                     reason: stop.clone(),
+                    pull_requests: Vec::new(),
                 });
                 assert_eq!(fold(&events).status, stopped(0, stop.clone()));
                 // neither a remark nor a change of the harness at the stop parts it from its retry
@@ -3111,7 +3194,8 @@ mod tests {
                     work.history[before.history.len()],
                     Entry::Stop {
                         step: "Build".into(),
-                        reason: stop.clone()
+                        reason: stop.clone(),
+                        found: Vec::new(),
                     },
                     "the owner still reads the stop"
                 );
@@ -3126,6 +3210,7 @@ mod tests {
                 work: "w1".into(),
                 step: 0,
                 reason: StopReason::NoCommitIdentity,
+                pull_requests: Vec::new(),
             },
             flow_changed(FIX, 0),
             ended(0, not_passed()),
@@ -3145,6 +3230,7 @@ mod tests {
                 cause: "no right to push".into(),
                 open: Vec::new(),
             },
+            pull_requests: Vec::new(),
         });
         events.push(retried());
         let work = fold(&events);
@@ -3167,6 +3253,7 @@ mod tests {
             work: "w1".into(),
             step: 1,
             reason: StopReason::NoWayBack,
+            pull_requests: Vec::new(),
         });
         events.push(Event::WorkSentBack {
             work: "w1".into(),
@@ -3398,6 +3485,7 @@ mod tests {
             work: w1(),
             step,
             reason: StopReason::NoWayBack,
+            pull_requests: Vec::new(),
         };
         let consent = |step| Event::ConsentGiven {
             work: w1(),

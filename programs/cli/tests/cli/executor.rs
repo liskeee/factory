@@ -3250,6 +3250,156 @@ printf '{"verdict":"passed"}' > "$result"
     assert!(!files.contains("factory/conflicts/"), "{files}");
 }
 
+// a `curl` that plays the hosting of api and of web: each keeps its one pull request with the text that it was sent, in
+// the state of its scene, and its branch on the commit of the session until that is deleted; an answer that the test
+// leaves goes to one change of the text
+const TWO_PULL_REQUESTS: &str = r#"request=$(cat)
+echo "$request" >> asked
+case $request in */repos/owner/web/*) at=scenes/web n=9 ;; *) at=scenes/api n=7 ;; esac
+sent=$(printf '%s\n' "$request" | sed -n 's/^data-raw = "\(.*\)"$/\1/p' | sed 's/\\\(.\)/\1/g')
+case $request in *'"PATCH"'*)
+if [ -e $at.answer ]; then printf 'HTTP/1.1 %s\r\n\r\n{"message":"not now"}' "$(cat $at.answer)"; rm $at.answer; exit; fi ;;
+esac
+case $request in
+*'"POST"'*) echo '"state":"open"' > $at.state; printf '%s' "$sent" > $at.text ;;
+*'"PATCH"'*) printf '%s' "$sent" > $at.text ;;
+*/merge*) echo '"state":"closed","merged":true' > $at.state ;;
+*'"DELETE"'*) rm $at.commit ;;
+esac
+pull() { text=$(cat $at.text); printf '%s' "${text%\}},\"number\":$n,\"html_url\":\"https://github.com/owner/${at#*/}/pull/$n\",\"mergeable\":true,\"head\":{\"sha\":\"$(cat $at.commit)\"},$(cat $at.state)}"; }
+case $request in
+*/compare/main...*) found='{"ahead_by":1}' ;;
+*pulls\?*) [ -e $at.state ] && found="[{\"number\":$n}]" || found='[]' ;;
+*check-runs*) found='{"total_count":1,"check_runs":[{"id":1,"status":"completed","conclusion":"success"}]}' ;;
+*/status*) found='{"statuses":[]}' ;;
+*/git/ref/*) found='{"object":{"sha":"'$(cat $at.commit)'"}}' ;;
+*/pulls*) found=$(pull) ;;
+esac
+printf 'HTTP/1.1 200 OK\r\n\r\n%s' "$found""#;
+
+#[test]
+fn a_work_on_two_repositories_opens_links_and_merges_a_pull_request_in_each() {
+    let root = std::env::temp_dir().join(format!(
+        "factory-executor-two-linked-{}",
+        std::process::id()
+    ));
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let Some(factory) = Factory::start_processes_with(
+        "executor-two-linked",
+        &[],
+        &[("PATH", path), ("FACTORY_POLL_SECONDS", "1".into())],
+    ) else {
+        return;
+    };
+    program(&factory, "gh", "echo token");
+    program(&factory, "curl", TWO_PULL_REQUESTS);
+    set_up(&factory);
+    let flow = "flow both
+rounds 1
+session Build class=standard
+consent Approve back=Build
+operation open-pull-request back=Build
+operation wait-for-checks back=Build
+operation merge back=Build
+";
+    factory.write("both.flow", flow);
+    factory.ok(&["flow", "add", "both.flow"]);
+    let in_web = r#"cd "$(repository web)"
+printf '<p>Alerts</p>\n' > index.html
+git commit --quiet --all --message 'show the alert'
+git rev-parse HEAD > "$scenes/web.commit"
+"#;
+    let in_api = "git rev-parse HEAD > \"$scenes/api.commit\"\n";
+    scene(&factory, 1, &format!("{in_web}{COMMITTED}{in_api}"));
+    let described = r##"mkdir -p "$folder/steps/pull-request"
+printf '# Show the alert\n\nThe page shows it.\n' > "$folder/steps/pull-request/web.md"
+"##;
+    scene(&factory, 2, &format!("{described}{PASSED}"));
+
+    factory
+        .note("The owner files a work that names no repository, so it writes to api and to web.");
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "both"];
+    filing.extend(["--harness", "stand-in", "--wait", "Show the alert."]);
+    let shown = factory.exits(10, &filing);
+    assert!(shown.contains(AT_CONSENT), "{shown}");
+
+    factory.note(
+        "The session left no description for web, so nothing is published and the work goes back.",
+    );
+    let consent = ["consent", "--wait", "w1", "pass"];
+    let shown = factory.exits(10, &consent);
+    assert!(shown.contains(AT_CONSENT), "{shown}");
+    assert!(shown.contains("rounds used: 1 of 1"), "{shown}");
+    let report = factory.ok(&["work", "read", "w1", "factory/open-pull-request.md"]);
+    assert!(
+        report.contains("needs `steps/pull-request/web.md`"),
+        "{report}"
+    );
+    let asked = read(&factory.path("asked"));
+    let mut urls = asked.lines().filter(|line| line.starts_with("url = "));
+    assert!(
+        urls.all(|url| url.contains("/compare/main...")),
+        "the hosting was asked for more than whether the base holds each commit: {asked}"
+    );
+
+    factory.note("The hosting holds both commits already, so the step pushes none. It takes the description of api at the second try and that of web not at all.");
+    for repository in ["api", "web"] {
+        let handed_over = format!("state/factory/works/w1/verification/{repository}.git");
+        fs::remove_dir_all(factory.path(&handed_over)).unwrap();
+    }
+    factory.write("scenes/api.answer", "502 Bad Gateway");
+    factory.write("scenes/web.answer", "422 Refused");
+    let shown = factory.exits(11, &consent);
+    let stopped = "status: stopped at open-pull-request: the hosting refused: PATCH /repos/owner/web/pulls/9 answered 422: not now (repository web)\n";
+    assert!(shown.contains(stopped), "{shown}");
+    let pulls = |checks: &str| {
+        let line = |(repository, number)| {
+            format!(
+                "pull request: {repository} https://github.com/owner/{repository}/pull/{number}, checks {checks}\n"
+            )
+        };
+        [("api", 7), ("web", 9)].map(line).concat()
+    };
+    assert!(shown.contains(&pulls("unknown")), "{shown}");
+
+    factory.note("The retry opens none again, and both are merged once their checks are green.");
+    let shown = factory.exits(0, &["work", "retry", "w1", "--wait"]);
+    assert!(shown.contains("status: ended\n"), "{shown}");
+    assert!(shown.contains(&pulls("green")), "{shown}");
+    let asked = read(&factory.path("asked"));
+    assert_eq!(asked.matches("request = \"POST\"").count(), 2, "{asked}");
+    // the change sends the description alone, so a title that was changed on the hosting stays
+    let sent = |repository: &str| -> serde_json::Value {
+        let text = scene_file(&factory, &format!("{repository}.text"));
+        serde_json::from_str(&text).unwrap()
+    };
+    assert_eq!(
+        sent("api"),
+        serde_json::json!({"body": "---\nOther pull requests of this work:\n- web: https://github.com/owner/web/pull/9"})
+    );
+    assert_eq!(
+        sent("web"),
+        serde_json::json!({"body": "The page shows it.\n\n---\nOther pull requests of this work:\n- api: https://github.com/owner/api/pull/7"})
+    );
+    let merges = asked.lines().filter(|line| line.ends_with("/merge\""));
+    let merges: Vec<_> = merges.collect();
+    assert_eq!(
+        merges,
+        ["api/pulls/7", "web/pulls/9"]
+            .map(|pull| format!("url = \"https://api.github.com/repos/owner/{pull}/merge\""))
+    );
+
+    factory.note("The cleanup deletes the branch in both.");
+    for repository in ["api", "web"] {
+        let branch = factory.path(&format!("scenes/{repository}.commit"));
+        let gone = (0..500).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            !branch.exists()
+        });
+        assert!(gone, "the branch of {repository} stayed");
+    }
+}
+
 #[test]
 fn no_work_sends_a_request_before_the_reset_of_a_spent_budget_and_an_end_does_not_wait_for_it() {
     let root = std::env::temp_dir().join(format!("factory-executor-budget-{}", std::process::id()));

@@ -110,7 +110,7 @@ pub struct StepOutcome {
     pub commits: Vec<RecordedCommit>,
     // an operation that did not pass for a conflict alone names each one
     pub conflicts: Vec<Conflict>,
-    // those Open pull request opened or found, and those whose checks Wait for checks read
+    // those the operation found open or merged, with the checks that Wait for checks read; none of a session
     pub pull_requests: Vec<RecordedPullRequest>,
     // what the report of a session carried; none for an operation
     pub usage: Option<Usage>,
@@ -128,8 +128,12 @@ pub enum StepEnd {
         // why the harness ended the session, where the work waits for the harness and uses no fresh start
         cause: Option<Cause>,
     },
-    // an operation met a cause outside the change
-    Stopped(StopReason),
+    // an operation met a cause outside the change, or the machine before a session
+    Stopped {
+        reason: StopReason,
+        // those the operation had found open or merged before
+        pull_requests: Vec<RecordedPullRequest>,
+    },
     // the aim of an operation does not hold yet, no request is left for it, or the hosting failed for a while at an
     // operation or before a session: the engine comes back to the step after this long
     NotYet {
@@ -137,9 +141,16 @@ pub enum StepEnd {
     },
 }
 
+// What a machine learned while it prepared a session, which the record of its start holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Learned {
+    // the start commits, where the request had none
+    pub starts: Vec<RecordedCommit>,
+}
+
 // The steps and the cleanups of several works run on the one machine at once, each on a thread of its own.
 pub trait Machine: Send + Sync {
-    // a session step calls `started` with the start commits it read, if the request had none,
+    // a session step calls `started` with what it learned, the start commits if the request had none,
     // before it sends the order, and sends nothing if it fails; the session gets the request that
     // `started` gives back, which holds what the owner added while the step was prepared; an error
     // before `started` leaves the work to its next try, and one after it ends the session; an end
@@ -147,7 +158,7 @@ pub trait Machine: Send + Sync {
     fn run_step(
         &self,
         request: StepRequest,
-        started: &mut dyn FnMut(&[RecordedCommit]) -> Result<StepRequest, String>,
+        started: &mut dyn FnMut(&Learned) -> Result<StepRequest, String>,
     ) -> Result<StepEnd, String>;
 
     // the built-in cleanup of a work that ended, either way; gives what stayed and why; that of a work which had ended
@@ -1519,7 +1530,12 @@ impl<S: Store> Factory<S> {
         Ok(self.store.record(&files, &stored, &[event], &message)?)
     }
 
-    pub fn stop_step(&self, request: &StepRequest, reason: StopReason) -> Result<(), Refusal> {
+    pub fn stop_step(
+        &self,
+        request: &StepRequest,
+        reason: StopReason,
+        pull_requests: Vec<RecordedPullRequest>,
+    ) -> Result<(), Refusal> {
         let state = self.state()?;
         let step = running_step(known_work(&state, &request.work)?, request)?;
         let message = format!(
@@ -1533,6 +1549,7 @@ impl<S: Store> Factory<S> {
             work: request.work.clone(),
             step,
             reason,
+            pull_requests,
         };
         self.record(&[], &[event], &message)
     }
@@ -1541,7 +1558,7 @@ impl<S: Store> Factory<S> {
     pub fn record_start(
         &self,
         request: &StepRequest,
-        starts: &[RecordedCommit],
+        learned: &Learned,
         now: u64,
     ) -> Result<StepRequest, Refusal> {
         let state = self.state()?;
@@ -1579,7 +1596,8 @@ impl<S: Store> Factory<S> {
             step,
             reason: request.start_reason,
             // a start commit does not move
-            starts: starts
+            starts: learned
+                .starts
                 .iter()
                 .filter(|start| !work.starts.contains_key(&start.repository))
                 .cloned()
@@ -1707,6 +1725,7 @@ impl<S: Store> Factory<S> {
                     work,
                     step,
                     reason: StopReason::Restored,
+                    pull_requests: Vec::new(),
                 }
             })
         }));
@@ -1909,21 +1928,22 @@ fn visit<'a>(moves: &'a [&'a Entry], step: &str) -> (Option<&'a Entry>, Vec<&'a 
     (rest.last().copied(), answers)
 }
 
-// Whether the owner answered a stop at a closed pull request and no operation has found that of the repository open
-// since. One that ended its step has, and so has one whose checks gave no result, but an Open pull request that did not
-// pass asked the hosting for nothing. A refusal names those that its operation had found open. The retry of an
-// incomplete merge opens none again.
+// Whether the owner answered the stop at the closed pull request of the repository and no operation has found that one
+// open since. One that ended its step has, and so has one whose checks gave no result, but an Open pull request that
+// did not pass asked the hosting for nothing. Another stop names those that its operation had found open; one of store
+// format 1 does so for a refusal alone. The retry of an incomplete merge opens none again.
 fn reopens(work: &Work, repository: &str) -> bool {
+    let names = |names: &[String]| names.iter().any(|name| name == repository);
     let known = |entry: &Entry| match entry {
-        Entry::Stop { reason, .. } => match reason {
-            StopReason::PullRequestClosed { .. } => Some(true),
-            StopReason::HostingRefused { open, .. } => {
-                open.iter().any(|name| name == repository).then_some(false)
+        Entry::Stop { reason, found, .. } => match reason {
+            StopReason::PullRequestClosed { repository: closed } if closed == repository => {
+                Some(true)
             }
             StopReason::ChecksWithoutResult { .. } | StopReason::MergeIncomplete { .. } => {
                 Some(false)
             }
-            _ => None,
+            StopReason::HostingRefused { open, .. } if names(open) => Some(false),
+            _ => names(found).then_some(false),
         },
         Entry::Step(run) if run.session.is_none() => {
             let asked = run.step != Operation::OpenPullRequest.id()
@@ -2972,10 +2992,22 @@ operation merge back=Build
         let [work, cause] = ["w1", "no"].map(|text| move || text.to_string());
         // what the word says happens at the step the work stands at
         let events = |word: &str, step: usize| {
+            // the word names after `:` the repositories whose pull request the operation had found open
+            let (word, found) = word.split_once(':').unwrap_or((word, ""));
+            let found = found.split(',').filter(|name| !name.is_empty());
+            let found = found.map(|name| RecordedPullRequest {
+                repository: name.into(),
+                number: 7,
+                url: String::new(),
+                merged: false,
+                green: None,
+            });
+            let found: Vec<_> = found.collect();
             let stopped = |reason| Event::StepStopped {
                 work: work(),
                 step,
                 reason,
+                pull_requests: found.clone(),
             };
             let ended = |verdict| {
                 let session = Event::SessionStarted {
@@ -2992,9 +3024,10 @@ operation merge back=Build
                 "not-passed" => ended(Verdict::NotPassed {
                     report: "factory/report.md".into(),
                 }),
-                "closed" => vec![stopped(StopReason::PullRequestClosed {
-                    repository: "api".into(),
-                })],
+                "closed" | "closed-web" => {
+                    let repository = word.strip_prefix("closed-").unwrap_or("api").into();
+                    vec![stopped(StopReason::PullRequestClosed { repository })]
+                }
                 "refused" | "refused-api" | "refused-web" => {
                     let open = word.strip_prefix("refused-").map(str::to_string);
                     vec![stopped(StopReason::HostingRefused {
@@ -3037,6 +3070,14 @@ operation merge back=Build
             ("closed retry refused-api retry closed retry", true),
             // Merge finds it closed
             ("passed closed retry incomplete retry", false),
+            // the owner closed both, and the retry opens the one that the stop named
+            ("closed-web retry", false),
+            ("closed-web retry closed:web retry", true),
+            // the retry opened that of api, and the owner may have closed it again since
+            ("closed retry closed-web:api retry", false),
+            // the operation stopped before it came to that of api, whose stop is answered
+            ("closed retry closed-web retry", true),
+            ("closed retry refused:api retry", false),
         ] {
             let mut filing = filed("w1", "codex");
             if let Event::WorkFiled { flow, .. } = &mut filing {

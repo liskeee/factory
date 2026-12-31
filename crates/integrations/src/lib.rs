@@ -218,6 +218,20 @@ impl Hosting for GitHub {
         pull_of(&answer.json()?)
     }
 
+    fn describe_pull_request(
+        &self,
+        repository: &HostedRepository,
+        number: u64,
+        body: &str,
+    ) -> Result<(), HostingError> {
+        self.call(
+            "PATCH",
+            &format!("/repos/{}/pulls/{number}", checked(repository)?.slug),
+            Some(json!({"body": body})),
+        )
+        .map(|_| ())
+    }
+
     fn merge_pull_request(
         &self,
         repository: &HostedRepository,
@@ -523,6 +537,8 @@ fn pull_of(pull: &Value) -> Result<PullRequest, HostingError> {
         state,
         head: pull["head"]["sha"].as_str().unwrap_or_default().to_string(),
         conflicts: pull["mergeable"].as_bool().map(|mergeable| !mergeable),
+        // the hosting has `null` for none
+        body: pull["body"].as_str().unwrap_or_default().to_string(),
     })
 }
 
@@ -1117,6 +1133,12 @@ mod tests {
         assert_eq!(pull_of(&merged).unwrap().state, PullState::Merged);
         assert_eq!(pull_of(&closed).unwrap().state, PullState::Closed);
         assert_eq!(pull_of(&conflicting).unwrap().conflicts, Some(true));
+
+        // the hosting has `null` for no description
+        for (body, read) in [(json!(null), ""), (json!("Two\r\nlines."), "Two\r\nlines.")] {
+            let described = json!({"number": 1, "state": "open", "body": body});
+            assert_eq!(pull_of(&described).unwrap().body, read);
+        }
     }
 
     #[test]
