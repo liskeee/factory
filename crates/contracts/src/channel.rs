@@ -1466,6 +1466,7 @@ mod tests {
         for kind in [
             "prepare-work",
             "push-branch",
+            "bring-commits",
             "end-work",
             "read-unfinished",
             "list-works",

@@ -1247,6 +1247,7 @@ mod tests {
             Order::PrepareWork(order) => order.filed_at,
             Order::RunSession(order) => order.filed_at,
             Order::PushBranch(order) => order.filed_at,
+            Order::BringCommits(order) => order.filed_at,
             Order::EndWork(order) => order.filed_at,
             Order::ReadUnfinished(order) => order.filed_at,
             Order::ListWorks(_) => return Some(order),

@@ -12,9 +12,9 @@ use serde::{Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use crate::{
-    EndReport, FieldProblem, Greeting, HeldReport, Hello, Order, PrepareReport, ProtocolRange,
-    PushReport, Reply, Request, Response, SelectedVersion, SentFile, SentRequest, SessionReport,
-    UnfinishedReport,
+    BringReport, EndReport, FieldProblem, Greeting, HeldReport, Hello, Order, PrepareReport,
+    ProtocolRange, PushReport, Reply, Request, Response, SelectedVersion, SentFile, SentRequest,
+    SessionReport, UnfinishedReport,
 };
 
 // The package versions that each program works with in its peers. The lowest one rises by hand, where an older peer no
@@ -142,6 +142,10 @@ impl Message for SessionReport {
 
 impl Message for PushReport {
     const DEFINITION: &'static str = "PushReport";
+}
+
+impl Message for BringReport {
+    const DEFINITION: &'static str = "BringReport";
 }
 
 impl Message for EndReport {
@@ -560,7 +564,7 @@ mod tests {
     use crate::{Asked, ExecutorView, StatusView, WorkLine};
 
     // the definitions that are messages, and whether one is sent to ask or to answer
-    const MESSAGES: [(&str, bool); 14] = [
+    const MESSAGES: [(&str, bool); 15] = [
         ("Hello", true),
         ("Greeting", false),
         ("SentRequest", true),
@@ -571,6 +575,7 @@ mod tests {
         ("PrepareReport", false),
         ("SessionReport", false),
         ("PushReport", false),
+        ("BringReport", false),
         ("EndReport", false),
         ("UnfinishedReport", false),
         ("HeldReport", false),
@@ -603,6 +608,7 @@ mod tests {
             "PrepareReport" => contract.read::<PrepareReport>(line).map(written),
             "SessionReport" => contract.read::<SessionReport>(line).map(written),
             "PushReport" => contract.read::<PushReport>(line).map(written),
+            "BringReport" => contract.read::<BringReport>(line).map(written),
             "EndReport" => contract.read::<EndReport>(line).map(written),
             "UnfinishedReport" => contract.read::<UnfinishedReport>(line).map(written),
             "HeldReport" => contract.read::<HeldReport>(line).map(written),
@@ -1721,6 +1727,7 @@ mod tests {
             (&*MACHINE, "PrepareReport", given::<PrepareReport>),
             (&*MACHINE, "SessionReport", given::<SessionReport>),
             (&*MACHINE, "PushReport", given::<PushReport>),
+            (&*MACHINE, "BringReport", given::<BringReport>),
             (&*MACHINE, "EndReport", given::<EndReport>),
             (&*MACHINE, "UnfinishedReport", given::<UnfinishedReport>),
             (&*MACHINE, "HeldReport", given::<HeldReport>),

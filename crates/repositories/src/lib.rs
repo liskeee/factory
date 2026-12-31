@@ -302,18 +302,8 @@ impl WorkClone {
                 &format!("{handed_reference}^{{commit}}"),
             ],
         )?)?;
-        let start_object = format!("{start}^{{commit}}");
-        let known = self.git_output(Access::Verify, &["cat-file", "-e", &start_object])?;
-        let arguments = ["merge-base", "--is-ancestor", &start, &commit];
-        let descends = known.ended.exit == Exit::Code(0) && {
-            let ran = self.git_output(Access::Verify, &arguments)?;
-            match ran.ended.exit {
-                Exit::Code(0) => true,
-                Exit::Code(1) => false,
-                _ => return Err(failure(&arguments, &ran.stderr)),
-            }
-        };
-        Ok(if descends {
+        let git = |arguments: &[&str]| self.git_output(Access::Verify, arguments);
+        Ok(if descends(git, &start, &commit)? {
             Handed::Descends(commit)
         } else {
             Handed::Refused(format!(
@@ -700,6 +690,101 @@ fn in_verification(
         return Err(failure(&arguments, &made.stderr));
     }
     git()
+}
+
+// Whether a commit contains the one that it must start from, told by a verification repository that has the commit.
+// `None` where it does not have it. The caller sees to it that no other Git writes there meanwhile.
+pub fn contains(
+    verification: &Path,
+    commit: &str,
+    start: Option<&str>,
+    limit: Duration,
+) -> io::Result<Option<bool>> {
+    let commit = object_id(commit)?;
+    let start = start.map(object_id).transpose()?;
+    if !verification.try_exists()? {
+        return Ok(None);
+    }
+    let git = |arguments: &[&str]| {
+        let grants = vec![Grant::read_only(verification, VERIFICATION)];
+        sandbox::run(&isolated_git(VERIFICATION, arguments, grants, None), limit)
+    };
+    let looked = |arguments: &[&str]| in_verification(verification, limit, || git(arguments));
+    if !has_commit(looked, &commit)? {
+        return Ok(None);
+    }
+    match start {
+        Some(start) => descends(git, &start, &commit).map(Some),
+        None => Ok(Some(true)),
+    }
+}
+
+// Whether the repository of this Git has a commit. With `--ignore-missing` one that is not there is an answer of Git, for
+// which a verification repository is not made anew.
+fn has_commit(git: impl Fn(&[&str]) -> io::Result<sandbox::Ran>, commit: &str) -> io::Result<bool> {
+    let arguments = ["rev-list", "--ignore-missing", "--no-walk", commit];
+    let ran = git(&arguments)?;
+    let found = String::from_utf8_lossy(&ran.stdout).trim() == commit;
+    // Git passes over a commit that it cannot read too, and only says so
+    if ran.ended.exit != Exit::Code(0) || !found && !ran.stderr.is_empty() {
+        return Err(failure(&arguments, &ran.stderr));
+    }
+    Ok(found)
+}
+
+// Whether the start stands in the history of a commit, asked with this Git in a repository that has the commit.
+fn descends(
+    git: impl Fn(&[&str]) -> io::Result<sandbox::Ran>,
+    start: &str,
+    commit: &str,
+) -> io::Result<bool> {
+    if !has_commit(&git, start)? {
+        return Ok(false);
+    }
+    let arguments = ["merge-base", "--is-ancestor", start, commit];
+    let ran = git(&arguments)?;
+    match ran.ended.exit {
+        Exit::Code(0) => Ok(true),
+        // a bubblewrap that failed ends so too, and says why
+        Exit::Code(1) if ran.stderr.is_empty() => Ok(false),
+        _ => Err(failure(&arguments, &ran.stderr)),
+    }
+}
+
+// Takes a commit with its history from the verification repository of one work into that of another, under the reference
+// to which a handover of the branch goes, so that no maintenance removes it there. Both may be the same repository,
+// which then has the commit and gets the reference. The caller sees to it that no other Git writes in either meanwhile.
+pub fn bring(
+    from: &Path,
+    to: &Path,
+    branch: &str,
+    commit: &str,
+    limit: Duration,
+) -> io::Result<()> {
+    let commit = object_id(commit)?;
+    remove_locks(to);
+    let arguments = [
+        // as a pack, which Git syncs and puts there whole, and not as loose objects, which it does not sync: the files of
+        // the first work may go once the commit is recorded
+        "-c",
+        "fetch.unpackLimit=1",
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        ORIGIN,
+        &format!("+{commit}:refs/handed/{branch}"),
+    ];
+    let grants = vec![
+        Grant::writable(to, VERIFICATION),
+        Grant::read_only(from, ORIGIN),
+    ];
+    let git = isolated_git(VERIFICATION, &arguments, grants, None);
+    let fetched = in_verification(to, limit, || sandbox::run(&git, limit))?;
+    match fetched.ended.exit {
+        Exit::Code(0) => Ok(()),
+        _ => Err(failure(&arguments, &fetched.stderr)),
+    }
 }
 
 fn fresh_directory(directory: &Path) -> io::Result<()> {
@@ -1748,6 +1833,121 @@ mod tests {
 
     fn plain_git_says_it_descends(clone: &WorkClone, start: &str, commit: &str) -> bool {
         plain_git(clone, &["merge-base", "--is-ancestor", start, commit])
+    }
+
+    #[test]
+    fn a_commit_is_brought_from_the_verification_repository_of_one_work_into_that_of_another_and_stays()
+     {
+        let Some(root) = root("bring") else {
+            return;
+        };
+        let origin = origin(&root);
+        let clone = clone_of(&origin, &root);
+        let base = base_head(&origin, "main", LIMIT).unwrap().unwrap();
+        clone.put_back("factory/w2", &base).unwrap();
+        fs::write(clone.path().join("readme.md"), "built\n").unwrap();
+        commit_all(clone.path(), "build");
+        let built = clone.branch_commit("factory/w2").unwrap();
+        let handed = clone.handed_back("factory/w2", &base).unwrap();
+        assert_eq!(handed, Handed::Descends(built.clone()));
+        let from = verification(&root.join("work"), "api");
+        let to = verification(&root.join("parent"), "api");
+        let listing = || -> Vec<_> {
+            let mut files: Vec<_> = files(vec![from.clone()])
+                .map(|(path, _)| (fs::read(&path).unwrap(), path))
+                .collect();
+            files.sort();
+            files
+        };
+        let left = listing();
+        let whole = |of: &Path| contains(of, &built, Some(&base), LIMIT).unwrap();
+
+        assert_eq!((whole(&from), whole(&to)), (Some(true), None));
+        assert!(!to.exists(), "a look made a repository");
+        bring(&from, &to, "factory/w1", &built, LIMIT).unwrap();
+
+        let references = || host_git(&to, &["for-each-ref"]).unwrap();
+        let brought = format!("{built} commit\trefs/handed/factory/w1\n");
+        assert_eq!(references(), brought);
+        assert_eq!(listing(), left);
+        // Git syncs a pack and no loose object
+        let objects = host_git(&to, &["count-objects"]).unwrap();
+        assert!(objects.starts_with("0 objects"), "{objects}");
+        fs::remove_dir_all(&from).unwrap();
+        let maintained = || host_git(&to, &["gc", "--quiet", "--prune=now"]).unwrap();
+        maintained();
+        assert_eq!(whole(&to), Some(true));
+        // a loss of power empties it, and the look that makes it anew takes the references away
+        fs::write(to.join("HEAD"), "").unwrap();
+        assert_eq!(whole(&to), Some(true));
+        assert_eq!(references(), "");
+        // as an order that comes again, with nothing left of the first work
+        bring(&to, &to, "factory/w1", &built, LIMIT).unwrap();
+        assert_eq!(references(), brought);
+        maintained();
+        assert_eq!(whole(&to), Some(true));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_verification_repository_tells_a_commit_it_lacks_from_one_without_its_start_and_keeps_its_references()
+     {
+        let Some((root, clone, built, orphan)) = rewritten_history("contains") else {
+            return;
+        };
+        let handed = clone.handed_back("factory/w1", &built).unwrap();
+        assert!(matches!(handed, Handed::Refused(_)), "{handed:?}");
+        let verification = verification(&root.join("work"), "api");
+        let of = |commit: &str, start| contains(&verification, commit, start, LIMIT);
+        let references = || host_git(&verification, &["for-each-ref"]).unwrap();
+        let handed = references();
+        let unknown = "1".repeat(40);
+        assert_eq!(of(&orphan, None).unwrap(), Some(true));
+        assert_eq!(of(&orphan, Some(&orphan)).unwrap(), Some(true));
+        // one that it has and that is no ancestor, and one that it lacks
+        for start in [&built, &unknown] {
+            assert_eq!(of(&orphan, Some(start)).unwrap(), Some(false));
+        }
+        assert_eq!(of(&unknown, None).unwrap(), None);
+        assert_eq!(references(), handed);
+        for no_id in ["", "--all", "main"] {
+            assert!(of(no_id, None).is_err() && of(&orphan, Some(no_id)).is_err());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_git_that_failed_tells_nothing_of_the_start_of_a_commit() {
+        let (start, commit) = ("1".repeat(40), "2".repeat(40));
+        let ran = |exit, stdout: &str, stderr: &str| sandbox::Ran {
+            ended: sandbox::Ended { exit, lost: None },
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        };
+        // what the look for the start gives, and then the look at the history
+        let told = |looked: &dyn Fn() -> sandbox::Ran, compared: &dyn Fn() -> sandbox::Ran| {
+            let git = |arguments: &[&str]| {
+                Ok(match arguments[0] {
+                    "merge-base" => compared(),
+                    _ => looked(),
+                })
+            };
+            descends(git, &start, &commit).ok()
+        };
+        let found = || ran(Exit::Code(0), &start, "");
+        // one that is ended by force, and a bubblewrap that fails on a machine with no more tasks
+        for (exit, said) in [
+            (Exit::Signal(9), ""),
+            (Exit::Code(1), "bwrap: Can't fork for pid 1"),
+        ] {
+            let failed = || ran(exit, "", said);
+            assert_eq!(told(&failed, &found), None, "{exit}");
+            assert_eq!(told(&found, &failed), None, "{exit}");
+        }
+        assert_eq!(told(&found, &found), Some(true));
+        // the answers of Git that there is no such commit, and that it is no ancestor
+        assert_eq!(told(&|| ran(Exit::Code(0), "", ""), &found), Some(false));
+        assert_eq!(told(&found, &|| ran(Exit::Code(1), "", "")), Some(false));
     }
 
     #[test]

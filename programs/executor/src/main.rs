@@ -16,8 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use contracts::{
-    EndRefused, EndRefusedEnd, EndReport, Failure, HeldReport, Instance, MACHINE, Order,
-    PrepareReport, PushReport, SessionReport, UNRESOLVED_EXECUTION, UnfinishedReport,
+    BringReport, EndRefused, EndRefusedEnd, EndReport, Failure, HeldReport, Instance, MACHINE,
+    Order, PrepareReport, PushReport, SessionReport, UNRESOLVED_EXECUTION, UnfinishedReport,
     receive_order, send_message,
 };
 use drain::Drain;
@@ -235,6 +235,7 @@ fn refuse(kind: Option<&str>, failure: Failure, writer: &mut UnixStream) -> io::
     match kind {
         Some("prepare-work") => send_message(writer, PrepareReport::Refused { failure }),
         Some("push-branch") => send_message(writer, PushReport::Refused { failure }),
+        Some("bring-commits") => send_message(writer, BringReport::Refused { failure }),
         Some("end-work") => {
             let end = EndRefusedEnd::Refused;
             send_message(writer, EndReport::Refused(EndRefused { end, failure }))
@@ -249,7 +250,7 @@ fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Res
     // the engine orders the cleanup or a fresh start of a work while a session it gave up may still be ending
     let hold = |work: &str| locks::lock(&options.state.join(format!("works/{work}")));
     // held past the report, so that no order of the work begins between an end that is not confirmed and the exit
-    let _work;
+    let (_work, _other);
     let (written, refused) = match order {
         Order::RunSession(order) => {
             _work = hold(&order.work);
@@ -288,6 +289,27 @@ fn carry_out(options: &Options, order: Order, mut writer: UnixStream) -> io::Res
             _work = hold(&order.work);
             let report = operation::end(options, &order);
             (send_message(&mut writer, report), None)
+        }
+        Order::BringCommits(order) => {
+            let report = match operation::both_works(&order) {
+                Ok([lower, higher]) => {
+                    _work = hold(lower);
+                    _other = hold(higher);
+                    // the cleanup of one of them may be done, and what the order makes would stay for good
+                    if session::given_up(&writer) {
+                        return Err(io::Error::other(
+                            "the engine gave up an order before it began",
+                        ));
+                    }
+                    operation::bring(options, &order)
+                }
+                Err(failure) => BringReport::Refused { failure },
+            };
+            let refused = match &report {
+                BringReport::Refused { failure } => Some(failure.clone()),
+                _ => None,
+            };
+            (send_message(&mut writer, report), refused)
         }
         // it only reads, and the owner reads also while a session of the work runs
         Order::ReadUnfinished(order) => {
@@ -367,8 +389,9 @@ mod tests {
         .unwrap()
     }
 
-    // the orders that start an isolated execution: the preparation of a session, a push and a session of w1
-    fn isolated_orders() -> [serde_json::Value; 3] {
+    // the orders that start an isolated execution: the preparation of a session, a push and a session of w1, and one that
+    // brings it a commit
+    fn isolated_orders() -> [serde_json::Value; 4] {
         let session = Order::RunSession(session_order(serde_json::json!([])));
         [
             serde_json::json!({"order": "prepare-work", "work": "w1", "filed_at": 1,
@@ -378,7 +401,15 @@ mod tests {
             serde_json::json!({"order": "push-branch", "work": "w1", "filed_at": 1,
                 "repository": "api", "commit": "0".repeat(40), "slug": "owner/api", "branch": "factory/main/w1"}),
             serde_json::to_value(session).unwrap(),
+            bringing("w1", "w2"),
         ]
+    }
+
+    // the order that brings a commit of one work to another
+    fn bringing(work: &str, from: &str) -> serde_json::Value {
+        serde_json::json!({"order": "bring-commits", "work": work, "filed_at": 1,
+            "branch": format!("factory/main/{work}"), "from": from, "from_filed_at": 1,
+            "repositories": [{"repository": "web", "start": null, "commit": "0".repeat(40)}]})
     }
 
     // the mirror of github:owner/api with one commit and no remote, which the executor takes as it is
@@ -423,8 +454,8 @@ mod tests {
     }
 
     // Runs a test of this program once more, in a process that has the directory as its own, the programs in it first
-    // on the PATH and an identity for its Git.
-    pub fn once_more(directory: &Path, test: &str) {
+    // on the PATH and an identity for its Git, and gives what it logged.
+    pub fn once_more(directory: &Path, test: &str) -> String {
         let identity = "[user]\nname = test\nemail = test@localhost\n";
         fs::write(directory.join("gitconfig"), identity).unwrap();
         let ran = Command::new(std::env::current_exe().unwrap())
@@ -437,30 +468,35 @@ mod tests {
             .unwrap();
         let told = String::from_utf8_lossy(&ran.stdout);
         assert!(told.contains("test result: ok. 1 passed"), "{told}");
+        String::from_utf8_lossy(&ran.stderr).into_owned()
     }
 
-    // Makes every Git in the repository stand at the configuration it reads, which is a pipe from now on. The call this
-    // gives waits for the first of them, puts the file back for those after it, and gives the end of the pipe at which
-    // that Git waits, with the content it waits for.
+    // Makes every Git in the repository stand at the configuration it reads.
     pub fn hold_git(repository: &Path) -> impl FnOnce() -> (File, Vec<u8>) + use<> {
-        let config = repository.join(".git/config");
-        let content = fs::read(&config).unwrap();
-        fs::remove_file(&config).unwrap();
+        hold_readers(repository.join(".git/config"))
+    }
+
+    // Makes everyone who reads the file stand there, since it is a pipe from now on. The call this gives waits for the
+    // first of them, puts the file back for those after it, and gives the end of the pipe at which that one waits, with
+    // the content it waits for.
+    fn hold_readers(file: PathBuf) -> impl FnOnce() -> (File, Vec<u8>) {
+        let content = fs::read(&file).unwrap();
+        fs::remove_file(&file).unwrap();
         let mode = Mode::RUSR | Mode::WUSR;
-        rustix::fs::mknodat(CWD, &config, FileType::Fifo, mode, 0).unwrap();
+        rustix::fs::mknodat(CWD, &file, FileType::Fifo, mode, 0).unwrap();
         move || {
             let mut writes = File::options();
-            // with NONBLOCK the pipe opens only where a Git reads it
+            // with NONBLOCK the pipe opens only where someone reads it
             writes
                 .write(true)
                 .custom_flags(OFlags::NONBLOCK.bits() as i32);
             let pipe = (0..500).find_map(|_| {
                 thread::sleep(Duration::from_millis(20));
-                writes.open(&config).ok()
+                writes.open(&file).ok()
             });
-            fs::remove_file(&config).unwrap();
-            fs::write(&config, &content).unwrap();
-            (pipe.expect("no Git came into the repository"), content)
+            fs::remove_file(&file).unwrap();
+            fs::write(&file, &content).unwrap();
+            (pipe.expect("nobody read the file"), content)
         }
     }
 
@@ -545,6 +581,94 @@ mod tests {
         assert_eq!([next(), next(), next()], [Ok("w1"); 3]);
         // no directory was made on a machine that has no commit identity
         let _ = fs::remove_dir_all(&options.state);
+    }
+
+    #[test]
+    fn an_order_of_two_works_takes_the_lower_number_first_and_ends_beside_its_opposite_and_both_cleanups()
+     {
+        let options = Arc::new(options("two-works"));
+        let place = |work| options.state.join(format!("works/{work}"));
+        let (says, heard) = mpsc::channel();
+        let ordered = |order: serde_json::Value| {
+            let order = serde_json::from_value(order).unwrap();
+            let (options, says) = (Arc::clone(&options), says.clone());
+            thread::spawn(move || {
+                let (_engine, connection) = UnixStream::pair().unwrap();
+                says.send(carry_out(&options, order, connection).is_ok())
+            });
+        };
+        let is_free = |work| {
+            let asked = std::cell::Cell::new(false);
+            locks::lock_unless(&place(work), || asked.replace(true)).is_some()
+        };
+        let next = || heard.recv_timeout(Duration::from_secs(10));
+        let both = [("w9", "w10"), ("w10", "w9")];
+        for (work, from) in both {
+            let higher = locks::lock(&place("w10"));
+            ordered(bringing(work, from));
+            let taken = (0..500).any(|_| {
+                thread::sleep(Duration::from_millis(20));
+                !is_free("w9")
+            });
+            assert!(
+                taken,
+                "{work} waits for the higher number with the lower free"
+            );
+            // its opposite and the cleanups of both wait until it is over
+            ordered(bringing(from, work));
+            for work in [work, from] {
+                ordered(serde_json::json!({"order": "end-work", "work": work, "filed_at": 1}));
+            }
+            assert!(heard.recv_timeout(Duration::from_millis(200)).is_err());
+            drop(higher);
+            assert_eq!([next(), next(), next(), next()], [Ok(true); 4]);
+        }
+        // one that would wait for itself, also by another name of its place, is refused before it waits
+        for from in ["w9", "w9/", "./w9"] {
+            ordered(bringing("w9", from));
+            assert_eq!(next(), Ok(true), "{from}");
+        }
+        if !sandbox::available() {
+            eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+            return;
+        }
+        // one that is carried out, and stands at the filing of the work that gives, holds both
+        for (work, from) in both {
+            fs::create_dir_all(place(from)).unwrap();
+            let filed = place(from).join("filed");
+            fs::write(&filed, "1").unwrap();
+            let in_order = hold_readers(filed);
+            ordered(bringing(work, from));
+            let (mut pipe, content) = in_order();
+            for work in [work, from] {
+                ordered(serde_json::json!({"order": "end-work", "work": work, "filed_at": 1}));
+            }
+            assert!(heard.recv_timeout(Duration::from_millis(200)).is_err());
+            assert_eq!(["w9", "w10"].map(is_free), [false; 2], "{work} and {from}");
+            pipe.write_all(&content).unwrap();
+            drop(pipe);
+            assert_eq!([next(), next(), next()], [Ok(true); 3]);
+        }
+        let _ = fs::remove_dir_all(&options.state);
+    }
+
+    #[test]
+    fn an_order_of_two_works_that_the_engine_gave_up_before_its_turn_makes_nothing_after_the_cleanup()
+     {
+        let options = options("two-given-up");
+        let (engine, connection) = UnixStream::pair().unwrap();
+        let order = serde_json::from_value(bringing("w2", "w1")).unwrap();
+        let cleanup = locks::lock(&options.state.join("works/w2"));
+        let carried_out = thread::scope(|scope| {
+            let brought = scope.spawn(|| carry_out(&options, order, connection));
+            thread::sleep(Duration::from_millis(200));
+            engine.shutdown(Shutdown::Write).unwrap();
+            drop(cleanup);
+            brought.join().unwrap()
+        });
+        let given_up = "the engine gave up an order before it began";
+        assert_eq!(carried_out.unwrap_err().to_string(), given_up);
+        assert!(!options.state.exists());
     }
 
     #[test]
@@ -644,7 +768,7 @@ mod tests {
         let options = options("refuses-work");
         let drain = Drain::new(&options.state);
         drain.signal();
-        // whether the connection was served to its end, and what the engine was told after the welcome
+        // the error that ended the connection, if any, and what the engine was told after the welcome
         let served = |order: Option<serde_json::Value>| {
             let (mut engine, connection) = UnixStream::pair().unwrap();
             let hello = MACHINE.hello("factory-engine", VERSION);
@@ -653,23 +777,24 @@ mod tests {
                 write_message(&mut engine, &order).unwrap();
             }
             engine.shutdown(Shutdown::Write).unwrap();
-            let served = serve(&options, &drain, connection).is_ok();
+            let served = serve(&options, &drain, connection).err();
             let told = io::read_to_string(engine).unwrap();
             let (welcome, told) = told.split_once('\n').unwrap();
             assert!(welcome.contains(r#""refuses_work":"executor-draining""#));
-            (served, told.to_string())
+            (served.map(|error| error.to_string()), told.to_string())
         };
+        let refused = "it ordered new work after a welcome that refused it".to_string();
         for order in isolated_orders() {
-            assert_eq!(served(Some(order)), (false, String::new()));
+            assert_eq!(served(Some(order)), (Some(refused.clone()), String::new()));
         }
         let cleanup = serde_json::json!({"order": "end-work", "work": "w1", "filed_at": 1});
         let removed = "{\"end\":\"removed\"}\n".to_string();
-        assert_eq!(served(Some(cleanup)), (true, removed));
+        assert_eq!(served(Some(cleanup)), (None, removed));
         let look = serde_json::json!({"order": "list-works"});
         let listed = "{\"held\":\"listed\",\"works\":[]}\n".to_string();
-        assert_eq!(served(Some(look)), (true, listed));
+        assert_eq!(served(Some(look)), (None, listed));
         // an engine that has only new work orders nothing
-        assert_eq!(served(None), (true, String::new()));
+        assert_eq!(served(None), (None, String::new()));
         drain.wait();
     }
 
@@ -702,6 +827,7 @@ mod tests {
         for (order, report) in [
             ("prepare-work", "prepare"),
             ("push-branch", "push"),
+            ("bring-commits", "bring"),
             ("end-work", "end"),
             ("read-unfinished", "unfinished"),
             ("list-works", "held"),
@@ -799,20 +925,20 @@ mod tests {
     }
 
     #[test]
-    fn an_end_that_could_not_be_confirmed_counts_also_at_a_preparation_and_at_a_push() {
+    fn an_end_that_could_not_be_confirmed_counts_also_at_every_order_that_runs_a_git() {
         if let Ok(order) = std::env::var("FACTORY_TEST_UNCONFIRMED") {
             // this process takes the orphans of its executions and reaps none, so the init of each stays there
             let take_orphans = || {
                 let own = Some(rustix::process::getpid());
                 rustix::process::set_child_subreaper(own).unwrap();
             };
-            match std::env::var_os("FACTORY_TEST_FIRST_GIT") {
+            match std::env::var_os("FACTORY_TEST_STOPPED_GIT") {
                 None => take_orphans(),
-                // only from the first Git of the order on, which waits at its configuration, a pipe; its bubblewrap is
+                // only from the Git of the order on that reads this file, a pipe, and waits at it; its bubblewrap is
                 // stopped there, so it runs past its limit, and nothing reaps the init that is then ended by force
-                Some(config) => {
+                Some(file) => {
                     thread::spawn(move || {
-                        let _pipe = File::options().write(true).open(config).unwrap();
+                        let _pipe = File::options().write(true).open(file).unwrap();
                         take_orphans();
                         let own = std::process::id().to_string();
                         let mut stop = Command::new("pkill");
@@ -838,10 +964,18 @@ mod tests {
         let options = options("unconfirmed");
         directory_of_w1(&options);
         let state = options.state;
-        // a preparation, a push and a session run their first Git in these, without a network, and never get past it
-        let [mirror, handed_over, clone] = [
+        fs::create_dir(state.join("works/w2")).unwrap();
+        fs::write(state.join("works/w2/filed"), "1").unwrap();
+        let pipe = |file: PathBuf| {
+            let mode = Mode::RUSR | Mode::WUSR;
+            rustix::fs::mknodat(CWD, &file, FileType::Fifo, mode, 0).unwrap();
+            Some(file)
+        };
+        // each of the orders runs its first Git in one of these, without a network, and never gets past it
+        let [mirror, handed_over, to_bring, clone] = [
             "mirrors/github/owner/api.git",
             "works/w1/verification/api.git",
+            "works/w2/verification/web.git",
             "works/w1/repositories/web/.git",
         ]
         .map(|place| {
@@ -849,23 +983,32 @@ mod tests {
             fs::create_dir_all(place.join("objects")).unwrap();
             fs::create_dir(place.join("refs")).unwrap();
             fs::write(place.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-            let config = place.join("config");
-            let mode = Mode::RUSR | Mode::WUSR;
-            rustix::fs::mknodat(CWD, &config, FileType::Fifo, mode, 0).unwrap();
-            Some(config)
+            pipe(place.join("config"))
         });
+        // the looks for a commit pass over this reference of w1, and the Git that brings the commit reads it
+        let [receiving, giving] = ["w1", "w2"].map(|work| {
+            let place = state.join("works").join(work).join("verification/lib.git");
+            fs::create_dir_all(&place).unwrap();
+            shell(&place, "git init --quiet --bare .");
+            place
+        });
+        let commit = "git commit-tree -m base $(git mktree < /dev/null)";
+        let commit = shell(&giving, commit).trim().to_string();
+        let handed = receiving.join("refs/handed/factory/main");
+        fs::create_dir_all(&handed).unwrap();
+        let handed = pipe(handed.join("w1"));
         let identity = "[user]\nname = test\nemail = test@localhost\n";
         fs::write(state.join("gitconfig"), identity).unwrap();
         program(&state, "gh", "#!/bin/sh\necho token\n");
         let name =
-            "tests::an_end_that_could_not_be_confirmed_counts_also_at_a_preparation_and_at_a_push";
-        let carried_out = |order: &serde_json::Value, first_git: Option<PathBuf>, at: &str| {
+            "tests::an_end_that_could_not_be_confirmed_counts_also_at_every_order_that_runs_a_git";
+        let carried_out = |order: &serde_json::Value, stopped_git: Option<PathBuf>, at: &str| {
             // this test once more, in a process that ends as the executor does
             let ran = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "--nocapture", name])
                 .current_dir(&state)
                 .env("FACTORY_TEST_UNCONFIRMED", order.to_string())
-                .envs(first_git.map(|config| ("FACTORY_TEST_FIRST_GIT", config)))
+                .envs(stopped_git.map(|file| ("FACTORY_TEST_STOPPED_GIT", file)))
                 .env("GIT_CONFIG_GLOBAL", state.join("gitconfig"))
                 .env("PATH", format!("{}:/usr/bin:/bin", state.display()))
                 .output()
@@ -877,23 +1020,28 @@ mod tests {
             // beside a Git that may still run in it
             assert!(!told.contains("is made anew"), "{order}: {told}");
         };
-        let [prepare, push, session] = isolated_orders();
+        let [prepare, push, session, bring] = isolated_orders();
         let mut in_clone = session.clone();
         in_clone["repositories"] = serde_json::json!([{"name": "web", "writable": true,
             "address": "github:owner/api", "start": "0".repeat(40), "commit": null}]);
+        let mut in_w2 = bring.clone();
+        in_w2["repositories"] = serde_json::json!([{"repository": "lib", "commit": commit}]);
         // where nothing is confirmed from the start on, the order is refused for the execution of its gate
         let gate = "this machine runs no isolated execution";
         thread::scope(|scope| {
-            for (order, first_git, at) in [
+            for (order, stopped_git, at) in [
                 (&prepare, None, gate),
                 (&push, None, gate),
                 (&session, None, gate),
+                (&bring, None, gate),
                 (&prepare, mirror, "cannot refresh the mirror of api"),
                 (&push, handed_over, "cannot push api"),
+                (&bring, to_bring, "cannot look for the commit of web in w2"),
+                (&in_w2, handed, "cannot bring the commit of lib"),
                 (&in_clone, clone, "repository web"),
             ] {
                 let carried_out = &carried_out;
-                scope.spawn(move || carried_out(order, first_git, at));
+                scope.spawn(move || carried_out(order, stopped_git, at));
             }
         });
         fs::remove_dir_all(&state).unwrap();
@@ -934,7 +1082,7 @@ mod tests {
             assert!(report.contains(refused), "{report}");
         }
         // an order that lacks its harness or its commit names that, and not the machine
-        let [mut prepare, mut push, mut session] = isolated_orders();
+        let [mut prepare, mut push, mut session, _] = isolated_orders();
         prepare["harness"] = session::CLAUDE_CODE.into();
         session["harness"] = session::CLAUDE_CODE.into();
         push["repository"] = "web".into();

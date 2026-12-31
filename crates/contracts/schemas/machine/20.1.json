@@ -321,6 +321,46 @@
       "required": ["order", "work", "filed_at", "repository", "commit", "slug", "branch"],
       "additionalProperties": false
     },
+    "CommitToBring": {
+      "type": "object",
+      "properties": {
+        "repository": { "type": "string" },
+        "start": {
+          "description": "the commit that it has to contain; absent where nothing is asked of it",
+          "type": ["string", "null"]
+        },
+        "commit": { "type": "string" }
+      },
+      "required": ["repository", "commit"],
+      "additionalProperties": false
+    },
+    "BringCommits": {
+      "description": "brings recorded commits of the work `from` to the work `work`, of all the repositories or of none; it may be sent again",
+      "type": "object",
+      "properties": {
+        "order": { "type": "string", "const": "bring-commits" },
+        "work": { "description": "the work that gets the commits", "type": "string" },
+        "filed_at": {
+          "description": "as in the order of a session",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "branch": { "description": "the work branch of the work that gets them", "type": "string" },
+        "from": { "description": "the work that has the commits", "type": "string" },
+        "from_filed_at": {
+          "description": "the same time of the work `from`",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "repositories": { "type": "array", "items": { "$ref": "#/definitions/CommitToBring" } }
+      },
+      "required": ["order", "work", "filed_at", "branch", "from", "from_filed_at", "repositories"],
+      "additionalProperties": false
+    },
     "EndWork": {
       "type": "object",
       "properties": {
@@ -376,6 +416,7 @@
         { "$ref": "#/definitions/PrepareWork" },
         { "$ref": "#/definitions/RunSession" },
         { "$ref": "#/definitions/PushBranch" },
+        { "$ref": "#/definitions/BringCommits" },
         { "$ref": "#/definitions/EndWork" },
         { "$ref": "#/definitions/ReadUnfinished" },
         { "$ref": "#/definitions/ListWorks" }
@@ -663,6 +704,33 @@
             "failure": { "$ref": "#/definitions/Failure" }
           },
           "required": ["push", "failure"]
+        }
+      ]
+    },
+    "BringReport": {
+      "oneOf": [
+        {
+          "description": "the work has each commit, also where it had it before the order",
+          "type": "object",
+          "properties": { "bring": { "type": "string", "const": "brought" } },
+          "required": ["bring"]
+        },
+        {
+          "description": "the commit of the repository does not contain its start or is not on the machine, and nothing was brought",
+          "type": "object",
+          "properties": {
+            "bring": { "type": "string", "const": "lacks-start" },
+            "repository": { "type": "string" }
+          },
+          "required": ["bring", "repository"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "bring": { "type": "string", "const": "refused" },
+            "failure": { "$ref": "#/definitions/Failure" }
+          },
+          "required": ["bring", "failure"]
         }
       ]
     },

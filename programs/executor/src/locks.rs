@@ -9,8 +9,8 @@ const LOOK: Duration = Duration::from_millis(20);
 
 // The lock of a place in the state directory that one order at a time enters: the directory of a work, and what the
 // works of this machine share, such as a mirror or the installs of the toolchains. An order takes that of its work
-// first. One executor owns the state (`executor.lock`), so a mutex for each place in its memory is enough, and each
-// stays for the life of the executor.
+// first, and an order of two works that of the lower number before the other. One executor owns the state
+// (`executor.lock`), so a mutex for each place in its memory is enough, and each stays for the life of the executor.
 pub fn lock(place: &Path) -> MutexGuard<'static, ()> {
     of(place)
         .lock()
