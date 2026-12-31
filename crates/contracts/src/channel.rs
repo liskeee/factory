@@ -1369,7 +1369,7 @@ mod tests {
         assert!(matches!(error, ChannelError::TooLarge), "{error}");
     }
 
-    // the order of a session with nothing but these contents in its four lists
+    // the order of a session with nothing but these contents in the lists that every order has
     fn session_order(
         earlier: &[u8],
         folder: &[&[u8]],
@@ -1403,6 +1403,8 @@ mod tests {
             standing_answers: String::new(),
             instructions: vec![file(instructions)],
             earlier: vec![file(earlier)],
+            parent: None,
+            children: None,
         })
     }
 
@@ -1410,15 +1412,30 @@ mod tests {
     fn the_contents_of_an_order_cross_in_the_alphabet_of_its_lists_and_those_of_a_report_after_it()
     {
         // of one length, so nothing but the order of the lines pairs them with their files
-        let order = session_order(b"one", &[b"two", b"six"], b"ten", b"end");
+        let mut order = session_order(b"one", &[b"two", b"six"], b"ten", b"end");
+        if let Order::RunSession(order) = &mut order {
+            let file = |path: &str, content: &[u8]| SentFile::new(path.into(), content.to_vec());
+            order.parent = Some(vec![file("steps/audit.md", b"our")]);
+            order.children = Some(vec![file("w2/a", b"new"), file("w3/a", b"fix")]);
+        }
         let mut lines = Vec::new();
         send_message(&mut lines, order.clone()).unwrap();
         let contents: Vec<_> = lines.split(|byte| *byte == b'\n').skip(1).collect();
-        let sent = [&b"one"[..], b"two", b"six", b"ten", b"end"].map(|content| {
+        let sent = [
+            &b"new"[..],
+            b"fix",
+            b"one",
+            b"two",
+            b"six",
+            b"ten",
+            b"our",
+            b"end",
+        ]
+        .map(|content| {
             let content = content.to_vec();
             serde_json::to_vec(&SentContent { content }).unwrap()
         });
-        assert_eq!(contents[..5], sent);
+        assert_eq!(contents[..8], sent);
         let mut reader = &lines[..];
         assert_eq!(receive_order(&mut reader), Ok(Some(order)));
         assert!(reader.is_empty());

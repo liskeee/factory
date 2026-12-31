@@ -1,7 +1,7 @@
 - last_work: 10,
 - record: 190,
 - at: 1767253460,
-+ w11 Step( StepRun { step: "Audit", visit: 1, verdict: ChildWorks { children: [ ListedWork { request: "Round the price in api.\n", }, ListedWork { request: "Show it in web.", repositories: [ ListedRepository { name: "web", }, ListedRepository { name: "api", writable: true, }, ], }, ], }, files: [ "steps/audit.md", ], record: 193, session: Some( Session { harness: "kilo", class: "strong", reason: FirstRun, seconds: 60, ended: 1767253640, usage: Usage { }, }, ), }, )
++ w11 Step( StepRun { step: "Audit", visit: 1, verdict: ChildWorks { children: [ ListedWork { request: "Round the price in api.\n", }, ListedWork { request: "Show it in web.", repositories: [ ListedRepository { name: "web", }, ListedRepository { name: "api", writable: true, }, ], }, ], }, files: [ "steps/audit.md", ], record: 193, children_file: Some( ( 203, 2, ), ), session: Some( Session { harness: "kilo", class: "strong", reason: FirstRun, seconds: 60, ended: 1767253640, usage: Usage { }, }, ), }, )
 + w11 Consent { step: "Approve", passed: true, }
 + w11 Work {
 + w11 id: "w11",

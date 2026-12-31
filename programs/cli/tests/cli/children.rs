@@ -3,7 +3,7 @@
 use contracts::Request;
 use serde_json::{Value, json};
 
-use crate::executor::{PASSED, scene_of, show_until, show_work_until};
+use crate::executor::{PASSED, scene_file, scene_of, show_until, show_work_until};
 use crate::hold::no_login;
 use crate::lifecycle::hook_of_the_store;
 use crate::receipts::refusal;
@@ -570,9 +570,26 @@ fn a_waiting_parent_takes_a_remark_and_a_harness_and_goes_on_once_the_owner_ende
     );
     assert!(list.contains("w2  bookshop  mend  stand-in  "), "{list}");
 
-    factory.note("The owner ends the child work, and with it the wait.");
+    factory.note("A child work takes no flow that would give it child works of its own.");
+    let run = factory.run(&["work", "flow", "w2", "listing"]);
+    assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+    let told = "child work `w2` cannot take the flow `listing`, which lists child works itself (child-flow-children)";
+    assert!(run.stderr.contains(told), "{}", run.stderr);
+
+    factory.note("The owner ends the child work, and with it the wait. The step behind it gets the list of how each one ended.");
+    let files = factory.ok(&["work", "files", "w1"]);
+    assert!(!files.contains("factory/children.md"), "{files}");
     factory.ok(&["work", "end", "w2"]);
     show_until(&factory, "status: ended\n");
+    let files = factory.ok(&["work", "files", "w1"]);
+    let list = files.lines().find(|line| line.contains("children.md"));
+    let list = list.map(|line| line.split_whitespace().collect::<Vec<_>>());
+    assert_eq!(
+        list.unwrap_or_default(),
+        ["factory/children.md", "Audit", "visit", "1"]
+    );
+    let list = factory.ok(&["work", "read", "w1", "factory/children.md"]);
+    assert_eq!(list, "w2 cancelled: Fix the list.\n");
     let report = parent.last_seen("Report");
     assert_eq!(report.harness, "claude-code");
     let remark = crate::support::holds(&report.folder, "factory/remarks/1.md");
@@ -580,6 +597,155 @@ fn a_waiting_parent_takes_a_remark_and_a_harness_and_goes_on_once_the_owner_ende
     assert!(child.cancelled("w2").unwrap());
     assert!(stand_in.script_is_spent());
     assert_eq!(stand_in.faults(), NO_FAULTS);
+}
+
+#[test]
+fn a_child_work_reads_the_folder_of_its_parent_and_the_parent_then_theirs_and_how_each_ended() {
+    let Some(factory) = Factory::start_processes("children-folders") else {
+        return;
+    };
+    crate::executor::set_up(&factory);
+    add_flows(&factory);
+    let lists = r#"echo 'Two pages read the price twice.' > "$folder/steps/audit.md"
+printf '%s' '{"verdict":"child-works","children":[{"request":"Fix the list.\nIt is long."},{"request":"Fix the page."}]}' > "$result""#;
+    let reads_parent = format!(
+        r#"cd /factory/inputs/parent
+cat factory/request.md steps/audit.md > "$scenes/1.read"
+(echo spoilt > steps/audit.md) 2> /dev/null && exit 5
+(touch steps/more.md) 2> /dev/null && exit 6
+[ -e /factory/inputs/children ] && exit 7
+echo 'The list reads it once.' > "$folder/steps/fix.md"
+{PASSED}"#
+    );
+    let asks = r#"printf '%s' '{"verdict":"question","questions":[{"question":"Which page?"}]}' > "$result""#;
+    let reads_children = format!(
+        r#"cat "$folder/factory/children.md" /factory/inputs/children/w2/steps/fix.md /factory/inputs/children/w3/factory/request.md > "$scenes/2.read"
+(echo spoilt > /factory/inputs/children/w2/steps/fix.md) 2> /dev/null && exit 5
+[ -e /factory/inputs/parent ] && exit 7
+{PASSED}"#
+    );
+    for (work, session, script) in [
+        ("w1", 1, lists),
+        ("w1", 2, &reads_children),
+        ("w2", 1, &reads_parent),
+        ("w3", 1, asks),
+    ] {
+        scene_of(&factory, work, session, script);
+    }
+    // the folders of other works and the files of the factory that a session of the work was told of
+    let inputs = |work: &str, session: u32| {
+        let message = scene_file(&factory, &format!("{work}/{session}.message"));
+        let inputs = message.lines().filter_map(|line| line.strip_prefix("  "));
+        let common = |input: &&str| {
+            !["/instructions/", "/standing-"]
+                .iter()
+                .any(|own| input.contains(own))
+        };
+        inputs.filter(common).map(String::from).collect::<Vec<_>>()
+    };
+
+    factory.note("Audit lists two child works. One reads the report of its parent and leaves its own, and the other asks the owner.");
+    let on_stand_in = ["--harness", "stand-in"];
+    factory.ok(&[&filing("listing")[..], &on_stand_in].concat());
+    show_work_until(&factory, "w2", "status: ended\n");
+    let read = scene_file(&factory, "w2/1.read");
+    assert_eq!(read, "Audit it.Two pages read the price twice.\n");
+    let asks = "status: waiting for the owner's answer at Build\n";
+    show_work_until(&factory, "w3", asks);
+    assert_eq!(inputs("w3", 1), ["/factory/inputs/parent (parent work)"]);
+
+    factory.note("The owner ends the second one. The next session of the parent reads how both ended, and the folder of each.");
+    factory.ok(&["work", "end", "w3"]);
+    let shown = show_until(&factory, "status: ended\n");
+    assert!(shown.contains("  Report visit 1: passed"), "{shown}");
+    let list = "w2 finished: Fix the list.\nw3 cancelled: Fix the page.\n";
+    assert_eq!(
+        scene_file(&factory, "w1/2.read"),
+        format!("{list}The list reads it once.\nFix the page.")
+    );
+    assert_eq!(
+        inputs("w1", 2),
+        [
+            "/factory/inputs/children/w2 (child work)",
+            "/factory/inputs/children/w3 (child work)",
+            "/factory/folder/factory/children.md (list of child works)",
+        ]
+    );
+    let read = factory.ok(&["work", "read", "w1", "factory/children.md"]);
+    assert_eq!(read, list);
+}
+
+#[test]
+fn a_consent_and_a_read_by_visit_give_the_list_of_child_works_that_the_end_of_each_wait_left() {
+    let factory = Factory::start("children-list-visits");
+    set_up(&factory);
+    let steps = "session Audit class=strong children=mend\nconsent Approve back=Audit\nsession Report class=fast\nconsent Accept back=Audit\n";
+    factory.write("accepted", &format!("flow accepted\nrounds 1\n{steps}"));
+    factory.ok(&["flow", "add", "accepted"]);
+    let stand_in = &factory.stand_in;
+    for (work, request) in [("w2", "One."), ("w3", "Two."), ("w4", "Three.")] {
+        let parent = stand_in.of("w1");
+        parent.then("Audit", listed(&[request], Vec::new()));
+        match work {
+            "w4" => stand_in.of(work).hold(),
+            _ => {
+                parent.then("Report", passed(Vec::new()));
+                stand_in.of(work).then("Build", passed(Vec::new()));
+            }
+        }
+    }
+    // what the consent at this step tells of the files that changed since the one before
+    let changed = |step: &str| {
+        let shown = factory.ok(&["--json", "work", "show", "w1"]);
+        let shown: Value = serde_json::from_str(&shown).unwrap();
+        let consent = &shown["ok"]["consent"];
+        assert_eq!(consent["step"], step);
+        consent["changed_files"].clone()
+    };
+    let read = |visit: &str| {
+        let line = ["work", "read", "w1", "factory/children.md"];
+        factory.run(&[&line[..], &["--step", "Audit", "--visit", visit]].concat())
+    };
+    let pass = ["consent", "w1", "pass", "--wait"];
+    let again = ["consent", "w1", "fail", "--remark", "Again.", "--wait"];
+
+    factory.note("The list comes when the wait ends, behind the consent on it, so the next consent names it.");
+    factory.exits(10, &[&filing("accepted")[..], &["--wait"]].concat());
+    assert_eq!(changed("Approve"), json!([]));
+    assert!(read("1").stderr.contains("(unknown-file)"));
+    // the remark comes between the end of the visit and its list
+    let go = ["consent", "w1", "pass", "--remark", "Go.", "--wait"];
+    factory.exits(10, &go);
+    assert_eq!(changed("Accept"), json!(["factory/children.md"]));
+
+    factory.note("The owner sends the work back. Its second list is not there yet at the consent on it, and then holds both child works.");
+    factory.exits(10, &again);
+    assert_eq!(changed("Approve"), json!([]));
+    factory.exits(10, &pass);
+    assert_eq!(changed("Accept"), json!(["factory/children.md"]));
+    let first = "w2 finished: One.\n";
+    let second = format!("{first}w3 finished: Two.\n");
+    assert_eq!([read("1").stdout, read("2").stdout], [first, &second]);
+    let remark = ["work", "read", "w1", "factory/remarks/1.md"];
+    let run = factory.run(&[&remark[..], &["--step", "Audit", "--visit", "1"]].concat());
+    assert!(run.stderr.contains("(unknown-file)"), "{}", run.stderr);
+
+    factory.note(
+        "He ends it while the child work of a third list runs, which the list then tells too.",
+    );
+    factory.exits(10, &again);
+    factory.ok(&["consent", "w1", "pass"]);
+    show_work_until(&factory, "w4", "status: running Build");
+    factory.ok(&["work", "end", "w1"]);
+    let third = format!("{second}w4 cancelled: Three.\n");
+    assert_eq!(
+        [read("2").stdout, read("3").stdout],
+        [second, third.clone()]
+    );
+    let list = factory.ok(&["work", "read", "w1", "factory/children.md"]);
+    assert_eq!(list, third);
+    let files = factory.ok(&["work", "files", "w1"]);
+    assert!(files.contains("Audit visit 3"), "{files}");
 }
 
 // from now on the store refuses each record whose message holds these words

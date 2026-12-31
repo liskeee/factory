@@ -1806,6 +1806,8 @@ mod tests {
             standing_answers: String::new(),
             instructions: Vec::new(),
             earlier: Vec::new(),
+            parent: Vec::new(),
+            children: Vec::new(),
             skills: Vec::new(),
         }
     }

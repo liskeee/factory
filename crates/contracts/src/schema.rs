@@ -113,12 +113,17 @@ impl Message for Order {
 
     fn files(&mut self) -> Vec<(&'static str, &mut Vec<SentFile>)> {
         match self {
-            Order::RunSession(order) => vec![
-                ("earlier", &mut order.earlier),
-                ("folder", &mut order.folder),
-                ("instructions", &mut order.instructions),
-                ("skills", &mut order.skills),
-            ],
+            Order::RunSession(order) => [
+                ("children", order.children.as_mut()),
+                ("earlier", Some(&mut order.earlier)),
+                ("folder", Some(&mut order.folder)),
+                ("instructions", Some(&mut order.instructions)),
+                ("parent", order.parent.as_mut()),
+                ("skills", Some(&mut order.skills)),
+            ]
+            .into_iter()
+            .filter_map(|(list, files)| Some((list, files?)))
+            .collect(),
             _ => Vec::new(),
         }
     }
@@ -1746,7 +1751,8 @@ mod tests {
                 });
                 let lists: Vec<_> = lists.map(|(name, _)| format!("{place}{name}")).collect();
                 let example = format!("valid/{message}.{}.json", kind_of(kind).unwrap());
-                let mut directories = examples(contract).into_iter();
+                // the newest first, which is whole where a later minor gave the kind a field
+                let mut directories = examples(contract).into_iter().rev();
                 let example =
                     directories.find_map(|of| fs::read(Path::new(&of).join(&example)).ok());
                 let (given, text) = given(contract, &example.unwrap());

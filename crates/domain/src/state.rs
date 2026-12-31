@@ -9,6 +9,7 @@ use crate::event::{
 use crate::flow::{Flow, LIBRARY, Operation, StepKind};
 
 pub const REQUEST_FILE: &str = "factory/request.md";
+pub const CHILDREN_FILE: &str = "factory/children.md";
 pub const STEPS_PART: &str = "steps/";
 pub const FACTORY_PART: &str = "factory/";
 // sessions a visit may start again after one ended with a known reason
@@ -75,6 +76,9 @@ pub struct StepRun {
     pub conflicts: Vec<Conflict>,
     pub reviews: Vec<RecordedReview>,
     pub record: u64,
+    // Of a visit that listed child works, once the wait for them has ended: the record that brought CHILDREN_FILE, and
+    // how many entries the history had by then.
+    pub children_file: Option<(u64, usize)>,
     pub session: Option<Session>,
 }
 
@@ -557,12 +561,13 @@ impl Work {
                     for file in &run.removed {
                         files.remove(file);
                     }
-                    for file in &run.files {
+                    let children = run.children_file.map(|_| CHILDREN_FILE.to_string());
+                    for file in run.files.iter().cloned().chain(children) {
                         let origin = Origin::Step {
                             step: run.step.clone(),
                             visit: run.visit,
                         };
-                        files.insert(file.clone(), origin);
+                        files.insert(file, origin);
                     }
                 }
                 Entry::Consent {
@@ -588,6 +593,20 @@ impl Work {
             }
         }
         files
+    }
+
+    // The wait for child works ends, and the record brings CHILDREN_FILE. No step of the work ran since the one that
+    // listed them.
+    fn end_wait(&mut self) {
+        let brought = (self.last_record, self.history.len());
+        let mut entries = self.history.iter_mut().rev();
+        let listing = entries.find_map(|entry| match entry {
+            Entry::Step(run) => Some(run),
+            _ => None,
+        });
+        if let Some(run) = listing {
+            run.children_file = Some(brought);
+        }
     }
 
     pub fn since_last_consent(&self) -> &[Entry] {
@@ -912,14 +931,15 @@ impl State {
         self.limits.get(harness).filter(|limit| now < limit.over_at)
     }
 
-    // ended works whose cleanup has not run, in the order of filing
+    // Ended works whose cleanup has not run, in the order of filing. A parent is cleaned up behind its child works, so
+    // its own cleanup tells that nothing of them is left to do.
     pub fn owed_cleanups(&self) -> impl Iterator<Item = &Work> {
-        self.works
-            .iter()
-            .filter(|work| work.status.is_ended() && work.cleanup.is_none())
+        let owes = |work: &Work| work.status.is_ended() && work.cleanup.is_none();
+        let works = self.works.iter();
+        works.filter(move |work| owes(work) && !self.children(&work.id).any(owes))
     }
 
-    // every child work the work ever had, in the order they were listed
+    // the child works of every list of the work, in the order in which they were listed
     pub fn children(&self, parent: &str) -> impl Iterator<Item = &Work> {
         let works = self.works.iter();
         works.filter(move |work| work.parent.as_deref() == Some(parent))
@@ -1199,6 +1219,7 @@ impl State {
                         conflicts,
                         reviews,
                         record,
+                        children_file: None,
                         session,
                     },
                 );
@@ -1368,6 +1389,9 @@ impl State {
             Event::WorkEnded { work } => {
                 let work = self.work_mut(&work)?;
                 let step = work.stands()?;
+                if matches!(work.status, Status::WaitingChildren { .. }) {
+                    work.end_wait();
+                }
                 work.command(Command::End, step, String::new());
                 // a session that runs stays open for the record of its end
                 work.status = Status::Ended { by_owner: true };
@@ -1426,6 +1450,7 @@ impl State {
                 let Status::WaitingChildren { step } = work.status else {
                     return Err(format!("work `{}` waits for no child works", work.id));
                 };
+                work.end_wait();
                 work.enter(work.behind_children(step));
             }
             // the checking steps too, so that the work leaves a held harness, whichever of its two that is
@@ -3872,6 +3897,81 @@ mod tests {
         }
         let gone_on = (Vec::new(), Status::Ready { step: 2 }, 0);
         assert_eq!(left(&[1, 2, 3, 4]), gone_on);
+    }
+
+    #[test]
+    fn the_end_of_the_wait_brings_the_list_of_child_works_among_the_files_and_no_entry() {
+        let mut events = listing(
+            "session Audit class=strong children=fix\nsession Report class=fast\nsession Judge class=strong back=Audit\n",
+        );
+        let not_passed = Verdict::NotPassed {
+            report: "steps/judge.md".into(),
+        };
+        for (visit, work) in [(1, "w2"), (2, "w3")] {
+            events.extend([ended(0, list(&["Fix the list."])), child(work)]);
+            events.push(ended_by_owner(work));
+            let waits = fold(&events);
+            events.push(children_ended());
+            let work = fold(&events);
+            let listed = Origin::Step {
+                step: "Audit".into(),
+                visit,
+            };
+            assert_eq!(work.files().get(CHILDREN_FILE), Some(&listed));
+            assert_eq!(waits.history.len(), work.history.len());
+            let reason = [StartReason::FirstRun, StartReason::Round][visit as usize - 1];
+            assert_eq!(work.start_reason(1), reason);
+            // it stays through the way back, as the first list left it
+            events.extend([ended(1, PASSED), ended(2, not_passed.clone())]);
+            assert_eq!(fold(&events).files().get(CHILDREN_FILE), Some(&listed));
+        }
+        // nothing but the end of a wait brings it
+        assert!(!fold(&events[..3]).files().contains_key(CHILDREN_FILE));
+
+        // the owner ends the work while it waits, and its child works with it, or before
+        let file = |events: &[Event]| fold(events).files().remove(CHILDREN_FILE);
+        let listed = Origin::Step {
+            step: "Audit".into(),
+            visit: 1,
+        };
+        let ends = [ended_by_owner("w1"), ended_by_owner("w2")];
+        assert_eq!(file(&[&events[..3], &ends].concat()), Some(listed));
+        assert_eq!(file(&[&events[..1], &ends[..1]].concat()), None);
+    }
+
+    #[test]
+    fn a_parent_owes_its_cleanup_behind_those_of_its_child_works() {
+        let mut events = listing("session Audit class=strong children=fix\n");
+        events.push(ended(0, list(&["One.", "Two."])));
+        events.extend([child("w2"), child("w3"), filed_as("w4")]);
+        let owed = |events: &[Event]| -> Vec<String> {
+            let records = events.iter().zip(0..);
+            let state = folded(records.map(|(event, record)| (record, 0, event)));
+            state.owed_cleanups().map(|work| work.id.clone()).collect()
+        };
+        for (work, cleanups) in [
+            ("w4", &["w4"][..]),
+            ("w2", &["w2", "w4"]),
+            ("w1", &["w2", "w4"]),
+            ("w3", &["w2", "w3", "w4"]),
+        ] {
+            events.push(ended_by_owner(work));
+            assert_eq!(owed(&events), cleanups, "the owner ended {work}");
+        }
+        for (work, cleanups) in [
+            ("w3", &["w2", "w4"][..]),
+            ("w4", &["w2"]),
+            // what the executor removes later holds nothing back
+            ("w2", &["w1"]),
+            ("w1", &[]),
+        ] {
+            events.push(Event::WorkCleanedUp {
+                work: work.into(),
+                left: Vec::new(),
+                files_stayed: (work == "w2").then(|| "no executor".into()),
+            });
+            assert_eq!(owed(&events), cleanups, "{work} is cleaned up");
+        }
     }
 
     #[test]

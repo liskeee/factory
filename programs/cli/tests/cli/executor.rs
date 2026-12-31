@@ -71,7 +71,7 @@ pub fn program(factory: &Factory, name: &str, script: &str) {
 // a `git` in `bin`, with which the executor reads the commit identity
 pub const GIT: &str = r#"exec /usr/bin/git "$@""#;
 
-fn scene_file(factory: &Factory, name: &str) -> String {
+pub fn scene_file(factory: &Factory, name: &str) -> String {
     read(&factory.path(&format!("scenes/{name}")))
 }
 

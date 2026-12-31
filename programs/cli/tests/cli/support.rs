@@ -183,6 +183,12 @@ impl StandIn {
         None
     }
 
+    // the works whose cleanup has begun, in that order
+    pub fn cleaned_up(&self) -> Vec<String> {
+        let cleaned = self.cleaned.lock().unwrap();
+        cleaned.iter().map(|(work, _)| work.clone()).collect()
+    }
+
     // a second step of a work whose step still runs, a cleanup beside a step of its work, a second cleanup and a
     // step after the cleanup
     pub fn faults(&self) -> Vec<String> {

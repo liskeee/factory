@@ -653,6 +653,8 @@ impl Machine for LocalExecutor {
                 standing_answers: request.standing_answers.clone(),
                 instructions: folder_files(&request.instructions),
                 earlier: folder_files(&request.earlier),
+                parent: some_files(&request.parent),
+                children: some_files(&request.children),
             });
             let ordered = || {
                 if let Some(session) = lock(&self.running).get_mut(&request.work) {
@@ -836,6 +838,11 @@ fn folder_files(files: &[FileEntry]) -> Vec<SentFile> {
         .iter()
         .map(|file| SentFile::new(file.path.clone(), file.content.clone()))
         .collect()
+}
+
+// a list that the order leaves out where it is empty
+fn some_files(files: &[FileEntry]) -> Option<Vec<SentFile>> {
+    (!files.is_empty()).then(|| folder_files(files))
 }
 
 fn handed_over(
@@ -1303,6 +1310,8 @@ mod tests {
             standing_answers: String::new(),
             instructions: Vec::new(),
             earlier: Vec::new(),
+            parent: Vec::new(),
+            children: Vec::new(),
             skills: Vec::new(),
         }
     }
@@ -1980,6 +1989,7 @@ mod tests {
                 panic!("another order came");
             };
             assert_eq!(order.folder[0].content, content);
+            assert_eq!((order.parent, order.children), (None, None));
             assert!(closed(&mut session), "the session is not stopped");
             let report = SessionReport::Unfinished {
                 reason: "stopped".into(),

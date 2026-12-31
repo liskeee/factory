@@ -277,7 +277,17 @@
         "folder": { "type": "array", "items": { "$ref": "#/definitions/SentFile" } },
         "standing_answers": { "type": "string" },
         "instructions": { "type": "array", "items": { "$ref": "#/definitions/SentFile" } },
-        "earlier": { "type": "array", "items": { "$ref": "#/definitions/SentFile" } }
+        "earlier": { "type": "array", "items": { "$ref": "#/definitions/SentFile" } },
+        "parent": {
+          "description": "the work folder of the parent; absent where the work is no child work",
+          "type": ["array", "null"],
+          "items": { "$ref": "#/definitions/SentFile" }
+        },
+        "children": {
+          "description": "the work folder of each ended child work, under `<work>/`; absent where there is none",
+          "type": ["array", "null"],
+          "items": { "$ref": "#/definitions/SentFile" }
+        }
       },
       "required": [
         "order",

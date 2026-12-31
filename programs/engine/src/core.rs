@@ -1073,10 +1073,11 @@ impl Core {
                 Reply::Done
             }
             Request::End { work } => {
-                factory.end(&work)?;
-                (self.stop_session)(&work);
-                self.waiting.remove(&work);
-                self.later.remove(&work);
+                for ended in factory.end(&work)? {
+                    (self.stop_session)(&ended);
+                    self.waiting.remove(&ended);
+                    self.later.remove(&ended);
+                }
                 Reply::Done
             }
             Request::ChangeFlow { work, flow, at } => {
@@ -1436,6 +1437,7 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::sync::Mutex;
 
     use contracts::EntryView;
     use domain::{Cause, RecordedPullRequest, StopReason, Usage, Verdict};
@@ -2764,10 +2766,7 @@ exit 1";
     #[test]
     fn the_end_of_a_parent_and_a_stop_of_the_engine_come_between_two_child_works_of_its_list() {
         let end = Request::End { work: "w1".into() };
-        for (name, command, walks) in [
-            ("child-end", end, Some("w2")),
-            ("child-stop", Request::StopEngine, None),
-        ] {
+        for (name, command) in [("child-end", end), ("child-stop", Request::StopEngine)] {
             let (root, mut core) = core_with_parent(name);
             let audit = session(&mut core).unwrap();
             core.finish(&audit, Ok(lists(&["One.", "Two.", "Three."])));
@@ -2776,13 +2775,94 @@ exit 1";
             assert_eq!(core.state().unwrap().works.len(), 2, "{name}");
             let response = core.handle(command);
             assert!(matches!(response, Response::Ok(_)), "{response:?}");
-            let next = session(&mut core).map(|request| request.work);
-            assert_eq!(next.as_deref(), walks, "{name}");
+            // the end of w1 is that of w2 too
             assert!(session(&mut core).is_none(), "{name}");
             let works = core.state().unwrap().works.len();
             assert_eq!(works, 2, "{name}: no entry is filed behind it");
             fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[test]
+    fn the_end_of_a_parent_stops_every_child_work_and_its_own_cleanup_comes_behind_theirs() {
+        let (root, mut core) = core_with_parent("child-ends");
+        // the child works of w2, filed behind it, have a consent behind their Build
+        let text = "flow fix\nrounds 1\nsession Build class=standard\nconsent Approve back=Build\n";
+        core.handle(Request::AddFlow {
+            project: None,
+            text: text.into(),
+        });
+        core.handle(Request::End { work: "w1".into() });
+        core.handle(filing_by("audit"));
+        let stopped = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&stopped);
+        core.stop_session = Arc::new(move |work| told.lock().unwrap().push(work.to_string()));
+
+        let audit = session(&mut core).unwrap();
+        assert_eq!(audit.work, "w2");
+        let entries = ["One.", "Two.", "Three.", "Four.", "Five."];
+        core.finish(&audit, Ok(lists(&entries)));
+        // w3 stands at the consent, w4 runs, the order of w5 failed, w6 waits for a place and Five. is no work yet
+        let one = session(&mut core).unwrap();
+        core.finish(&one, Ok(passed()));
+        let limit = |core: &mut Core, limit| {
+            let harness = "stand-in".into();
+            let limit = NonZeroU32::new(limit);
+            core.handle(Request::SetHarnessLimit { harness, limit });
+        };
+        limit(&mut core, 2);
+        let two = session(&mut core).unwrap();
+        let three = loop {
+            match core.next_task() {
+                Some(Task::Step(request)) => break request,
+                Some(_) => panic!("nothing has ended"),
+                None => {}
+            }
+        };
+        assert_eq!((&*two.work, &*three.work), ("w4", "w5"));
+        limit(&mut core, 1);
+        core.finish(&three, Err("no executor".into()));
+        while core.state().unwrap().works.len() < 6 {
+            assert!(core.next_task().is_none());
+        }
+        assert!(core.waiting.contains_key("w5") && core.later.contains_key("w5"));
+
+        let response = core.handle(Request::End { work: "w2".into() });
+        assert!(matches!(response, Response::Ok(_)), "{response:?}");
+        assert_eq!(*stopped.lock().unwrap(), ["w2", "w3", "w4", "w5", "w6"]);
+        assert!(core.waiting.is_empty() && core.later.is_empty());
+        let by_owner = Status::Ended { by_owner: true };
+        let works = core.state().unwrap().works;
+        assert!(works.iter().all(|work| work.status == by_owner));
+        // the cleanups that are due now, each of a work the owner ended
+        let due = |core: &mut Core| {
+            let mut due = Vec::new();
+            while let Some(task) = core.next_task() {
+                match task {
+                    Task::CleanUp {
+                        work, cancelled, ..
+                    } => {
+                        assert!(cancelled, "{work}");
+                        due.push(work);
+                    }
+                    _ => panic!("no work goes on"),
+                }
+            }
+            due
+        };
+        assert_eq!(due(&mut core), ["w3", "w5", "w6"], "the session of w4 ends");
+        core.finish(&two, Err("the session was stopped".into()));
+        assert_eq!(due(&mut core), ["w4"]);
+        for work in ["w3", "w4", "w5"] {
+            core.cleaned(work, Cleanup::default());
+            assert_eq!(due(&mut core), [""; 0], "w6 is not cleaned up yet");
+        }
+        core.cleaned("w6", Cleanup::default());
+        assert_eq!(due(&mut core), ["w2"]);
+        core.cleaned("w2", Cleanup::default());
+        assert_eq!(due(&mut core), [""; 0]);
+        assert_eq!(core.state().unwrap().works.len(), 6, "Five. became no work");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -346,6 +346,7 @@ pub enum Event {
         to: String,
         files: Vec<String>,
     },
+    // the owner ended the work; where it waited for its child works, the record brings the list of `ChildrenEnded` too
     WorkEnded {
         work: String,
     },
@@ -373,7 +374,7 @@ pub enum Event {
         repository: WorkRepository,
         place: usize,
     },
-    // every child work of the work has ended, and it goes on
+    // every child work of the work has ended, and it goes on; the record brings the list of how each one ended
     ChildrenEnded {
         work: String,
     },

@@ -673,18 +673,14 @@ fn run_session(
         (Some(_), true) => SkillDelivery::Discovered,
         (Some(_), false) => SkillDelivery::At(SKILLS.into()),
     };
-    let inputs: Vec<(PathBuf, &str)> = write_inputs(&layout.inputs, order)?
-        .iter()
-        .filter_map(|path| path.strip_prefix(&layout.inputs).ok())
-        .map(|path| (Path::new(INPUTS).join(path), input_kind(path)))
-        .chain(
-            order
-                .folder
-                .iter()
-                .filter(|file| file.path.starts_with("factory/") && file.path != REQUEST)
-                .map(|file| (Path::new(FOLDER).join(&file.path), factory_kind(&file.path))),
-        )
-        .collect();
+    let mut inputs = write_inputs(&layout.inputs, order)?;
+    inputs.extend(
+        order
+            .folder
+            .iter()
+            .filter(|file| file.path.starts_with("factory/") && file.path != REQUEST)
+            .map(|file| (Path::new(FOLDER).join(&file.path), factory_kind(&file.path))),
+    );
     let clones = prepare_clones(options, order, &layout.repositories, kept, engine)?;
     if first {
         fs::write(&prepared, &visit).map_err(|error| format!("{}: {error}", prepared.display()))?;
@@ -1222,20 +1218,21 @@ fn asked(questions: &[LiveQuestion]) -> Vec<u8> {
         .into_bytes()
 }
 
-fn input_kind(path: &Path) -> &'static str {
-    match path
-        .components()
-        .next()
-        .and_then(|part| part.as_os_str().to_str())
-    {
-        Some("standing-answers.md") => "standing answers",
-        Some("instructions") => "project instructions",
-        Some("earlier") => "earlier work",
-        _ => "input",
-    }
+// An input as the first message names it, with its kind: the folder of a parent and of each child work as a whole, since
+// those of many child works hold hundreds of files.
+fn input(path: &Path) -> (PathBuf, &'static str) {
+    let (parts, kind) = match path.iter().next().and_then(|part| part.to_str()) {
+        Some("standing-answers.md") => (usize::MAX, "standing answers"),
+        Some("instructions") => (usize::MAX, "project instructions"),
+        Some("earlier") => (usize::MAX, "earlier work"),
+        Some("parent") => (1, "parent work"),
+        Some("children") => (2, "child work"),
+        _ => (usize::MAX, "input"),
+    };
+    let named: PathBuf = path.iter().take(parts).collect();
+    (Path::new(INPUTS).join(named), kind)
 }
 
-// shortcut: there is no list of child works yet, so its kind is not named; add it with the slice that writes the file.
 fn factory_kind(path: &str) -> &'static str {
     match path.split('/').nth(1) {
         Some("answers") => "answer",
@@ -1246,6 +1243,7 @@ fn factory_kind(path: &str) -> &'static str {
         Some("reviews") => "reviewer's remarks",
         Some("open-pull-request.md") => "report of Open pull request",
         Some("pull-requests.md") => "pull requests",
+        Some("children.md") => "list of child works",
         _ => "file of the factory",
     }
 }
@@ -1473,25 +1471,29 @@ fn prepare_clones(
     Ok(clones)
 }
 
-fn write_inputs(inputs: &Path, order: &RunSession) -> Result<Vec<PathBuf>, String> {
+// writes the read-only inputs anew, and gives them as the first message names them
+fn write_inputs(inputs: &Path, order: &RunSession) -> Result<Vec<(PathBuf, &'static str)>, String> {
     let standing_answers = SentFile::new(
         "standing-answers.md".into(),
         order.standing_answers.clone().into_bytes(),
     );
-    let files = std::iter::once((Path::new(""), &standing_answers))
-        .chain(
-            order
-                .instructions
-                .iter()
-                .map(|file| (Path::new("instructions"), file)),
-        )
-        .chain(
-            order
-                .earlier
-                .iter()
-                .map(|file| (Path::new("earlier"), file)),
-        );
-    replace(inputs, files)
+    let lists = [
+        ("instructions", &order.instructions[..]),
+        ("earlier", &order.earlier),
+        ("parent", order.parent.as_deref().unwrap_or_default()),
+        ("children", order.children.as_deref().unwrap_or_default()),
+    ];
+    let lists = lists
+        .into_iter()
+        .flat_map(|(place, files)| files.iter().map(move |file| (Path::new(place), file)));
+    let files = std::iter::once((Path::new(""), &standing_answers)).chain(lists);
+    let written = replace(inputs, files)?;
+    let inside = written
+        .iter()
+        .filter_map(|path| path.strip_prefix(inputs).ok());
+    let mut named: Vec<_> = inside.map(input).collect();
+    named.dedup();
+    Ok(named)
 }
 
 fn replace<'a>(
@@ -2690,6 +2692,50 @@ exit 1
             fs::create_dir_all(directory).unwrap();
         }
         layout
+    }
+
+    #[test]
+    fn the_folder_of_each_other_work_is_named_once_and_gone_from_the_next_session_without_it() {
+        let root = std::env::temp_dir().join(format!("session-inputs-{}", std::process::id()));
+        let inputs = root.join("inputs");
+        let file = |path: &str| SentFile::new(path.into(), path.as_bytes().to_vec());
+        let mut order = crate::tests::session_order(serde_json::json!([]));
+        order.instructions = vec![file("api.md")];
+        order.earlier = vec![file("factory/request.md"), file("steps/plan.md")];
+        let told = |inputs: &Path, order: &RunSession| -> Vec<String> {
+            let named = write_inputs(inputs, order).unwrap();
+            let told = named.iter();
+            told.map(|(path, kind)| format!("{} ({kind})", path.display()))
+                .collect()
+        };
+        let own = [
+            "/factory/inputs/standing-answers.md (standing answers)",
+            "/factory/inputs/instructions/api.md (project instructions)",
+            "/factory/inputs/earlier/factory/request.md (earlier work)",
+            "/factory/inputs/earlier/steps/plan.md (earlier work)",
+        ];
+        order.parent = Some(vec![file("factory/request.md"), file("steps/audit.md")]);
+        order.children = Some(vec![
+            file("w2/factory/request.md"),
+            file("w2/steps/fix.md"),
+            file("w10/factory/request.md"),
+        ]);
+        let others = [
+            "/factory/inputs/parent (parent work)",
+            "/factory/inputs/children/w2 (child work)",
+            "/factory/inputs/children/w10 (child work)",
+        ];
+        assert_eq!(told(&inputs, &order), [&own[..], &others].concat());
+        for path in ["parent/steps/audit.md", "children/w2/steps/fix.md"] {
+            let (_, sent) = path.split_once('/').unwrap();
+            assert_eq!(fs::read_to_string(inputs.join(path)).unwrap(), sent);
+        }
+
+        (order.parent, order.children) = (None, None);
+        assert_eq!(told(&inputs, &order), own);
+        assert!(!inputs.join("parent").exists() && !inputs.join("children").exists());
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(factory_kind("factory/children.md"), "list of child works");
     }
 
     #[test]

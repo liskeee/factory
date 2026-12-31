@@ -15,11 +15,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sessions::AcpConfiguration;
 
 use domain::{
-    CLASSES, Cause, ChildWorks, ClassEntry, Cleanup, Command, CommandFailure, CommandProblem,
-    Conflict, DefinedFlow, Entry, Event, FACTORY_PART, Flow, OUTCOME_UNKNOWN, Operation, Project,
-    ProjectData, ProjectRepository, REQUEST_FILE, Receipt, RecordedCommit, RecordedPullRequest,
-    RecordedReview, STEPS_PART, StartReason, State, Status, Step, StepKind, StepRun, StopReason,
-    Usage, Verdict, Work, WorkRepository,
+    CHILDREN_FILE, CLASSES, Cause, ChildWorks, ClassEntry, Cleanup, Command, CommandFailure,
+    CommandProblem, Conflict, DefinedFlow, Entry, Event, FACTORY_PART, Flow, OUTCOME_UNKNOWN,
+    Operation, Project, ProjectData, ProjectRepository, REQUEST_FILE, Receipt, RecordedCommit,
+    RecordedPullRequest, RecordedReview, STEPS_PART, StartReason, State, Status, Step, StepKind,
+    StepRun, StopReason, Usage, Verdict, Work, WorkRepository,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,6 +138,10 @@ pub struct StepRequest {
     pub standing_answers: String,
     pub instructions: Vec<FileEntry>,
     pub earlier: Vec<FileEntry>,
+    // the folder of the parent of a child work, and those of the child works of a parent, each under `<work>/`; none for
+    // an operation
+    pub parent: Vec<FileEntry>,
+    pub children: Vec<FileEntry>,
     // the files of the skills the step delivers, each under `<skill>/`
     pub skills: Vec<FileEntry>,
 }
@@ -984,12 +988,11 @@ impl<S: Store> Factory<S> {
             let event = Event::ChildrenEnded {
                 work: parent.id.clone(),
             };
+            let list = self.children_list(state, parent)?;
             let message = format!("the child works of {} have ended", parent.id);
-            return self.record(&[], &[event], &message);
+            return self.record(&[list], &[event], &message);
         };
-        let step = parent.status.step();
-        let step = step.and_then(|step| parent.flow.steps.get(step));
-        let named = step.and_then(Step::child_works);
+        let named = listing(parent);
         let mut flows = parent.child_flows.iter();
         let flow = flows
             .find(|known| named.is_some_and(|named| named.flow == known.flow.name))
@@ -1028,6 +1031,29 @@ impl<S: Store> Factory<S> {
             &[event],
             &message,
         )
+    }
+
+    // The file that tells how each child work of every list ended, with its pull requests, for the steps of the parent.
+    // One that has not ended is ended by the owner in the record that brings the file.
+    fn children_list(&self, state: &State, parent: &Work) -> Result<(String, Vec<u8>), Refusal> {
+        let mut list = String::new();
+        for child in state.children(&parent.id) {
+            let request = self.store.read(&work_path(&child.id, REQUEST_FILE))?;
+            let request = String::from_utf8_lossy(&request.unwrap_or_default()).into_owned();
+            let ended = match child.status {
+                Status::Ended { by_owner: false } => "finished",
+                _ => "cancelled",
+            };
+            // the first line that says anything, as an agent wrote the request
+            let first = request.trim().lines().next().unwrap_or_default();
+            list += &format!("{} {ended}: {first}\n", child.id);
+            for repository in &child.repositories {
+                if let Some(pull) = child.pull_requests.get(&repository.name) {
+                    list += &format!("  {}: {}\n", repository.name, pull.url);
+                }
+            }
+        }
+        Ok((work_path(&parent.id, CHILDREN_FILE), list.into_bytes()))
     }
 
     pub fn answer(
@@ -1205,15 +1231,24 @@ impl<S: Store> Factory<S> {
         self.record_cleanup(work_id, cleanup)
     }
 
-    pub fn end(&self, work_id: &str) -> Result<(), Refusal> {
+    // Ends the work and, of a parent, each child work that has not ended, in one record, and gives the works it ended.
+    pub fn end(&self, work_id: &str) -> Result<Vec<String>, Refusal> {
         let state = self.state()?;
-        if known_work(&state, work_id)?.status.is_ended() {
-            return Err(already_ended(work_id));
-        }
-        let event = Event::WorkEnded {
-            work: work_id.to_string(),
+        let work = known_work(&state, work_id)?;
+        let files = match work.status {
+            Status::Ended { .. } => return Err(already_ended(work_id)),
+            // the wait ends with the child works, and a later work may read the folder
+            Status::WaitingChildren { .. } => vec![self.children_list(&state, work)?],
+            _ => Vec::new(),
         };
-        self.record(&[], &[event], &format!("end {work_id}"))
+        let open = state.children(work_id);
+        let open = open.filter(|child| !child.status.is_ended());
+        let mut ended = vec![work_id.to_string()];
+        ended.extend(open.map(|child| child.id.clone()));
+        let events = ended.iter().cloned();
+        let events: Vec<_> = events.map(|work| Event::WorkEnded { work }).collect();
+        self.record(&files, &events, &format!("end {work_id}"))?;
+        Ok(ended)
     }
 
     pub fn change_flow(&self, work_id: &str, flow: &str, at: Option<&str>) -> Result<(), Refusal> {
@@ -1244,6 +1279,7 @@ impl<S: Store> Factory<S> {
             Some(&work.harness),
             work.checking_harness.as_deref(),
         ));
+        problems.extend(child_problems(&state, work, &defined.flow));
         if !problems.is_empty() {
             return Err(Refusal::Problems(problems));
         }
@@ -1477,7 +1513,12 @@ impl<S: Store> Factory<S> {
                         format!("work `{work_id}` has no such run of `{name}`"),
                     )
                 })?;
-                self.store.read_at(run.record, &stored)?
+                let record = match run.children_file {
+                    // the visit led to it, though it came behind the end of the visit
+                    Some((brought, _)) if path == CHILDREN_FILE => brought,
+                    _ => run.record,
+                };
+                self.store.read_at(record, &stored)?
             }
         };
         content.ok_or_else(|| {
@@ -1535,6 +1576,25 @@ impl<S: Store> Factory<S> {
             None => Vec::new(),
         };
         let definition = &work.flow.steps[step];
+        // The folders of the parent and of the child works are for sessions alone: an operation has no use for them, and
+        // its request is made at every poll.
+        // shortcut: they have no limit together, and the engine and the executor hold an order whole in memory, so very
+        // many child works with folders of up to 200 MB each may not fit; bound them, and tell the session what is left
+        // out, once an owner meets that
+        let (mut parent, mut children) = (Vec::new(), Vec::new());
+        if matches!(definition.kind, StepKind::Session { .. }) {
+            if let Some(of) = &work.parent {
+                parent = self.folder(of)?;
+            }
+            for child in state.children(&work.id) {
+                for file in self.folder(&child.id)? {
+                    children.push(FileEntry {
+                        path: format!("{}/{}", child.id, file.path),
+                        ..file
+                    });
+                }
+            }
+        }
         let mut skills = Vec::new();
         for skill in definition.delivered_skills() {
             // a skill removed from the store since the filing reaches the session as none
@@ -1621,6 +1681,8 @@ impl<S: Store> Factory<S> {
             standing_answers,
             instructions,
             earlier,
+            parent,
+            children,
             skills,
         })
     }
@@ -2314,42 +2376,21 @@ fn flow_problems(
         else {
             continue;
         };
-        let mut problem = |code, description| {
-            found.push(Problem {
-                code,
-                field: Some("flow"),
-                description,
-            })
-        };
         let Some(DefinedFlow { flow: named, .. }) = state.flow(project.name(), name) else {
             let project = project.name();
-            problem(
-                "unknown-flow",
-                format!("no flow `{name}` for project `{project}`"),
-            );
+            found.push(Problem {
+                code: "unknown-flow",
+                field: Some("flow"),
+                description: format!("no flow `{name}` for project `{project}`"),
+            });
             continue;
         };
-        for child_step in &named.steps {
-            if let (true, StepKind::Operation(operation)) = (collected, &child_step.kind) {
-                problem(
-                    "child-flow-operation",
-                    format!(
-                        "step `{}` collects child works by flow `{name}`, which holds `{}`",
-                        step.name,
-                        operation.id()
-                    ),
-                );
-            }
-        }
-        if named.steps.iter().any(|step| step.child_works().is_some()) {
-            problem(
-                "child-flow-children",
-                format!(
-                    "step `{}` names for child works the flow `{name}`, which lists child works itself",
-                    step.name
-                ),
-            );
-        }
+        let step = &step.name;
+        found.extend(child_flow_problems(
+            named,
+            collected.then(|| format!("step `{step}` collects child works by")),
+            format!("step `{step}` names for child works the"),
+        ));
         found.extend(own(named, Some(name)));
     }
     // two steps may name one flow
@@ -2360,6 +2401,46 @@ fn flow_problems(
         }
     }
     problems
+}
+
+// Why no child work may run the flow: none lists child works itself, and one that is collected holds no operation.
+// `collected`, where it is that, and `named` begin the sentence on each.
+fn child_flow_problems(flow: &Flow, collected: Option<String>, named: String) -> Vec<Problem> {
+    let problem = |code, description| Problem {
+        code,
+        field: Some("flow"),
+        description,
+    };
+    let name = &flow.name;
+    let mut problems = Vec::new();
+    for step in &flow.steps {
+        if let (Some(collected), StepKind::Operation(operation)) = (&collected, &step.kind) {
+            let operation = operation.id();
+            let told = format!("{collected} flow `{name}`, which holds `{operation}`");
+            problems.push(problem("child-flow-operation", told));
+        }
+    }
+    if flow.steps.iter().any(|step| step.child_works().is_some()) {
+        let told = format!("{named} flow `{name}`, which lists child works itself");
+        problems.push(problem("child-flow-children", told));
+    }
+    problems
+}
+
+// the same of a new flow for a work that is a child work
+fn child_problems(state: &State, work: &Work, flow: &Flow) -> Vec<Problem> {
+    let Some(parent) = work.parent.as_ref().and_then(|id| state.work(id)) else {
+        return Vec::new();
+    };
+    let collected = listing(parent).is_some_and(|named| named.collected);
+    let takes = format!("child work `{}` cannot take the", work.id);
+    child_flow_problems(flow, collected.then(|| format!("collected {takes}")), takes)
+}
+
+// What the step at which the parent waits names for its child works. Each of them that has not ended comes from it.
+fn listing(parent: &Work) -> Option<&ChildWorks> {
+    let step = parent.flow.steps.get(parent.status.step()?)?;
+    step.child_works()
 }
 
 // The text of each flow that the steps name for child works, once, as the project has it now.
@@ -2815,6 +2896,8 @@ fn sent_back(run: &StepRun, step: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use domain::{ListedRepository, ListedWork};
 
     use super::*;
@@ -2977,34 +3060,43 @@ mod tests {
         )
     }
 
-    // a store that keeps the events alone, each record in the second of its number
+    // a store that keeps the events, each record in the second of its number, and the files as they are now
     #[derive(Default)]
-    struct Log(RefCell<Vec<(u64, u64, Event)>>);
+    struct Log(
+        RefCell<Vec<(u64, u64, Event)>>,
+        RefCell<BTreeMap<String, Vec<u8>>>,
+    );
 
     impl Store for Log {
         fn records(&self) -> Result<Vec<(u64, u64, Event)>, String> {
             Ok(self.0.borrow().clone())
         }
 
-        fn read(&self, _: &str) -> Result<Option<Vec<u8>>, String> {
-            Ok(None)
+        fn read(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(self.1.borrow().get(path).cloned())
         }
 
         fn read_at(&self, _: u64, _: &str) -> Result<Option<Vec<u8>>, String> {
             Ok(None)
         }
 
-        fn list(&self, _: &str) -> Result<Vec<String>, String> {
-            Ok(Vec::new())
+        fn list(&self, directory: &str) -> Result<Vec<String>, String> {
+            let files = self.1.borrow();
+            let directory = format!("{directory}/");
+            let within = files
+                .keys()
+                .filter_map(|path| path.strip_prefix(&directory));
+            Ok(within.map(String::from).collect())
         }
 
         fn record(
             &self,
-            _: &[(String, Vec<u8>)],
+            files: &[(String, Vec<u8>)],
             _: &[String],
             events: &[Event],
             _: &str,
         ) -> Result<(), String> {
+            self.1.borrow_mut().extend(files.iter().cloned());
             let mut records = self.0.borrow_mut();
             let next = records.last().map_or(0, |(record, ..)| record + 1);
             records.extend(events.iter().map(|event| (next, next, event.clone())));
@@ -3217,6 +3309,277 @@ mod tests {
         serve(&factory);
         let state = factory.state().unwrap();
         assert_eq!(state.works[0].status, Status::Ready { step: 3 });
+    }
+
+    // puts the file into the work folder, as the record of a step does
+    fn leave(factory: &Factory<Log>, work: &str, path: &str, content: &str) {
+        let file = (work_path(work, path), content.as_bytes().to_vec());
+        factory.store.record(&[file], &[], &[], "").unwrap();
+    }
+
+    // each file with its text, as `<path>: <text>`
+    fn texts(files: &[FileEntry]) -> Vec<String> {
+        let text =
+            |file: &FileEntry| format!("{}: {}", file.path, String::from_utf8_lossy(&file.content));
+        files.iter().map(text).collect()
+    }
+
+    // the child work passes both steps of the flow `fix`, the last one with these pull requests
+    fn walks(factory: &Factory<Log>, work: &str, pull_requests: Vec<RecordedPullRequest>) {
+        let passed = Verdict::Passed { report: None };
+        let mut last = step_ended(work, 1, passed.clone());
+        if let Event::StepEnded {
+            pull_requests: found,
+            ..
+        } = &mut last
+        {
+            *found = pull_requests;
+        }
+        let steps = [step_ended(work, 0, passed), last];
+        factory.store.record(&[], &[], &steps, "").unwrap();
+    }
+
+    fn pull(repository: &str, number: u64) -> RecordedPullRequest {
+        RecordedPullRequest {
+            repository: repository.into(),
+            number,
+            url: format!("https://hosting/{repository}/pull/{number}"),
+            merged: false,
+            green: None,
+        }
+    }
+
+    #[test]
+    fn the_list_of_child_works_tells_how_each_one_of_every_list_ended_the_earlier_lists_first() {
+        let factory = at_the_consent_on(vec![
+            entry("Fix the list.\r\n\nBy noon.\n", &[]),
+            entry("\n  Fix the page.", &[]),
+        ]);
+        let list = || {
+            let read = factory.read_file("w1", CHILDREN_FILE, None, None).ok();
+            read.map(|list| String::from_utf8(list).unwrap())
+        };
+        factory.consent("w1", true, None, Vec::new(), &[]).unwrap();
+        serve(&factory);
+        serve(&factory);
+        // in the order of the repositories of the work
+        walks(&factory, "w2", vec![pull("web", 3), pull("api", 7)]);
+        let mut opened = step_ended("w3", 0, Verdict::Passed { report: None });
+        if let Event::StepEnded { pull_requests, .. } = &mut opened {
+            *pull_requests = vec![pull("api", 8)];
+        }
+        factory.store.record(&[], &[], &[opened], "").unwrap();
+        factory.end("w3").unwrap();
+        assert_eq!(list(), None, "the wait has not ended");
+        serve(&factory);
+        let first = "w2 finished: Fix the list.\n  api: https://hosting/api/pull/7\n  web: https://hosting/web/pull/3\nw3 cancelled: Fix the page.\n  api: https://hosting/api/pull/8\n";
+        assert_eq!(list().as_deref(), Some(first));
+
+        let report = "steps/report.md".to_string();
+        let red = step_ended("w1", 3, Verdict::NotPassed { report });
+        factory.store.record(&[], &[], &[red], "").unwrap();
+        factory.back("w1", "Audit", "Again.", Vec::new()).unwrap();
+        let children = vec![entry("Fix the mail.", &[])];
+        let listed = step_ended("w1", 1, Verdict::ChildWorks { children });
+        factory.store.record(&[], &[], &[listed], "").unwrap();
+        factory.consent("w1", true, None, Vec::new(), &[]).unwrap();
+        serve(&factory);
+        walks(&factory, "w4", Vec::new());
+        assert_eq!(list().as_deref(), Some(first), "until the next wait ends");
+        serve(&factory);
+        assert_eq!(list(), Some(format!("{first}w4 finished: Fix the mail.\n")));
+        let state = factory.state().unwrap();
+        assert_eq!(state.fault, None);
+        // and the next session gets the folder of each one that the list names
+        let request = factory.request(&state, &state.works[0], 3).unwrap();
+        assert_eq!(
+            texts(&request.children),
+            [
+                "w2/factory/request.md: Fix the list.\r\n\nBy noon.\n",
+                "w3/factory/request.md: \n  Fix the page.",
+                "w4/factory/request.md: Fix the mail.",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_session_gets_the_folder_of_its_parent_and_of_its_child_works_as_they_are_at_its_start() {
+        let list = vec![entry("Fix the list.", &[]), entry("Fix the page.", &[])];
+        let factory = at_the_consent_on(list);
+        leave(&factory, "w1", REQUEST_FILE, "Audit it.");
+        leave(&factory, "w1", "steps/audit.md", "It is slow.");
+        factory.consent("w1", true, None, Vec::new(), &[]).unwrap();
+        serve(&factory);
+        serve(&factory);
+        let request = |work: &str| {
+            let state = factory.state().unwrap();
+            let work = state.work(work).unwrap();
+            let step = work.status.step().unwrap();
+            factory.request(&state, work, step).unwrap()
+        };
+        let mut folder = vec![
+            "factory/request.md: Audit it.",
+            "steps/audit.md: It is slow.",
+        ];
+        let prepared = request("w2");
+        assert_eq!(texts(&prepared.parent), folder);
+        assert_eq!(prepared.children, []);
+
+        // the owner sends the parent a remark while the session of its child work is prepared
+        factory.remark("w1", "Mind the page.", Vec::new()).unwrap();
+        let started = factory
+            .record_start(&prepared, &Learned::default(), 0)
+            .unwrap();
+        folder.insert(0, "factory/remarks/1.md: Mind the page.\n");
+        assert_eq!(texts(&started.parent), folder);
+        assert_eq!(
+            texts(&started.folder),
+            ["factory/request.md: Fix the list."]
+        );
+
+        leave(&factory, "w2", "steps/fix.md", "It is fast.");
+        walks(&factory, "w2", Vec::new());
+        factory.end("w3").unwrap();
+        serve(&factory);
+        let report = request("w1");
+        assert_eq!(report.step, "Report");
+        assert_eq!(
+            texts(&report.children),
+            [
+                "w2/factory/request.md: Fix the list.",
+                "w2/steps/fix.md: It is fast.",
+                "w3/factory/request.md: Fix the page.",
+            ]
+        );
+        assert_eq!(report.parent, []);
+        let own = texts(&report.folder);
+        let told = "factory/children.md: w2 finished: Fix the list.\nw3 cancelled: Fix the page.\n";
+        assert_eq!(own[0], told);
+    }
+
+    #[test]
+    fn an_operation_and_a_work_with_no_parent_and_no_child_works_get_no_folder_of_those() {
+        let factory = at_the_consent_on(vec![entry("Fix the list.", &[])]);
+        leave(&factory, "w1", REQUEST_FILE, "Audit it.");
+        let request = |work: &str, step| {
+            let state = factory.state().unwrap();
+            let request = factory.request(&state, state.work(work).unwrap(), step);
+            let request = request.unwrap();
+            (request.parent, request.children)
+        };
+        let none = (Vec::new(), Vec::new());
+        assert_eq!(request("w1", 1), none);
+        factory.consent("w1", true, None, Vec::new(), &[]).unwrap();
+        serve(&factory);
+        assert_ne!(request("w2", 0), none);
+        // it is asked again at every poll, and reads neither
+        let questions = Vec::new();
+        let asks = step_ended("w2", 0, Verdict::Question { questions });
+        factory.store.record(&[], &[], &[asks], "").unwrap();
+        factory.add_flow(None, FLOW).unwrap();
+        let operation = Some("wait-for-checks");
+        factory.change_flow("w2", "checked", operation).unwrap();
+        assert_eq!(request("w2", 1), none);
+        factory.end("w2").unwrap();
+        serve(&factory);
+        assert_ne!(request("w1", 3), none);
+        let report = "steps/report.md".to_string();
+        let red = step_ended("w1", 3, Verdict::NotPassed { report });
+        factory.store.record(&[], &[], &[red], "").unwrap();
+        factory.change_flow("w1", "checked", operation).unwrap();
+        assert_eq!(request("w1", 1), none);
+    }
+
+    #[test]
+    fn the_end_of_a_parent_ends_each_child_work_that_has_not_ended_in_the_one_record() {
+        let requests = ["One.", "Two.", "Three.", "Four."];
+        let factory = at_the_consent_on(requests.map(|request| entry(request, &[])).to_vec());
+        factory.consent("w1", true, None, Vec::new(), &[]).unwrap();
+        for _ in 0..3 {
+            serve(&factory);
+        }
+        walks(&factory, "w2", vec![pull("api", 7)]);
+        let questions = Vec::new();
+        let asks = step_ended("w3", 0, Verdict::Question { questions });
+        factory.store.record(&[], &[], &[asks], "").unwrap();
+        let before = factory.state().unwrap();
+
+        assert_eq!(factory.end("w1").unwrap(), ["w1", "w3", "w4"]);
+        let state = factory.state().unwrap();
+        assert_eq!((state.record, &state.fault), (before.record + 1, &None));
+        let by_owner = |work: &Work| {
+            (
+                work.id.clone(),
+                work.status == Status::Ended { by_owner: true },
+            )
+        };
+        let ended: Vec<_> = state.works.iter().map(by_owner).collect();
+        let told = [("w1", true), ("w2", false), ("w3", true), ("w4", true)];
+        assert_eq!(ended, told.map(|(work, by_owner)| (work.into(), by_owner)));
+        assert_eq!(state.works[1], before.works[1], "it stays as it ended");
+        let list = factory.read_file("w1", CHILDREN_FILE, None, None).unwrap();
+        let told = "w2 finished: One.\n  api: https://hosting/api/pull/7\nw3 cancelled: Two.\nw4 cancelled: Three.\n";
+        assert_eq!(String::from_utf8(list).unwrap(), told);
+        assert!(state.owed_parents().next().is_none(), "Four. is no work");
+
+        // a work with no child works ends alone and gets no list of them
+        let factory = at_the_consent_on(Vec::new());
+        assert_eq!(factory.end("w1").unwrap(), ["w1"]);
+        assert!(factory.read_file("w1", CHILDREN_FILE, None, None).is_err());
+    }
+
+    #[test]
+    fn a_child_work_takes_no_flow_that_lists_child_works_and_a_collected_one_none_with_an_operation()
+     {
+        let factory = at_the_consent_on(vec![entry("Fix the list.", &[])]);
+        factory.consent("w1", true, None, Vec::new(), &[]).unwrap();
+        serve(&factory);
+        let questions = Vec::new();
+        let asks = step_ended("w2", 0, Verdict::Question { questions });
+        factory.store.record(&[], &[], &[asks], "").unwrap();
+        factory.add_flow(None, FLOW).unwrap();
+        let told = |refused: Result<(), Refusal>| match refused {
+            Err(Refusal::Problems(problems)) => problems
+                .into_iter()
+                .map(|problem| (problem.code, problem.field, problem.description))
+                .collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        let lists = "child work `w2` cannot take the flow `audit`, which lists child works itself";
+        let lists = ("child-flow-children", Some("flow"), lists.to_string());
+        assert_eq!(
+            told(factory.change_flow("w2", "audit", None)),
+            std::slice::from_ref(&lists)
+        );
+
+        // as a child work of a step that collects them stands
+        let mut state = factory.state().unwrap();
+        for step in &mut state.works[0].flow.steps {
+            if let StepKind::Session {
+                child_works: Some(named),
+                ..
+            } = &mut step.kind
+            {
+                named.collected = true;
+            }
+        }
+        let refused = |flow: &str| {
+            let flow = &state.flow("bookshop", flow).unwrap().flow;
+            told(Err(Refusal::Problems(child_problems(
+                &state,
+                &state.works[1],
+                flow,
+            ))))
+        };
+        let holds = "collected child work `w2` cannot take the flow `checked`, which holds `wait-for-checks`";
+        let holds = ("child-flow-operation", Some("flow"), holds.to_string());
+        assert_eq!(refused("checked"), [holds]);
+        assert_eq!(refused("audit"), [lists]);
+        assert_eq!(refused("fix"), []);
+
+        factory.change_flow("w2", "checked", None).unwrap();
+        let state = factory.state().unwrap();
+        assert_eq!(state.works[1].flow.name, "checked", "it stands alone");
     }
 
     #[test]

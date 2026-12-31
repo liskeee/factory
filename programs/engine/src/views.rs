@@ -8,8 +8,8 @@ use contracts::{
     WorkLine, WorkRepositoryView, utc,
 };
 use domain::{
-    Asked, CLASSES, Cleanup, Command, Cost, Entry, Origin, Project, Receipt, Session, StartReason,
-    State, Status, StepKind, StopReason, Verdict, Work,
+    Asked, CHILDREN_FILE, CLASSES, Cleanup, Command, Cost, Entry, Origin, Project, Receipt,
+    Session, StartReason, State, Status, StepKind, StopReason, Verdict, Work,
 };
 use workflow::Wait;
 
@@ -669,6 +669,13 @@ fn consent_view(work: &Work, consent: usize) -> ConsentView {
         .collect();
     let walked = work.since_last_consent();
     let mut touched = BTreeSet::new();
+    // the list of child works came at the end of a wait, which may lie behind the consent on the visit that led to it
+    let before = work.history.len() - walked.len();
+    if work.history.iter().any(|entry| {
+        matches!(entry, Entry::Step(run) if run.children_file.is_some_and(|(_, at)| at >= before))
+    }) {
+        touched.insert(CHILDREN_FILE.to_string());
+    }
     for entry in walked {
         match entry {
             Entry::Step(run) => touched.extend(run.files.iter().chain(&run.removed).cloned()),
