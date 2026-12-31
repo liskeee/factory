@@ -47,6 +47,19 @@ pub struct StepRepository {
     pub reopen: bool,
     // the numbers of the reviews on the hosting that were handed back to the work before
     pub reviews: Vec<u64>,
+    // its pull request was merged, so nothing more of the work goes into it
+    pub closed: Option<Closed>,
+}
+
+// The merge that closed a repository for a work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Closed {
+    // the address of the pull request
+    pub url: String,
+    // the head of the base branch after the merge, once a session was prepared with it
+    pub head: Option<String>,
+    // the work stands at its Merge step by the `retry` of an incomplete merge, to which this one may belong
+    pub remerges: bool,
 }
 
 impl StepRepository {
@@ -96,6 +109,28 @@ impl StepRepository {
                 .filter(|review| review.repository == repository.name)
                 .map(|review| review.review)
                 .collect(),
+            closed: work.closed.get(&repository.name).map(|head| Closed {
+                url: work
+                    .pull_requests
+                    .get(&repository.name)
+                    .map(|pull| pull.url.clone())
+                    .unwrap_or_default(),
+                head: head.clone(),
+                remerges: remerges(work),
+            }),
+        }
+    }
+
+    // whether a session of the work may write to it
+    pub fn is_open(&self) -> bool {
+        self.writable && self.closed.is_none()
+    }
+
+    // where a session that only reads it finds it: at its start commit, and once it is closed at the head after the merge
+    pub fn read_at(&self) -> Option<&String> {
+        match &self.closed {
+            Some(closed) => closed.head.as_ref(),
+            None => self.start.as_ref(),
         }
     }
 }
@@ -157,6 +192,8 @@ pub struct StepRequest {
     pub children: Vec<FileEntry>,
     // the files of the skills the step delivers, each under `<skill>/`
     pub skills: Vec<FileEntry>,
+    // whether the hosting is asked before the session which open pull requests of the work were merged
+    pub asks_merges: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -208,11 +245,15 @@ pub enum StepEnd {
 pub struct Learned {
     // the start commits, where the request had none
     pub starts: Vec<RecordedCommit>,
+    // the pull requests that the hosting showed merged
+    pub merged: Vec<RecordedPullRequest>,
+    // the head of the base branch of each repository closed for the work, where the request had none
+    pub heads: Vec<RecordedCommit>,
 }
 
 // The steps and the cleanups of several works run on the one machine at once, each on a thread of its own.
 pub trait Machine: Send + Sync {
-    // a session step calls `started` with what it learned, the start commits if the request had none,
+    // a session step calls `started` with what it learned, as the start commits if the request had none,
     // before it sends the order, and sends nothing if it fails; the session gets the request that
     // `started` gives back, which holds what the owner added while the step was prepared; an error
     // before `started` leaves the work to its next try, and one after it ends the session; an end
@@ -1412,6 +1453,16 @@ impl<S: Store> Factory<S> {
                     format!("work `{work_id}` holds the repository `{name}` already"),
                 ));
             }
+            Some(_) if work.closed.contains_key(name) => {
+                let url = &work.pull_requests[name].url;
+                return Err(Refusal::one(
+                    "already-writable",
+                    "repository",
+                    format!(
+                        "the pull request {url} of work `{work_id}` was merged, so the repository `{name}` is closed for it, and a further change there goes into a new work"
+                    ),
+                ));
+            }
             Some(place) if held[place].writable => {
                 return Err(Refusal::one(
                     "already-writable",
@@ -1772,6 +1823,7 @@ impl<S: Store> Factory<S> {
             parent,
             children,
             skills,
+            asks_merges: asks_merges(work),
         })
     }
 
@@ -1784,7 +1836,7 @@ impl<S: Store> Factory<S> {
                 .repositories
                 .iter()
                 .any(|repository| repository.name == recorded.repository && repository.writable);
-            if !writable {
+            if !writable || work.closed.contains_key(&recorded.repository) {
                 return Err(Refusal::one(
                     "commit-not-writable",
                     "commits",
@@ -1945,6 +1997,8 @@ impl<S: Store> Factory<S> {
                 .filter(|start| !work.starts.contains_key(&start.repository))
                 .cloned()
                 .collect(),
+            merged: learned.merged.clone(),
+            heads: learned.heads.clone(),
         };
         let message = format!(
             "{} {} visit {} session started",
@@ -2321,10 +2375,60 @@ fn visit<'a>(moves: &'a [&'a Entry], step: &str) -> (Option<&'a Entry>, Vec<&'a 
     (rest.last().copied(), answers)
 }
 
+// Whether the hosting is asked before the next session which open pull requests of the work were merged, since the owner
+// may merge one by hand while the work stands at a consent or a stop. An operation right before the session asked
+// already.
+// shortcut: a merge by hand between two sessions of one visit, as while a question waits, is not seen, since the later
+// one goes on in the clones of the one before, so a commit there stops the work; ask there too once an owner meets it
+pub fn asks_merges(work: &Work) -> bool {
+    // the moves leave out a stop before the session, where the work may have stood since the operation
+    let mut latest = work.history.iter().rev();
+    let latest = latest.find(|entry| matches!(entry, Entry::Step(_) | Entry::Stop { .. }));
+    let first = match work.moves().last() {
+        Some(Entry::Step(run)) if asked_hosting(run) => matches!(latest, Some(Entry::Stop { .. })),
+        Some(Entry::Unfinished { .. } | Entry::Answer { .. }) => false,
+        _ => true,
+    };
+    let mut known = work.pull_requests.keys();
+    first
+        && work.session.is_none()
+        && work.writes_to_several()
+        && known.any(|repository| !work.closed.contains_key(repository))
+}
+
+// Whether the work stands at its step by the `retry` of an incomplete merge, also where a later stop was retried since.
+fn remerges(work: &Work) -> bool {
+    let moves = work.moves();
+    let mut moves = &moves[..];
+    while let [
+        earlier @ ..,
+        Entry::Stop { reason, .. },
+        Entry::Command {
+            command: Command::Retry,
+            ..
+        },
+    ] = moves
+    {
+        if matches!(reason, StopReason::MergeIncomplete { .. }) {
+            return true;
+        }
+        moves = earlier;
+    }
+    false
+}
+
+// Whether the run was one of an operation that read every pull request of the work. An Open pull request that did not
+// pass asked the hosting for none.
+fn asked_hosting(run: &StepRun) -> bool {
+    run.session.is_none()
+        && (run.step != Operation::OpenPullRequest.id()
+            || matches!(run.verdict, Verdict::Passed { .. }))
+}
+
 // Whether the owner answered the stop at the closed pull request of the repository and no operation has found that one
-// open since. One that ended its step has, and so has one whose checks gave no result, but an Open pull request that
-// did not pass asked the hosting for nothing. Another stop names those that its operation had found open; one of store
-// format 1 does so for a refusal alone. The retry of an incomplete merge opens none again.
+// open since. One that ended its step has, and so has one whose checks gave no result. Another stop names those that
+// its operation had found open; one of store format 1 does so for a refusal alone. The retry of an incomplete merge
+// opens none again.
 fn reopens(work: &Work, repository: &str) -> bool {
     let names = |names: &[String]| names.iter().any(|name| name == repository);
     let known = |entry: &Entry| match entry {
@@ -2338,11 +2442,7 @@ fn reopens(work: &Work, repository: &str) -> bool {
             StopReason::HostingRefused { open, .. } if names(open) => Some(false),
             _ => names(found).then_some(false),
         },
-        Entry::Step(run) if run.session.is_none() => {
-            let asked = run.step != Operation::OpenPullRequest.id()
-                || matches!(run.verdict, Verdict::Passed { .. });
-            asked.then_some(false)
-        }
+        Entry::Step(run) if asked_hosting(run) => Some(false),
         _ => None,
     };
     work.history.iter().rev().find_map(known).unwrap_or(false)
@@ -3098,6 +3198,8 @@ mod tests {
             step: 0,
             reason: StartReason::FirstRun,
             starts,
+            merged: Vec::new(),
+            heads: Vec::new(),
         };
         // a session that committed nothing hands the start commit back
         let built = |api: &str| {
@@ -4042,6 +4144,8 @@ operation merge back=Build
                     step,
                     reason: StartReason::FirstRun,
                     starts: Vec::new(),
+                    merged: Vec::new(),
+                    heads: Vec::new(),
                 };
                 let sessions = (step == 0).then_some(session).into_iter();
                 sessions.chain([step_ended("w1", step, verdict)]).collect()
@@ -4299,6 +4403,354 @@ operation merge back=Build
         }
     }
 
+    // the pull request of the repository, which was merged
+    fn merged(repository: &str) -> RecordedPullRequest {
+        RecordedPullRequest {
+            repository: repository.into(),
+            number: 9,
+            url: format!("https://github.com/owner/{repository}/pull/9"),
+            merged: true,
+            green: None,
+        }
+    }
+
+    #[test]
+    fn every_session_after_a_merge_gets_its_repository_closed_at_one_head_and_commits_nothing_there()
+     {
+        let factory = bookshop(&SHOP);
+        file(&factory, &[("api", true), ("web", true)]).unwrap();
+        let due = || {
+            let state = factory.state().unwrap();
+            assert_eq!(state.fault, None);
+            factory.next_request(&state, &[], &[], 0).unwrap().unwrap()
+        };
+        let commit = |repository: &str, commit: &str| RecordedCommit {
+            repository: repository.into(),
+            commit: commit.into(),
+        };
+        // each repository with its start commit, and whether it is closed with the head after the merge
+        let told = |request: &StepRequest| -> Vec<(String, Option<Option<String>>)> {
+            let told = request.repositories.iter();
+            told.map(|told| {
+                assert_eq!(told.start.as_deref(), Some("base"));
+                (
+                    told.name.clone(),
+                    told.closed.as_ref().map(|closed| closed.head.clone()),
+                )
+            })
+            .collect()
+        };
+        let [api, web] = ["api", "web"].map(|name| move || name.to_string());
+        let handed = |commits: Vec<RecordedCommit>, verdict| StepOutcome {
+            verdict,
+            files: Vec::new(),
+            removed: Vec::new(),
+            commits,
+            conflicts: Vec::new(),
+            reviews: Vec::new(),
+            pull_requests: Vec::new(),
+            usage: None,
+        };
+        let passed = || Verdict::Passed { report: None };
+
+        let learned = Learned {
+            starts: vec![commit("api", "base"), commit("web", "base")],
+            ..Learned::default()
+        };
+        let build = due();
+        factory.record_start(&build, &learned, 0).unwrap();
+        let commits = vec![commit("api", "one"), commit("web", "one")];
+        factory
+            .hand_over(&build, handed(commits, passed()))
+            .unwrap();
+        let wait = due();
+        assert_eq!(told(&wait), [(api(), None), (web(), None)]);
+
+        // the wait finds web merged and sends the work back with no session between
+        let mut red = handed(
+            Vec::new(),
+            Verdict::NotPassed {
+                report: "checks/api.md".into(),
+            },
+        );
+        red.pull_requests = vec![merged("web")];
+        factory.hand_over(&wait, red).unwrap();
+        factory.retry("w1", None).unwrap();
+        let wait = due();
+        assert_eq!(told(&wait), [(api(), None), (web(), Some(None))]);
+        let closed = wait.repositories[1].closed.as_ref().unwrap();
+        assert_eq!(closed.url, "https://github.com/owner/web/pull/9");
+        let stop = |reason| factory.stop_step(&wait, reason, Vec::new(), Vec::new());
+        stop(StopReason::NoWayBack).unwrap();
+        factory
+            .back("w1", "Build", "Once more.", Vec::new())
+            .unwrap();
+
+        for head in ["after", "later"] {
+            let learned = Learned {
+                heads: vec![commit("web", head)],
+                ..Learned::default()
+            };
+            let build = due();
+            factory.record_start(&build, &learned, 0).unwrap();
+            let commits = vec![commit("api", "two"), commit("web", "two")];
+            let refused = factory.hand_over(&build, handed(commits, passed()));
+            let Err(Refusal::Problems(problems)) = refused else {
+                panic!("{refused:?}");
+            };
+            assert_eq!(problems[0].code, "commit-not-writable");
+            let asked = Verdict::Question {
+                questions: Vec::new(),
+            };
+            let commits = vec![commit("api", head)];
+            factory.hand_over(&build, handed(commits, asked)).unwrap();
+
+            // nor can the owner give the work what it holds already
+            for (writable, code, sentence) in [
+                (
+                    true,
+                    "already-writable",
+                    "the pull request https://github.com/owner/web/pull/9 of work `w1` was merged, so the repository `web` is closed for it, and a further change there goes into a new work",
+                ),
+                (
+                    false,
+                    "already-held",
+                    "work `w1` holds the repository `web` already",
+                ),
+            ] {
+                let refused = factory.give_repository("w1", "web", writable);
+                let Err(Refusal::Problems(problems)) = refused else {
+                    panic!("{refused:?}");
+                };
+                assert_eq!(problems[0].code, code);
+                assert_eq!(problems[0].description, sentence);
+            }
+            factory.answer("w1", "a", None, Vec::new()).unwrap();
+            let after = Some("after".to_string());
+            assert_eq!(told(&due()), [(api(), None), (web(), Some(after))]);
+        }
+        assert_eq!(factory.state().unwrap().works[0].commits["web"], "one");
+    }
+
+    #[test]
+    fn the_hosting_is_asked_for_merges_before_the_first_session_of_a_visit_that_no_operation_led_to()
+     {
+        const HOSTED: &str = "flow hosted
+rounds 3
+session Build class=standard
+session Review class=strong back=Build
+operation open-pull-request back=Build
+consent Approve back=Build
+operation merge back=Build
+";
+        let work = || "w1".to_string();
+        // what the word says happens at the step the work stands at, whose pull requests are open once the operation passed
+        let events = |word: &str, step: usize| {
+            let session = Event::SessionStarted {
+                work: work(),
+                step,
+                reason: StartReason::FirstRun,
+                starts: Vec::new(),
+                merged: Vec::new(),
+                heads: Vec::new(),
+            };
+            let ended = |verdict| {
+                let mut end = step_ended("w1", step, verdict);
+                if step == 2
+                    && let Event::StepEnded { pull_requests, .. } = &mut end
+                {
+                    *pull_requests = ["api", "web"]
+                        .map(|name| RecordedPullRequest {
+                            merged: false,
+                            ..merged(name)
+                        })
+                        .into();
+                }
+                match step < 2 {
+                    true => vec![session.clone(), end],
+                    false => vec![end],
+                }
+            };
+            let stopped = |reason, pull_requests| {
+                vec![Event::StepStopped {
+                    work: work(),
+                    step,
+                    reason,
+                    pull_requests,
+                    pushed: Vec::new(),
+                }]
+            };
+            match word {
+                "passed" => ended(Verdict::Passed { report: None }),
+                "not-passed" => ended(Verdict::NotPassed {
+                    report: "factory/report.md".into(),
+                }),
+                "asks" => ended(Verdict::Question {
+                    questions: Vec::new(),
+                }),
+                "starts" => vec![session],
+                "cut" => vec![session, cut("w1", 100)],
+                "consent" | "refuse" => vec![Event::ConsentGiven {
+                    work: work(),
+                    step,
+                    passed: word == "consent",
+                    remark: None,
+                    struck: Vec::new(),
+                }],
+                "answer" => vec![Event::QuestionAnswered {
+                    work: work(),
+                    file: "factory/answers/1.md".into(),
+                }],
+                "retry" => vec![Event::WorkRetried {
+                    work: work(),
+                    rounds: None,
+                    limit: None,
+                }],
+                "back" => vec![Event::WorkSentBack {
+                    work: work(),
+                    to: 0,
+                    remark: "factory/remarks/1.md".into(),
+                }],
+                "no-identity" => stopped(StopReason::NoCommitIdentity, Vec::new()),
+                "web-merged" => stopped(StopReason::UnknownEnd, vec![merged("web")]),
+                "both-merged" => {
+                    let both = ["api", "web"].map(merged).into();
+                    stopped(StopReason::UnknownEnd, both)
+                }
+                word => panic!("no word {word}"),
+            }
+        };
+        for (story, asks) in [
+            // no pull request is known
+            ("", false),
+            ("passed", false),
+            // the owner may have merged one while the work stood at its consent or at a stop, or while the session ran
+            ("passed passed passed refuse", true),
+            ("passed passed passed refuse passed", true),
+            ("passed passed passed refuse passed not-passed", true),
+            ("passed passed passed consent web-merged back", true),
+            ("passed passed passed refuse web-merged retry", true),
+            // an operation asked right before
+            ("passed passed passed consent not-passed", false),
+            ("passed passed passed consent not-passed passed", true),
+            // one that lacked a description asked for nothing
+            ("passed passed passed refuse passed passed not-passed", true),
+            // the session runs, or another one of its visit follows
+            ("passed passed passed refuse starts", false),
+            ("passed passed passed refuse cut", false),
+            ("passed passed passed refuse asks answer", false),
+            // no session ran before a stop of the machine
+            ("passed passed passed refuse no-identity retry", true),
+            (
+                "passed passed passed consent not-passed no-identity retry",
+                true,
+            ),
+            (
+                "passed passed passed refuse asks answer no-identity retry",
+                false,
+            ),
+            // nothing is left to be merged
+            ("passed passed passed consent both-merged back", false),
+        ] {
+            for several in [true, false] {
+                let mut filing = filed("w1", "codex");
+                if let Event::WorkFiled {
+                    flow, repositories, ..
+                } = &mut filing
+                {
+                    *flow = HOSTED.into();
+                    *repositories = [("api", true), ("web", several)]
+                        .map(|(name, writable)| WorkRepository {
+                            name: name.into(),
+                            writable,
+                            address: format!("github:owner/{name}"),
+                            base: "main".into(),
+                        })
+                        .into();
+                }
+                let mut told = vec![filing];
+                for word in story.split_whitespace() {
+                    let step = state(&told).works[0].status.step().unwrap();
+                    told.extend(events(word, step));
+                }
+                let state = state(&told);
+                assert_eq!(state.fault, None, "{story}");
+                // a work that writes to one repository goes on there after a merge
+                assert_eq!(
+                    asks_merges(&state.works[0]),
+                    asks && several,
+                    "{story}, several: {several}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_merge_before_the_retry_of_an_incomplete_one_belongs_to_its_step() {
+        let stopped = |reason| Event::StepStopped {
+            work: "w1".into(),
+            step: 1,
+            reason,
+            pull_requests: vec![merged("web")],
+            pushed: Vec::new(),
+        };
+        let incomplete = || {
+            stopped(StopReason::MergeIncomplete {
+                repository: "web".into(),
+                cause: "no".into(),
+            })
+        };
+        let refused = || {
+            stopped(StopReason::HostingRefused {
+                cause: "no".into(),
+                open: Vec::new(),
+            })
+        };
+        let retried = || Event::WorkRetried {
+            work: "w1".into(),
+            rounds: None,
+            limit: None,
+        };
+        for (story, belongs) in [
+            (vec![refused(), retried()], false),
+            (vec![incomplete(), retried()], true),
+            (vec![incomplete(), retried(), refused(), retried()], true),
+            (
+                vec![
+                    incomplete(),
+                    retried(),
+                    step_ended("w1", 1, Verdict::NotPassed { report: "r".into() }),
+                    retried(),
+                ],
+                false,
+            ),
+        ] {
+            let mut filing = filed("w1", "codex");
+            if let Event::WorkFiled {
+                flow, repositories, ..
+            } = &mut filing
+            {
+                *flow =
+                    "flow merged\nrounds 1\nsession Build class=standard\noperation merge\n".into();
+                *repositories = ["api", "web"]
+                    .map(|name| WorkRepository {
+                        name: name.into(),
+                        writable: true,
+                        address: format!("github:owner/{name}"),
+                        base: "main".into(),
+                    })
+                    .into();
+            }
+            let mut events = vec![filing, build_ended("w1", Verdict::Passed { report: None })];
+            events.extend(story);
+            let state = state(&events);
+            assert_eq!(state.fault, None);
+            let work = &state.works[0];
+            let web = StepRepository::of(work, &work.repositories[1]);
+            assert_eq!(web.closed.unwrap().remerges, belongs, "{events:?}");
+        }
+    }
+
     #[test]
     fn a_given_repository_comes_with_the_data_and_to_the_place_that_the_project_has_for_it_then() {
         let factory = bookshop(&SHOP);
@@ -4474,6 +4926,8 @@ operation merge back=Build
                 step: 0,
                 reason: StartReason::FirstRun,
                 starts: Vec::new(),
+                merged: Vec::new(),
+                heads: Vec::new(),
             },
             build_ended("w1", Verdict::Passed { report: None }),
         ];
@@ -4593,6 +5047,8 @@ operation merge back=Build
             work: work.into(),
             step: 0,
             reason: StartReason::FirstRun,
+            merged: Vec::new(),
+            heads: Vec::new(),
             starts: ["api", "web", "docs"]
                 .map(|name| commit(name, "base"))
                 .into(),

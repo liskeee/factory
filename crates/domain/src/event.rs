@@ -283,6 +283,12 @@ pub enum Event {
         // the start commits, which the executor read before the first session of the work
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         starts: Vec<RecordedCommit>,
+        // those that the hosting showed merged as it was asked before the session
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        merged: Vec<RecordedPullRequest>,
+        // the head of the base branch of each repository closed for the work, read before the first session after its merge
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        heads: Vec<RecordedCommit>,
     },
     // a session ended with no valid result; `known` reasons start the step fresh, unless the owner ended the work first
     StepUnfinished {

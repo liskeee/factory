@@ -82,6 +82,7 @@ struct Layout {
 struct HeldClone {
     name: String,
     writable: bool,
+    merged: bool,
     start: String,
     clone: WorkClone,
 }
@@ -699,6 +700,7 @@ fn run_session(
         .map(|clone| SessionRepository {
             name: clone.name.clone(),
             writable: clone.writable,
+            merged: clone.merged,
             path: Path::new(REPOSITORIES).join(&clone.name),
         })
         .collect();
@@ -1464,6 +1466,7 @@ fn prepare_clones(
         clones.push(HeldClone {
             name: repository.name.clone(),
             writable: repository.writable,
+            merged: repository.merged == Some(true),
             start,
             clone,
         });
@@ -2803,6 +2806,7 @@ exit 1
         let api = [HeldClone {
             name: "api".into(),
             writable: true,
+            merged: false,
             start: "0".repeat(40),
             clone: WorkClone::at(&at("mirror"), &api, sessions::SILENCE).unwrap(),
         }];

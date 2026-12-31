@@ -235,6 +235,8 @@ mod tests {
             step: 0,
             reason: StartReason::FirstRun,
             starts: commits("a"),
+            merged: Vec::new(),
+            heads: Vec::new(),
         };
         let opened = RecordedPullRequest {
             repository: "api".into(),

@@ -2,9 +2,12 @@ use std::path::{Path, PathBuf};
 
 pub const REMINDER: &str = "Your turn ended and the result file is missing. If you started anything in the background, wait for it in this turn. Write the result file as your first message says; the step ends only with it.";
 
+#[derive(Clone)]
 pub struct SessionRepository {
     pub name: String,
     pub writable: bool,
+    // whether it is only read since its pull request was merged
+    pub merged: bool,
     pub path: PathBuf,
 }
 
@@ -92,6 +95,8 @@ impl FirstMessage<'_> {
         for repository in self.repositories {
             let access = match repository.writable {
                 true => format!("write, only commits on the branch {} pass", self.branch),
+                // whoever lacks a change there cannot tell the cause from the mode alone
+                false if repository.merged => "read-only, since its pull request was merged; a further change there needs a question to the owner and goes into a new work".into(),
                 false => "read-only".into(),
             };
             text.push_str(&format!(
@@ -135,6 +140,7 @@ mod tests {
             SessionRepository {
                 name: name.into(),
                 writable,
+                merged: false,
                 path,
             }
         });
@@ -148,6 +154,9 @@ mod tests {
                 "answer",
             ),
         ];
+        // one that is closed for the work since its pull request was merged
+        let mut closed = repositories.clone();
+        closed[1].merged = true;
         let answered = [
             "Question: hello.txt or hi.txt?\n\nAnswer: hello.txt\n".to_string(),
             "Question: hello or hi?\n\nAnswer: hi\n".to_string(),
@@ -213,6 +222,15 @@ mod tests {
         assert!(
             message.contains(&format!("Answer: hi\n{as_asked}")),
             "{message}"
+        );
+
+        start.repositories = &closed;
+        assert_eq!(
+            start.text(),
+            message.replace(
+                "\nRepository web (read-only): ",
+                "\nRepository web (read-only, since its pull request was merged; a further change there needs a question to the owner and goes into a new work): "
+            )
         );
 
         start.kept = false;

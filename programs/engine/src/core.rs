@@ -2597,6 +2597,77 @@ exit 1";
     }
 
     #[test]
+    fn a_session_before_which_the_hosting_is_asked_for_merges_shows_a_spent_request_budget_too() {
+        let (root, mut core) = core_with_w1("budget-merges");
+        let repository = |name: &str| contracts::RepositorySetting {
+            name: name.into(),
+            address: format!("github:owner/{name}"),
+            base: "main".into(),
+        };
+        let mut filed = filing();
+        if let Request::FileWork { project, flow, .. } = &mut filed {
+            (*project, *flow) = ("library".into(), Some("published".into()));
+        }
+        for request in [
+            Request::AddProject {
+                project: "library".into(),
+                repositories: vec![repository("api"), repository("web")],
+                forbidden: Vec::new(),
+            },
+            Request::AddFlow {
+                project: None,
+                text: "flow published\nrounds 1\nsession Build class=standard\noperation open-pull-request\n"
+                    .into(),
+            },
+            filed,
+        ] {
+            let response = core.handle(request);
+            assert!(matches!(response, Response::Ok(_)), "{response:?}");
+        }
+        core.later.insert("w1".into(), in_an_hour());
+        let build = step(&mut core).unwrap();
+        core.record_start(&build, &Learned::default()).unwrap();
+        core.finish(&build, Ok(passed()));
+        let opening = step(&mut core).unwrap();
+        let stopped = StepEnd::Stopped {
+            reason: StopReason::PullRequestClosed {
+                repository: "web".into(),
+            },
+            pull_requests: vec![RecordedPullRequest {
+                repository: "api".into(),
+                number: 7,
+                url: "https://hosting/pull/7".into(),
+                merged: false,
+                green: None,
+            }],
+            pushed: Vec::new(),
+        };
+        core.finish(&opening, Ok(stopped));
+        let back = Request::Back {
+            work: "w2".into(),
+            to: "Build".into(),
+            remark: "Once more.".into(),
+            attachments: Vec::new(),
+        };
+        assert_eq!(core.handle(back), Response::Ok(Reply::Done));
+
+        let resets_at = now() + 3600;
+        core.budget.spend(resets_at);
+        let build = step(&mut core).unwrap();
+        assert!(build.asks_merges);
+        let step = || "Build".to_string();
+        let spent = StatusView::WaitingForBudget {
+            step: step(),
+            resets_at,
+        };
+        assert_eq!(view(&mut core, "w2").status, spent);
+        core.record_start(&build, &Learned::default()).unwrap();
+        let running = StatusView::Running { step: step() };
+        assert_eq!(view(&mut core, "w2").status, running);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_work_whose_order_failed_shows_why_until_its_next_try_is_due() {
         let (root, mut core) = core_with_w1("no-place");
         let request = step(&mut core).unwrap();
@@ -2983,7 +3054,11 @@ exit 1";
             panic!("Audit is due");
         };
         let starts = vec![in_api("base")];
-        core.record_start(&audit, &Learned { starts }).unwrap();
+        let learned = Learned {
+            starts,
+            ..Learned::default()
+        };
+        core.record_start(&audit, &learned).unwrap();
         core.finish(&audit, Ok(committing(lists(&["One.", "Two."]), "audit")));
         let one = session(&mut core).unwrap();
         assert_eq!(one.work, "w2");

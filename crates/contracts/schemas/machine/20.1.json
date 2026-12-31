@@ -142,7 +142,7 @@
         "name": { "type": "string" },
         "address": { "type": "string" },
         "base": {
-          "description": "the base branch whose head is asked for; absent once the work has its start commit",
+          "description": "the base branch whose head is asked for; absent once the work has its start commit, and in a repository closed by its merge the head after it",
           "type": ["string", "null"]
         }
       },
@@ -206,12 +206,16 @@
           "type": "string"
         },
         "start": {
-          "description": "the start commit of the work in the repository",
+          "description": "the start commit of the work in the repository; where `merged` is true the head of its base branch after the merge",
           "type": "string"
         },
         "commit": {
           "description": "the commit recorded at the last handover",
           "type": ["string", "null"]
+        },
+        "merged": {
+          "description": "whether the pull request of the work in the repository was merged, so that the repository is closed for the work and only read; absent: no",
+          "type": ["boolean", "null"]
         }
       },
       "required": ["name", "writable", "address", "start"],

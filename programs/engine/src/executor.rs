@@ -18,13 +18,13 @@ use contracts::{
 };
 use domain::{
     Asked, Cause, Cleanup, LimitWindow, ListedRepository, ListedWork, Operation, REQUEST_FILE,
-    RecordedCommit, STEPS_PART, StepKind, StopReason, Usage, Verdict,
+    RecordedCommit, RecordedPullRequest, STEPS_PART, StepKind, StopReason, Usage, Verdict,
 };
 use integrations::GitHub;
 use workflow::{
-    Bringing, Budget, FileEntry, HeldWork, HostedRepository, HostingError, Learned, Machine,
-    Operations, Published, Publisher, Remembered, RunningTotal, Start, StepEnd, StepOutcome,
-    StepRepository, StepRequest, Stopper, UnfinishedFiles, Waiting,
+    Bringing, Budget, Closed, FileEntry, HeldWork, HostedRepository, HostingError, Learned,
+    Machine, Operations, Published, Publisher, Remembered, RunningTotal, Start, StepEnd,
+    StepOutcome, StepRepository, StepRequest, Stopper, UnfinishedFiles, Waiting,
 };
 
 use crate::core::now;
@@ -184,6 +184,25 @@ impl LocalExecutor {
         end
     }
 
+    // the pull requests of the work that the owner merged since an operation found them, or the end of the turn
+    fn merges(
+        &self,
+        request: &StepRequest,
+    ) -> Result<Result<Vec<RecordedPullRequest>, StepEnd>, String> {
+        let merges = Operations {
+            hosting: &hosting(),
+            publisher: &mut ExecutorPublisher(&self.place),
+            budget: &self.budget,
+            now: &now,
+            remembered: &mut Remembered::default(),
+            waiting: self.waiting,
+            branch: &self.branch(&request.work),
+            log: &|problem, after| log_failure(request, problem, after),
+        }
+        .merges(request)?;
+        Ok(merges.map(escaped_pulls).map_err(escaped_end))
+    }
+
     // Connects for new work of a step, unless a stop takes its work out of `preparing` meanwhile.
     fn connect(&self, work: &str) -> Result<Connection, String> {
         lock(&self.preparing).insert(work.into(), None);
@@ -227,7 +246,10 @@ impl LocalExecutor {
                 .map(|repository| RepositoryToPrepare {
                     name: repository.name.clone(),
                     address: repository.address.clone(),
-                    base: repository.start.is_none().then(|| repository.base.clone()),
+                    base: repository
+                        .read_at()
+                        .is_none()
+                        .then(|| repository.base.clone()),
                 })
                 .collect(),
             toolchains: request.toolchains.clone(),
@@ -592,10 +614,11 @@ impl Machine for LocalExecutor {
 
     fn run_step(
         &self,
-        request: StepRequest,
+        mut request: StepRequest,
         started: &mut dyn FnMut(&Learned) -> Result<StepRequest, String>,
     ) -> Result<StepEnd, String> {
-        let (skill, note, child_works) = match &request.kind {
+        let kind = request.kind.clone();
+        let (skill, note, child_works) = match &kind {
             StepKind::Session {
                 skill,
                 note,
@@ -613,14 +636,35 @@ impl Machine for LocalExecutor {
         if let Some(bringing) = &request.from_parent {
             self.bring_commits(bringing)?;
         }
+        let mut learned = Learned::default();
+        if request.asks_merges {
+            // a try that finds no executor for the session costs no request
+            let reached = self.connect(&request.work);
+            lock(&self.preparing).remove(&request.work);
+            reached?;
+            learned.merged = match self.merges(&request)? {
+                Ok(merged) => merged,
+                Err(end) => return Ok(end),
+            };
+        }
+        // this very session finds them closed
+        for pull in &learned.merged {
+            let mut repositories = request.repositories.iter_mut();
+            if let Some(repository) = repositories.find(|held| held.name == pull.repository) {
+                repository.closed = Some(Closed {
+                    url: pull.url.clone(),
+                    head: None,
+                    remerges: false,
+                });
+            }
+        }
         let heads = match self.prepare(&request)? {
             Ok(heads) => heads,
             Err(end) => return Ok(end),
         };
-        let mut learned = Learned::default();
         let mut repositories = Vec::new();
         for repository in &request.repositories {
-            let start = match &repository.start {
+            let start = match repository.read_at() {
                 Some(start) => start.clone(),
                 None => {
                     let head = heads
@@ -629,7 +673,11 @@ impl Machine for LocalExecutor {
                         .ok_or_else(|| {
                             format!("the executor gave no head of {}", repository.name)
                         })?;
-                    learned.starts.push(RecordedCommit {
+                    let read = match &repository.closed {
+                        Some(_) => &mut learned.heads,
+                        None => &mut learned.starts,
+                    };
+                    read.push(RecordedCommit {
                         repository: head.repository.clone(),
                         commit: head.commit.clone(),
                     });
@@ -638,10 +686,11 @@ impl Machine for LocalExecutor {
             };
             repositories.push(RepositoryAtStep {
                 name: repository.name.clone(),
-                writable: repository.writable,
+                writable: repository.is_open(),
                 address: repository.address.clone(),
                 start,
                 commit: repository.commit.clone(),
+                merged: repository.closed.as_ref().map(|_| true),
             });
         }
         // a session whose start is recorded is one that the executor waits for, also where it drains from here on
@@ -736,7 +785,7 @@ impl Machine for LocalExecutor {
                 log_usage(&request, &usage);
                 let repositories = request.repositories.iter();
                 let repositories: Vec<_> = repositories
-                    .map(|repository| (repository.name.as_str(), repository.writable))
+                    .map(|repository| (repository.name.as_str(), repository.is_open()))
                     .collect();
                 let repositories = child_works.as_ref().map(|_| &repositories[..]);
                 let end = handed_over(&result.0, files, removed, commits, repositories)
@@ -1008,10 +1057,15 @@ fn escaped_end(mut end: StepEnd) -> StepEnd {
         StepEnd::Handed(outcome) => &mut outcome.pull_requests,
         StepEnd::Unfinished { .. } | StepEnd::NotYet { .. } => return end,
     };
-    for pull in pulls {
+    *pulls = escaped_pulls(std::mem::take(pulls));
+    end
+}
+
+fn escaped_pulls(mut pulls: Vec<RecordedPullRequest>) -> Vec<RecordedPullRequest> {
+    for pull in &mut pulls {
         pull.url = contracts::escaped(&pull.url);
     }
-    end
+    pulls
 }
 
 fn invalid(problem: String) -> String {
@@ -1354,6 +1408,7 @@ mod tests {
             parent: Vec::new(),
             children: Vec::new(),
             skills: Vec::new(),
+            asks_merges: false,
         }
     }
 
@@ -1753,10 +1808,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_preparation_asks_for_the_head_of_a_base_only_where_no_start_commit_is_recorded() {
-        let (root, listener, executor) = played("bases");
-        let repository = |name: &str, start: Option<&str>| StepRepository {
+    fn repository(name: &str, start: Option<&str>) -> StepRepository {
+        StepRepository {
             name: name.into(),
             writable: true,
             address: format!("github:owner/{name}"),
@@ -1768,7 +1821,81 @@ mod tests {
             pull_request: None,
             reopen: false,
             reviews: Vec::new(),
+            closed: None,
+        }
+    }
+
+    #[test]
+    fn a_closed_repository_is_read_at_the_head_after_its_merge_which_is_asked_for_once() {
+        let closed_at = |name: &str, head: Option<&str>| StepRepository {
+            commit: Some("4444".into()),
+            closed: Some(Closed {
+                url: "https://github.com/owner/web/pull/9".into(),
+                head: head.map(String::from),
+                remerges: false,
+            }),
+            ..repository(name, Some("1111"))
         };
+        let mut request = request("w1");
+        request.repositories = vec![
+            repository("api", Some("1111")),
+            closed_at("web", None),
+            closed_at("docs", Some("5555")),
+        ];
+        let (root, listener, executor) = played("closed-repository");
+        let learned = Mutex::new(Learned::default());
+        let [prepared, session] = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                executor.run_step(request.clone(), &mut |found| {
+                    *lock(&learned) = found.clone();
+                    Ok(request.clone())
+                })
+            });
+            let mut stream = welcomed(&listener);
+            let prepared = received(&mut BufReader::new(&stream)).unwrap();
+            let heads = vec![RepositoryCommit {
+                repository: "web".into(),
+                commit: "7777".into(),
+            }];
+            send_message(&mut stream, PrepareReport::Prepared { heads }).unwrap();
+            let stream = welcomed(&listener);
+            [prepared, received(&mut BufReader::new(&stream)).unwrap()]
+        });
+        let _ = std::fs::remove_dir_all(root);
+        let (Order::PrepareWork(prepared), Order::RunSession(session)) = (prepared, session) else {
+            panic!("other orders");
+        };
+        let bases = prepared.repositories.into_iter().map(|of| of.base);
+        assert_eq!(
+            bases.collect::<Vec<_>>(),
+            [None, Some("main".to_string()), None]
+        );
+        let found = session.repositories.iter();
+        let found = found.map(|of| (of.writable, of.start.as_str(), of.merged));
+        assert_eq!(
+            found.collect::<Vec<_>>(),
+            [
+                (true, "1111", None),
+                (false, "7777", Some(true)),
+                (false, "5555", Some(true))
+            ]
+        );
+        let heads = vec![RecordedCommit {
+            repository: "web".into(),
+            commit: "7777".into(),
+        }];
+        assert_eq!(
+            learned.into_inner().unwrap(),
+            Learned {
+                heads,
+                ..Learned::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_preparation_asks_for_the_head_of_a_base_only_where_no_start_commit_is_recorded() {
+        let (root, listener, executor) = played("bases");
         let mut request = request("w1");
         request.repositories = vec![repository("api", Some("1111")), repository("web", None)];
         let bases: Vec<_> = std::thread::scope(|scope| {
@@ -1849,6 +1976,7 @@ mod tests {
                 pull_request: None,
                 reopen: false,
                 reviews: Vec::new(),
+                closed: None,
             }];
             reported("listed", request, listed.clone())
         };

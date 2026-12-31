@@ -12,6 +12,7 @@
 + w9 Step( StepRun { step: "wait-for-merge", visit: 3, verdict: Passed { }, record: 193, }, )
 + w9 visits: { "Build": 3, "Review": 2, "open-pull-request": 2, "wait-for-checks": 1, "wait-for-merge": 3, },
 + w9 pull_requests: { "api": RecordedPullRequest { repository: "api", number: 9, url: "https://github.com/example/api/pull/9", merged: true, green: Some( true, ), }, "web": RecordedPullRequest { repository: "web", number: 4, url: "https://github.com/example/web/pull/4", merged: true, green: Some( true, ), }, },
++ w9 closed: { "api": None, "web": None, },
 + w9 status: Ended { },
 + w9 last_at: 1767253640,
 + w9 last_record: 193,

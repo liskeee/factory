@@ -1575,6 +1575,97 @@ consent Approve back=Build
 }
 
 #[test]
+fn a_closed_repository_is_shown_read_only_and_the_work_goes_on_in_the_other_alone() {
+    let factory = Factory::start("closed-repository-views");
+    set_up(&factory);
+    let flow = "flow closing
+rounds 1
+session Build class=standard
+operation open-pull-request back=Build
+operation wait-for-checks back=Build
+consent Approve back=Build
+";
+    factory.write("closing.flow", flow);
+    factory.ok(&["flow", "add", "closing.flow"]);
+    let reading = |web_merged: bool, green: Option<bool>, outcome| StepOutcome {
+        pull_requests: [("api", 7, false, green), ("web", 9, web_merged, None)]
+            .map(|(repository, number, merged, green)| RecordedPullRequest {
+                repository: repository.into(),
+                number,
+                url: format!("https://github.com/owner/{repository}/pull/{number}"),
+                merged,
+                green,
+            })
+            .into(),
+        ..outcome
+    };
+    let built = |commits: &[(&str, &str)]| StepOutcome {
+        commits: commits
+            .iter()
+            .map(|(repository, commit)| RecordedCommit {
+                repository: repository.to_string(),
+                commit: commit.repeat(40),
+            })
+            .collect(),
+        ..passed(Vec::new())
+    };
+    let red = || {
+        not_passed(
+            "checks/api.md",
+            vec![file("checks/api.md", "lint failed\n")],
+        )
+    };
+    let stand_in = &factory.stand_in;
+
+    factory.note("The owner merges the pull request of web while the checks of api are red. The next Build commits in api alone.");
+    stand_in
+        .then("Build", built(&[("api", "1"), ("web", "3")]))
+        .then(
+            "open-pull-request",
+            reading(false, None, passed(Vec::new())),
+        )
+        .then("wait-for-checks", reading(true, Some(false), red()))
+        .then("Build", built(&[("api", "2")]))
+        .then("open-pull-request", reading(true, None, passed(Vec::new())))
+        .then(
+            "wait-for-checks",
+            reading(true, Some(true), passed(Vec::new())),
+        );
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "closing"];
+    filing.extend(["--harness", "stand-in", "--wait", REQUEST]);
+    let shown = factory.exits(10, &filing);
+    let repositories = "\nrepositories: api (write), web (read-only)\n";
+    assert!(shown.contains(repositories), "{shown}");
+    let commits = format!(
+        "\nrecorded commit: api {}\nrecorded commit: web {}\n",
+        "2".repeat(40),
+        "3".repeat(40)
+    );
+    assert!(shown.contains(&commits), "{shown}");
+    let shown = factory.ok(&["--json", "work", "show", "w1"]);
+    let shown: Value = serde_json::from_str(&shown).unwrap();
+    assert_eq!(
+        shown["ok"]["repositories"],
+        json!([{"name": "api", "writable": true}, {"name": "web", "writable": false}])
+    );
+    let told = stand_in.last_seen("Build").repositories;
+    let closed: Vec<_> = told.iter().map(|told| told.closed.is_some()).collect();
+    assert_eq!(closed, [false, true]);
+    assert!(stand_in.script_is_spent());
+
+    factory.note("The work can be given web no more.");
+    let refused = |arguments: &[&str], told: &str| {
+        let run = factory.run(&[&["work", "repository", "w1", "web"], arguments].concat());
+        assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+        assert!(run.stderr.contains(told), "{told} in {}", run.stderr);
+    };
+    let closed = "(already-writable): the pull request https://github.com/owner/web/pull/9 of work `w1` was merged, so the repository `web` is closed for it, and a further change there goes into a new work";
+    refused(&[], closed);
+    let holds = "(already-held): work `w1` holds the repository `web` already";
+    refused(&["--read-only"], holds);
+}
+
+#[test]
 fn a_work_moves_the_recorded_commit_of_each_repository_through_a_question_a_consent_and_a_way_back()
 {
     let factory = Factory::start("two-repositories");

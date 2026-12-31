@@ -3455,6 +3455,7 @@ printf '{"verdict":"passed"}' > "$result"
 const TWO_PULL_REQUESTS: &str = r#"request=$(cat)
 echo "$request" >> asked
 case $request in */repos/owner/web/*) at=scenes/web n=9 ;; *) at=scenes/api n=7 ;; esac
+if [ -e $at.held ]; then cat $at.held; exit; fi
 sent=$(printf '%s\n' "$request" | sed -n 's/^data-raw = "\(.*\)"$/\1/p' | sed 's/\\\(.\)/\1/g')
 case $request in *'"PATCH"'*)
 if [ -e $at.answer ]; then printf 'HTTP/1.1 %s\r\n\r\n{"message":"not now"}' "$(cat $at.answer)"; rm $at.answer; exit; fi ;;
@@ -3816,6 +3817,185 @@ In UTC.
     assert!(shown.contains("wait-for-merge visit 2: passed"), "{shown}");
     let files = factory.ok(&["work", "files", "w1"]);
     assert!(!files.contains("factory/reviews/"), "{files}");
+}
+
+#[test]
+fn a_closed_repository_merged_by_hand_at_a_consent_is_only_read_and_the_fix_goes_through_the_other()
+{
+    let root = std::env::temp_dir().join(format!(
+        "factory-closed-repository-by-hand-{}",
+        std::process::id()
+    ));
+    let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+    let Some(mut factory) = Factory::start_processes_with(
+        "closed-repository-by-hand",
+        &[],
+        &[("PATH", path), ("FACTORY_POLL_SECONDS", "1".into())],
+    ) else {
+        return;
+    };
+    program(&factory, "gh", "echo token");
+    program(&factory, "curl", TWO_PULL_REQUESTS);
+    set_up(&factory);
+    let flow = "flow closing
+rounds 1
+session Build class=standard
+consent Look back=Build
+operation open-pull-request back=Build
+operation wait-for-checks back=Build
+consent Approve back=Build
+operation merge back=Build
+";
+    factory.write("closing.flow", flow);
+    factory.ok(&["flow", "add", "closing.flow"]);
+    let in_web = r#"mkdir -p "$folder/steps/pull-request"
+printf 'Show the alert\n' > "$folder/steps/pull-request/web.md"
+cd "$(repository web)"
+echo later > draft.txt
+printf '<p>Alerts</p>\n' > index.html
+git commit --quiet --all --message 'show the alert'
+git rev-parse HEAD > "$scenes/web.commit"
+"#;
+    let in_api = "git rev-parse HEAD > \"$scenes/api.commit\"\n";
+    scene(&factory, 1, &format!("{in_web}{COMMITTED}{in_api}"));
+    let fixes = r#"rm "$folder/steps/pull-request/web.md"
+cd "$(repository web)"
+{ git status --short --branch; git rev-parse HEAD; git branch --format '%(refname:short)'; ls; } > "$scenes/2.web"
+{ echo more > more.txt; } 2>/dev/null && echo written >> "$scenes/2.web"
+cd "$(repository api)"
+printf 'fn alert() { wake() }\n' > alert.rs
+git commit --quiet --all --message 'wake the reader'
+"#;
+    scene(&factory, 2, &format!("{fixes}{in_api}{PASSED}"));
+    let at_look = "status: waiting for the owner's consent at Look";
+    // no scenario can push, so the hosting holds the commit already and the step passes with none pushed
+    let handed_over = factory.path("state/factory/works/w1/verification");
+    let publish = |repository: &str| {
+        fs::remove_dir_all(handed_over.join(format!("{repository}.git"))).unwrap();
+    };
+    let requests = factory.path("asked");
+    let asked = |part: &str| read(&requests).matches(part).count();
+
+    factory.note("The owner files a work on api and web, and both pull requests are green.");
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "closing"];
+    filing.extend(["--harness", "stand-in", "--wait", "Show the alert."]);
+    let shown = factory.exits(10, &filing);
+    assert!(shown.contains(at_look), "{shown}");
+    publish("api");
+    publish("web");
+    let consent = ["consent", "w1", "pass", "--wait"];
+    let shown = factory.exits(10, &consent);
+    assert!(shown.contains(AT_CONSENT), "{shown}");
+    assert!(
+        shown.contains("\nrepositories: api (write), web (write)\n"),
+        "{shown}"
+    );
+
+    factory.note("He merges that of web by hand while the work waits for him, and does not pass the consent. While no executor runs the hosting is asked for nothing.");
+    let start = factory.git(&mirror("web"), &["rev-parse", "HEAD"]);
+    let merged = move_base(&factory, "web", "merged.txt");
+    factory.write("scenes/web.state", r#""state":"closed","merged":true"#);
+    let of_web = "/repos/owner/web/";
+    let of_each = || [asked(of_web), asked("/repos/owner/api/")];
+    let before = of_each();
+    factory.kill("factory-executor");
+    factory.ok(&["consent", "w1", "fail", "--remark", "Wake the reader."]);
+    // several tries, each of them a second after the one before
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(of_each(), before);
+
+    factory.note("The hosting fails for a while, then has no request left and then refuses. No session starts before it has told of the merge.");
+    let answer = factory.path("scenes/web.held");
+    let held = |text: &str| fs::write(&answer, text).unwrap();
+    held("HTTP/1.1 502 Bad Gateway\r\n\r\n{\"message\":\"not now\"}");
+    factory.start_again("factory-executor");
+    let retried = (0..500).any(|_| {
+        thread::sleep(Duration::from_millis(20));
+        let log = read(&factory.path("factory-engine.log"));
+        let mut lines = log.lines();
+        lines.any(|line| {
+            line.contains("w1 Build visit 2: retrying in 1 s: ") && line.contains("502")
+        })
+    });
+    assert!(retried, "{}", read(&factory.path("factory-engine.log")));
+    let now = || {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        since.unwrap().as_secs()
+    };
+    let reset = now() + 6;
+    held(&format!(
+        "HTTP/1.1 403 Forbidden\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: {reset}\r\n\r\n{{\"message\":\"API rate limit exceeded\"}}"
+    ));
+    show_until(
+        &factory,
+        "status: waiting for the request budget of the hosting at Build, resets 20",
+    );
+    held("HTTP/1.1 404 Not Found\r\n\r\n{\"message\":\"\\u001b[31mnot here\"}");
+    let stopped = "status: stopped at Build: the hosting refused: GET /repos/owner/web/pulls/9 answered 404: \\u{1b}[31mnot here (repository web)\n";
+    show_until(&factory, stopped);
+    assert!(now() > reset, "it was asked before the reset");
+    let second = factory.path("scenes/2.message");
+    assert!(!second.exists(), "a session started");
+
+    factory.note("The retry asks again, and the session is told of the merge.");
+    fs::remove_file(&answer).unwrap();
+    let before = of_each();
+    let shown = factory.exits(10, &["work", "retry", "w1", "--wait"]);
+    assert!(shown.contains(at_look), "{shown}");
+    assert!(
+        shown.contains("\nrepositories: api (write), web (read-only)\n"),
+        "{shown}"
+    );
+    let after = of_each();
+    assert_eq!(after, before.map(|asked| asked + 1));
+    assert_ne!(trimmed(start), merged);
+    assert_eq!(
+        scene_file(&factory, "2.web"),
+        format!(
+            "## HEAD (no branch)\n{merged}\n(HEAD detached at {})\nmain\nindex.html\nmerged.txt\n",
+            &merged[..7]
+        )
+    );
+    let message = scene_file(&factory, "2.message");
+    let line = "\nRepository web (read-only, since its pull request was merged; a further change there needs a question to the owner and goes into a new work): ";
+    assert!(message.contains(line), "{message}");
+
+    factory
+        .note("The fix goes through api alone, with no description for web and no request on it.");
+    publish("api");
+    let shown = factory.exits(10, &consent);
+    assert!(shown.contains(AT_CONSENT), "{shown}");
+    let commit = |repository: &str| {
+        let commit = trimmed(scene_file(&factory, &format!("{repository}.commit")));
+        format!("\nrecorded commit: {repository} {commit}\n")
+    };
+    for repository in ["api", "web"] {
+        let line = commit(repository);
+        assert!(shown.contains(&line), "{line} in {shown}");
+    }
+    let lines = factory.ok(&["work", "read", "w1", "factory/pull-requests.md"]);
+    assert_eq!(
+        lines,
+        "api: https://github.com/owner/api/pull/7 #7 factory/main/w1 -> main\nweb: https://github.com/owner/web/pull/9 #9 factory/main/w1 -> main\n"
+    );
+    assert_eq!(asked(of_web), after[0]);
+    let shown = factory.exits(0, &consent);
+    assert!(shown.contains("status: ended\n"), "{shown}");
+    assert_eq!(asked("/merge\""), 1);
+    assert_eq!(asked("/repos/owner/api/pulls/7/merge\""), 1);
+    assert_eq!(asked("request = \"POST\""), 2);
+
+    factory.note("The cleanup deletes the branch in both.");
+    for repository in ["api", "web"] {
+        let branch = factory.path(&format!("scenes/{repository}.commit"));
+        let gone = (0..500).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            !branch.exists()
+        });
+        assert!(gone, "the branch of {repository} stayed");
+    }
+    let shown = show_until(&factory, "status: ended\n");
+    assert!(!shown.contains("cleanup left"), "{shown}");
 }
 
 #[test]

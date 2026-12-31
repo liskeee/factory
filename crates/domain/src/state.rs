@@ -408,6 +408,9 @@ pub struct Work {
     pub pull_requests: BTreeMap<String, RecordedPullRequest>,
     // the repositories in which a stop of the work told of a push that passed
     pub pushed: BTreeSet<String>,
+    // The repositories closed for the work, as it writes to several and their pull request was merged: each with the head of
+    // its base branch after the merge, once a session was prepared with it.
+    pub closed: BTreeMap<String, Option<String>>,
     pub status: Status,
     // what the cleanup of the ended work left, once it ran
     pub cleanup: Option<Cleanup>,
@@ -802,14 +805,23 @@ impl Work {
         self.status = Status::Stopped { step, reason };
     }
 
-    // the pull requests as an operation found them
+    pub fn writes_to_several(&self) -> bool {
+        let written = self.repositories.iter().filter(|held| held.writable);
+        written.count() > 1
+    }
+
+    // the pull requests as an operation found them, or as the hosting showed them before a session
     fn found(&mut self, pull_requests: Vec<RecordedPullRequest>) {
+        let several = self.writes_to_several();
         for mut pull in pull_requests {
             if let Some(known) = self.pull_requests.get(&pull.repository) {
                 // a merge is not undone, but a later commit gets a pull request of its own
                 pull.merged |= known.merged && known.number == pull.number;
                 // only Wait for checks reads checks
                 pull.green = pull.green.or(known.green);
+            }
+            if pull.merged && several {
+                self.closed.entry(pull.repository.clone()).or_default();
             }
             self.pull_requests.insert(pull.repository.clone(), pull);
         }
@@ -1249,6 +1261,7 @@ impl State {
                     conflicts: BTreeMap::new(),
                     pull_requests: BTreeMap::new(),
                     pushed: BTreeSet::new(),
+                    closed: BTreeMap::new(),
                     status: Status::Ended { by_owner: false },
                     cleanup: None,
                     red_checks: 0,
@@ -1299,12 +1312,20 @@ impl State {
                 work,
                 reason,
                 starts,
+                merged,
+                heads,
                 ..
             } => {
                 let (record, at) = (self.record, self.at);
                 let work = self.work_mut(&work)?;
                 for start in starts {
                     work.starts.entry(start.repository).or_insert(start.commit);
+                }
+                work.found(merged);
+                for head in heads {
+                    if let Some(known) = work.closed.get_mut(&head.repository) {
+                        known.get_or_insert(head.commit);
+                    }
                 }
                 work.session = Some(Running { reason, at, record });
                 work.sessions.push(at);
@@ -2441,6 +2462,8 @@ mod tests {
             step,
             reason,
             starts: Vec::new(),
+            merged: Vec::new(),
+            heads: Vec::new(),
         }
     }
 
@@ -2454,6 +2477,8 @@ mod tests {
                 repository: "api".into(),
                 commit: commit.into(),
             }],
+            merged: Vec::new(),
+            heads: Vec::new(),
         };
         let mut events = filed();
         if let Event::WorkFiled { toolchains, .. } = &mut events[0] {
@@ -2464,6 +2489,78 @@ mod tests {
         assert_eq!(work.starts["api"], "base");
         assert_eq!(work.toolchains, ["node@22.23.5"]);
         assert!(work.commits.is_empty(), "a start commit is no handover");
+    }
+
+    #[test]
+    fn a_merged_pull_request_closes_its_repository_for_a_work_that_writes_to_several() {
+        let commit = |repository: &str, commit: &str| RecordedCommit {
+            repository: repository.into(),
+            commit: commit.into(),
+        };
+        let pull = |repository: &str, merged| RecordedPullRequest {
+            repository: repository.into(),
+            number: 7,
+            url: format!("https://hosting/{repository}/pull/7"),
+            merged,
+            green: None,
+        };
+        let session = |starts, merged, heads| Event::SessionStarted {
+            work: "w1".into(),
+            step: 0,
+            reason: StartReason::FirstRun,
+            starts,
+            merged,
+            heads,
+        };
+        let filed_with = |web: bool| {
+            let mut events = filed();
+            if let Event::WorkFiled { repositories, .. } = &mut events[0] {
+                *repositories = vec![repository("api", true), repository("web", web)];
+            }
+            let starts = vec![commit("api", "base"), commit("web", "base")];
+            events.extend([session(starts, vec![], vec![]), ended(0, PASSED)]);
+            events
+        };
+        let stopped = |pull_requests| Event::StepStopped {
+            work: "w1".into(),
+            step: 1,
+            reason: StopReason::NoWayBack,
+            pull_requests,
+            pushed: Vec::new(),
+        };
+        let closed = |events: &[Event]| {
+            let work = fold(events);
+            assert_eq!(work.starts["api"], "base");
+            assert_eq!(work.starts["web"], "base");
+            assert_eq!(work.commits["api"], "build");
+            work.closed.into_iter().collect::<Vec<_>>()
+        };
+        let [api, web] = ["api", "web"].map(|name| move || name.to_string());
+
+        let mut events = filed_with(true);
+        events.push(stopped(vec![pull("api", false), pull("web", false)]));
+        assert_eq!(closed(&events), []);
+        events.push(stopped(vec![pull("web", true)]));
+        assert_eq!(closed(&events), [(web(), None)]);
+        // the head is read once, before the first session after the merge
+        let both = vec![pull("api", true)];
+        let heads = vec![commit("api", "one"), commit("web", "two")];
+        events.push(session(vec![], both, heads));
+        let known = [(api(), Some("one".into())), (web(), Some("two".into()))];
+        assert_eq!(closed(&events), known);
+        events.push(session(vec![], vec![], vec![commit("web", "three")]));
+        events.push(stopped(vec![pull("web", true)]));
+        assert_eq!(closed(&events), known);
+
+        // a work that writes to one goes on there with another pull request, until an operation finds this one merged
+        // once the work writes to a second one
+        let mut events = filed_with(false);
+        events.push(stopped(vec![pull("api", true)]));
+        assert_eq!(closed(&events), []);
+        events.push(given("web", true, 1));
+        assert_eq!(closed(&events), []);
+        events.push(stopped(vec![pull("api", true)]));
+        assert_eq!(closed(&events), [(api(), None)]);
     }
 
     #[test]
@@ -2857,6 +2954,8 @@ mod tests {
                         commit: format!("base of {name}"),
                     })
                     .into(),
+                merged: Vec::new(),
+                heads: Vec::new(),
             });
             events
         };
@@ -4800,6 +4899,8 @@ mod tests {
             step: 0,
             reason,
             starts: Vec::new(),
+            merged: Vec::new(),
+            heads: Vec::new(),
         };
         let unfinished = Event::StepUnfinished {
             work: "w1".into(),

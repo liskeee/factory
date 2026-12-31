@@ -254,6 +254,8 @@ mod tests {
             step,
             reason,
             starts: Vec::new(),
+            merged: Vec::new(),
+            heads: Vec::new(),
         };
         let end = |step, verdict, tokens| Event::StepEnded {
             work: w(),
@@ -482,6 +484,8 @@ mod tests {
                         step: 0,
                         reason: StartReason::FirstRun,
                         starts: vec![recorded("api", "base"), recorded("web", "base")],
+                        merged: Vec::new(),
+                        heads: Vec::new(),
                     },
                 ),
             ];

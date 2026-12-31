@@ -59,12 +59,14 @@ pub fn status_view(
     wait: Option<Wait>,
 ) -> StatusView {
     let name = |step: usize| work.flow.steps[step].name.clone();
-    // Git alone goes to the hosting for a session, and it spends no request
-    let operates = |step: usize| matches!(work.flow.steps[step].kind, StepKind::Operation(_));
+    // for any other session Git alone goes to the hosting, and it spends no request
+    let asks = |step: usize| {
+        matches!(work.flow.steps[step].kind, StepKind::Operation(_)) || workflow::asks_merges(work)
+    };
     match &work.status {
         // nothing else that ends helps the work while the suspension lasts
         Status::Ready { step } if suspended => StatusView::Suspended { step: name(*step) },
-        Status::Ready { step } => match (waiting, budget.filter(|_| operates(*step)), wait) {
+        Status::Ready { step } => match (waiting, budget.filter(|_| asks(*step)), wait) {
             // whatever ended the try before, the next one waits for the reset
             (_, Some(resets_at), _) => StatusView::WaitingForBudget {
                 step: name(*step),
@@ -215,7 +217,8 @@ pub fn work_view(
             .iter()
             .map(|repository| WorkRepositoryView {
                 name: repository.name.clone(),
-                writable: repository.writable,
+                // one closed by its merge is only read from then on
+                writable: repository.writable && !work.closed.contains_key(&repository.name),
             })
             .collect(),
         status: status(work),
