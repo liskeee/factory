@@ -18,7 +18,7 @@ pub use client::{
 // words stay text: the document holds them where they come in, and a test of the engine those that go out.
 mod client {
     typify::import_types!(
-        schema = "schemas/client/23.0.json",
+        schema = "schemas/client/23.1.json",
         derives = [PartialEq, Eq],
         replace = {
             Bytes = crate::Bytes,

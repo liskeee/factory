@@ -5,9 +5,11 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
+use crate::executor::{PASSED, scene_of, set_up as set_up_two, show_work_until};
 use crate::install::tree;
+use crate::lifecycle::{AT_APPROVE, ENGINE, file_held};
 use crate::session_limit::{filing, set_up};
-use crate::support::Factory;
+use crate::support::{Factory, read};
 
 pub const STORE: &str = "data/factory/workspace";
 pub const ENGINE_CHANNEL: &str = "run/factory/engine.sock";
@@ -71,6 +73,14 @@ read -r git name state engine rest < /proc/$PPID/stat
     let hooks = factory.path(hooks);
     shell.args(["-c", write, "sh"]).arg(hooks);
     assert!(shell.args([hook, &script]).status().unwrap().success());
+}
+
+// Takes the last commit of the store back to format 1, as the engine before this one left it: the walks of a scenario
+// record nothing that this format does not hold.
+pub fn of_format_1(factory: &Factory, store: &str) {
+    factory.write(&format!("{store}/format"), "1\n");
+    let amend = ["commit", "--quiet", "--all", "--amend", "--no-edit"];
+    factory.git(store, &amend);
 }
 
 // the works the engine shows
@@ -274,7 +284,7 @@ fn a_store_without_a_format_version_is_refused_and_stays_until_the_owner_sets_it
         let refused = factory.program("factory-engine").output().unwrap();
         assert_eq!(refused.status.code(), Some(1));
         let told = format!(
-            "factory-engine: cannot open the store at {}: it has no format version, so an early build or another program made it, and this engine reads format 1 alone; {}\n",
+            "factory-engine: cannot open the store at {}: it has no format version, so an early build or another program made it, and this engine reads formats 1 and 2 alone; {}\n",
             factory.path(STORE).display(),
             aside(&factory, STORE, kept)
         );
@@ -299,4 +309,107 @@ fn a_store_without_a_format_version_is_refused_and_stays_until_the_owner_sets_it
     assert!(before.contains_key(&format!("{STORE}.old/works/w1/request.md")));
     assert!(!run(&command).status.success());
     assert_eq!(tree(&factory), before);
+}
+
+#[test]
+fn a_store_of_format_1_goes_on_with_each_work_where_it_stood_and_is_raised_once() {
+    let Some(mut factory) = Factory::start_processes("store-raised") else {
+        return;
+    };
+    set_up_two(&factory);
+    factory.write(
+        "quick.flow",
+        "flow quick\nrounds 1\nsession Build class=standard\nconsent Approve back=Build\n",
+    );
+    factory.ok(&["flow", "add", "quick.flow"]);
+    factory.ok(&["harness", "limit", "stand-in", "5"]);
+    let asks = r#"printf '{"verdict":"question","questions":[{"question":"Which currency?","recommendation":"Euro."}]}' > "$result""#;
+    // each session finds both clones where the one before left them
+    let commits = |session: u32| {
+        format!(
+            r#"for name in api web; do
+cd "$(repository $name)"
+[ "$(git rev-list --count HEAD)" = {session} ]
+git commit --quiet --allow-empty --message 'session {session}'
+done
+{PASSED}
+"#
+        )
+    };
+    let both = [commits(1), commits(2)];
+    for (work, first, second) in [
+        ("w1", asks, PASSED),
+        ("w2", PASSED, ""),
+        ("w3", "kill -KILL $$", PASSED),
+        ("w4", &both[0], &both[1]),
+        ("w5", "", PASSED),
+    ] {
+        scene_of(&factory, work, 1, first);
+        scene_of(&factory, work, 2, second);
+    }
+
+    factory.note("w1 waits for an answer, w2 and w4 for a consent, and w3 is stopped. w4 writes to both repositories. The session of w5 runs.");
+    let quick = filing("quick", "stand-in", true);
+    let one = [&quick[..], &["--repository", "api"]].concat();
+    for status in [10, 10, 11] {
+        factory.exits(status, &one);
+    }
+    factory.exits(10, &[&one[..], &["--repository", "web"]].concat());
+    let views = |factory: &Factory| {
+        let mut told = String::new();
+        for view in [
+            &["work", "show", "w1"][..],
+            &["work", "show", "w2"],
+            &["work", "show", "w3"],
+            &["work", "show", "w4"],
+            &["work", "files", "w1"],
+            &["pending"],
+            &["project", "show", "bookshop"],
+            &["flow", "show", "quick"],
+            &["harness", "show", "stand-in"],
+        ] {
+            told += &factory.ok(view);
+        }
+        let lines = told.lines();
+        // the time of a work that waits goes on, and w5 joins those that wait for the owner
+        let lines = lines.filter(|line| !line.starts_with("work time: ") && !line.contains("w5"));
+        lines.map(|line| format!("{line}\n")).collect::<String>()
+    };
+    let stood = views(&factory);
+    file_held(&factory, "w5");
+
+    factory.note(
+        "The engine ends during the session, and the owner updates it. The store is of format 1.",
+    );
+    factory.kill(ENGINE);
+    of_format_1(&factory, STORE);
+    let old = factory.git(STORE, &["rev-parse", "HEAD"]);
+    let events = factory.path(&format!("{STORE}/events.jsonl"));
+    let log = read(&events);
+    factory.start_again(ENGINE);
+    let shown = show_work_until(&factory, "w5", AT_APPROVE);
+    for told in [
+        "a session did not finish: the engine stopped during the session; session standard, first, ",
+        "session standard, fresh start, ",
+    ] {
+        assert!(shown.contains(told), "{shown}");
+    }
+    assert_eq!(views(&factory), stood);
+
+    factory.note("Each work takes its command and walks to its end.");
+    factory.exits(10, &["answer", "w1", "Euro.", "--wait"]);
+    factory.exits(10, &["work", "retry", "w3", "--wait"]);
+    let again = ["consent", "w4", "fail", "--remark", "Once more.", "--wait"];
+    factory.exits(10, &again);
+    for work in ["w1", "w2", "w3", "w4", "w5"] {
+        let ended = factory.exits(0, &["consent", work, "pass", "--wait"]);
+        assert!(ended.contains("status: ended\n"), "{ended}");
+    }
+
+    assert!(read(&events).starts_with(&log));
+    assert_eq!(read(&factory.path(&format!("{STORE}/format"))), "2\n");
+    // one record raised the store, and that before it is the one in which the engine of format 1 left it
+    let raises = ["log", "--format=%P", "--", "format"];
+    let raises = factory.git(STORE, &raises);
+    assert_eq!(raises.lines().next(), Some(old.trim()), "{raises}");
 }

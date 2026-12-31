@@ -837,7 +837,10 @@ fn a_program_of_another_version_is_told_with_that_version_and_nothing_else() {
     let (engine, executor) = (listens("engine"), listens("executor-control"));
     thread::spawn(move || {
         let refuses = |stream| {
-            let own = CLIENT.hello("factory-engine", "0.2.9");
+            // that of stage 3
+            let mut own = CLIENT.hello("factory-engine", "0.3.0");
+            own.requires = ">=0.3.0 <1.0.0".into();
+            (own.protocol.min, own.protocol.max) = (0, 0);
             contracts::greet(stream, "factory", &CLIENT, &own).map(|_| ())
         };
         contracts::serve_each(&engine, refuses, |_| ())
@@ -846,7 +849,7 @@ fn a_program_of_another_version_is_told_with_that_version_and_nothing_else() {
         let welcomes = |mut stream: UnixStream| {
             BufReader::new(&stream).read_line(&mut String::new())?;
             let welcome = json!({"welcome": {"component": "factory-executor", "version": "1.0.0",
-                "requires": ">=0.3.0 <2.0.0", "protocol": {"major": 23, "minor": 0},
+                "requires": ">=0.4.0 <2.0.0", "protocol": {"major": 23, "minor": 1},
                 "capabilities": []}});
             writeln!(stream, "{welcome}")
         };
@@ -854,14 +857,14 @@ fn a_program_of_another_version_is_told_with_that_version_and_nothing_else() {
     });
 
     let [engine, executor] = [
-        "engine: running, version 0.2.9\n",
+        "engine: running, version 0.3.0\n",
         "executor: running, version 1.0.0\n",
     ];
     assert_eq!(factory.ok(&["status"]), format!("{engine}{executor}"));
     assert_eq!(factory.ok(&["engine", "status"]), engine);
     assert_eq!(factory.ok(&["executor", "status"]), executor);
     let told = told_alone(
-        json!({"state": "running", "version": "0.2.9"}),
+        json!({"state": "running", "version": "0.3.0"}),
         json!({"state": "running", "version": "1.0.0", "stopped_by_owner": false,
             "sessions": null}),
     );
@@ -871,8 +874,10 @@ fn a_program_of_another_version_is_told_with_that_version_and_nothing_else() {
         factory.ok(&["executor", "status"]),
         "executor: running, version 1.0.0, stopped by the owner\n"
     );
-    let failed = factory.exits(1, &["pending", "--json"]);
-    assert!(failed.contains("protocol-incompatible"), "{failed}");
+    let told = format!(
+        "factory {VERSION} works with factory-engine >=0.4.0 <1.0.0 and not with 0.3.0; `factory engine stop --wait` stops it in another version too"
+    );
+    assert_refused(&factory, &["pending"], "protocol-incompatible", &told);
 
     factory.note("Nobody started them as services, so only a signal of the owner stops them.");
     contracts::end_stop_intent(&factory.path("state/factory")).unwrap();

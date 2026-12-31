@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{STORE_FORMAT, Sha256, Store, format_at, git, seen};
+use crate::{OLDER_FORMAT, STORE_FORMAT, Sha256, Store, format_at, git, seen};
 
 // the version of the form of the backup file
 const FORMAT: u32 = 1;
@@ -384,7 +384,7 @@ fn listing(manifest: &[u8], instance: &str) -> Result<BTreeMap<String, Member<'s
     let versions: Versions = serde_json::from_slice(manifest).map_err(unread)?;
     if versions.format > FORMAT || versions.store_format > STORE_FORMAT {
         return Err(Unfit::TooNew(format!(
-            "its format is {} and that of its store {}, and this one reads {FORMAT} and {STORE_FORMAT}: update the engine first",
+            "its format is {} and that of its store {}, and this one reads format {FORMAT} with a store of format {OLDER_FORMAT} or {STORE_FORMAT}: update the engine first",
             versions.format, versions.store_format
         )));
     }
@@ -798,13 +798,17 @@ mod tests {
         }
 
         // a newer manifest may hold anything but the two versions, and is told by them all the same
-        for (format, store) in [(2, 1), (1, 2)] {
+        for (format, store) in [(2, 1), (1, 3)] {
             let newer = format!("{{\"format\":{format},\"store_format\":{store}}}");
             let Unfit::TooNew(told) = unfit(&behind(newer.into_bytes(), &[bundle])) else {
                 panic!("format {format} and {store}");
             };
-            let start = format!("its format is {format} and that of its store {store}, ");
-            assert!(told.starts_with(&start), "{told}");
+            assert_eq!(
+                told,
+                format!(
+                    "its format is {format} and that of its store {store}, and this one reads format 1 with a store of format 1 or 2: update the engine first"
+                )
+            );
         }
 
         // a bundle of a store on whose log no engine starts
@@ -835,15 +839,17 @@ mod tests {
         let store = Store::open(&workspace).unwrap();
         let event = domain::Event::FactorySuspended;
         store.record(&[], &[], &[event], "suspend").unwrap();
-        // the record of a later engine
-        fs::write(workspace.join("format"), "2\n").unwrap();
-        git(
-            &workspace,
-            &["commit", "--quiet", "--all", "--message", "2"],
-        )
-        .unwrap();
+        // as if the engine before this one had made it, and a later one the record after this one's
+        let number = |format: &str, how: &[&str]| {
+            fs::write(workspace.join("format"), format).unwrap();
+            git(&workspace, &[&["commit", "--quiet", "--all"], how].concat()).unwrap();
+        };
+        number("1\n", &["--amend", "--no-edit"]);
+        let event = domain::Event::FactoryResumed;
+        store.record(&[], &[], &[event], "resume").unwrap();
+        number("3\n", &["--message", "3"]);
         // the empty record 0 holds none, and is the same in every format
-        for (record, format) in [(0, 1), (1, 1), (2, 2)] {
+        for (record, format) in [(0, 2), (1, 1), (2, 2), (3, 3)] {
             let file = root.join(format!("{record}.tar"));
             let backup = Backup {
                 path: &file,
@@ -866,8 +872,13 @@ mod tests {
             assert_eq!(manifest.store_format, format, "record {record}");
             let drafts = ["store", "settings"].map(|name| root.join(format!("{record}-{name}")));
             match unpack(&file, "main", &drafts[0], &drafts[1]) {
-                Ok(_) => assert_eq!(format, 1),
-                Err(Unfit::TooNew(_)) => assert_eq!(format, 2),
+                // it stays in the format of the backup until its first record
+                Ok(store) => {
+                    let held = store.read("format").unwrap();
+                    let number = (record > 0).then(|| format!("{format}\n").into_bytes());
+                    assert_eq!((held, format < 3), (number, true));
+                }
+                Err(Unfit::TooNew(_)) => assert_eq!(format, 3),
                 Err(unfit) => panic!("{unfit:?}"),
             }
         }

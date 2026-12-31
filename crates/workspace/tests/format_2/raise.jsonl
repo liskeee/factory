@@ -1,0 +1,1 @@
+{"record":191,"at":1767253520,"events":[{"event":"factory-suspended"},{"event":"command-received","identity":"0000000000000000000000000000003e","authority":"owner","command":"suspend","target":null,"precondition":"","digest":"3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b"}]}

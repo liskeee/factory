@@ -230,12 +230,14 @@ fn an_engine_that_cannot_come_up_is_told_within_seconds_and_in_words() {
         "The store is of a later format. The journal says so, with the command that the owner gives.",
     );
     let store = "data/factory/workspace";
-    factory.write(&format!("{store}/format"), "2\n");
+    factory.write(&format!("{store}/format"), "3\n");
     factory.git(store, &["add", "--all"]);
     factory.git(store, &["commit", "--quiet", "--message", "a record"]);
     let start = ["engine", "start"];
     assert_refused(&factory, &start, "engine-unreachable", &failed("engine"));
     let journal = fs::read_to_string(factory.path("factory-engine.log")).unwrap();
+    let later = "its format is 3, and this engine reads 1 and 2: ";
+    assert!(journal.contains(later), "{journal}");
     let end = format!("{}\n", aside(&factory, store, "old"));
     assert!(journal.ends_with(&end), "{journal}");
     let command = end.split('`').nth(1).unwrap();

@@ -261,7 +261,7 @@ fn each_socket_greets_the_component_it_expects_and_refuses_any_other_first_line_
         return;
     };
     let version = env!("CARGO_PKG_VERSION");
-    let requires = ">=0.3.0 <1.0.0";
+    let requires = ">=0.4.0 <1.0.0";
     for (socket, own, peer, contract, major) in [
         ("engine", "factory-engine", "factory", "client", 23),
         (
@@ -283,7 +283,7 @@ fn each_socket_greets_the_component_it_expects_and_refuses_any_other_first_line_
             "The socket {socket}: a right hello, and hellos of another component, version and form."
         ));
         let hello = json!({"component": peer, "version": version, "requires": requires,
-            "protocol": {"major": major, "min": 0, "max": 0}, "capabilities": []});
+            "protocol": {"major": major, "min": 1, "max": 1}, "capabilities": []});
         let answered = |field: &str, value: Value| {
             let mut hello = hello.clone();
             hello[field] = value;
@@ -293,14 +293,14 @@ fn each_socket_greets_the_component_it_expects_and_refuses_any_other_first_line_
             json!({"refused": {"code": code, "description": description,
                 "retry_safe": code != "foreign-peer", "problems": problems,
                 "component": own, "version": version,
-                "protocol": {"major": major, "min": 0, "max": 0}}})
+                "protocol": {"major": major, "min": 1, "max": 1}}})
         };
         let incompatible = |description| refused("protocol-incompatible", description, json!([]));
 
         assert_eq!(
             answered("capabilities", json!(["one it does not know"])),
             json!({"welcome": {"component": own, "version": version, "requires": requires,
-                "protocol": {"major": major, "minor": 0}, "capabilities": []}})
+                "protocol": {"major": major, "minor": 1}, "capabilities": []}})
         );
         assert_eq!(
             answered("component", json!("factory-ui")),
@@ -310,21 +310,28 @@ fn each_socket_greets_the_component_it_expects_and_refuses_any_other_first_line_
                 json!([])
             )
         );
-        let speaks = format!("{own} {version} speaks the {contract} contract {major}.0..{major}.0");
+        let speaks = format!("{own} {version} speaks the {contract} contract {major}.1..{major}.1");
         assert_eq!(
             answered("protocol", json!({"major": 900, "min": 0, "max": 1})),
             incompatible(format!("{speaks}, {peer} {version} asked for 900.0..900.1"))
         );
+        // the factory of stage 3, by its contract and by its package
         assert_eq!(
-            answered("version", json!("0.2.9")),
+            answered("protocol", json!({"major": major, "min": 0, "max": 0})),
             incompatible(format!(
-                "{own} {version} works with {peer} {requires} and not with 0.2.9"
+                "{speaks}, {peer} {version} asked for {major}.0..{major}.0"
             ))
         );
         assert_eq!(
-            answered("requires", json!(">=0.4.0 <1.0.0")),
+            answered("version", json!("0.3.0")),
             incompatible(format!(
-                "{peer} {version} works with {own} >=0.4.0 <1.0.0 and not with {version}"
+                "{own} {version} works with {peer} {requires} and not with 0.3.0"
+            ))
+        );
+        assert_eq!(
+            answered("requires", json!(">=0.5.0 <1.0.0")),
+            incompatible(format!(
+                "{peer} {version} works with {own} >=0.5.0 <1.0.0 and not with {version}"
             ))
         );
 

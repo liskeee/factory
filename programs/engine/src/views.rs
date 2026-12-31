@@ -819,7 +819,7 @@ mod tests {
     // leads to the next in a match, which does not compile while one that `domain` has is missing.
     #[test]
     fn the_document_holds_every_word_that_domain_gives_and_no_other() {
-        let document = include_str!("../../../crates/contracts/schemas/client/23.0.json");
+        let document = include_str!("../../../crates/contracts/schemas/client/23.1.json");
         let document: Value = serde_json::from_str(document).unwrap();
         let held = |list: &str, given: Vec<String>| {
             let words = document["definitions"][list]["enum"].as_array().unwrap();

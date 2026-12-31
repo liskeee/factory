@@ -18,11 +18,14 @@ pub use sha256::Sha256;
 
 const EVENTS_FILE: &str = "events.jsonl";
 const FORMAT_FILE: &str = "format";
-// The format of the store that this engine writes, and the only one it reads. Every change after which this engine, or
-// the one before it, would read a log otherwise raises it: a new or another event, field or value, a stricter parser,
-// another transition of the fold, and a stricter reading of a flow or of a harness configuration. The sample in
-// `tests/format_1` holds what this one reads, and what its fold makes of it.
-pub(crate) const STORE_FORMAT: u32 = 1;
+// The format of the store that this engine writes. Once it is on `main`, every change after which this engine, or the
+// one before it, would read a log otherwise raises it: a new or another event, field or value, a stricter parser,
+// another transition of the fold, and a stricter reading of a flow or of a harness configuration. The samples in
+// `tests/format_1` and `tests/format_2` hold what this one reads, and what its fold makes of it.
+pub(crate) const STORE_FORMAT: u32 = 2;
+// The one before it, which this engine reads too. The first record of this engine raises such a store, and the commit
+// before that record is the copy of the old form.
+pub(crate) const OLDER_FORMAT: u32 = 1;
 const LOCK_FILE: &str = "factory.lock";
 // the message of the commit that begins a store and holds no log
 const OPENING: &str = "record 0: open the store";
@@ -136,9 +139,12 @@ impl Store {
             .append(true)
             .open(self.root.join(EVENTS_FILE))?;
         let length = log.metadata()?.len();
+        let format = fs::read(self.root.join(FORMAT_FILE));
         if let Err(error) = self.write_record(&log, files, removed, events, message) {
             // the line of a refused record leaves the log also where git cannot put the tree back
             let _ = log.set_len(length);
+            // and so does the number of a raise
+            let _ = format.and_then(|format| self.write_format(&format));
             self.torn.set(true);
             let _ = self.put_back();
             return Err(error);
@@ -217,11 +223,10 @@ impl Store {
             }
             fs::write(target, content)?;
         }
-        // once, with the first record: on a full disk one written anew would stay cut, and no file be read until there
-        // is room
-        let format = self.root.join(FORMAT_FILE);
-        if !format.exists() {
-            fs::write(format, format!("{STORE_FORMAT}\n"))?;
+        // once, with the first record or the raise
+        let format = format!("{STORE_FORMAT}\n").into_bytes();
+        if !fs::read(self.root.join(FORMAT_FILE)).is_ok_and(|held| held == format) {
+            self.write_format(&format)?;
         }
         let record = self.records()?.last().map_or(0, |(record, ..)| *record) + 1;
         let at = SystemTime::now()
@@ -244,6 +249,14 @@ impl Store {
             unchanged.map_err(|_| error)
         })?;
         Ok(())
+    }
+
+    // Over the bytes that stand there: on a full disk a file written anew would stay cut, and no file be read until
+    // there is room.
+    fn write_format(&self, format: &[u8]) -> io::Result<()> {
+        let mut file = OpenOptions::new();
+        let file = file.create(true).write(true).truncate(false);
+        file.open(self.root.join(FORMAT_FILE))?.write_all(format)
     }
 
     // each event with the number and the time of its record
@@ -374,13 +387,13 @@ fn seen(root: &Path) -> io::Result<Option<State>> {
         _ => {
             // before the log, whose form it tells
             let format = format_at(root, "HEAD")?;
-            if format != Some(STORE_FORMAT) {
+            if !matches!(format, Some(OLDER_FORMAT | STORE_FORMAT)) {
                 return Err(io::Error::other(match format {
                     Some(format) => format!(
-                        "its format is {format}, and this engine reads {STORE_FORMAT}: update the engine, or restore a backup of format {STORE_FORMAT} with `factory restore <file>`"
+                        "its format is {format}, and this engine reads {OLDER_FORMAT} and {STORE_FORMAT}: update the engine, or restore a backup of format {OLDER_FORMAT} or {STORE_FORMAT} with `factory restore <file>`"
                     ),
                     None => format!(
-                        "it has no format version, so an early build or another program made it, and this engine reads format {STORE_FORMAT} alone"
+                        "it has no format version, so an early build or another program made it, and this engine reads formats {OLDER_FORMAT} and {STORE_FORMAT} alone"
                     ),
                 }));
             }
@@ -616,7 +629,7 @@ mod tests {
         path
     }
 
-    const UNNUMBERED: &str = "it has no format version, so an early build or another program made it, and this engine reads format 1 alone;";
+    const UNNUMBERED: &str = "it has no format version, so an early build or another program made it, and this engine reads formats 1 and 2 alone;";
 
     fn removed(id: u32) -> Event {
         Event::StandingAnswerRemoved { id }
@@ -1062,9 +1075,9 @@ mod tests {
             ("unnumbered", None, first.clone(), UNNUMBERED),
             (
                 "newer",
-                Some("2"),
+                Some("3"),
                 "a log of another form\n".into(),
-                "its format is 2, and this engine reads 1: update the engine, or restore a backup of format 1 with `factory restore <file>`;",
+                "its format is 3, and this engine reads 1 and 2: update the engine, or restore a backup of format 1 or 2 with `factory restore <file>`;",
             ),
             (
                 "word",
@@ -1193,8 +1206,109 @@ mod tests {
         assert_eq!(store.read_at(0, "format").unwrap(), None);
         for record in [1, 2] {
             let format = store.read_at(record, "format").unwrap();
-            assert_eq!(format.unwrap(), b"1\n", "record {record}");
+            assert_eq!(format.unwrap(), b"2\n", "record {record}");
         }
+        drop(store);
+        assert_eq!(numbers(&Store::open(&root).unwrap()), [1, 2]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // A store of format 1 with the record 1, as the engine before this one left it.
+    fn of_format_1(name: &str) -> PathBuf {
+        let root = temporary(name);
+        let store = Store::open(&root).unwrap();
+        store.record(&[], &[], &[removed(1)], "first").unwrap();
+        drop(store);
+        fs::write(root.join("format"), "1\n").unwrap();
+        let amend = ["commit", "--quiet", "--all", "--amend", "--no-edit"];
+        git(&root, &amend).unwrap();
+        root
+    }
+
+    #[test]
+    fn the_first_record_raises_a_store_of_format_1_and_no_opening_does() {
+        let root = of_format_1("raise");
+        let read = |name: &str| fs::read_to_string(root.join(name)).unwrap();
+        let first = git(&root, &["rev-parse", "HEAD"]).unwrap();
+        let log = read(EVENTS_FILE);
+        for _ in 0..2 {
+            drop(Store::open(&root).unwrap());
+            assert_eq!(git(&root, &["rev-parse", "HEAD"]).unwrap(), first);
+            assert_eq!(
+                (read("format"), read(EVENTS_FILE)),
+                ("1\n".into(), log.clone())
+            );
+        }
+
+        let store = Store::open(&root).unwrap();
+        let written = [2, 3].map(|id| {
+            store.record(&[], &[], &[removed(id)], "a record").unwrap();
+            assert_eq!(read("format"), "2\n");
+            let format = fs::metadata(root.join("format")).unwrap();
+            format.modified().unwrap()
+        });
+        assert_eq!(written[0], written[1], "the second record wrote it again");
+        assert!(read(EVENTS_FILE).starts_with(&log));
+        // the commit before the raise is the copy of the old form
+        assert_eq!(git(&root, &["rev-parse", "HEAD~2"]).unwrap(), first);
+        for (record, format) in [(1, b"1\n"), (2, b"2\n"), (3, b"2\n")] {
+            let held = store.read_at(record, "format").unwrap();
+            assert_eq!(held.unwrap(), format, "record {record}");
+        }
+        drop(store);
+        assert_eq!(numbers(&Store::open(&root).unwrap()), [1, 2, 3]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_raise_that_is_cut_off_leaves_a_store_of_format_1_which_the_next_record_raises() {
+        let root = of_format_1("raise-cut");
+        let format = || fs::read_to_string(root.join("format")).unwrap();
+        let stands = |store: &Store, after: &str| {
+            assert_eq!(numbers(store), [1], "{after}");
+            assert_eq!(format(), "1\n", "{after}");
+            assert_eq!(format_at(&root, "HEAD").unwrap(), Some(1), "{after}");
+        };
+        let store = Store::open(&root).unwrap();
+        // ext4 may give a file made anew the inode of the one before it
+        let place = || {
+            let file = fs::metadata(root.join("format")).unwrap();
+            (file.ino(), file.created().unwrap())
+        };
+        let before = place();
+        let refused = |after: &str| {
+            assert!(store.record(&[], &[], &[removed(2)], "raise").is_err());
+            stands(&store, after);
+            // on a full disk there is no room for another file in its place
+            assert_eq!(place(), before, "{after}: Git wrote it anew");
+        };
+        // Git holds the number of the record in its index as the commit is refused
+        hook(&root, "pre-commit", "exit 1");
+        refused("a refused commit");
+        // with no room for the index either, as in the test of the log below
+        let no_room = "[ $1 = 1 ] || { touch -d @0 format; kill -KILL $PPID; }";
+        hook(&root, "post-index-change", no_room);
+        refused("a disk with no room");
+        fs::remove_dir_all(root.join(".git/hooks")).unwrap();
+        // it dies as it holds the locks of the branch
+        let kill = "[ $1 != prepared ] || kill -KILL $PPID";
+        hook(&root, "reference-transaction", kill);
+        refused("a killed Git");
+        fs::remove_dir_all(root.join(".git/hooks")).unwrap();
+        drop(store);
+        stands(&Store::open(&root).unwrap(), "a start after them");
+
+        // what an engine leaves that is killed before the commit
+        fs::write(root.join("format"), "2\n").unwrap();
+        git(&root, &["add", "--all"]).unwrap();
+        let store = Store::open(&root).unwrap();
+        stands(&store, "a killed engine");
+        store.record(&[], &[], &[removed(2)], "raise").unwrap();
+        assert_eq!(format_at(&root, "HEAD").unwrap(), Some(2));
+        // a file cut before it is written loses its room to another program
+        fs::write(root.join("format"), "1\nrest").unwrap();
+        store.write_format(b"2\n").unwrap();
+        assert_eq!(format(), "2\nrest");
         drop(store);
         assert_eq!(numbers(&Store::open(&root).unwrap()), [1, 2]);
         fs::remove_dir_all(root).unwrap();
@@ -1769,7 +1883,11 @@ mod tests {
         let root = temporary("refused");
         let store = Store::open(&root).unwrap();
         store.record(&[], &[], &[removed(1)], "first").unwrap();
-        let place = || fs::metadata(root.join(EVENTS_FILE)).unwrap().ino();
+        // ext4 may give a file made anew the inode of the one before it
+        let place = || {
+            let file = fs::metadata(root.join(EVENTS_FILE)).unwrap();
+            (file.ino(), file.created().unwrap())
+        };
         let before = place();
         // the index of Git holds the line as the commit is refused
         hook(&root, "pre-commit", "exit 1");

@@ -5,7 +5,7 @@ use crate::messages::Asked;
 // The opening of a connection, a failure and a commit have one form in both contracts, but for the `refuses_work` of the
 // Machine contract, which a welcome of the client contract leaves out. So their types serve both.
 typify::import_types!(
-    schema = "schemas/machine/20.0.json",
+    schema = "schemas/machine/20.1.json",
     derives = [PartialEq, Eq],
     patch = { SessionUsage = { derives = [Default] } },
     replace = {

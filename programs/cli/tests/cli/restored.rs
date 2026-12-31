@@ -8,7 +8,7 @@ use crate::executor::{
     COMMITTED, ONE_PULL_REQUEST, PASSED, program, scene_of, set_up, show_work_until, wait_for_file,
 };
 use crate::session_limit;
-use crate::store::{ENGINE_CHANNEL, STORE, at_next, signal};
+use crate::store::{ENGINE_CHANNEL, STORE, at_next, of_format_1, signal};
 use crate::support::{Factory, identified, read};
 
 const COPY: &str = "data/copy";
@@ -162,6 +162,8 @@ cd "$(repository api)"
     assert!(file("quick", &["--wait"]).contains(consent));
     factory.kill("factory-engine");
     factory.kill("factory-executor");
+    // the backup is one of the engine before this one
+    of_format_1(&factory, COPY);
     let marker = r#"{"at":1798005300,"file":"/backups/factory.tar"}"#;
     restore(&factory, marker);
     // a request that was on its way as the engine was killed is written down by then
@@ -231,6 +233,13 @@ cd "$(repository api)"
     factory.kill("factory-engine");
     factory.start_again("factory-engine");
     assert_eq!(log(&factory), before);
+    let raises = ["log", "--format=%s", "--", "format"];
+    let raises = factory.git(STORE, &raises);
+    let raise = raises.lines().next().unwrap();
+    assert!(
+        raise.ends_with(": the store was restored from a backup"),
+        "{raises}"
+    );
     let [restored] = &restores(&factory)[..] else {
         panic!("not one restore in the log");
     };
@@ -305,6 +314,7 @@ fn an_engine_killed_before_it_removed_the_marker_records_the_restore_once() {
     factory.ok(&filing);
     back_up(&factory);
     factory.kill("factory-engine");
+    of_format_1(&factory, COPY);
     restore(&factory, r#"{"at":1798005300,"file":"/backups/1.tar"}"#);
 
     factory.note("The engine is killed once the restore is recorded, and starts again.");

@@ -859,7 +859,7 @@ mod tests {
     }
 
     fn engine() -> Hello {
-        program("factory-engine", "0.3.1")
+        program("factory-engine", "0.4.1")
     }
 
     // why no connection to an engine opens, within a limit that the test does not notice
@@ -1066,7 +1066,7 @@ mod tests {
         for (major, min, max) in [(23, 5, 6), (24, 3, 4)] {
             let (asking, answering) = speaking(major, min, max);
             let told = format!(
-                "factory-engine 0.3.1 speaks the client contract {major}.{min}..{major}.{max}, factory 0.4.2 asked for 23.3..23.4"
+                "factory-engine 0.4.1 speaks the client contract {major}.{min}..{major}.{max}, factory 0.4.2 asked for 23.3..23.4"
             );
             assert_eq!(
                 asking.unwrap_err(),
@@ -1081,8 +1081,8 @@ mod tests {
     fn an_executor_that_takes_no_new_work_says_so_in_its_welcome_and_is_there_for_the_rest() {
         let (root, channel) = place("channel-work");
         let listener = bind_private(&channel).unwrap();
-        let own = MACHINE.hello("factory-executor", "0.3.1");
-        let engine = MACHINE.hello("factory-engine", "0.3.1");
+        let own = MACHINE.hello("factory-executor", "0.4.1");
+        let engine = MACHINE.hello("factory-engine", "0.4.1");
         let opened = |refuses: Option<&str>, for_work: bool| {
             thread::scope(|scope| {
                 scope.spawn(|| {
@@ -1118,13 +1118,13 @@ mod tests {
         let mut own = engine();
         own.requires = ">=0.5.0 <1.0.0".into();
         let (asking, answering) = opened(&listener, &channel, &own);
-        let told = "factory-engine 0.3.1 works with factory >=0.5.0 <1.0.0 and not with 0.4.2";
+        let told = "factory-engine 0.4.1 works with factory >=0.5.0 <1.0.0 and not with 0.4.2";
         let refused = failed("protocol-incompatible", true, told.into());
         assert_eq!(asking.unwrap_err(), refused);
         assert!(answering.is_none());
 
         // the asking end refuses what an answering one takes, by its welcome
-        let own = program("factory-executor\n", "0.3.1");
+        let own = program("factory-executor\n", "0.4.1");
         let (asking, answering) = opened(&listener, &channel, &own);
         let told = "the peer on the local channel is factory-executor\\u{a} and not factory-engine";
         assert_eq!(asking.unwrap_err(), foreign(told.into()));
@@ -1143,11 +1143,11 @@ mod tests {
             })
         };
         for (component, requires, told) in [
-            ("factory-engine", ">=0.5.0 <1.0.0", Some("0.3.1\\u{a}")),
-            ("factory-engine", ">=0.3.0 <1.0.0", Some("0.3.1\\u{a}")),
+            ("factory-engine", ">=0.5.0 <1.0.0", Some("0.4.1\\u{a}")),
+            ("factory-engine", ">=0.3.0 <1.0.0", Some("0.4.1\\u{a}")),
             ("factory-executor", ">=0.3.0 <1.0.0", None),
         ] {
-            assert_eq!(version(component, "0.3.1\n", requires).as_deref(), told);
+            assert_eq!(version(component, "0.4.1\n", requires).as_deref(), told);
         }
         fs::remove_dir_all(root).unwrap();
     }
@@ -1163,7 +1163,7 @@ mod tests {
                 "invalid-order",
             ),
         ] {
-            let own = contract.hello(component, "0.3.1");
+            let own = contract.hello(component, "0.4.1");
             let mut line = Vec::new();
             write_message(&mut line, &contract.hello(peer, "0.4.2")).unwrap();
             // whether a connection opens, and all that the peer reads until its end
@@ -1640,14 +1640,14 @@ mod tests {
         let served = format!("the engine at {}", channel.display());
         let asked = "factory 0.4.2 asked for 23.3..23.4";
         let incompatible = |told: String| Err(failed("protocol-incompatible", true, told));
-        let any = ">=0.3.0 <1.0.0";
-        assert_eq!(greeted(&welcome("0.3.1", any, 23, 4)), Ok(()));
+        let any = ">=0.4.0 <1.0.0";
+        assert_eq!(greeted(&welcome("0.4.1", any, 23, 4)), Ok(()));
         assert_eq!(
-            greeted(&welcome("0.3.1", any, 23, 5)),
+            greeted(&welcome("0.4.1", any, 23, 5)),
             incompatible(format!("{served} chose the client contract 23.5, {asked}"))
         );
         assert_eq!(
-            greeted(&welcome("0.3.1", any, 24, 4)),
+            greeted(&welcome("0.4.1", any, 24, 4)),
             incompatible(format!("{served} chose the client contract 24.4, {asked}"))
         );
         assert_eq!(
@@ -1657,29 +1657,29 @@ mod tests {
             ))
         );
         assert_eq!(
-            greeted(&welcome("0.3.1", ">=0.3.0 <0.4.0", 23, 4)),
+            greeted(&welcome("0.4.1", ">=0.3.0 <0.4.0", 23, 4)),
             incompatible(
-                "factory-engine 0.3.1 works with factory >=0.3.0 <0.4.0 and not with 0.4.2".into()
+                "factory-engine 0.4.1 works with factory >=0.3.0 <0.4.0 and not with 0.4.2".into()
             )
         );
 
         // what the peer made up is told with no control character in it
         assert_eq!(
-            greeted(&welcome(r"0.3.1\u001b[2J", any, 23, 4)),
+            greeted(&welcome(r"0.4.1\u001b[2J", any, 23, 4)),
             incompatible(format!(
-                r"factory 0.4.2 works with factory-engine {any} and not with 0.3.1\u{{1b}}[2J"
+                r"factory 0.4.2 works with factory-engine {any} and not with 0.4.1\u{{1b}}[2J"
             ))
         );
         assert_eq!(
-            greeted(&welcome("0.3.1", r">=0.3.0\u001b[2J", 23, 4)),
+            greeted(&welcome("0.4.1", r">=0.3.0\u001b[2J", 23, 4)),
             incompatible(
-                r"factory-engine 0.3.1 works with factory >=0.3.0\u{1b}[2J and not with 0.4.2"
+                r"factory-engine 0.4.1 works with factory >=0.3.0\u{1b}[2J and not with 0.4.2"
                     .into()
             )
         );
 
         // a refusal comes to the caller as it was told, with its faults
-        let refused = r#"{"refused":{"code":"protocol-incompatible","description":"no","retry_safe":true,"problems":[{"code":"unknown-field","field":"new","description":"the field is not known"}],"component":"factory-engine","version":"0.3.1","protocol":{"major":23,"min":3,"max":4}}}"#;
+        let refused = r#"{"refused":{"code":"protocol-incompatible","description":"no","retry_safe":true,"problems":[{"code":"unknown-field","field":"new","description":"the field is not known"}],"component":"factory-engine","version":"0.4.1","protocol":{"major":23,"min":3,"max":4}}}"#;
         assert_eq!(
             greeted(refused),
             Err(Failure {

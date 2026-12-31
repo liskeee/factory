@@ -1336,21 +1336,30 @@ mod tests {
     #[test]
     fn an_executor_of_another_component_or_version_gets_no_order_and_the_reason_names_it() {
         let right = || MACHINE.hello("factory-executor", VERSION);
-        let (mut major, mut package, mut component) = (right(), right(), right());
+        let (mut major, mut minor, mut package, mut component) =
+            (right(), right(), right(), right());
         major.protocol.major = 21;
-        package.version = "0.2.9".into();
+        // the contract of the factory before this one, and below its package
+        (minor.protocol.min, minor.protocol.max) = (0, 0);
+        package.version = "0.3.0".into();
         component.component = "factory-ui".into();
         for (own, told) in [
             (
                 major,
                 format!(
-                    "factory-executor {VERSION} speaks the machine contract 21.0..21.0, factory-engine {VERSION} asked for 20.0..20.0"
+                    "factory-executor {VERSION} speaks the machine contract 21.1..21.1, factory-engine {VERSION} asked for 20.1..20.1"
+                ),
+            ),
+            (
+                minor,
+                format!(
+                    "factory-executor {VERSION} speaks the machine contract 20.0..20.0, factory-engine {VERSION} asked for 20.1..20.1"
                 ),
             ),
             (
                 package,
                 format!(
-                    "factory-engine {VERSION} works with factory-executor >=0.3.0 <1.0.0 and not with 0.2.9"
+                    "factory-engine {VERSION} works with factory-executor >=0.4.0 <1.0.0 and not with 0.3.0"
                 ),
             ),
             (

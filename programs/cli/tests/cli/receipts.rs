@@ -445,12 +445,15 @@ fn each_command_that_changes_the_store_needs_an_identity_and_a_time_and_no_other
     let hello = CLIENT.hello("factory", env!("CARGO_PKG_VERSION"));
     let hello = serde_json::to_string(&hello).unwrap();
     let time = "2026-12-01T10:15:00Z";
-    let examples = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../crates/contracts/examples/client/23.0/valid"
-    );
+    let major = CLIENT.protocol.major;
+    // a minor without a new request has none of them
+    let examples = (0..=CLIENT.protocol.max).filter_map(|minor| {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let examples = "../../crates/contracts/examples/client";
+        fs::read_dir(format!("{root}/{examples}/{major}.{minor}/valid")).ok()
+    });
     let mut met = Vec::new();
-    for file in fs::read_dir(examples).unwrap() {
+    for file in examples.flatten() {
         let file = file.unwrap().path();
         let name = file.file_name().unwrap().to_str().unwrap();
         if !name.starts_with("Request.") {

@@ -1,0 +1,758 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "machine contract 20.1",
+  "definitions": {
+    "ProtocolRange": {
+      "description": "the versions of the contract that the side that asks speaks",
+      "type": "object",
+      "properties": {
+        "major": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 },
+        "min": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 },
+        "max": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 }
+      },
+      "required": ["major", "min", "max"],
+      "additionalProperties": false
+    },
+    "Hello": {
+      "description": "the first line of a connection, from the side that opened it",
+      "type": "object",
+      "properties": {
+        "component": { "type": "string" },
+        "version": { "type": "string" },
+        "requires": {
+          "description": "the package versions of its peer that it works with, such as `>=0.3.0 <1.0.0`",
+          "type": "string"
+        },
+        "protocol": { "$ref": "#/definitions/ProtocolRange" },
+        "capabilities": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["component", "version", "requires", "protocol", "capabilities"],
+      "additionalProperties": false
+    },
+    "SelectedVersion": {
+      "type": "object",
+      "properties": {
+        "major": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 },
+        "minor": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 }
+      },
+      "required": ["major", "minor"]
+    },
+    "Welcome": {
+      "type": "object",
+      "properties": {
+        "component": { "type": "string" },
+        "version": { "type": "string" },
+        "requires": {
+          "description": "the package versions of its peer that it works with, such as `>=0.3.0 <1.0.0`",
+          "type": "string"
+        },
+        "protocol": { "$ref": "#/definitions/SelectedVersion" },
+        "capabilities": { "type": "array", "items": { "type": "string" } },
+        "refuses_work": {
+          "description": "the code for which the executor takes no new work, `executor-draining` or `executor-stopped`; absent where it takes work",
+          "type": ["string", "null"]
+        }
+      },
+      "required": ["component", "version", "requires", "protocol", "capabilities"]
+    },
+    "SpokenRange": {
+      "description": "the versions of the contract that the side that refuses speaks",
+      "type": "object",
+      "properties": {
+        "major": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 },
+        "min": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 },
+        "max": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 }
+      },
+      "required": ["major", "min", "max"]
+    },
+    "FieldProblem": {
+      "type": "object",
+      "properties": {
+        "code": { "type": "string" },
+        "field": { "type": ["string", "null"] },
+        "description": { "type": "string" }
+      },
+      "required": ["code", "description"]
+    },
+    "ConnectionRefusal": {
+      "description": "a failure, and beside it the component that refuses with its version and what it speaks",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string" },
+        "description": { "type": "string" },
+        "retry_safe": { "type": "boolean" },
+        "problems": { "type": "array", "items": { "$ref": "#/definitions/FieldProblem" } },
+        "component": { "type": "string" },
+        "version": { "type": "string" },
+        "protocol": { "$ref": "#/definitions/SpokenRange" }
+      },
+      "required": [
+        "code",
+        "description",
+        "retry_safe",
+        "problems",
+        "component",
+        "version",
+        "protocol"
+      ]
+    },
+    "Greeting": {
+      "description": "the answer to the hello",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": { "welcome": { "$ref": "#/definitions/Welcome" } },
+          "required": ["welcome"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": { "refused": { "$ref": "#/definitions/ConnectionRefusal" } },
+          "required": ["refused"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "SentFile": {
+      "description": "a file that an order carries: one of the work folder by its path in it, or one of a skill by its path among the skills",
+      "type": "object",
+      "properties": {
+        "path": { "type": "string" },
+        "bytes": {
+          "description": "the length of the content, which follows the order on a line of its own",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": ["path", "bytes"],
+      "additionalProperties": false
+    },
+    "SentContent": {
+      "description": "The line after an order that carries the content of one file. There is one for each, in the alphabet of the names of the lists and in the order of each list.",
+      "type": "object",
+      "properties": { "content": { "$ref": "#/definitions/Bytes" } },
+      "required": ["content"],
+      "additionalProperties": false
+    },
+    "RepositoryToPrepare": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "address": { "type": "string" },
+        "base": {
+          "description": "the base branch whose head is asked for; absent once the work has its start commit",
+          "type": ["string", "null"]
+        }
+      },
+      "required": ["name", "address"],
+      "additionalProperties": false
+    },
+    "PrepareWork": {
+      "description": "before every session: the checks of its harness and of the machine, and the refresh of the mirrors of the work",
+      "type": "object",
+      "properties": {
+        "order": { "type": "string", "const": "prepare-work" },
+        "work": { "type": "string" },
+        "filed_at": {
+          "description": "as in the order of a session",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "harness": { "type": "string" },
+        "configuration": {
+          "description": "as in the order of the session",
+          "type": ["string", "null"]
+        },
+        "repositories": { "type": "array", "items": { "$ref": "#/definitions/RepositoryToPrepare" } },
+        "toolchains": { "type": "array", "items": { "type": "string" } },
+        "host_tools": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["order", "work", "filed_at", "harness", "repositories", "toolchains", "host_tools"],
+      "additionalProperties": false
+    },
+    "SessionStart": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": { "start": { "type": "string", "const": "first" } },
+          "required": ["start"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "start": { "type": "string", "const": "fresh" },
+            "interrupted": {
+              "description": "why the session before it did not finish",
+              "type": "string"
+            }
+          },
+          "required": ["start", "interrupted"],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "RepositoryAtStep": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "writable": { "type": "boolean" },
+        "address": {
+          "description": "`github:<owner>/<repository>`, which names the mirror on the machine",
+          "type": "string"
+        },
+        "start": {
+          "description": "the start commit of the work in the repository",
+          "type": "string"
+        },
+        "commit": {
+          "description": "the commit recorded at the last handover",
+          "type": ["string", "null"]
+        }
+      },
+      "required": ["name", "writable", "address", "start"],
+      "additionalProperties": false
+    },
+    "RunSession": {
+      "type": "object",
+      "properties": {
+        "order": { "type": "string", "const": "run-session" },
+        "work": { "type": "string" },
+        "filed_at": {
+          "description": "The time the work was filed in seconds since the Unix epoch. Every store counts its works from w1, so the machine may hold the files of another work with the same number.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "step": { "type": "string" },
+        "visit": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 },
+        "sessions": {
+          "description": "The time of each start of a session of the work in seconds since the Unix epoch, this one last. After a restore the machine may hold what a session left that the store does not know.",
+          "type": "array",
+          "items": { "type": "integer", "format": "uint64", "minimum": 0, "maximum": 18446744073709551615 }
+        },
+        "harness": { "type": "string" },
+        "configuration": {
+          "description": "the text of a configuration the owner added; absent for a harness built into the factory",
+          "type": ["string", "null"]
+        },
+        "model": {
+          "description": "what the class of the step means on the harness, as the engine resolved it; absent: the default of the harness",
+          "type": ["string", "null"]
+        },
+        "effort": { "type": ["string", "null"] },
+        "note": { "type": ["string", "null"] },
+        "skill": { "type": ["string", "null"] },
+        "skills": { "type": "array", "items": { "$ref": "#/definitions/SentFile" } },
+        "request": { "type": "string" },
+        "start": { "$ref": "#/definitions/SessionStart" },
+        "branch": {
+          "description": "the work branch, `factory/<instance>/<work>`, which the engine forms and the executor never does",
+          "type": "string"
+        },
+        "toolchains": {
+          "description": "the toolchains of the work, in the order of PATH",
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "reason": {
+          "description": "why the visit of the step began",
+          "type": ["string", "null"]
+        },
+        "answered": {
+          "description": "each question of the visit with its answer, in order",
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "repositories": { "type": "array", "items": { "$ref": "#/definitions/RepositoryAtStep" } },
+        "folder": { "type": "array", "items": { "$ref": "#/definitions/SentFile" } },
+        "standing_answers": { "type": "string" },
+        "instructions": { "type": "array", "items": { "$ref": "#/definitions/SentFile" } },
+        "earlier": { "type": "array", "items": { "$ref": "#/definitions/SentFile" } }
+      },
+      "required": [
+        "order",
+        "work",
+        "filed_at",
+        "step",
+        "visit",
+        "sessions",
+        "harness",
+        "skills",
+        "request",
+        "start",
+        "branch",
+        "toolchains",
+        "answered",
+        "repositories",
+        "folder",
+        "standing_answers",
+        "instructions",
+        "earlier"
+      ],
+      "additionalProperties": false
+    },
+    "PushBranch": {
+      "type": "object",
+      "properties": {
+        "order": { "type": "string", "const": "push-branch" },
+        "work": { "type": "string" },
+        "filed_at": {
+          "description": "as in the order of a session",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "repository": { "type": "string" },
+        "commit": { "type": "string" },
+        "slug": { "type": "string" },
+        "branch": { "type": "string" }
+      },
+      "required": ["order", "work", "filed_at", "repository", "commit", "slug", "branch"],
+      "additionalProperties": false
+    },
+    "EndWork": {
+      "type": "object",
+      "properties": {
+        "order": { "type": "string", "const": "end-work" },
+        "work": { "type": "string" },
+        "filed_at": {
+          "description": "as in the order of a session",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": ["order", "work", "filed_at"],
+      "additionalProperties": false
+    },
+    "ReadUnfinished": {
+      "description": "the files of steps an unfinished step left in the work folder on the executor; answered at once, also while a session runs",
+      "type": "object",
+      "properties": {
+        "order": { "type": "string", "const": "read-unfinished" },
+        "work": { "type": "string" },
+        "filed_at": {
+          "description": "as in the order of a session",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "sessions": {
+          "description": "as in the order of a session: files that another session left are not those of the unfinished step",
+          "type": "array",
+          "items": { "type": "integer", "format": "uint64", "minimum": 0, "maximum": 18446744073709551615 }
+        },
+        "path": {
+          "description": "the one file whose content is asked for",
+          "type": ["string", "null"]
+        }
+      },
+      "required": ["order", "work", "filed_at", "sessions"],
+      "additionalProperties": false
+    },
+    "ListWorks": {
+      "description": "what the executor holds of each work, also of one that the store of the engine does not know; it only reads, and is answered at once",
+      "type": "object",
+      "properties": { "order": { "type": "string", "const": "list-works" } },
+      "required": ["order"],
+      "additionalProperties": false
+    },
+    "Order": {
+      "description": "a definition for each kind, so that each is one value of its own type",
+      "oneOf": [
+        { "$ref": "#/definitions/PrepareWork" },
+        { "$ref": "#/definitions/RunSession" },
+        { "$ref": "#/definitions/PushBranch" },
+        { "$ref": "#/definitions/EndWork" },
+        { "$ref": "#/definitions/ReadUnfinished" },
+        { "$ref": "#/definitions/ListWorks" }
+      ]
+    },
+    "Failure": {
+      "type": "object",
+      "properties": {
+        "code": { "type": "string" },
+        "description": { "type": "string" },
+        "retry_safe": { "type": "boolean" },
+        "problems": { "type": "array", "items": { "$ref": "#/definitions/FieldProblem" } }
+      },
+      "required": ["code", "description", "retry_safe", "problems"]
+    },
+    "Bytes": {
+      "description": "base64 text in the standard alphabet with padding",
+      "type": "string"
+    },
+    "ReportedFile": {
+      "description": "a file of a report, by its path in the work folder",
+      "type": "object",
+      "properties": {
+        "path": { "type": "string" },
+        "bytes": {
+          "description": "the length of the content, which follows the report on a line of its own",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": ["path", "bytes"]
+    },
+    "ReportedContent": {
+      "description": "The line after a report that carries the content of one file. There is one for each, in the order of the files in the text of the report.",
+      "type": "object",
+      "properties": { "content": { "$ref": "#/definitions/Bytes" } },
+      "required": ["content"]
+    },
+    "RepositoryCommit": {
+      "type": "object",
+      "properties": {
+        "repository": { "type": "string" },
+        "commit": { "type": "string" }
+      },
+      "required": ["repository", "commit"]
+    },
+    "MachineStop": {
+      "description": "a cause on the machine of the executor that stops the work for the owner",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": { "stop": { "type": "string", "const": "no-commit-identity" } },
+          "required": ["stop"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "stop": { "type": "string", "const": "toolchain-install-failed" },
+            "toolchain": { "type": "string" },
+            "cause": { "type": "string" }
+          },
+          "required": ["stop", "toolchain", "cause"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "stop": { "type": "string", "const": "host-tool-missing" },
+            "tool": { "type": "string" }
+          },
+          "required": ["stop", "tool"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "stop": { "type": "string", "const": "hosting-refused" },
+            "cause": { "type": "string" }
+          },
+          "required": ["stop", "cause"]
+        }
+      ]
+    },
+    "PrepareReport": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "prepare": { "type": "string", "const": "prepared" },
+            "heads": {
+              "description": "the head of each base branch that the order names, in its refreshed mirror",
+              "type": "array",
+              "items": { "$ref": "#/definitions/RepositoryCommit" }
+            }
+          },
+          "required": ["prepare", "heads"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "prepare": { "type": "string", "const": "stopped" },
+            "stop": { "$ref": "#/definitions/MachineStop" }
+          },
+          "required": ["prepare", "stop"]
+        },
+        {
+          "description": "a refresh that failed for a transient cause, ordered again after an interval",
+          "type": "object",
+          "properties": {
+            "prepare": { "type": "string", "const": "failed" },
+            "reason": { "type": "string" }
+          },
+          "required": ["prepare", "reason"]
+        },
+        {
+          "description": "the login of the harness is not there to start a session on, so the harness is held",
+          "type": "object",
+          "properties": {
+            "prepare": { "type": "string", "const": "held" },
+            "reason": { "type": "string" }
+          },
+          "required": ["prepare", "reason"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "prepare": { "type": "string", "const": "refused" },
+            "failure": { "$ref": "#/definitions/Failure" }
+          },
+          "required": ["prepare", "failure"]
+        }
+      ]
+    },
+    "LimitWindow": {
+      "type": "object",
+      "properties": {
+        "window": { "type": "string" },
+        "used_percent": { "type": "integer", "format": "uint32", "minimum": 0, "maximum": 4294967295 },
+        "resets_at": {
+          "description": "in seconds since the Unix epoch",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": ["window", "used_percent", "resets_at"]
+    },
+    "SessionUsage": {
+      "type": "object",
+      "properties": {
+        "tokens": {
+          "type": ["integer", "null"],
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "context_at_start": {
+          "description": "the input tokens of the first model call of the main conversation, cache included",
+          "type": ["integer", "null"],
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "model": { "type": ["string", "null"] },
+        "harness_version": { "type": ["string", "null"] },
+        "seconds": { "type": "integer", "format": "uint64", "minimum": 0, "maximum": 18446744073709551615 },
+        "limits": { "type": "array", "items": { "$ref": "#/definitions/LimitWindow" } }
+      },
+      "required": ["seconds", "limits"]
+    },
+    "SessionCause": {
+      "description": "why a harness cut its session, where the work waits for the harness and the step uses no fresh start",
+      "oneOf": [
+        {
+          "description": "its limit is spent",
+          "type": "object",
+          "properties": {
+            "cause": { "type": "string", "const": "limit" },
+            "resets_at": {
+              "description": "in seconds since the Unix epoch, where the harness gave it",
+              "type": ["integer", "null"],
+              "format": "uint64",
+              "minimum": 0,
+              "maximum": 18446744073709551615
+            }
+          },
+          "required": ["cause"]
+        },
+        {
+          "description": "it has no working login on this machine",
+          "type": "object",
+          "properties": { "cause": { "type": "string", "const": "login" } },
+          "required": ["cause"]
+        }
+      ]
+    },
+    "SessionReport": {
+      "description": "what the executor writes after the order of a session: any number of `progress`, then one of the others",
+      "oneOf": [
+        {
+          "description": "the running total of tokens",
+          "type": "object",
+          "properties": {
+            "session": { "type": "string", "const": "progress" },
+            "tokens": { "type": "integer", "format": "uint64", "minimum": 0, "maximum": 18446744073709551615 }
+          },
+          "required": ["session", "tokens"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "session": { "type": "string", "const": "handed-over" },
+            "result": { "$ref": "#/definitions/Bytes" },
+            "files": { "type": "array", "items": { "$ref": "#/definitions/ReportedFile" } },
+            "removed": {
+              "description": "the files of steps the order carried that the session deleted",
+              "type": "array",
+              "items": { "type": "string" }
+            },
+            "commits": { "type": "array", "items": { "$ref": "#/definitions/RepositoryCommit" } },
+            "usage": { "$ref": "#/definitions/SessionUsage" }
+          },
+          "required": ["session", "result", "files", "removed", "commits", "usage"]
+        },
+        {
+          "description": "A harness killed from outside the factory has no `known` reason: `reason` is then the name of the signal and the end of the harness's log, where it has one.",
+          "type": "object",
+          "properties": {
+            "session": { "type": "string", "const": "unfinished" },
+            "reason": { "type": "string" },
+            "known": { "type": "boolean" },
+            "cause": { "oneOf": [{ "$ref": "#/definitions/SessionCause" }, { "type": "null" }] },
+            "usage": { "$ref": "#/definitions/SessionUsage" }
+          },
+          "required": ["session", "reason", "known", "usage"]
+        },
+        {
+          "description": "a call of the question tool the adapter cannot read: the work stops for the owner",
+          "type": "object",
+          "properties": {
+            "session": { "type": "string", "const": "unreadable-question" },
+            "problem": { "type": "string" },
+            "usage": { "$ref": "#/definitions/SessionUsage" }
+          },
+          "required": ["session", "problem", "usage"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "session": { "type": "string", "const": "refused" },
+            "failure": { "$ref": "#/definitions/Failure" }
+          },
+          "required": ["session", "failure"]
+        }
+      ]
+    },
+    "PushReport": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": { "push": { "type": "string", "const": "pushed" } },
+          "required": ["push"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "push": { "type": "string", "const": "rejected" },
+            "reason": { "type": "string" }
+          },
+          "required": ["push", "reason"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "push": { "type": "string", "const": "failed" },
+            "reason": { "type": "string" }
+          },
+          "required": ["push", "reason"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "push": { "type": "string", "const": "refused" },
+            "failure": { "$ref": "#/definitions/Failure" }
+          },
+          "required": ["push", "failure"]
+        }
+      ]
+    },
+    "EndRemoved": {
+      "type": "object",
+      "properties": { "end": { "type": "string", "const": "removed" } },
+      "required": ["end"]
+    },
+    "EndRefused": {
+      "type": "object",
+      "properties": {
+        "end": { "type": "string", "const": "refused" },
+        "failure": { "$ref": "#/definitions/Failure" }
+      },
+      "required": ["end", "failure"]
+    },
+    "EndReport": {
+      "description": "a definition for each kind: written out here, the type of `removed` would refuse a field `failure`, which it has to ignore",
+      "oneOf": [{ "$ref": "#/definitions/EndRemoved" }, { "$ref": "#/definitions/EndRefused" }]
+    },
+    "AskedFile": {
+      "description": "the one file that the order asked for, whose content stays in the message",
+      "type": "object",
+      "properties": {
+        "path": { "type": "string" },
+        "content": { "$ref": "#/definitions/Bytes" }
+      },
+      "required": ["path", "content"]
+    },
+    "UnfinishedReport": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "unfinished": { "type": "string", "const": "found" },
+            "files": { "type": "array", "items": { "type": "string" } },
+            "asked": {
+              "description": "the file of the order, absent where the folder does not hold it",
+              "oneOf": [{ "$ref": "#/definitions/AskedFile" }, { "type": "null" }]
+            }
+          },
+          "required": ["unfinished", "files"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "unfinished": { "type": "string", "const": "refused" },
+            "failure": { "$ref": "#/definitions/Failure" }
+          },
+          "required": ["unfinished", "failure"]
+        }
+      ]
+    },
+    "HeldWork": {
+      "description": "a directory that the executor keeps under the name of a work; one that it set aside is none",
+      "type": "object",
+      "properties": {
+        "work": { "type": "string" },
+        "filed_at": {
+          "description": "the time of the filing that made the directory, absent where nothing there tells it",
+          "type": ["integer", "null"],
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "started": {
+          "description": "the time of the last start of a session there, absent where none started or nothing there tells it",
+          "type": ["integer", "null"],
+          "format": "uint64",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      },
+      "required": ["work"]
+    },
+    "HeldReport": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "held": { "type": "string", "const": "listed" },
+            "works": { "type": "array", "items": { "$ref": "#/definitions/HeldWork" } }
+          },
+          "required": ["held", "works"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "held": { "type": "string", "const": "refused" },
+            "failure": { "$ref": "#/definitions/Failure" }
+          },
+          "required": ["held", "failure"]
+        }
+      ]
+    }
+  }
+}
