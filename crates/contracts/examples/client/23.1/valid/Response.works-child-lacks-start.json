@@ -1,0 +1,1 @@
+{"ok": {"reply": "works", "works": [{"work": "w1", "project": "bookshop", "flow": "split", "harness": "claude-code", "status": {"state": "stopped", "step": "Split", "stop": "child-lacks-start", "reason": "the commit of child work w3 does not contain the commit it started from", "commands": ["back", "end"]}}]}}

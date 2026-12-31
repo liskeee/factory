@@ -205,6 +205,7 @@ fn dispatch(shared: &Arc<Shared>, machine: &Arc<impl Machine + 'static>) {
         while let Some(task) = core.next_task() {
             let work = match &task {
                 Task::Step(request) => &request.work,
+                Task::Collect(collection) => &collection.work,
                 Task::CleanUp { work, .. } | Task::RemoveFiles { work, .. } => work,
             }
             .clone();
@@ -250,6 +251,12 @@ fn carry_out(shared: &Shared, machine: &impl Machine, task: Task) {
             }))
             .unwrap_or_else(|death| Err(format!("the thread of the step died: {}", said(death))));
             lock(&shared.core).finish(&request, end);
+        }
+        Task::Collect(collection) => {
+            let bring = || machine.bring_commits(&collection);
+            let contained = catch_unwind(AssertUnwindSafe(bring))
+                .unwrap_or_else(|death| Err(format!("its thread died: {}", said(death))));
+            lock(&shared.core).collected(&collection, contained);
         }
         Task::CleanUp {
             work,

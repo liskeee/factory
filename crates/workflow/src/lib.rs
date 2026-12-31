@@ -106,6 +106,17 @@ pub enum Start {
     Fresh { interrupted: String },
 }
 
+// Recorded commits of the work `from` that the executor is to bring to the work `work`, which was filed at `filed_at`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Bringing {
+    pub work: String,
+    pub filed_at: u64,
+    pub from: String,
+    pub from_filed_at: u64,
+    // each with the commit that it has to contain, where one is asked for
+    pub commits: Vec<(RecordedCommit, Option<String>)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StepRequest {
     pub work: String,
@@ -126,6 +137,8 @@ pub struct StepRequest {
     // the time of each start of a session of the work, in order; in the request that `started` gives back the last one
     // is that of this start
     pub sessions: Vec<u64>,
+    // the commits of its parent at which a collected child work starts, as long as it committed nothing itself
+    pub from_parent: Option<Bringing>,
     // how long the work has waited at the step since the event in the store that set it there
     pub waited: Duration,
     pub reason: Option<String>,
@@ -221,6 +234,12 @@ pub trait Machine: Send + Sync {
         _before_restore: bool,
     ) -> Cleanup {
         Cleanup::default()
+    }
+
+    // Brings the commits, and gives whether each contains the one that it has to. It may be asked again. An error leaves
+    // them for the next try.
+    fn bring_commits(&self, _bringing: &Bringing) -> Result<bool, String> {
+        Ok(true)
     }
 
     // the part of a cleanup that the executor did not do, once more, or why it did not again
@@ -981,9 +1000,13 @@ impl<S: Store> Factory<S> {
         Ok(work)
     }
 
-    // Records what one of `State::owed_parents` is owed next: the filing of the next entry of its list as a work, which
-    // inherits what the parent holds, or, once there is none left, that the parent goes on.
+    // Records what one of `State::owed_parents` is owed next and what asks nothing of the executor: that its collected
+    // child work has no commit for it, the filing of the next entry of its list as a work, which inherits what the parent
+    // holds, or, once there is none left, that the parent goes on.
     pub fn serve_parent(&self, state: &State, parent: &Work) -> Result<(), Refusal> {
+        if let Some(child) = state.to_collect(parent) {
+            return self.collect(parent, &child.id, Vec::new());
+        }
         let Some(entry) = parent.listed.first() else {
             let event = Event::ChildrenEnded {
                 work: parent.id.clone(),
@@ -1054,6 +1077,56 @@ impl<S: Store> Factory<S> {
             }
         }
         Ok((work_path(&parent.id, CHILDREN_FILE), list.into_bytes()))
+    }
+
+    fn collect(
+        &self,
+        parent: &Work,
+        child: &str,
+        commits: Vec<RecordedCommit>,
+    ) -> Result<(), Refusal> {
+        let event = Event::ChildCollected {
+            work: parent.id.clone(),
+            child: child.into(),
+            commits,
+        };
+        let message = format!("collect {child}, a child work of {}", parent.id);
+        self.record(&[], &[event], &message)
+    }
+
+    // Records what became of a `collection`: the commits are those of the parent from now on, or, where one of them does
+    // not contain its start, the parent stops with none of them. Nothing is recorded where the owner ended the parent
+    // meanwhile.
+    pub fn record_collection(&self, collection: &Bringing, contained: bool) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let parent = known_work(&state, &collection.work)?;
+        let child = &collection.from;
+        let step = parent.status.step();
+        let owed = state
+            .to_collect(parent)
+            .is_some_and(|owed| owed.id == *child);
+        let Some(step) = step.filter(|_| owed) else {
+            return Ok(());
+        };
+        if contained {
+            let commits = collection.commits.iter();
+            let commits = commits.map(|(commit, _)| commit.clone()).collect();
+            return self.collect(parent, child, commits);
+        }
+        let reason = StopReason::ChildLacksStart {
+            child: child.clone(),
+        };
+        let name = &parent.flow.steps[step].name;
+        let message = stop_message(&parent.id, name, parent.visit(step), &reason);
+        let event = Event::StepStopped {
+            work: parent.id.clone(),
+            step,
+            reason,
+            pull_requests: Vec::new(),
+            pushed: Vec::new(),
+        };
+        let list = self.children_list(&state, parent)?;
+        self.record(&[list], &[event], &message)
     }
 
     pub fn answer(
@@ -1133,7 +1206,7 @@ impl<S: Store> Factory<S> {
     ) -> Result<(), Refusal> {
         let state = self.state()?;
         let work = known_work(&state, work_id)?;
-        stop_that_takes(work, Command::Back, "no-back")?;
+        let reason = stop_that_takes(work, Command::Back, "no-back")?;
         let Some(to) = work.flow.steps.iter().position(|step| step.name == to) else {
             return Err(Refusal::one(
                 "unknown-step",
@@ -1141,6 +1214,20 @@ impl<S: Store> Factory<S> {
                 format!("the flow of work `{work_id}` has no step `{to}`"),
             ));
         };
+        // a step behind the list would pass over what its child works were to do
+        if let (StopReason::ChildLacksStart { .. }, Some(listed)) = (reason, work.status.step())
+            && to > listed
+        {
+            let steps = &work.flow.steps;
+            let (listed, to) = (&steps[listed].name, &steps[to].name);
+            return Err(Refusal::one(
+                "no-back",
+                "to",
+                format!(
+                    "work `{work_id}` is stopped at {listed}, which lists its child works, and goes back to it or to a step before it, not to {to}"
+                ),
+            ));
+        }
         if remark.trim().is_empty() {
             return Err(Refusal::one(
                 "remark-required",
@@ -1664,6 +1751,7 @@ impl<S: Store> Factory<S> {
             start,
             start_reason: work.start_reason(step),
             sessions: work.sessions.clone(),
+            from_parent: from_parent(state, work),
             waited: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1798,13 +1886,7 @@ impl<S: Store> Factory<S> {
     ) -> Result<(), Refusal> {
         let state = self.state()?;
         let step = running_step(known_work(&state, &request.work)?, request)?;
-        let message = format!(
-            "{} {} visit {} stopped: {}",
-            request.work,
-            request.step,
-            request.visit,
-            reason.id()
-        );
+        let message = stop_message(&request.work, &request.step, request.visit, &reason);
         let event = Event::StepStopped {
             work: request.work.clone(),
             step,
@@ -2153,6 +2235,55 @@ impl<S: Store> Factory<S> {
             Err(failure) => self.record(&[], &[ended(Some(failure))], "a backup failed"),
         }
     }
+}
+
+fn stop_message(work: &str, step: &str, visit: u32, reason: &StopReason) -> String {
+    format!("{work} {step} visit {visit} stopped: {}", reason.id())
+}
+
+// The commits that a waiting parent takes next, those of its collected child work that walked to its end, each where it
+// contains the one that the child work started from. None where there is no such child work or it committed nothing.
+pub fn collection(state: &State, parent: &Work) -> Option<Bringing> {
+    let child = state.to_collect(parent)?;
+    let commits = child.written().into_iter();
+    let commits = commits.map(|commit| {
+        let start = child.starts.get(&commit.repository).cloned();
+        (commit, start)
+    });
+    bringing(parent, child, commits.collect())
+}
+
+// The commits at which a collected child work starts and which its parent recorded, so that they may stand in the files
+// of the parent alone. A start that is one of the parent too stands in the mirror. None once the child work committed
+// something: where its files are lost, that commit is lost with them.
+fn from_parent(state: &State, child: &Work) -> Option<Bringing> {
+    let parent = child.parent.as_deref();
+    let parent = parent.filter(|_| child.uncollected && child.written().is_empty())?;
+    let parent = state.work(parent)?;
+    let starts = child.starts.iter();
+    let starts = starts.filter(|(repository, _)| parent.commits.contains_key(*repository));
+    let commits = starts.map(|(repository, commit)| {
+        let commit = RecordedCommit {
+            repository: repository.clone(),
+            commit: commit.clone(),
+        };
+        (commit, None)
+    });
+    bringing(child, parent, commits.collect())
+}
+
+fn bringing(
+    to: &Work,
+    from: &Work,
+    commits: Vec<(RecordedCommit, Option<String>)>,
+) -> Option<Bringing> {
+    (!commits.is_empty()).then(|| Bringing {
+        work: to.id.clone(),
+        filed_at: to.filed_at,
+        from: from.id.clone(),
+        from_filed_at: from.filed_at,
+        commits,
+    })
 }
 
 // The running visit of a step: the entry that began it and the answer files given in it, in order.
@@ -3234,7 +3365,7 @@ mod tests {
     }
 
     // records what w1 is owed now
-    fn serve(factory: &Factory<Log>) {
+    fn serve(factory: &Factory<impl Store>) {
         let state = factory.state().unwrap();
         let parent = state.owed_parents().next().unwrap();
         factory.serve_parent(&state, parent).unwrap();
@@ -4435,5 +4566,106 @@ operation merge back=Build
             stopped_for(&stopped, StopReason::NoWayBack);
             assert_eq!(told(&stopped, &[retry(None)]), handed_back);
         }
+    }
+
+    #[test]
+    fn a_collected_child_work_needs_what_its_parent_recorded_until_it_committed_and_gives_that() {
+        let factory = bookshop(&SHOP);
+        factory
+            .add_flow(None, "flow cut\nrounds 1\nsession Cut class=fast\n")
+            .unwrap();
+        let lists = "flow checked\nrounds 1\nsession Audit class=fast collected=cut\nsession Report class=fast children=cut\n";
+        factory.add_flow(None, lists).unwrap();
+        file(&factory, &[("api", true), ("web", true), ("docs", false)]).unwrap();
+        let commit = |repository: &str, commit: &str| RecordedCommit {
+            repository: repository.into(),
+            commit: commit.into(),
+        };
+        let handed = |work: &str, verdict, handed: &[RecordedCommit]| {
+            let mut event = step_ended(work, 0, verdict);
+            if let Event::StepEnded { commits, .. } = &mut event {
+                *commits = handed.to_vec();
+            }
+            event
+        };
+        let record = |event| factory.store.record(&[], &[], &[event], "").unwrap();
+        let starts = |work: &str| Event::SessionStarted {
+            work: work.into(),
+            step: 0,
+            reason: StartReason::FirstRun,
+            starts: ["api", "web", "docs"]
+                .map(|name| commit(name, "base"))
+                .into(),
+        };
+        record(starts("w1"));
+        let children = vec![
+            entry("Fix it.", &[]),
+            entry("Read the docs.", &[("docs", false)]),
+            entry("Read it.", &[("api", false), ("docs", false)]),
+        ];
+        // the session committed in api alone, and a handover holds each repository that it writes to
+        let left = [commit("api", "audit"), commit("web", "base")];
+        record(handed("w1", Verdict::ChildWorks { children }, &left));
+
+        // what the work asks of w1 before a session, and what w1 takes of its child work
+        let asks = |work: &str| {
+            let state = factory.state().unwrap();
+            let asks = from_parent(&state, state.work(work).unwrap());
+            asks.map(|asks| (asks.work, asks.from, asks.commits))
+        };
+        let takes = || {
+            let state = factory.state().unwrap();
+            assert_eq!(state.fault, None);
+            collection(&state, state.work("w1").unwrap())
+        };
+        let from_w1 = |work: &str, commits: &[RecordedCommit]| {
+            let commits = commits.iter().map(|commit| (commit.clone(), None));
+            Some((work.to_string(), "w1".to_string(), commits.collect()))
+        };
+        serve(&factory);
+        assert_eq!(asks("w2"), from_w1("w2", &left));
+        assert_eq!(asks("w1"), None);
+        let asked = Verdict::Question {
+            questions: Vec::new(),
+        };
+        record(handed("w2", asked.clone(), &left));
+        assert_eq!(asks("w2"), from_w1("w2", &left), "it committed nothing");
+        let fixed = [commit("api", "fix"), commit("web", "base")];
+        record(handed("w2", asked, &fixed));
+        assert_eq!(asks("w2"), None);
+        assert_eq!(takes(), None, "it has not ended");
+        record(handed("w2", Verdict::Passed { report: None }, &fixed));
+        let collected = takes().unwrap();
+        let given = [(commit("api", "fix"), Some("audit".to_string()))];
+        assert_eq!(collected.commits, given);
+        factory.record_collection(&collected, true).unwrap();
+        // a second answer to the same order records nothing
+        let recorded = factory.store.0.borrow().len();
+        factory.record_collection(&collected, false).unwrap();
+        assert_eq!(factory.store.0.borrow().len(), recorded);
+
+        serve(&factory);
+        assert_eq!(asks("w3"), None, "the mirror has the start of w1");
+        factory.end("w3").unwrap();
+        assert_eq!(takes(), None, "the owner ended it");
+        serve(&factory);
+        assert_eq!(asks("w4"), from_w1("w4", &fixed[..1]));
+        record(handed("w4", Verdict::Passed { report: None }, &[]));
+        assert_eq!(takes(), None, "it wrote to nothing");
+        serve(&factory);
+        serve(&factory);
+        let state = factory.state().unwrap();
+        assert_eq!(state.works[0].status, Status::Ready { step: 1 });
+        assert_eq!(state.works[0].commits["api"], "fix");
+
+        // one that stands alone starts from the base branch, which the mirror has
+        let children = vec![entry("Fix it.", &[])];
+        record(step_ended("w1", 1, Verdict::ChildWorks { children }));
+        serve(&factory);
+        record(starts("w5"));
+        let state = factory.state().unwrap();
+        assert_eq!(state.fault, None);
+        assert_eq!(state.work("w5").unwrap().starts["api"], "base");
+        assert_eq!(asks("w5"), None);
     }
 }

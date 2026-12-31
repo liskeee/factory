@@ -6,7 +6,7 @@ use crate::event::{
     Asked, ClassEntry, Conflict, Event, ListedWork, ProjectData, ProjectRepository, Receipt,
     RecordedCommit, RecordedPullRequest, RecordedReview, Usage, Verdict, WorkRepository,
 };
-use crate::flow::{Flow, LIBRARY, Operation, StepKind};
+use crate::flow::{Flow, LIBRARY, Operation, Step, StepKind};
 
 pub const REQUEST_FILE: &str = "factory/request.md";
 pub const CHILDREN_FILE: &str = "factory/children.md";
@@ -222,6 +222,10 @@ pub enum StopReason {
     // a harness killed by a signal from outside the factory; the entry of the session names it and quotes the log,
     // where the harness has one
     UnknownEnd,
+    // the commit of a collected child work does not contain the one that the child work started from
+    ChildLacksStart {
+        child: String,
+    },
     // the backup that the store was restored from holds the step as in progress
     Restored,
 }
@@ -243,6 +247,7 @@ impl StopReason {
             StopReason::HostToolMissing { .. } => "host-tool-missing",
             StopReason::UnreadableQuestion => "unreadable-question",
             StopReason::UnknownEnd => "unknown-end",
+            StopReason::ChildLacksStart { .. } => "child-lacks-start",
             StopReason::Restored => "restored",
         }
     }
@@ -259,6 +264,7 @@ impl StopReason {
             | StopReason::PullRequestClosed { .. }
             | StopReason::UnreadableQuestion
             | StopReason::UnknownEnd => &[Command::Retry, Command::Back, Command::End],
+            StopReason::ChildLacksStart { .. } => &[Command::Back, Command::End],
             StopReason::HostingRefused { .. }
             | StopReason::MergeIncomplete { .. }
             | StopReason::ForeignCommits { .. }
@@ -375,6 +381,9 @@ pub struct Work {
     // the flows that the steps of the flow name for their child works, as they stood when the flow was given to the work
     pub child_flows: Vec<DefinedFlow>,
     pub parent: Option<String>,
+    // Whether it is a collected child work whose commits are still to become those of its parent. It is one no more once
+    // they are, once the owner ended it, and once its parent stopped for the start that they lack.
+    pub uncollected: bool,
     // the entries of its list of child works that are no works yet, in order
     pub listed: Vec<ListedWork>,
     pub history: Vec<Entry>,
@@ -390,7 +399,8 @@ pub struct Work {
     // start, since the records after a restore take the numbers of those that are newer than the backup
     pub sessions: Vec<u64>,
     pub commits: BTreeMap<String, String>,
-    // the head of the base branch of each repository when the first session started
+    // the head of the base branch of each repository when the first session started, and of a collected child work the
+    // commit at which its parent stood when it was filed
     pub starts: BTreeMap<String, String>,
     // the commit of the base branch each repository last conflicted with
     pub conflicts: BTreeMap<String, String>,
@@ -662,6 +672,24 @@ impl Work {
         })
     }
 
+    // the recorded commit of each repository in which the work committed something
+    pub fn written(&self) -> Vec<RecordedCommit> {
+        let commits = self.commits.iter();
+        commits
+            .filter(|(repository, commit)| self.starts.get(*repository) != Some(*commit))
+            .map(|(repository, commit)| RecordedCommit {
+                repository: repository.clone(),
+                commit: commit.clone(),
+            })
+            .collect()
+    }
+
+    // whether the child works that the step lists are collected on the branch of the work
+    fn collects(&self, step: usize) -> bool {
+        let named = self.flow.steps.get(step).and_then(Step::child_works);
+        named.is_some_and(|named| named.collected)
+    }
+
     // The step that follows once the child works of this one have ended: the consent directly behind it, where there is
     // one, let them start.
     pub fn behind_children(&self, step: usize) -> usize {
@@ -714,23 +742,10 @@ impl Work {
             self.conflicts
                 .insert(conflict.repository.clone(), conflict.commit.clone());
         }
-        for recorded in &run.commits {
-            let before = self
-                .commits
-                .insert(recorded.repository.clone(), recorded.commit.clone());
-            if before.as_ref() != Some(&recorded.commit)
-                && let Some(pull) = self.pull_requests.get_mut(&recorded.repository)
-            {
-                pull.green = None;
-            }
-        }
+        self.stand_at(&run.commits);
         self.history.push(Entry::Step(run));
         match verdict {
-            Verdict::ChildWorks { children }
-                if self.flow.steps[step]
-                    .child_works()
-                    .is_some_and(|named| !named.collected) =>
-            {
+            Verdict::ChildWorks { children } => {
                 // the consent directly behind the step lets them start
                 match self.behind_children(step) > step + 1 {
                     true => self.enter(step + 1),
@@ -738,9 +753,7 @@ impl Work {
                 }
                 self.listed = children;
             }
-            // shortcut: a list of collected child works starts none and the work goes on; have it wait too once their
-            // commits are collected, later in stage 4
-            Verdict::Passed { .. } | Verdict::ChildWorks { .. } => self.enter(step + 1),
+            Verdict::Passed { .. } => self.enter(step + 1),
             Verdict::Question { questions } => {
                 self.status = Status::WaitingAnswer { step, questions }
             }
@@ -763,6 +776,20 @@ impl Work {
                     self.enter(back);
                 }
             },
+        }
+    }
+
+    // these are the recorded commits of their repositories from now on, and no check was read on a new one
+    fn stand_at(&mut self, commits: &[RecordedCommit]) {
+        for recorded in commits {
+            let before = self
+                .commits
+                .insert(recorded.repository.clone(), recorded.commit.clone());
+            if before.as_ref() != Some(&recorded.commit)
+                && let Some(pull) = self.pull_requests.get_mut(&recorded.repository)
+            {
+                pull.green = None;
+            }
         }
     }
 
@@ -931,12 +958,18 @@ impl State {
         self.limits.get(harness).filter(|limit| now < limit.over_at)
     }
 
-    // Ended works whose cleanup has not run, in the order of filing. A parent is cleaned up behind its child works, so
-    // its own cleanup tells that nothing of them is left to do.
+    // Ended works whose cleanup has not run, in the order of filing. That of a collected child work waits for its parent
+    // to take the commits, which the files of the child work may hold alone, or to end. A parent is cleaned up behind its
+    // child works, so its own cleanup tells that nothing of them is left to do.
     pub fn owed_cleanups(&self) -> impl Iterator<Item = &Work> {
         let owes = |work: &Work| work.status.is_ended() && work.cleanup.is_none();
+        let kept = |work: &Work| {
+            let parent = work.parent.as_deref().filter(|_| work.uncollected);
+            let parent = parent.and_then(|parent| self.work(parent));
+            parent.is_some_and(|parent| !parent.status.is_ended())
+        };
         let works = self.works.iter();
-        works.filter(move |work| owes(work) && !self.children(&work.id).any(owes))
+        works.filter(move |work| owes(work) && !kept(work) && !self.children(&work.id).any(owes))
     }
 
     // the child works of every list of the work, in the order in which they were listed
@@ -945,16 +978,31 @@ impl State {
         works.filter(move |work| work.parent.as_deref() == Some(parent))
     }
 
-    // Works that wait for their child works and are owed a record: the filing of the next entry of the list, or that the
-    // work goes on, as every child work has ended.
+    // the collected child work of a waiting parent that walked to its end and whose commits the parent is to take before
+    // the next one is filed
+    pub fn to_collect(&self, parent: &Work) -> Option<&Work> {
+        let waits = matches!(parent.status, Status::WaitingChildren { .. });
+        self.works.iter().find(|work| {
+            waits
+                && work.uncollected
+                && work.status.is_ended()
+                && work.parent.as_ref() == Some(&parent.id)
+        })
+    }
+
+    // Works that wait for their child works and are owed an act: that they take the commits of a child work, the filing of
+    // the next entry of the list, or that the work goes on, as every child work has ended. Collected child works walk one
+    // at a time.
     pub fn owed_parents(&self) -> impl Iterator<Item = &Work> {
         let ended = |parent: &Work| {
             let mut children = self.children(&parent.id);
             children.all(|work| work.status.is_ended())
         };
-        self.works.iter().filter(move |work| {
-            matches!(work.status, Status::WaitingChildren { .. })
-                && (!work.listed.is_empty() || ended(work))
+        self.works.iter().filter(move |work| match work.status {
+            Status::WaitingChildren { step } => {
+                (!work.listed.is_empty() && !work.collects(step)) || ended(work)
+            }
+            _ => false,
         })
     }
 
@@ -997,6 +1045,19 @@ impl State {
             (work.last_record, work.last_at) = (record, at);
         }
         Ok(work)
+    }
+
+    // nothing of the collected child work is to go to its parent any more
+    fn settle(&mut self, child: &str, parent: &str) -> Result<(), String> {
+        let mut works = self.works.iter_mut();
+        let child_of =
+            |work: &&mut Work| work.id == child && work.parent.as_deref() == Some(parent);
+        works
+            .find(child_of)
+            .filter(|work| work.uncollected)
+            .ok_or_else(|| format!("work `{parent}` has no child work `{child}` to collect"))?
+            .uncollected = false;
+        Ok(())
     }
 
     // the work, where its flow has the step
@@ -1144,15 +1205,24 @@ impl State {
                 }
                 let flow = flow_of(&work, &flow)?;
                 let child_flows = child_flows_of(&work, child_flows)?;
+                let (mut uncollected, mut starts) = (false, BTreeMap::new());
                 // the event names the child work, so the times of the parent stay
                 if let Some(parent) = &parent {
                     let known = self.works.iter_mut().find(|work| work.id == *parent);
-                    known
-                        .filter(|work| matches!(work.status, Status::WaitingChildren { .. }))
+                    let none = || format!("work `{parent}` lists no more child works");
+                    let known = known
                         .filter(|work| !work.listed.is_empty())
-                        .ok_or_else(|| format!("work `{parent}` lists no more child works"))?
-                        .listed
-                        .remove(0);
+                        .ok_or_else(none)?;
+                    let Status::WaitingChildren { step } = known.status else {
+                        return Err(none());
+                    };
+                    known.listed.remove(0);
+                    uncollected = known.collects(step);
+                    if uncollected {
+                        starts.clone_from(&known.starts);
+                        starts.extend(known.commits.clone());
+                        starts.retain(|name, _| repositories.iter().any(|held| held.name == *name));
+                    }
                 }
                 let mut work = Work {
                     id: work,
@@ -1164,6 +1234,7 @@ impl State {
                     toolchains,
                     child_flows,
                     parent,
+                    uncollected,
                     listed: Vec::new(),
                     history: Vec::new(),
                     attachments: BTreeMap::new(),
@@ -1174,7 +1245,7 @@ impl State {
                     session: None,
                     sessions: Vec::new(),
                     commits: BTreeMap::new(),
-                    starts: BTreeMap::new(),
+                    starts,
                     conflicts: BTreeMap::new(),
                     pull_requests: BTreeMap::new(),
                     pushed: BTreeSet::new(),
@@ -1305,6 +1376,13 @@ impl State {
                 pull_requests,
                 pushed,
             } => {
+                if let StopReason::ChildLacksStart { child } = &reason {
+                    self.settle(child, &work)?;
+                    // the owner sends the work back for another list or ends it
+                    let parent = self.work_mut(&work)?;
+                    parent.listed.clear();
+                    parent.end_wait();
+                }
                 let work = self.work_at(&work, step)?;
                 work.session = None;
                 work.pushed.extend(pushed);
@@ -1396,6 +1474,8 @@ impl State {
                 // a session that runs stays open for the record of its end
                 work.status = Status::Ended { by_owner: true };
                 work.listed.clear();
+                // the next collected child work starts from the state before this one
+                work.uncollected = false;
             }
             Event::WorkCleanedUp {
                 work,
@@ -1444,6 +1524,18 @@ impl State {
                 let repositories = &mut work.repositories;
                 repositories.retain(|held| held.name != repository.name);
                 repositories.insert(place.min(repositories.len()), repository);
+            }
+            Event::ChildCollected {
+                work,
+                child,
+                commits,
+            } => {
+                let parent = self.work_mut(&work)?;
+                if !matches!(parent.status, Status::WaitingChildren { .. }) {
+                    return Err(format!("work `{work}` waits for no child works"));
+                }
+                parent.stand_at(&commits);
+                self.settle(&child, &work)?;
             }
             Event::ChildrenEnded { work } => {
                 let work = self.work_mut(&work)?;
@@ -4023,17 +4115,312 @@ mod tests {
         assert!(owed(&events).is_empty());
     }
 
+    // the commit of the repository
+    fn at(repository: &str, commit: &str) -> RecordedCommit {
+        RecordedCommit {
+            repository: repository.into(),
+            commit: commit.into(),
+        }
+    }
+
+    // the work w1, which writes to api and web and reads docs, once its step Audit committed `audit` in api and listed
+    // three collected child works
+    fn collecting(steps: &str) -> Vec<Event> {
+        let steps = format!("session Audit class=strong collected=fix\n{steps}");
+        let mut events = listing(&steps);
+        if let Event::WorkFiled { repositories, .. } = &mut events[0] {
+            *repositories = holds(&[("api", true), ("web", true), ("docs", false)]);
+        }
+        let mut start = started(0, StartReason::FirstRun);
+        if let Event::SessionStarted { starts, .. } = &mut start {
+            *starts = ["api", "web", "docs"].map(|name| at(name, "base")).into();
+        }
+        let mut lists = ended(0, list(&["One.", "Two.", "Three."]));
+        if let Event::StepEnded { commits, .. } = &mut lists {
+            *commits = vec![at("api", "audit")];
+        }
+        events.extend([start, lists]);
+        events
+    }
+
+    fn holds(repositories: &[(&str, bool)]) -> Vec<WorkRepository> {
+        let held = repositories.iter().map(|(name, writable)| WorkRepository {
+            name: name.to_string(),
+            writable: *writable,
+            address: format!("github:owner/{name}"),
+            base: "main".into(),
+        });
+        held.collect()
+    }
+
+    // the next entry of the list of w1 as this work, with these repositories
+    fn child_with(work: &str, repositories: &[(&str, bool)]) -> Event {
+        let mut event = child(work);
+        if let Event::WorkFiled {
+            repositories: held, ..
+        } = &mut event
+        {
+            *held = holds(repositories);
+        }
+        event
+    }
+
+    // the child work walks its flow to the end, with these commits
+    fn walked(child: &str, handed: &[RecordedCommit]) -> Vec<Event> {
+        let mut steps = vec![ended(0, PASSED), ended(1, PASSED)];
+        for step in &mut steps {
+            if let Event::StepEnded { work, commits, .. } = step {
+                *work = child.into();
+                *commits = handed.to_vec();
+            }
+        }
+        steps
+    }
+
+    fn collected(child: &str, commits: &[RecordedCommit]) -> Event {
+        Event::ChildCollected {
+            work: "w1".into(),
+            child: child.into(),
+            commits: commits.to_vec(),
+        }
+    }
+
+    fn lacks_start(child: &str) -> Event {
+        Event::StepStopped {
+            work: "w1".into(),
+            step: 0,
+            reason: StopReason::ChildLacksStart {
+                child: child.into(),
+            },
+            pull_requests: Vec::new(),
+            pushed: Vec::new(),
+        }
+    }
+
+    fn state_after(events: &[Event]) -> State {
+        let records = events.iter().zip(0..);
+        let state = folded(records.map(|(event, record)| (record, 0, event)));
+        assert_eq!(state.fault, None);
+        state
+    }
+
+    fn commits_of(work: &State, id: &str) -> Vec<(String, String)> {
+        work.work(id).unwrap().commits.clone().into_iter().collect()
+    }
+
+    // the works that owe their cleanup
+    fn to_clean(events: &[Event]) -> Vec<String> {
+        let state = state_after(events);
+        let owed = state.owed_cleanups();
+        owed.map(|work| work.id.clone()).collect()
+    }
+
+    // the child work that w1 is to collect
+    fn to_collect(events: &[Event]) -> Option<String> {
+        let state = state_after(events);
+        let child = state.to_collect(state.work("w1").unwrap());
+        child.map(|child| child.id.clone())
+    }
+
     #[test]
-    fn a_list_of_collected_child_works_moves_the_work_on_as_a_passed_step_does() {
-        let mut events = listing(
-            "session Audit class=strong collected=fix\nconsent Approve back=Audit\nsession Report class=fast\n",
-        );
-        events.push(ended(0, list(&["Fix the list."])));
-        let work = fold(&events);
-        assert_eq!(work.status, Status::WaitingConsent { step: 1 });
-        assert_eq!((work.visit(1), work.rounds_used), (1, 0));
+    fn collected_child_works_walk_one_at_a_time_each_from_what_the_one_before_left_to_the_parent() {
+        let every = [("api", true), ("web", true), ("docs", false)];
+        let starts = |events: &[Event], work: &str| -> Vec<(String, String)> {
+            let state = state_after(events);
+            state
+                .work(work)
+                .unwrap()
+                .starts
+                .clone()
+                .into_iter()
+                .collect()
+        };
+        let named = |commits: &[(&str, &str)]| -> Vec<(String, String)> {
+            let owned = |(name, commit): &(&str, &str)| (name.to_string(), commit.to_string());
+            commits.iter().map(owned).collect()
+        };
+        let mut events = collecting("consent Approve back=Audit\nsession Report class=fast\n");
+        let asks = Status::WaitingConsent { step: 1 };
+        assert_eq!(state_after(&events).work("w1").unwrap().status, asks);
+        assert!(owed(&events).is_empty(), "no child work before the consent");
         events.push(consent(1, true));
-        assert_eq!(fold(&events).status, Status::Ready { step: 2 });
+        let waits = Status::WaitingChildren { step: 0 };
+        assert_eq!(state_after(&events).work("w1").unwrap().status, waits);
+        assert_eq!(owed(&events), ["w1"]);
+
+        // the commit of the parent where it has one, and its start where it has none
+        events.push(child_with("w2", &every));
+        let first = named(&[("api", "audit"), ("docs", "base"), ("web", "base")]);
+        assert_eq!(starts(&events, "w2"), first);
+        assert!(owed(&events).is_empty(), "the second entry waits for w2");
+        assert_eq!(to_collect(&events), None, "it walks still");
+        // the first session brings no other start
+        let mut start = started(0, StartReason::FirstRun);
+        if let Event::SessionStarted { work, starts, .. } = &mut start {
+            (*work, *starts) = ("w2".into(), vec![at("api", "moved")]);
+        }
+        events.push(start);
+        assert_eq!(starts(&events, "w2"), first);
+
+        events.extend(walked("w2", &[at("api", "one"), at("web", "base")]));
+        assert_eq!(to_collect(&events).as_deref(), Some("w2"));
+        assert_eq!(owed(&events), ["w1"]);
+        assert!(
+            to_clean(&events).is_empty(),
+            "its files hold its commit alone"
+        );
+        let before = state_after(&events);
+        let commits = before.work("w2").unwrap().written();
+        assert_eq!(commits, [at("api", "one")], "it left web as it found it");
+        assert_eq!(commits_of(&before, "w1"), named(&[("api", "audit")]));
+
+        events.push(collected("w2", &commits));
+        let state = state_after(&events);
+        let parent = state.work("w1").unwrap();
+        assert_eq!(commits_of(&state, "w1"), named(&[("api", "one")]));
+        assert_eq!((&parent.status, parent.rounds_used), (&waits, 0));
+        assert_eq!(parent.starts["api"], "base", "a start does not move");
+        assert_eq!(parent.last_record, events.len() as u64 - 1);
+        assert_eq!(to_collect(&events), None);
+        assert_eq!(to_clean(&events), ["w2"]);
+        assert_eq!(owed(&events), ["w1"], "the second entry has its turn");
+
+        // one that only reads api, and stands there where the parent stands too
+        events.push(child_with("w3", &[("api", false)]));
+        assert_eq!(starts(&events, "w3"), named(&[("api", "one")]));
+        events.extend(walked("w3", &[]));
+        assert_eq!(to_collect(&events).as_deref(), Some("w3"));
+        assert!(
+            state_after(&events)
+                .work("w3")
+                .unwrap()
+                .written()
+                .is_empty()
+        );
+        events.push(collected("w3", &[]));
+        assert_eq!(
+            commits_of(&state_after(&events), "w1"),
+            named(&[("api", "one")])
+        );
+        assert_eq!(to_clean(&events), ["w2", "w3"]);
+
+        events.push(child_with("w4", &every));
+        events.extend(walked("w4", &[at("api", "one"), at("web", "two")]));
+        assert_eq!(requests(state_after(&events).work("w1").unwrap()), [""; 0]);
+        assert_eq!(owed(&events), ["w1"], "the last one is to be collected");
+        events.push(collected("w4", &[at("web", "two")]));
+        events.push(children_ended());
+        let state = state_after(&events);
+        assert_eq!(state.work("w1").unwrap().status, Status::Ready { step: 2 });
+        let last = named(&[("api", "one"), ("web", "two")]);
+        assert_eq!(commits_of(&state, "w1"), last);
+    }
+
+    #[test]
+    fn the_commit_of_a_collected_child_work_takes_the_green_mark_of_its_pull_request_alone() {
+        let mut events = collecting("");
+        let pull = |repository: &str| RecordedPullRequest {
+            repository: repository.into(),
+            number: 7,
+            url: "https://hosting/pull/7".into(),
+            merged: false,
+            green: Some(true),
+        };
+        if let Some(Event::StepEnded {
+            pull_requests,
+            commits,
+            ..
+        }) = events.last_mut()
+        {
+            *pull_requests = ["api", "web"].map(pull).into();
+            // a new commit in the same record would take the mark before any child work
+            commits.clear();
+        }
+        let api = ("api", true);
+        events.push(child_with("w2", &[api]));
+        events.extend(walked("w2", &[at("api", "one")]));
+        events.push(collected("w2", &[at("api", "one")]));
+        let work = state_after(&events).works.remove(0);
+        let green: Vec<_> = work.pull_requests.values().map(|pull| pull.green).collect();
+        assert_eq!(green, [None, Some(true)]);
+    }
+
+    #[test]
+    fn a_collected_child_work_owes_its_cleanup_once_it_is_settled_or_its_parent_has_ended() {
+        let mut walks = collecting("session Report class=fast\n");
+        walks.push(child_with("w2", &[("api", true)]));
+        let ends = [walks.clone(), walked("w2", &[at("api", "one")])].concat();
+        for (before, event, owes) in [
+            // the owner ended it: nothing of it is collected
+            (&walks, ended_by_owner("w2"), vec!["w2"]),
+            (&walks, ended_by_owner("w1"), vec!["w1"]),
+            // the parent behind its child work
+            (&ends, ended_by_owner("w1"), vec!["w2"]),
+            (&ends, collected("w2", &[]), vec!["w2"]),
+            (&ends, lacks_start("w2"), vec!["w2"]),
+        ] {
+            let told = format!("{event:?}");
+            assert!(to_clean(before).is_empty(), "{told}");
+            let events = [&before[..], &[event]].concat();
+            assert_eq!(to_clean(&events), owes, "{told}");
+            assert_eq!(to_collect(&events), None, "{told}");
+            let commits = commits_of(&state_after(&events), "w1");
+            assert_eq!(commits, [("api".into(), "audit".into())], "{told}");
+        }
+
+        // the one behind a child work that the owner ended starts from the state before it
+        let mut events = [walks, vec![ended_by_owner("w2")]].concat();
+        assert_eq!(owed(&events), ["w1"]);
+        events.push(child_with("w3", &[("api", true)]));
+        assert_eq!(
+            state_after(&events).work("w3").unwrap().starts["api"],
+            "audit"
+        );
+        // one whose parent ended while it walked has nobody to collect it
+        events.push(ended_by_owner("w1"));
+        events.extend(walked("w3", &[at("api", "two")]));
+        assert_eq!(to_clean(&events), ["w2", "w3"]);
+    }
+
+    #[test]
+    fn a_child_work_whose_commit_lacks_its_start_stops_its_parent_until_that_lists_again() {
+        let mut events = collecting("session Report class=fast\n");
+        events.push(child_with("w2", &[("api", true)]));
+        events.extend(walked("w2", &[at("api", "one")]));
+        events.push(lacks_start("w2"));
+        let state = state_after(&events);
+        let work = state.work("w1").unwrap();
+        let reason = StopReason::ChildLacksStart { child: "w2".into() };
+        assert_eq!(work.status, stopped(0, reason.clone()));
+        assert_eq!(reason.id(), "child-lacks-start");
+        assert_eq!(reason.takes(), [Command::Back, Command::End]);
+        assert_eq!(requests(work), [""; 0], "the entries left are dropped");
+        assert!(work.files().contains_key(CHILDREN_FILE), "the wait is over");
+        assert!(owed(&events).is_empty());
+
+        // the new list starts from what was collected, and nothing of w2 comes back
+        events.push(Event::WorkSentBack {
+            work: "w1".into(),
+            to: 0,
+            remark: "factory/remarks/1.md".into(),
+        });
+        let state = state_after(&events);
+        let work = state.work("w1").unwrap();
+        assert_eq!((work.visit(0), work.rounds_used), (2, 0));
+        assert_eq!(work.start_reason(0), StartReason::OwnerCommand);
+        let mut lists = ended(0, list(&["Again."]));
+        if let Event::StepEnded { commits, .. } = &mut lists {
+            commits.clear();
+        }
+        events.push(lists);
+        assert_eq!(owed(&events), ["w1"]);
+        assert_eq!(to_collect(&events), None);
+        events.push(child_with("w3", &[("api", true)]));
+        assert_eq!(
+            state_after(&events).work("w3").unwrap().starts["api"],
+            "audit"
+        );
+        assert_eq!(to_clean(&events), ["w2"]);
     }
 
     #[test]
@@ -4232,6 +4619,22 @@ mod tests {
             (&asks, child("w2"), "work `w1` lists no more child works"),
             (&served, child("w3"), "work `w1` lists no more child works"),
             (&ended_work, harness_changed("kilo"), "work `w1` has ended"),
+            (
+                &ready,
+                collected("w2", &[]),
+                "work `w1` waits for no child works",
+            ),
+            // child works that stand alone are never collected
+            (
+                &served,
+                collected("w2", &[]),
+                "work `w1` has no child work `w2` to collect",
+            ),
+            (
+                &served,
+                lacks_start("w2"),
+                "work `w1` has no child work `w2` to collect",
+            ),
         ];
         let no_step = "the flow of work `w1` has no step 3";
         for event in [
@@ -4267,6 +4670,7 @@ mod tests {
             flow_changed(FIX, 0),
             harness_changed("kilo"),
             consent(0),
+            collected("w2", &[]),
         ] {
             cases.push((&nothing, event, "no work `w1`"));
         }

@@ -1763,6 +1763,7 @@ mod tests {
             start: Start::First,
             start_reason: StartReason::Round,
             sessions: Vec::new(),
+            from_parent: None,
             waited: Duration::ZERO,
             reason: None,
             answered: Vec::new(),

@@ -1301,6 +1301,7 @@
         "host-tool-missing",
         "unreadable-question",
         "unknown-end",
+        "child-lacks-start",
         "restored"
       ]
     },

@@ -122,13 +122,8 @@ impl Work {
             _ => false,
         });
         // every repository with a commit beyond its start commit has its pull request once Open pull request passed
-        let published = self
-            .commits
-            .iter()
-            .filter(|(repository, commit)| self.starts.get(*repository) != Some(*commit))
-            .count();
         match merged && !fixed {
-            true => published as u64,
+            true => self.written().len() as u64,
             false => 0,
         }
     }

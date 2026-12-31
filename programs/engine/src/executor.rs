@@ -8,12 +8,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use contracts::{
-    ChannelError, EXECUTOR_STOPPED, EndRefused, EndReport, EndWork, EndWorkOrder, FILE_LIMIT,
-    Failure, HeldReport, ListWorks, ListWorksOrder, MACHINE, MachineStop, Message, Order,
-    PrepareReport, PrepareWork, PrepareWorkOrder, PushBranch, PushBranchOrder, PushReport,
-    ReadUnfinished, ReadUnfinishedOrder, RepositoryAtStep, RepositoryCommit, RepositoryToPrepare,
-    RunSession, RunSessionOrder, SentFile, Service, SessionCause, SessionReport, SessionStart,
-    SessionUsage, StepResult, UnfinishedReport, receive_message, send_message,
+    BringCommits, BringCommitsOrder, BringReport, ChannelError, CommitToBring, EXECUTOR_STOPPED,
+    EndRefused, EndReport, EndWork, EndWorkOrder, FILE_LIMIT, Failure, HeldReport, ListWorks,
+    ListWorksOrder, MACHINE, MachineStop, Message, Order, PrepareReport, PrepareWork,
+    PrepareWorkOrder, PushBranch, PushBranchOrder, PushReport, ReadUnfinished, ReadUnfinishedOrder,
+    RepositoryAtStep, RepositoryCommit, RepositoryToPrepare, RunSession, RunSessionOrder, SentFile,
+    Service, SessionCause, SessionReport, SessionStart, SessionUsage, StepResult, UnfinishedReport,
+    receive_message, send_message,
 };
 use domain::{
     Asked, Cause, Cleanup, LimitWindow, ListedRepository, ListedWork, Operation, REQUEST_FILE,
@@ -21,9 +22,9 @@ use domain::{
 };
 use integrations::GitHub;
 use workflow::{
-    Budget, FileEntry, HeldWork, HostedRepository, HostingError, Learned, Machine, Operations,
-    Published, Publisher, Remembered, RunningTotal, Start, StepEnd, StepOutcome, StepRepository,
-    StepRequest, Stopper, UnfinishedFiles, Waiting,
+    Bringing, Budget, FileEntry, HeldWork, HostedRepository, HostingError, Learned, Machine,
+    Operations, Published, Publisher, Remembered, RunningTotal, Start, StepEnd, StepOutcome,
+    StepRepository, StepRequest, Stopper, UnfinishedFiles, Waiting,
 };
 
 use crate::core::now;
@@ -200,6 +201,14 @@ impl LocalExecutor {
         Ok(connection)
     }
 
+    // The answer to an order of new work of the work, which a stop of that work gives up.
+    fn order<T: Message>(&self, work: &str, order: Order) -> Result<T, String> {
+        let connection = self.connect(work);
+        let report = connection.and_then(|mut open| open.send(order, || ()).map_err(lost_order));
+        lock(&self.preparing).remove(work);
+        report
+    }
+
     // The checks of the harness and of the machine and the refresh of the mirrors before a session,
     // with the heads of the base branches, or the end of the turn before the session.
     fn prepare(
@@ -224,10 +233,7 @@ impl LocalExecutor {
             toolchains: request.toolchains.clone(),
             host_tools: request.host_tools.clone(),
         });
-        let connection = self.connect(&request.work);
-        let report = connection.and_then(|mut open| open.send(order, || ()).map_err(lost_order));
-        lock(&self.preparing).remove(&request.work);
-        Ok(match report? {
+        Ok(match self.order(&request.work, order)? {
             PrepareReport::Prepared { heads } => Ok(heads),
             PrepareReport::Stopped { stop } => {
                 // a stop added here is added to `before_session` of the fold too, or its retry starts a new visit
@@ -553,6 +559,32 @@ impl Machine for LocalExecutor {
         }
     }
 
+    fn bring_commits(&self, bringing: &Bringing) -> Result<bool, String> {
+        let order = Order::BringCommits(BringCommits {
+            order: BringCommitsOrder::BringCommits,
+            work: bringing.work.clone(),
+            filed_at: bringing.filed_at,
+            branch: self.branch(&bringing.work),
+            from: bringing.from.clone(),
+            from_filed_at: bringing.from_filed_at,
+            repositories: bringing
+                .commits
+                .iter()
+                .map(|(commit, start)| CommitToBring {
+                    repository: commit.repository.clone(),
+                    start: start.clone(),
+                    commit: commit.commit.clone(),
+                })
+                .collect(),
+        });
+        match self.order(&bringing.work, order)? {
+            BringReport::Brought => Ok(true),
+            // the log of the executor tells what the commit lacks
+            BringReport::LacksStart { .. } => Ok(false),
+            BringReport::Refused { failure } => Err(failure.description),
+        }
+    }
+
     // no executor is started for files alone, which harm nobody until one runs
     fn remove_files(&self, work: &str, filed_at: u64) -> Result<(), String> {
         remove_files(self.place.reach(false), work, filed_at)
@@ -573,6 +605,14 @@ impl Machine for LocalExecutor {
             StepKind::Operation(operation) => return self.operate(*operation, &request),
             StepKind::Consent => return Err("a consent step runs on no machine".into()),
         };
+        // Where the files of the parent do not have them, the session is sent all the same: the preparation of its clones
+        // tells the lost commit, as it does for every work.
+        // shortcut: a stop that falls between this order and the next, as one before the first, finds no connection, so
+        // the preparation of an ended work runs to its end and no session follows; keep the work in `preparing` from the
+        // hand-out of its step to its session once an owner waits for one
+        if let Some(bringing) = &request.from_parent {
+            self.bring_commits(bringing)?;
+        }
         let heads = match self.prepare(&request)? {
             Ok(heads) => heads,
             Err(end) => return Ok(end),
@@ -1300,6 +1340,7 @@ mod tests {
             start: Start::First,
             start_reason: domain::StartReason::FirstRun,
             sessions: vec![1],
+            from_parent: None,
             waited: Duration::ZERO,
             reason: None,
             answered: Vec::new(),
@@ -2022,6 +2063,135 @@ mod tests {
             assert!(end.is_err(), "{end:?}");
         });
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    // the commit `one` in api of w1, filed at 5, which w2, filed at 7, is to have
+    fn bringing(start: Option<&str>) -> Bringing {
+        let commit = RecordedCommit {
+            repository: "api".into(),
+            commit: "one".into(),
+        };
+        Bringing {
+            work: "w2".into(),
+            filed_at: 7,
+            from: "w1".into(),
+            from_filed_at: 5,
+            commits: vec![(commit, start.map(String::from))],
+        }
+    }
+
+    fn refuses_to_bring() -> BringReport {
+        BringReport::Refused {
+            failure: Failure {
+                code: "executor-failed".into(),
+                description: "api is damaged".into(),
+                retry_safe: true,
+                problems: Vec::new(),
+            },
+        }
+    }
+
+    // takes the order that brings these commits and gives the connection on which it came
+    fn asked_to_bring(listener: &UnixListener, start: Option<&str>) -> UnixStream {
+        let stream = welcomed(listener);
+        let order = received(&mut BufReader::new(&stream));
+        let expected = Order::BringCommits(BringCommits {
+            order: BringCommitsOrder::BringCommits,
+            work: "w2".into(),
+            filed_at: 7,
+            branch: "factory/main/w2".into(),
+            from: "w1".into(),
+            from_filed_at: 5,
+            repositories: vec![CommitToBring {
+                repository: "api".into(),
+                start: start.map(String::from),
+                commit: "one".into(),
+            }],
+        });
+        assert_eq!(order, Some(expected));
+        stream
+    }
+
+    #[test]
+    fn a_collection_tells_a_commit_that_lacks_its_start_from_an_order_that_failed() {
+        let lacks = BringReport::LacksStart {
+            repository: "api".into(),
+        };
+        for (report, end) in [
+            (Some(BringReport::Brought), Ok(true)),
+            (Some(lacks), Ok(false)),
+            (Some(refuses_to_bring()), Err("api is damaged")),
+            (None, Err("the connection to the executor was lost")),
+        ] {
+            let (root, listener, executor) = played("collected-report");
+            let collection = bringing(Some("audit"));
+            let brought = std::thread::scope(|scope| {
+                let brings = scope.spawn(|| executor.bring_commits(&collection));
+                let mut stream = asked_to_bring(&listener, Some("audit"));
+                if let Some(report) = report {
+                    send_message(&mut stream, report).unwrap();
+                }
+                drop(stream);
+                brings.join().unwrap()
+            });
+            std::fs::remove_dir_all(root).unwrap();
+            match (&brought, &end) {
+                (Err(told), Err(starts)) => assert!(told.starts_with(starts), "{told}"),
+                _ => assert_eq!(brought.as_ref().ok(), end.as_ref().ok(), "{brought:?}"),
+            }
+            assert!(lock(&executor.preparing).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_commits_of_a_parent_are_asked_for_before_the_preparation_which_tells_those_that_are_lost()
+     {
+        let child = StepRequest {
+            from_parent: Some(bringing(None)),
+            ..request("w2")
+        };
+        // a preparation that ends the turn, behind each answer that lets it come
+        let reason = String::from("no login");
+        let lacks = BringReport::LacksStart {
+            repository: "api".into(),
+        };
+        for report in [BringReport::Brought, lacks] {
+            let (root, listener, executor) = played("collected-from-parent");
+            let end = std::thread::scope(|scope| {
+                let step = scope.spawn(|| executor.run_step(child.clone(), &mut |_| panic!()));
+                send_message(&mut asked_to_bring(&listener, None), report).unwrap();
+                let held = PrepareReport::Held {
+                    reason: reason.clone(),
+                };
+                send_message(&mut ordered(&listener), held).unwrap();
+                step.join().unwrap()
+            });
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(matches!(end, Ok(StepEnd::Unfinished { .. })), "{end:?}");
+        }
+
+        // a refusal and a lost executor bring the work back later, and a stop gives the order up
+        for ends in ["refused", "lost", "stopped"] {
+            let (root, listener, executor) = played("collected-from-parent-fails");
+            std::thread::scope(|scope| {
+                let step = scope.spawn(|| executor.run_step(child.clone(), &mut |_| panic!()));
+                let mut stream = asked_to_bring(&listener, None);
+                match ends {
+                    "refused" => send_message(&mut stream, refuses_to_bring()).unwrap(),
+                    "lost" => drop(stream),
+                    _ => {
+                        Machine::stopper(&executor)("w2");
+                        assert!(closed(&mut stream), "the order goes on");
+                    }
+                }
+                let end = step.join().unwrap();
+                assert!(end.is_err(), "{ends}: {end:?}");
+            });
+            // nothing else was ordered
+            listener.set_nonblocking(true).unwrap();
+            assert!(listener.accept().is_err(), "{ends}");
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

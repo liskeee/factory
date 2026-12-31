@@ -34,7 +34,7 @@ pub fn origin(factory: &Factory, name: &str, file: &str) {
     factory.git(&directory, &["commit", "--quiet", "--message", "base"]);
 }
 
-fn mirror(name: &str) -> String {
+pub fn mirror(name: &str) -> String {
     format!("state/factory/mirrors/github/owner/{name}.git")
 }
 

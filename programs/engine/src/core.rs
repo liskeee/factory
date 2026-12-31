@@ -14,8 +14,9 @@ use domain::{
     State, Status, StepKind, Work,
 };
 use workflow::{
-    Budget, ChosenRepository, Factory, FileEntry, Filing, Keep, Learned, Problem, ProjectChange,
-    Refusal, RunningTotal, StepEnd, StepOutcome, StepRepository, StepRequest, Stopper,
+    Bringing, Budget, ChosenRepository, Factory, FileEntry, Filing, Keep, Learned, Problem,
+    ProjectChange, Refusal, RunningTotal, StepEnd, StepOutcome, StepRepository, StepRequest,
+    Stopper,
 };
 use workspace::Sha256;
 
@@ -43,10 +44,11 @@ const FULL_DISK: [&str; 5] = [
     "Disk quota exceeded (os error 122)",
 ];
 
-// What a thread of the engine carries out: a step of a work, the built-in cleanup of a work that ended, or the part of it
-// that the executor did not do then.
+// What a thread of the engine carries out: a step of a work, the collection of the commits of its child work for a parent,
+// the built-in cleanup of a work that ended, or the part of it that the executor did not do then.
 pub enum Task {
     Step(Box<StepRequest>),
+    Collect(Bringing),
     CleanUp {
         work: String,
         filed_at: u64,
@@ -91,9 +93,9 @@ pub struct Core {
     // the name of the instance in the branch of every work
     instance: String,
     factory: Factory<GitStore>,
-    // works whose step failed with no session started, those of `unrecorded` and parents for whose child works the store
-    // refused a record: why, which the status of a work that is ready shows until the next try is due, and the longest
-    // wait before that one
+    // works whose step failed with no session started, those of `unrecorded` and parents whose collection failed or for
+    // whose child works the store refused a record: why, which the status of a work that is ready and of a parent with a
+    // collection shows until the next try is due, and the longest wait before that one
     waiting: BTreeMap<String, (String, Duration)>,
     // when a work comes back to its step, for its next try or the next poll of an operation, or to its record in
     // `unrecorded`; kept in memory
@@ -102,10 +104,10 @@ pub struct Core {
     // limit of a harness has passed
     look_again: Option<Instant>,
     unrecorded: BTreeMap<String, Unrecorded>,
-    // Works whose step or cleanup a thread carries out: a work has one task at a time. A session step has a place on
-    // the harness kept with it until its thread returns, also where the owner ended the work meanwhile. An engine that
-    // starts again counts the places from zero: the executor begins none of its sessions on a harness on which one of
-    // the engine before it still ends.
+    // Works whose step, collection or cleanup a thread carries out: a work has one task at a time. A session step has a
+    // place on the harness kept with it until its thread returns, also where the owner ended the work meanwhile. An
+    // engine that starts again counts the places from zero: the executor begins none of its sessions on a harness on
+    // which one of the engine before it still ends.
     // shortcut: a step that is being prepared when the owner lowers the session limit keeps its place and starts its
     // session over the new limit; refuse that start, as on a harness in its limit, once an owner meets it
     in_flight: BTreeMap<String, Option<Place>>,
@@ -462,18 +464,22 @@ impl Core {
                 Err((work, refusal)) => self.try_later(&work, failure(refusal).description),
             }
         }
-        self.serve_parent(&state);
-        None
+        self.serve_parent(&state)
     }
 
-    // Files the next child work that the list of a waiting parent still holds, or lets a parent go on whose child works
-    // have all ended: one record in a look that hands out no task. The next look comes at once, but with the core free
-    // before it, so that a command, the end of a session and a stop come between two child works of a long list.
-    fn serve_parent(&mut self, state: &State) {
-        let due = |work: &&Work| !self.later.contains_key(&work.id);
-        let Some(parent) = state.owed_parents().find(due) else {
-            return;
+    // Hands out the collection of the commits that a waiting parent takes next. Where it takes none, it files the next
+    // child work of its list, or lets it go on once its child works have all ended: one record in a look that hands out no
+    // task. The next look comes at once, but with the core free before it, so that a command, the end of a session and a
+    // stop come between two child works of a long list.
+    fn serve_parent(&mut self, state: &State) -> Option<Task> {
+        let due = |work: &&Work| {
+            !self.later.contains_key(&work.id) && !self.in_flight.contains_key(&work.id)
         };
+        let parent = state.owed_parents().find(due)?;
+        if let Some(collection) = workflow::collection(state, parent) {
+            self.in_flight.insert(parent.id.clone(), None);
+            return Some(Task::Collect(collection));
+        }
         match self.factory.serve_parent(state, parent) {
             Ok(()) => {
                 self.waiting.remove(&parent.id);
@@ -488,6 +494,33 @@ impl Core {
             }
         }
         self.look_again = Some(Instant::now() + LET_IN);
+        None
+    }
+
+    // Ends the task `Collect`. Until its record stands the commits are asked for again, which finds them there.
+    pub fn collected(&mut self, collection: &Bringing, contained: Result<bool, String>) {
+        let parent = &collection.work;
+        self.in_flight.remove(parent);
+        let recorded = contained.and_then(|contained| {
+            let recorded = self.factory.record_collection(collection, contained);
+            recorded.map_err(|refusal| {
+                let reason = failure(refusal).description;
+                contracts::log(&format!(
+                    "factory-engine: cannot record that {parent} collected {}: {reason}",
+                    collection.from
+                ));
+                reason
+            })
+        });
+        match recorded {
+            // nobody waits for the commits of a parent that the owner ended meanwhile
+            Err(reason) if self.work_is(parent, |work| work.status.is_ended()) != Some(true) => {
+                self.try_later(parent, reason)
+            }
+            _ => {
+                self.waiting.remove(parent);
+            }
+        }
     }
 
     // takes back the task of a work that got no thread
@@ -710,8 +743,10 @@ impl Core {
     }
 
     fn status(&self, state: &State, work: &Work) -> StatusView {
-        // the reason is over once the next try is due
-        let holds = self.later.contains_key(&work.id);
+        // the reason is over once the next try is due, and a parent waits for the executor at a collection alone
+        let holds = self.later.contains_key(&work.id)
+            && (!matches!(work.status, Status::WaitingChildren { .. })
+                || workflow::collection(state, work).is_some());
         let waiting = self.waiting.get(&work.id).filter(|_| holds);
         views::status_view(
             work,
@@ -1440,8 +1475,8 @@ mod tests {
     use std::sync::Mutex;
 
     use contracts::EntryView;
-    use domain::{Cause, RecordedPullRequest, StopReason, Usage, Verdict};
-    use workflow::Start;
+    use domain::{Cause, RecordedCommit, RecordedPullRequest, StopReason, Usage, Verdict};
+    use workflow::{Start, Store};
 
     use super::*;
 
@@ -1511,6 +1546,7 @@ mod tests {
             Some(Task::CleanUp { work, .. } | Task::RemoveFiles { work, .. }) => {
                 panic!("the cleanup of {work} came first")
             }
+            Some(Task::Collect(collection)) => panic!("{collection:?} came first"),
             None => None,
         }
     }
@@ -2638,6 +2674,11 @@ exit 1";
     // the core of an engine with the work w1 at the first step of a flow whose child works run the flow `fix`, on a
     // harness that runs one session at a time
     fn core_with_parent(name: &str) -> (PathBuf, Core) {
+        core_that_lists(name, "children")
+    }
+
+    // the same, where the child works stand alone or are collected, by the name of the setting
+    fn core_that_lists(name: &str, setting: &str) -> (PathBuf, Core) {
         let root = crate::tests::root(name);
         let mut core = started(&root).unwrap();
         for request in [
@@ -2656,8 +2697,9 @@ exit 1";
             },
             Request::AddFlow {
                 project: None,
-                text: "flow audit\nrounds 1\nsession Audit class=strong children=fix\nsession Report class=fast\n"
-                    .into(),
+                text: format!(
+                    "flow audit\nrounds 1\nsession Audit class=strong {setting}=fix\nsession Report class=fast\n"
+                ),
             },
             Request::SetHarnessLimit {
                 harness: "stand-in".into(),
@@ -2679,19 +2721,27 @@ exit 1";
         request
     }
 
-    // the next step, whose session starts, once the cleanups that come before it are recorded and the looks are over
-    // that come at once, each behind a record for a parent
+    // the next step, whose session starts, once the cleanups that come before it are recorded
     fn session(core: &mut Core) -> Option<Box<StepRequest>> {
         loop {
-            match core.next_task() {
-                Some(Task::Step(request)) => {
+            match task(core)? {
+                Task::Step(request) => {
                     core.record_start(&request, &Learned::default()).unwrap();
                     return Some(request);
                 }
-                Some(Task::CleanUp { work, .. }) => core.cleaned(&work, Cleanup::default()),
-                Some(Task::RemoveFiles { work, .. }) => panic!("{work} left files"),
+                Task::CleanUp { work, .. } => core.cleaned(&work, Cleanup::default()),
+                Task::RemoveFiles { work, .. } => panic!("{work} left files"),
+                Task::Collect(collection) => panic!("{collection:?} came first"),
+            }
+        }
+    }
+
+    // the next task, once the looks are over that come at once, each behind a record for a parent
+    fn task(core: &mut Core) -> Option<Task> {
+        loop {
+            match core.next_task() {
                 None if looks_at_once(core) => {}
-                None => return None,
+                task => return task,
             }
         }
     }
@@ -2907,6 +2957,255 @@ exit 1";
         let report = session(&mut core).expect("w1 goes on");
         assert_eq!((&*report.work, &*report.step), ("w1", "Report"));
         assert_eq!(core.state().unwrap().works.len(), 3);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // the end of a session with this commit in api
+    fn committing(mut end: StepEnd, commit: &str) -> StepEnd {
+        if let StepEnd::Handed(outcome) = &mut end {
+            outcome.commits = vec![in_api(commit)];
+        }
+        end
+    }
+
+    fn in_api(commit: &str) -> RecordedCommit {
+        RecordedCommit {
+            repository: "api".into(),
+            commit: commit.into(),
+        }
+    }
+
+    // the core of an engine whose work w1 committed `audit` and listed two collected child works, the first of which, w2,
+    // walked to its end and committed `one`
+    fn core_that_collects(name: &str) -> (PathBuf, Core) {
+        let (root, mut core) = core_that_lists(name, "collected");
+        let Some(Task::Step(audit)) = task(&mut core) else {
+            panic!("Audit is due");
+        };
+        let starts = vec![in_api("base")];
+        core.record_start(&audit, &Learned { starts }).unwrap();
+        core.finish(&audit, Ok(committing(lists(&["One.", "Two."]), "audit")));
+        let one = session(&mut core).unwrap();
+        assert_eq!(one.work, "w2");
+        core.finish(&one, Ok(committing(passed(), "one")));
+        (root, core)
+    }
+
+    // the collection that is handed out next
+    fn collection(core: &mut Core) -> Bringing {
+        match task(core) {
+            Some(Task::Collect(collection)) => collection,
+            Some(Task::Step(request)) => panic!("{} of {} came first", request.step, request.work),
+            Some(Task::CleanUp { work, .. } | Task::RemoveFiles { work, .. }) => {
+                panic!("the cleanup of {work} came first")
+            }
+            None => panic!("nothing is due"),
+        }
+    }
+
+    // the work whose cleanup is handed out next, which is recorded
+    fn cleanup(core: &mut Core) -> String {
+        let Some(Task::CleanUp { work, .. }) = task(core) else {
+            panic!("a cleanup is due");
+        };
+        core.cleaned(&work, Cleanup::default());
+        work
+    }
+
+    // the child works that w1 collected so far, one for each record of a collection
+    fn collected(root: &Path) -> Vec<String> {
+        let store = workspace::Store::open(root).unwrap();
+        let records = GitStore(store).records().unwrap().into_iter();
+        let collected = records.filter_map(|(.., event)| match event {
+            domain::Event::ChildCollected { child, .. } => Some(child),
+            _ => None,
+        });
+        collected.collect()
+    }
+
+    // the recorded commit of w1 in api
+    fn commit_of_w1(core: &Core) -> String {
+        core.state().unwrap().work("w1").unwrap().commits["api"].clone()
+    }
+
+    #[test]
+    fn a_child_work_is_collected_before_the_next_is_filed_and_cleaned_up_only_then() {
+        let (root, mut core) = core_that_collects("collected-order");
+        let filed_at = |core: &Core, work: &str| core.state().unwrap().work(work).unwrap().filed_at;
+        let of_w2 = Bringing {
+            work: "w1".into(),
+            filed_at: filed_at(&core, "w1"),
+            from: "w2".into(),
+            from_filed_at: filed_at(&core, "w2"),
+            commits: vec![(in_api("one"), Some("audit".into()))],
+        };
+        assert_eq!(collection(&mut core), of_w2);
+        assert!(
+            task(&mut core).is_none(),
+            "w2 keeps its files, and no next one"
+        );
+        assert_eq!(taken(&mut core), 0);
+        assert_eq!(w1(&mut core).status, waits_for_children());
+        // it holds no other work up
+        core.handle(filing_by("fix"));
+        let beside = session(&mut core).unwrap();
+        assert_eq!((beside.work.as_str(), &beside.from_parent), ("w3", &None));
+        core.finish(&beside, Ok(committing(passed(), "of its own")));
+        assert_eq!(cleanup(&mut core), "w3", "nobody collects a filed work");
+        assert_eq!(commit_of_w1(&core), "audit");
+
+        core.collected(&of_w2, Ok(true));
+        assert_eq!(commit_of_w1(&core), "one");
+        assert_eq!(cleanup(&mut core), "w2");
+        let two = session(&mut core).unwrap();
+        assert_eq!(two.work, "w4");
+        assert_eq!(two.repositories[0].start.as_deref(), Some("one"));
+        let of_w1 = Bringing {
+            work: "w4".into(),
+            filed_at: filed_at(&core, "w4"),
+            from: "w1".into(),
+            from_filed_at: filed_at(&core, "w1"),
+            commits: vec![(in_api("one"), None)],
+        };
+        assert_eq!(two.from_parent, Some(of_w1));
+
+        // it left api as it found it, so its collection is a record alone
+        core.finish(&two, Ok(committing(passed(), "one")));
+        assert_eq!(cleanup(&mut core), "w4");
+        let report = session(&mut core).unwrap();
+        assert_eq!((&*report.work, &*report.step), ("w1", "Report"));
+        let api = &report.repositories[0];
+        assert_eq!(api.start.as_deref(), Some("base"));
+        assert_eq!(api.commit.as_deref(), Some("one"));
+        assert_eq!(report.from_parent, None);
+        drop(core);
+        assert_eq!(collected(&root), ["w2", "w4"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_parent_waits_for_the_executor_at_a_collection_and_asks_again_after_waits_that_double() {
+        let (root, mut core) = core_that_collects("collected-waits");
+        for seconds in [1, 2, 4, 8, 16, 30, 30] {
+            let asked = collection(&mut core);
+            assert_eq!(w1(&mut core).status, waits_for_children(), "a try runs");
+            let failed = Instant::now();
+            core.collected(&asked, Err("no executor".into()));
+            assert!(task(&mut core).is_none(), "it is asked again at once");
+            assert_eq!(waits(&mut core).as_deref(), Some("no executor"));
+            assert_eq!((core.next_wake().unwrap() - failed).as_secs(), seconds);
+            // the wait is over
+            core.later.clear();
+        }
+        // the commits came, and the store refuses the record
+        let refuse = |message: &str| {
+            let script = format!("! grep -q \"{message}\" \"$1\"");
+            hook(&root, "commit-msg", &script);
+        };
+        refuse("collect w2");
+        let asked = collection(&mut core);
+        core.collected(&asked, Ok(true));
+        assert!(task(&mut core).is_none());
+        assert!(waits(&mut core).is_some());
+        assert_eq!(commit_of_w1(&core), "audit");
+        refuse("nothing");
+        core.later.clear();
+        let asked = collection(&mut core);
+        core.collected(&asked, Ok(true));
+        assert!(!core.waiting.contains_key("w1"), "a record ends the wait");
+        assert_eq!(commit_of_w1(&core), "one");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_collection_that_runs_or_waits_holds_up_no_other_parent() {
+        let (root, mut core) = core_that_collects("collected-beside");
+        let asked = collection(&mut core);
+        core.handle(filing_by("audit"));
+        let audit = session(&mut core).unwrap();
+        assert_eq!(audit.work, "w3");
+        core.finish(&audit, Ok(lists(&["One.", "Two."])));
+        let one = session(&mut core).expect("w3 is served while the collection runs");
+        assert_eq!(one.work, "w4");
+        core.collected(&asked, Err("no executor".into()));
+        core.later.insert("w1".into(), in_an_hour());
+        core.finish(&one, Ok(passed()));
+        let two = session(&mut core).expect("w3 is served while the collection waits");
+        assert_eq!(two.work, "w5");
+        assert_eq!(commit_of_w1(&core), "audit");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_collected_for_a_parent_that_the_owner_ended_meanwhile() {
+        for (name, answer) in [
+            ("brought", Ok(true)),
+            ("lacks", Ok(false)),
+            ("given-up", Err("the wait was given up".to_string())),
+        ] {
+            let (root, mut core) = core_that_collects(&format!("collected-end-{name}"));
+            let asked = collection(&mut core);
+            core.handle(Request::End { work: "w1".into() });
+            assert_eq!(cleanup(&mut core), "w2", "{name}: nobody waits for it");
+            assert!(task(&mut core).is_none(), "{name}: w1 has a task");
+            let record = core.state().unwrap().record;
+            core.collected(&asked, answer);
+            assert_eq!(core.state().unwrap().record, record, "{name}");
+            assert_eq!(cleanup(&mut core), "w1", "{name}");
+            assert!(task(&mut core).is_none(), "{name}");
+            assert_eq!(core.next_wake(), None, "{name}");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_child_work_whose_commit_lacks_its_start_is_asked_for_once_and_a_new_list_follows_it() {
+        let (root, mut core) = core_that_collects("collected-lacks");
+        let asked = collection(&mut core);
+        core.collected(&asked, Ok(false));
+        let status = w1(&mut core).status;
+        let StatusView::Stopped { stop, reason, .. } = &status else {
+            panic!("{status:?}");
+        };
+        assert_eq!(stop, "child-lacks-start");
+        let told = "the commit of child work w2 does not contain the commit it started from";
+        assert_eq!(reason, told);
+        assert_eq!(cleanup(&mut core), "w2");
+        assert!(task(&mut core).is_none(), "the entry left becomes no work");
+        let back = |to: &str| Request::Back {
+            work: "w1".into(),
+            to: to.into(),
+            remark: "Once more.".into(),
+            attachments: Vec::new(),
+        };
+        let refused = core.handle(back("Report"));
+        assert_eq!(code(refused), "no-back");
+        assert_eq!(core.handle(back("Audit")), Response::Ok(Reply::Done));
+
+        let audit = session(&mut core).unwrap();
+        assert_eq!((audit.step.as_str(), audit.visit), ("Audit", 2));
+        core.finish(&audit, Ok(committing(lists(&["Again."]), "audit")));
+        let again = session(&mut core).expect("no collection comes first");
+        assert_eq!(again.work, "w3");
+        assert_eq!(again.repositories[0].start.as_deref(), Some("audit"));
+        assert_eq!(commit_of_w1(&core), "audit");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_engine_that_ended_before_the_record_of_a_collection_is_followed_by_one_that_asks_again() {
+        let (root, mut core) = core_that_collects("collected-again");
+        let asked = collection(&mut core);
+        drop(core);
+        let mut core = started(&root).unwrap();
+        assert_eq!(collection(&mut core), asked);
+        core.collected(&asked, Ok(true));
+        assert_eq!(cleanup(&mut core), "w2");
+        drop(core);
+        let mut core = started(&root).unwrap();
+        assert_eq!(session(&mut core).unwrap().work, "w3");
+        drop(core);
+        assert_eq!(collected(&root), ["w2"]);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -3519,6 +3818,7 @@ exit 1"
                 Task::Step(request) => core.finish(&request, Ok(passed())),
                 Task::CleanUp { work, .. } => core.cleaned(&work, Cleanup::default()),
                 Task::RemoveFiles { .. } => unreachable!("no files stayed"),
+                Task::Collect(_) => unreachable!("no work has a child work"),
             }
             assert!(core.has_ended());
             fs::remove_dir_all(root).unwrap();

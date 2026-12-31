@@ -11,11 +11,11 @@ use std::thread;
 use std::time::Duration;
 
 use contracts::{CLIENT, Request, Response, SentRequest};
-use domain::{Asked, Cleanup, Event, ListedWork, State, StepKind, Usage, Verdict};
+use domain::{Asked, Cleanup, Event, ListedWork, RecordedCommit, State, StepKind, Usage, Verdict};
 use serde_json::Value;
 use workflow::{
-    Budget, FileEntry, Learned, Machine, RunningTotal, StepEnd, StepOutcome, StepRepository,
-    StepRequest, Stopper,
+    Bringing, Budget, FileEntry, Learned, Machine, RunningTotal, StepEnd, StepOutcome,
+    StepRepository, StepRequest, Stopper,
 };
 
 // What the stand-in does with the order of a step.
@@ -52,6 +52,10 @@ pub struct StandIn {
     running: Arc<Mutex<BTreeSet<String>>>,
     cleanups_held: Arc<AtomicBool>,
     dies_at_cleanup: Arc<AtomicBool>,
+    dies_at_collection: Arc<AtomicBool>,
+    // each collection the engine asked for, and the works whose commits lack their start
+    collections: Arc<Mutex<Vec<Bringing>>>,
+    lacking: Arc<Mutex<BTreeSet<String>>>,
     // what the engine did that it never may
     faults: Arc<Mutex<Vec<String>>>,
 }
@@ -131,6 +135,21 @@ impl StandIn {
         self.dies_at_cleanup.store(true, Ordering::SeqCst);
     }
 
+    // the thread of every collection dies until they die no more
+    pub fn die_at_collection(&self, dies: bool) {
+        self.dies_at_collection.store(dies, Ordering::SeqCst);
+    }
+
+    // the commits of this child work do not contain those that it started from
+    pub fn lacks_start(&self) {
+        let work = self.work.clone().unwrap();
+        self.lacking.lock().unwrap().insert(work);
+    }
+
+    pub fn collections(&self) -> Vec<Bringing> {
+        self.collections.lock().unwrap().clone()
+    }
+
     pub fn stopped(&self, work: &str) -> bool {
         self.stopped.lock().unwrap().iter().any(|w| w == work)
     }
@@ -189,8 +208,8 @@ impl StandIn {
         cleaned.iter().map(|(work, _)| work.clone()).collect()
     }
 
-    // a second step of a work whose step still runs, a cleanup beside a step of its work, a second cleanup and a
-    // step after the cleanup
+    // a second step of a work whose step still runs, a cleanup beside a step of its work, a second cleanup, a step
+    // after the cleanup and the collection of a work after its cleanup, which took its commits away
     pub fn faults(&self) -> Vec<String> {
         self.faults.lock().unwrap().clone()
     }
@@ -321,6 +340,19 @@ impl Machine for StandIn {
         }
     }
 
+    fn bring_commits(&self, collection: &Bringing) -> Result<bool, String> {
+        let child = &collection.from;
+        let cleaned = self.cleaned.lock().unwrap().clone();
+        if cleaned.iter().any(|(id, _)| id == child) {
+            return Err(self.fault(format!("the engine collected {child} after its cleanup")));
+        }
+        if self.dies_at_collection.load(Ordering::SeqCst) {
+            panic!("the stand-in died at the collection of {child}");
+        }
+        self.collections.lock().unwrap().push(collection.clone());
+        Ok(!self.lacking.lock().unwrap().contains(child))
+    }
+
     fn running_total(&self) -> RunningTotal {
         let totals = Arc::clone(&self.running_total);
         Arc::new(move |work| {
@@ -428,6 +460,18 @@ pub fn listed(requests: &[&str], files: Vec<FileEntry>) -> StepOutcome {
                 .collect(),
         },
         ..passed(files)
+    }
+}
+
+// the outcome of a session that handed this commit of api over
+pub fn committed(outcome: StepOutcome, commit: &str) -> StepOutcome {
+    let commit = RecordedCommit {
+        repository: "api".into(),
+        commit: commit.into(),
+    };
+    StepOutcome {
+        commits: vec![commit],
+        ..outcome
     }
 }
 

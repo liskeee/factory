@@ -956,6 +956,73 @@ fn a_mirror_and_a_push_reach_the_hosting_through_the_mediator_alone_and_tell_a_r
 }
 
 #[test]
+fn one_push_of_a_parent_brings_the_commits_of_its_collected_child_works_to_the_hosting() {
+    let Some(root) = root("collected-push") else {
+        return;
+    };
+    // a hosting inside the execution, which has to hold the commits of every work behind the push
+    let roles = roles(
+        &root,
+        r#"git init --quiet --bare /tmp/api
+"$@"
+pushed=$(git -C /tmp/api log --format=%s factory/main/w1)
+[ "$pushed" = "$(printf 'of w3\nof w2\nof w1')" ]"#,
+    );
+    let git = |work: &str, arguments: &[&str]| {
+        let mut git = Command::new("git");
+        git.args(arguments).current_dir(root.path(work)).envs([
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_AUTHOR_NAME", "test"),
+            ("GIT_AUTHOR_EMAIL", "test@localhost"),
+            ("GIT_COMMITTER_NAME", "test"),
+            ("GIT_COMMITTER_EMAIL", "test@localhost"),
+        ]);
+        let ran = sandbox::run_unisolated(&mut git).unwrap();
+        let told = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "{told}");
+        String::from_utf8(ran.stdout).unwrap().trim().to_string()
+    };
+    for work in ["w1", "w2", "w3"] {
+        fs::create_dir(root.path(work)).unwrap();
+        git(work, &["init", "--quiet", "--bare"]);
+    }
+    let bring = |from: &str, to: &str, commit: &str| {
+        let branch = format!("factory/main/{to}");
+        repositories::bring(&root.path(from), &root.path(to), &branch, commit, SILENCE).unwrap();
+    };
+    let tree = git("w1", &["hash-object", "-w", "-t", "tree", "/dev/null"]);
+    let mut commit = git("w1", &["commit-tree", &tree, "-m", "of w1"]);
+    for child in ["w2", "w3"] {
+        // each starts at the commit of the parent and gives it its own, and then its files go
+        bring("w1", child, &commit);
+        let message = format!("of {child}");
+        commit = git(
+            child,
+            &["commit-tree", &tree, "-p", &commit, "-m", &message],
+        );
+        bring(child, "w1", &commit);
+        fs::remove_dir_all(root.path(child)).unwrap();
+    }
+
+    let push = Push {
+        verification: &root.path("w1"),
+        commit: &commit,
+        remote: "/tmp/api",
+        branch: "factory/main/w1",
+        token: "token",
+        mediation: Mediation {
+            roles,
+            runtime: root.path("run"),
+            refused: Vec::new(),
+        },
+        limit: SILENCE,
+    };
+    let pushed = push.run().unwrap();
+    assert!(matches!(pushed, Pushed::Done), "{pushed:?}");
+}
+
+#[test]
 fn a_mirror_is_made_whole_or_not_at_all_and_a_refresh_brings_what_changed_since() {
     let Some(root) = root("making") else {
         return;

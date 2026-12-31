@@ -374,6 +374,13 @@ pub enum Event {
         repository: WorkRepository,
         place: usize,
     },
+    // The commits of a child work that walked to its end are those of the work, its parent, from now on: one in each
+    // repository in which it committed something. The executor brought them before this record.
+    ChildCollected {
+        work: String,
+        child: String,
+        commits: Vec<RecordedCommit>,
+    },
     // every child work of the work has ended, and it goes on; the record brings the list of how each one ended
     ChildrenEnded {
         work: String,

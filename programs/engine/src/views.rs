@@ -111,7 +111,13 @@ pub fn status_view(
             reason: stop_reason(work, reason),
             commands: reason.takes().iter().map(|c| c.id().into()).collect(),
         },
-        Status::WaitingChildren { step } => StatusView::WaitingForChildren { step: name(*step) },
+        Status::WaitingChildren { step } => match waiting {
+            Some(reason) => StatusView::WaitingForExecutor {
+                step: name(*step),
+                reason: reason.into(),
+            },
+            None => StatusView::WaitingForChildren { step: name(*step) },
+        },
         Status::Ended { by_owner } => StatusView::Ended {
             outcome: if *by_owner { "cancelled" } else { "walked" }.into(),
             cleaned: work.cleanup.is_some(),
@@ -541,6 +547,9 @@ fn stop_reason(work: &Work, reason: &StopReason) -> String {
         StopReason::UnreadableQuestion => with_cause(work, UNREADABLE),
         // the entry of the session names the signal and quotes the end of the log, where the harness has one
         StopReason::UnknownEnd => with_cause(work, UNKNOWN_END),
+        StopReason::ChildLacksStart { child } => {
+            format!("the commit of child work {child} does not contain the commit it started from")
+        }
         StopReason::Restored => "the step was in progress in the restored backup".into(),
     }
 }
@@ -904,7 +913,8 @@ mod tests {
                 },
                 StopReason::HostToolMissing { .. } => StopReason::UnreadableQuestion,
                 StopReason::UnreadableQuestion => StopReason::UnknownEnd,
-                StopReason::UnknownEnd => StopReason::Restored,
+                StopReason::UnknownEnd => StopReason::ChildLacksStart { child: "w2".into() },
+                StopReason::ChildLacksStart { .. } => StopReason::Restored,
                 StopReason::Restored => return None,
             })
         });
