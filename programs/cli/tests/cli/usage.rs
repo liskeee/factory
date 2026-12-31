@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use crate::support::{Factory, file, not_passed, passed, question, used};
+use crate::support::{Factory, file, listed, not_passed, passed, question, used};
 
 const DRAFT_FLOW: &str = "flow draft
 rounds 2
@@ -159,6 +159,48 @@ fn each_session_is_recorded_with_its_step_and_the_work_shows_its_totals() {
     );
     let show = factory.ok(&["work", "show", "w1"]);
     assert!(show.contains(", 1 consents not passed, "), "{show}");
+}
+
+#[test]
+fn a_parent_shows_its_own_tokens_and_beside_them_those_with_its_child_works() {
+    let factory = Factory::start("usage-of-a-parent");
+    set_up(&factory);
+    let audit = "flow audits\nrounds 1\nsession Audit class=strong children=note\nconsent Approve back=Audit\n";
+    factory.write("audits.flow", audit);
+    factory.ok(&["flow", "add", "audits.flow"]);
+    let stand_in = &factory.stand_in;
+    let lists = listed(&["Write one.", "Write two."], Vec::new());
+    let audited = used(lists, Some(1000), None);
+    stand_in.of("w1").then("Audit", audited);
+    for (work, tokens) in [("w2", Some(500)), ("w3", None)] {
+        let written = used(passed(Vec::new()), tokens, None);
+        stand_in.of(work).then("Write", written);
+    }
+
+    factory.note("Before the owner passes the list the work has no child works and shows its own tokens alone.");
+    let show = factory.run(&filing("audits", true));
+    assert_eq!(show.status, 10, "{}{}", show.stdout, show.stderr);
+    let own = "tokens: 1000, repeated sessions 0\n";
+    assert!(show.stdout.contains(own), "{}", show.stdout);
+    assert!(
+        !show.stdout.contains("tokens with child works"),
+        "{}",
+        show.stdout
+    );
+
+    factory.note("One of the two child works has a session of unknown usage. The second number is the sum of what is known.");
+    let show = factory.ok(&["consent", "w1", "pass", "--wait"]);
+    let both = format!("{own}tokens with child works: 1500\n");
+    assert!(show.contains(&both), "{show}");
+    let usage = |work: &str| {
+        let shown = factory.ok(&["--json", "work", "show", work]);
+        serde_json::from_str::<Value>(&shown).unwrap()["ok"]["usage"].take()
+    };
+    let parent = usage("w1");
+    assert_eq!(parent["tokens"], 1000);
+    assert_eq!(parent["unknown_sessions"], 0);
+    assert_eq!(parent["tokens_with_children"], 1500);
+    assert_eq!(usage("w2")["tokens_with_children"], Value::Null);
 }
 
 #[test]

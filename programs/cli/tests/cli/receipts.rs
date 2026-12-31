@@ -56,6 +56,7 @@ fn consent() -> Request {
         passed: true,
         remark: None,
         attachments: Vec::new(),
+        strike: None,
     }
 }
 
@@ -175,10 +176,15 @@ fn a_command_sent_twice_is_carried_out_once_and_answered_with_its_receipt_then()
     if let Request::Consent { passed, .. } = &mut changed {
         *passed = false;
     }
+    let mut struck = consent();
+    if let Request::Consent { strike, .. } = &mut struck {
+        *strike = Some(vec![1]);
+    }
     for (identity, request, kept) in [
         (ONE, filing("Add price alarms."), "file-work w1"),
         (ONE, consent(), "file-work w1"),
         (OTHER, changed, "consent w1"),
+        (OTHER, struck, "consent w1"),
     ] {
         let failure = refusal(factory.send(under(identity, request)));
         assert_eq!(failure.code, "identity-reused");

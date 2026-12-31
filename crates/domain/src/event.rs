@@ -387,6 +387,9 @@ pub enum Event {
         step: usize,
         passed: bool,
         remark: Option<String>,
+        // the numbers of the entries of the list of child works that the owner struck, counted from 1, in order
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        struck: Vec<u32>,
     },
     // The store is a restored backup from this record on. Its fields are what the marker of the restore said, and the
     // highest number of a work that is known from before the restore, 0 where none is.

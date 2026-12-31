@@ -7,6 +7,7 @@ pub use operations::{
 };
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1390,12 +1391,32 @@ impl<S: Store> Factory<S> {
         passed: bool,
         remark: Option<&str>,
         attached: Vec<FileEntry>,
+        strike: &[u32],
     ) -> Result<(), Refusal> {
         let state = self.state()?;
         let work = known_work(&state, work_id)?;
         let Status::WaitingConsent { step } = work.status else {
             return Err(stale(work, "no-consent", "work", "waits for no consent"));
         };
+        // a consent not passed starts none of the entries, so it has none to strike
+        let entries = if passed { work.listed.len() } else { 0 };
+        let struck: BTreeSet<u32> = strike.iter().copied().collect();
+        let unknown = struck
+            .iter()
+            .filter(|entry| !(1..=entries).contains(&(**entry as usize)));
+        let problems: Vec<_> = unknown
+            .map(|entry| Problem {
+                code: "unknown-entry",
+                field: Some("strike"),
+                description: format!(
+                    "the consent at `{}` shows no entry `{entry}` to strike",
+                    work.flow.steps[step].name
+                ),
+            })
+            .collect();
+        if !problems.is_empty() {
+            return Err(Refusal::Problems(problems));
+        }
         let remark = remark.filter(|text| !text.trim().is_empty());
         if remark.is_none() && (!passed || !attached.is_empty()) {
             let needs = if passed {
@@ -1411,6 +1432,7 @@ impl<S: Store> Factory<S> {
             step,
             passed,
             remark: remark.as_ref().map(|(file, _)| file.clone()),
+            struck: struck.into_iter().collect(),
         };
         let verdict = if passed { "passed" } else { "not passed" };
         let message = format!("consent of {work_id} {verdict}");
@@ -3150,7 +3172,7 @@ mod tests {
         }
         let mended = "flow fix\nrounds 1\nsession Mend class=fast\n";
         factory.add_flow(None, mended).unwrap();
-        factory.consent("w1", true, None, Vec::new()).unwrap();
+        factory.consent("w1", true, None, Vec::new(), &[]).unwrap();
         for _ in 0..3 {
             serve(&factory);
         }
@@ -3211,7 +3233,7 @@ mod tests {
             failure: None,
         };
         factory.receipt.replace(Some(receipt.clone()));
-        factory.consent("w1", true, None, Vec::new()).unwrap();
+        factory.consent("w1", true, None, Vec::new(), &[]).unwrap();
         serve(&factory);
         let state = factory.state().unwrap();
         assert_eq!(state.works.len(), 2);
@@ -3227,7 +3249,7 @@ mod tests {
             Err(Refusal::Problems(problems)) => problems.len(),
             other => panic!("{other:?}"),
         };
-        factory.consent("w1", true, None, Vec::new()).unwrap();
+        factory.consent("w1", true, None, Vec::new(), &[]).unwrap();
         // the entry becomes a work on the harness its parent has then
         assert_eq!(refused(&factory), 2);
         serve(&factory);

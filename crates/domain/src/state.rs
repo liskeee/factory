@@ -919,12 +919,18 @@ impl State {
             .filter(|work| work.status.is_ended() && work.cleanup.is_none())
     }
 
+    // every child work the work ever had, in the order they were listed
+    pub fn children(&self, parent: &str) -> impl Iterator<Item = &Work> {
+        let works = self.works.iter();
+        works.filter(move |work| work.parent.as_deref() == Some(parent))
+    }
+
     // Works that wait for their child works and are owed a record: the filing of the next entry of the list, or that the
     // work goes on, as every child work has ended.
     pub fn owed_parents(&self) -> impl Iterator<Item = &Work> {
         let ended = |parent: &Work| {
-            let mut works = self.works.iter();
-            works.all(|work| work.parent.as_ref() != Some(&parent.id) || work.status.is_ended())
+            let mut children = self.children(&parent.id);
+            children.all(|work| work.status.is_ended())
         };
         self.works.iter().filter(move |work| {
             matches!(work.status, Status::WaitingChildren { .. })
@@ -1435,8 +1441,14 @@ impl State {
                 step,
                 passed,
                 remark,
+                struck,
             } => {
                 let work = self.work_at(&work, step)?;
+                let mut entry = 0;
+                work.listed.retain(|_| {
+                    entry += 1;
+                    !struck.contains(&entry)
+                });
                 work.history.push(Entry::Consent {
                     step: work.name(step),
                     passed,
@@ -2008,6 +2020,7 @@ mod tests {
             step,
             passed,
             remark: None,
+            struck: Vec::new(),
         };
         let mut events = filed();
         if let Event::WorkFiled { flow, .. } = &mut events[0] {
@@ -2745,6 +2758,7 @@ mod tests {
             step: 2,
             passed: false,
             remark: None,
+            struck: Vec::new(),
         };
         // what the work waits at, what the owner does then, and why its Build starts next
         for (waits, goes_on, reason) in [
@@ -3003,6 +3017,7 @@ mod tests {
                     step: 2,
                     passed: false,
                     remark: None,
+                    struck: Vec::new(),
                 },
                 true,
             ),
@@ -3661,6 +3676,7 @@ mod tests {
             step: 2,
             passed: false,
             remark: Some("factory/remarks/1.md".into()),
+            struck: Vec::new(),
         });
         let work = fold(&events);
         assert_eq!(work.status, Status::Ready { step: 0 });
@@ -3741,6 +3757,7 @@ mod tests {
             step,
             passed,
             remark: None,
+            struck: Vec::new(),
         }
     }
 
@@ -3826,6 +3843,35 @@ mod tests {
             assert_eq!(work.rounds_used, 0);
             assert!(owed(&events).is_empty(), "it goes on once");
         }
+    }
+
+    #[test]
+    fn the_entries_that_the_owner_struck_leave_the_list_and_a_work_with_none_left_goes_on() {
+        const STEPS: &str = "session Audit class=strong children=fix\nconsent Approve back=Audit\nsession Report class=fast\n";
+        let mut events = listing(STEPS);
+        events.push(ended(0, list(&["One.", "Two.", "Three.", "Four."])));
+        let left = |numbers: &[u32]| {
+            let mut consent = consent(1, true);
+            if let Event::ConsentGiven { struck, .. } = &mut consent {
+                *struck = numbers.to_vec();
+            }
+            let events = [events.clone(), vec![consent]].concat();
+            let work = fold(&events);
+            let requests: Vec<_> = requests(&work).into_iter().map(String::from).collect();
+            (requests, work.status, owed(&events).len())
+        };
+        let waits = Status::WaitingChildren { step: 0 };
+        for (struck, stay) in [
+            (&[][..], &["One.", "Two.", "Three.", "Four."][..]),
+            (&[1], &["Two.", "Three.", "Four."]),
+            (&[2, 3], &["One.", "Four."]),
+            (&[1, 2, 4], &["Three."]),
+        ] {
+            let stay = stay.iter().map(|request| request.to_string()).collect();
+            assert_eq!(left(struck), (stay, waits.clone(), 1), "{struck:?}");
+        }
+        let gone_on = (Vec::new(), Status::Ready { step: 2 }, 0);
+        assert_eq!(left(&[1, 2, 3, 4]), gone_on);
     }
 
     #[test]
@@ -4009,6 +4055,7 @@ mod tests {
             step,
             passed: true,
             remark: None,
+            struck: Vec::new(),
         };
         let cut = "flow build";
         let reason = "line 1: the flow has no `rounds <number>` line";

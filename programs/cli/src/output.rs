@@ -106,17 +106,22 @@ fn plain(out: &mut impl Write, reply: &Reply, done: &str) -> io::Result<()> {
         Reply::WorkFiled { work } => writeln!(out, "filed {work}")?,
         Reply::Work { .. } => write!(out, "{}", work(reply))?,
         Reply::Works { works } => {
+            // the engine lists each child work directly below its parent
+            let mut above = None;
             for work in works {
-                let status = status(&work.status);
+                let below = work.parent.is_some() && work.parent.as_ref() == above;
+                if !below {
+                    above = Some(&work.work);
+                }
                 writeln!(
                     out,
-                    "{}  {}  {}  {}  {}",
+                    "{}{}  {}  {}  {}  {}",
+                    if below { "  " } else { "" },
                     work.work,
                     work.project,
                     work.flow,
                     work.harness,
-                    // the questions and the proposal of a status stand in the view of the work
-                    status.lines().next().unwrap_or_default()
+                    status_line(&work.status)
                 )?;
             }
         }
@@ -547,6 +552,11 @@ fn session_text(session: &Option<SessionView>) -> String {
     )
 }
 
+// without the questions and the proposal, which stand in the view of the work
+pub fn status_line(view: &StatusView) -> String {
+    status(view).lines().next().unwrap_or_default().to_string()
+}
+
 fn status(status: &StatusView) -> String {
     match status {
         StatusView::Running { step } => format!("running {step}"),
@@ -704,11 +714,16 @@ fn work(reply: &Reply) -> String {
         branch,
         pull_requests,
         warnings,
+        parent,
+        children,
     } = reply
     else {
         return String::new();
     };
     let mut text = format!("work {work} (project {project}, flow {flow}, harness {harness})\n");
+    if let Some(parent) = parent {
+        text.push_str(&format!("parent: {parent}\n"));
+    }
     let repositories: Vec<String> = repositories
         .iter()
         .map(|repository| {
@@ -786,6 +801,14 @@ fn work(reply: &Reply) -> String {
             recorded.repository, recorded.commit
         ));
     }
+    let children = children.as_deref().unwrap_or_default();
+    if !children.is_empty() {
+        text.push_str("child works:\n");
+    }
+    for child in children {
+        let status = status_line(&child.status);
+        text.push_str(&format!("  {} {status}\n", child.work));
+    }
     for warning in warnings {
         text.push_str(&format!("warning: {warning}\n"));
     }
@@ -830,6 +853,17 @@ fn consent_text(consent: &ConsentView, published: &[String]) -> String {
     }
     for file in &consent.deleted_files {
         text.push_str(&format!("    {file} deleted\n"));
+    }
+    let child_works = consent.child_works.as_deref().unwrap_or_default();
+    if !child_works.is_empty() {
+        text.push_str("  child works to start:\n");
+    }
+    for listed in child_works {
+        let number = format!("    {}. ", listed.entry);
+        // the lines of a request stand below its first one
+        let next = format!("\n{}", " ".repeat(number.len()));
+        let request = listed.request.trim().replace('\n', &next);
+        text.push_str(&format!("{number}{request}\n"));
     }
     text
 }

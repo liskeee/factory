@@ -1,0 +1,70 @@
+- last_work: 10,
+- record: 190,
+- at: 1767253460,
++ w11 Step( StepRun { step: "Audit", visit: 1, verdict: ChildWorks { children: [ ListedWork { request: "Fix page 1.", }, ListedWork { request: "Fix page 2.", }, ListedWork { request: "Fix page 3.", }, ListedWork { request: "Fix page 4.", }, ], }, record: 193, session: Some( Session { harness: "kilo", class: "strong", reason: FirstRun, seconds: 60, ended: 1767253640, usage: Usage { }, }, ), }, )
++ w11 Consent { step: "Approve", passed: true, }
++ w11 Work {
++ w11 id: "w11",
++ w11 project: "shop",
++ w11 flow: Flow { name: "audit", rounds: 3, steps: [ Step { name: "Audit", kind: Session { class: "strong", child_works: Some( ChildWorks { flow: "fix", }, ), }, }, Step { name: "Approve", kind: Consent, back: Some( 0, ), }, ], },
++ w11 harness: "kilo",
++ w11 checking_harness: Some( "claude-code", ),
++ w11 repositories: [ WorkRepository { name: "api", writable: true, address: "github:example/api", base: "main", }, WorkRepository { name: "web", address: "github:example/web", base: "trunk", }, ],
++ w11 toolchains: [ "node@22.23.5", ],
++ w11 child_flows: [ DefinedFlow { flow: Flow { name: "fix", rounds: 1, steps: [ Step { name: "Build", kind: Session { class: "standard", }, }, Step { name: "Review", kind: Session { class: "strong", }, back: Some( 0, ), }, Step { name: "Approve", kind: Consent, back: Some( 0, ), }, ], }, text: "flow fix\nrounds 1\nsession Build class=standard\nsession Review class=strong back=Build\nconsent Approve back=Build\n", }, ],
++ w11 listed: [ ListedWork { request: "Fix page 4.", }, ],
++ w11 visits: { "Approve": 1, "Audit": 1, },
++ w11 sessions: [ 1767253580, ],
++ w11 starts: { "api": "1111111111111111111111111111111111111111", },
++ w11 status: WaitingChildren { },
++ w11 filed_at: 1767253520,
++ w11 last_at: 1767253700,
++ w11 last_record: 194,
++ w11 ready_at: 1767253640,
++ w11 ready_record: 193,
++ w11 }
++ w12 Work {
++ w12 id: "w12",
++ w12 project: "shop",
++ w12 flow: Flow { name: "fix", rounds: 1, steps: [ Step { name: "Build", kind: Session { class: "standard", }, }, Step { name: "Review", kind: Session { class: "strong", }, back: Some( 0, ), }, Step { name: "Approve", kind: Consent, back: Some( 0, ), }, ], },
++ w12 harness: "kilo",
++ w12 checking_harness: Some( "claude-code", ),
++ w12 repositories: [ WorkRepository { name: "api", writable: true, address: "github:example/api", base: "main", }, WorkRepository { name: "web", address: "github:example/web", base: "trunk", }, ],
++ w12 toolchains: [ "node@22.23.5", ],
++ w12 parent: Some( "w11", ),
++ w12 visits: { "Build": 1, },
++ w12 status: Ready { },
++ w12 filed_at: 1767253760,
++ w12 last_at: 1767253760,
++ w12 last_record: 195,
++ w12 ready_at: 1767253760,
++ w12 ready_record: 195,
++ w12 }
++ w13 Step( StepRun { step: "Audit", visit: 1, verdict: ChildWorks { children: [ ListedWork { request: "Fix page 5.", }, ListedWork { request: "Fix page 6.", }, ], }, record: 198, session: Some( Session { harness: "kilo", class: "strong", reason: FirstRun, seconds: 60, ended: 1767253940, usage: Usage { }, }, ), }, )
++ w13 Consent { step: "Approve", passed: true, }
++ w13 Work {
++ w13 id: "w13",
++ w13 project: "shop",
++ w13 flow: Flow { name: "audit", rounds: 3, steps: [ Step { name: "Audit", kind: Session { class: "strong", child_works: Some( ChildWorks { flow: "fix", }, ), }, }, Step { name: "Approve", kind: Consent, back: Some( 0, ), }, ], },
++ w13 harness: "kilo",
++ w13 checking_harness: Some( "claude-code", ),
++ w13 repositories: [ WorkRepository { name: "api", writable: true, address: "github:example/api", base: "main", }, WorkRepository { name: "web", address: "github:example/web", base: "trunk", }, ],
++ w13 toolchains: [ "node@22.23.5", ],
++ w13 child_flows: [ DefinedFlow { flow: Flow { name: "fix", rounds: 1, steps: [ Step { name: "Build", kind: Session { class: "standard", }, }, Step { name: "Review", kind: Session { class: "strong", }, back: Some( 0, ), }, Step { name: "Approve", kind: Consent, back: Some( 0, ), }, ], }, text: "flow fix\nrounds 1\nsession Build class=standard\nsession Review class=strong back=Build\nconsent Approve back=Build\n", }, ],
++ w13 visits: { "Approve": 1, "Audit": 1, },
++ w13 sessions: [ 1767253880, ],
++ w13 starts: { "api": "1111111111111111111111111111111111111111", },
++ w13 status: Ended { },
++ w13 filed_at: 1767253820,
++ w13 last_at: 1767254000,
++ w13 last_record: 199,
++ w13 ready_at: 1767254000,
++ w13 ready_record: 199,
++ w13 }
++ ( "0000000000000000000000000000003e", ( 1767253520, Receipt { identity: "0000000000000000000000000000003e", authority: "owner", command: "file-work", target: Some( "w11", ), precondition: "", digest: "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b", }, ), )
++ ( "0000000000000000000000000000003f", ( 1767253700, Receipt { identity: "0000000000000000000000000000003f", authority: "owner", command: "consent", target: Some( "w11", ), precondition: "waiting-consent Approve 1", digest: "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b", }, ), )
++ ( "00000000000000000000000000000040", ( 1767253820, Receipt { identity: "00000000000000000000000000000040", authority: "owner", command: "file-work", target: Some( "w13", ), precondition: "", digest: "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b", }, ), )
++ ( "00000000000000000000000000000041", ( 1767254000, Receipt { identity: "00000000000000000000000000000041", authority: "owner", command: "consent", target: Some( "w13", ), precondition: "waiting-consent Approve 1", digest: "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b", }, ), )
++ last_work: 13,
++ record: 199,
++ at: 1767254000,

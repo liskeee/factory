@@ -503,12 +503,20 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
             if remark.is_none() && !attachments.is_empty() {
                 return Err("--attach goes with --remark".into());
             }
+            let strike = arguments.all("--strike").into_iter().map(|word| {
+                word.parse()
+                    .map_err(|_| format!("--strike takes the number of an entry, not `{word}`"))
+            });
+            let strike = strike.collect::<Result<Vec<u32>, _>>()?;
             let work = arguments.word("a work")?;
             let passed = match arguments.word("pass or fail")?.as_str() {
                 "pass" => true,
                 "fail" => false,
                 other => return Err(format!("consent takes pass or fail, not `{other}`").into()),
             };
+            if !passed && !strike.is_empty() {
+                return Err("--strike goes with pass".into());
+            }
             let verdict = if passed { "passed" } else { "did not pass" };
             Plan::Send {
                 done: format!("{verdict} the consent of {work}"),
@@ -518,6 +526,7 @@ fn plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
                     passed,
                     remark,
                     attachments,
+                    strike: (!strike.is_empty()).then_some(strike),
                 },
             }
         }
@@ -1474,12 +1483,32 @@ fn wait(
         let Some(reply) = looked.map_err(|refusal| lost(work, &refusal))? else {
             break;
         };
-        let Reply::Work { status, .. } = &reply else {
+        let Reply::Work {
+            status, children, ..
+        } = &reply
+        else {
             return Err(client::unexpected(&reply).into());
         };
-        if let Some(status) = exit_status(status, ending) {
+        // the first child work that needs the owner ends the waiting for a parent, and one that ended does not
+        let waits = matches!(status, StatusView::WaitingForChildren { .. });
+        let mut needs = children
+            .iter()
+            .flatten()
+            .filter(|_| waits)
+            .filter_map(|child| {
+                let status = exit_status(&child.status, false)?;
+                let line = output::status_line(&child.status);
+                Some((status, format!("child {}: {line}\n", child.work)))
+            })
+            .filter(|(status, _)| (10..=12).contains(status));
+        let ends = exit_status(status, ending).map(|status| (status, String::new()));
+        if let Some((status, child)) = ends.or_else(|| needs.next()) {
             // the text has told the identity with the sentence of the command
             output::reply_to(identity.filter(|_| json), reply, "", json)?;
+            // the one object of JSON has the child work among those of the parent
+            if !json {
+                output::write(child.as_bytes())?;
+            }
             return Ok(ExitCode::from(status));
         }
         if interrupt.came_within(Duration::from_millis(20)) {
@@ -1503,7 +1532,6 @@ fn exit_status(status: &StatusView, ending: bool) -> Option<u8> {
         | StatusView::WaitingForBudget { .. }
         | StatusView::WaitingForPlace { .. }
         | StatusView::WaitingForLimit { .. }
-        // shortcut: a child work that needs the owner does not end the waiting; return with its status, later in stage 4
         | StatusView::WaitingForChildren { .. } => return None,
         StatusView::WaitingAnswer { .. }
         | StatusView::WaitingConsent { .. }

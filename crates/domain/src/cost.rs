@@ -135,6 +135,15 @@ impl Work {
 }
 
 impl State {
+    // the known tokens of a parent and of its child works, and `None` for a work that has none
+    pub fn tokens_with_children(&self, work: &Work) -> Option<u64> {
+        // the times of a usage do not count here
+        let tokens = |work: &Work| work.usage(0).tokens;
+        let children = self.children(&work.id).map(tokens);
+        let children = children.reduce(u64::saturating_add)?;
+        Some(children.saturating_add(tokens(work)))
+    }
+
     // The works behind the usual cost of a flow for one project and one harness, and the cost from three of them. Each
     // harness counts tokens its own way, so a work counts only where its sessions ran on the harnesses that those of a
     // work filed now would run on.
@@ -337,6 +346,68 @@ mod tests {
         assert_eq!(session.usage.context_at_start, Some(3));
     }
 
+    // w1 lists two child works of the flow `build` in one session of 1000 tokens, and w2 and w3 walk them
+    fn family(tokens: [[Option<u64>; 3]; 2]) -> Vec<(u64, Event)> {
+        let entry = crate::event::ListedWork {
+            request: "Build it.".into(),
+            repositories: Vec::new(),
+        };
+        let lists = Verdict::ChildWorks {
+            children: vec![entry; 2],
+        };
+        let mut records = work("w1", 0, [None, Some(1000), None]);
+        // its filing, the one start and the end of its session
+        records.drain(5..);
+        records.drain(2..4);
+        if let Event::WorkFiled { flow, .. } = &mut records[0].1 {
+            *flow = "flow audit\nrounds 1\nsession Audit class=strong children=build\n".into();
+        }
+        if let Event::StepEnded { verdict, .. } = &mut records[2].1 {
+            *verdict = lists;
+        }
+        for (id, tokens) in ["w2", "w3"].into_iter().zip(tokens) {
+            let mut child = work(id, 100, tokens);
+            if let Event::WorkFiled { parent, .. } = &mut child[0].1 {
+                *parent = Some("w1".into());
+            }
+            records.extend(child);
+        }
+        records.push((200, Event::ChildrenEnded { work: "w1".into() }));
+        records
+    }
+
+    #[test]
+    fn a_parent_shows_the_known_tokens_of_its_child_works_with_its_own_in_a_number_apart() {
+        let known = [Some(30), Some(50), Some(70)];
+        let state = fold(&family([known, [None, Some(5), Some(7)]]));
+        assert_eq!(state.fault, None);
+        let with_children = |id: &str| state.tokens_with_children(state.work(id).unwrap());
+        assert_eq!(with_children("w1"), Some(1000 + 150 + 12));
+        assert_eq!(state.works[0].usage(0).tokens, 1000);
+        assert_eq!([with_children("w2"), with_children("w3")], [None, None]);
+
+        let most = [Some(u64::MAX), None, None];
+        let state = fold(&family([most, known]));
+        assert_eq!(state.tokens_with_children(&state.works[0]), Some(u64::MAX));
+    }
+
+    #[test]
+    fn a_parent_counts_in_the_usual_cost_with_its_own_sessions_and_a_child_work_for_its_own_flow() {
+        let known = [Some(30), Some(50), Some(70)];
+        let mut records = family([known, known]);
+        records.extend(work("w4", 300, known));
+        let state = fold(&records);
+        assert_eq!(state.fault, None);
+        assert_eq!(state.usual_cost("shop", "claude-code", "audit"), (1, None));
+        let (works, cost) = state.usual_cost("shop", "claude-code", "build");
+        let tokens = Spread {
+            median: 150,
+            min: 150,
+            max: 150,
+        };
+        assert_eq!((works, cost.unwrap().tokens), (3, Some(tokens)));
+    }
+
     #[test]
     fn a_session_started_after_a_limit_counts_among_the_repeated_ones() {
         let mut records = work("w1", 100, [Some(30), Some(50), Some(70)]);
@@ -390,6 +461,7 @@ mod tests {
             step: 3,
             passed,
             remark: None,
+            struck: Vec::new(),
         };
         let merged = |events: Vec<Event>| {
             let mut records = vec![

@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use contracts::{
-    ClassView, ConsentView, ContextSpread, CostView, EntryView, Failure, FieldProblem, FileView,
-    FlowView, HarnessView, HeldHarness, LimitWindowView, LimitsView, OutcomeView, PendingDecision,
-    ProjectRepositoryView, PullRequestView, Reply, ReportView, RepositoryCommit,
-    RunningSessionView, SessionView, Spread, StatusView, TokensSpread, UsageView, WorkLine,
-    WorkRepositoryView, utc,
+    ChildView, ClassView, ConsentView, ContextSpread, CostView, EntryView, Failure, FieldProblem,
+    FileView, FlowView, HarnessView, HeldHarness, LimitWindowView, LimitsView, ListedWorkView,
+    OutcomeView, PendingDecision, ProjectRepositoryView, PullRequestView, Reply, ReportView,
+    RepositoryCommit, RunningSessionView, SessionView, Spread, StatusView, TokensSpread, UsageView,
+    WorkLine, WorkRepositoryView, utc,
 };
 use domain::{
     Asked, CLASSES, Cleanup, Command, Cost, Entry, Origin, Project, Receipt, Session, StartReason,
@@ -182,16 +182,16 @@ pub fn receipt_state(receipt: &Receipt) -> &'static str {
     }
 }
 
-// `asked_again` is why the last try left the files of the ended work on the executor, `tokens` the running total of the
-// running session, `now` the engine's time in seconds
+// `status` gives that of the work and of each child work, `asked_again` is why the last try left the files of the ended
+// work on the executor, `tokens` the running total of the running session, `now` the engine's time in seconds
 pub fn work_view(
+    state: &State,
     work: &Work,
     branch: String,
-    status: StatusView,
+    status: impl Fn(&Work) -> StatusView,
     asked_again: Option<&str>,
     tokens: Option<u64>,
     now: u64,
-    harnesses: &[sessions::Description],
 ) -> Reply {
     let consent = match work.status {
         Status::WaitingConsent { step } => Some(consent_view(work, step)),
@@ -203,6 +203,7 @@ pub fn work_view(
         flow: work.flow.name.clone(),
         harness: work.harness.clone(),
         earlier: work.earlier.clone(),
+        parent: work.parent.clone(),
         repositories: work
             .repositories
             .iter()
@@ -211,7 +212,7 @@ pub fn work_view(
                 writable: repository.writable,
             })
             .collect(),
-        status,
+        status: status(work),
         rounds_used: work.rounds_used,
         round_limit: work.flow.rounds,
         commits: work
@@ -230,6 +231,15 @@ pub fn work_view(
             .map(|entry| entry_view(work, entry))
             .collect(),
         consent,
+        children: Some(
+            state
+                .children(&work.id)
+                .map(|child| ChildView {
+                    work: child.id.clone(),
+                    status: status(child),
+                })
+                .collect(),
+        ),
         cleanup_left: work
             .cleanup
             .as_ref()
@@ -244,9 +254,7 @@ pub fn work_view(
                 repeated_tokens: usage.repeated_tokens,
                 session_seconds: usage.session_seconds,
                 work_seconds: usage.work_seconds,
-                // shortcut: a parent shows its own tokens alone; add those of its child works with the lines that show
-                // them, later in stage 4
-                tokens_with_children: None,
+                tokens_with_children: state.tokens_with_children(work),
             }
         },
         outcome: {
@@ -278,7 +286,7 @@ pub fn work_view(
                 .into(),
             })
             .collect(),
-        warnings: harnesses
+        warnings: workflow::harness_descriptions(state)
             .iter()
             .filter_map(|harness| {
                 let installed = work
@@ -716,6 +724,16 @@ fn consent_view(work: &Work, consent: usize) -> ConsentView {
         rounds_used_by,
         changed_files,
         deleted_files,
+        child_works: Some(
+            work.listed
+                .iter()
+                .zip(1..)
+                .map(|(listed, entry)| ListedWorkView {
+                    entry,
+                    request: contracts::escaped_lines(&listed.request),
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -763,8 +781,13 @@ pub fn pending(work: &Work) -> Option<PendingDecision> {
         Status::WaitingConsent { step } => (
             format!("consent at {}", name(*step)),
             vec![format!(
-                "factory consent {} pass|fail [--remark <remark>]",
-                work.id
+                "factory consent {} pass|fail [--remark <remark>]{}",
+                work.id,
+                if work.listed.is_empty() {
+                    ""
+                } else {
+                    " [--strike <entry>]..."
+                }
             )],
         ),
         Status::WaitingProposal { step, proposal } => (
@@ -819,6 +842,7 @@ pub fn held_harnesses(state: &State) -> Vec<HeldHarness> {
 mod tests {
     use std::iter::successors;
 
+    use domain::{Event, ListedWork, ProjectData};
     use serde_json::Value;
 
     use super::*;
@@ -929,6 +953,57 @@ mod tests {
         );
 
         held("ClassName", CLASSES.map(String::from).to_vec());
+    }
+
+    #[test]
+    fn a_consent_shows_the_requests_of_a_list_escaped_with_their_line_breaks_kept() {
+        let project = Event::ProjectSet(ProjectData {
+            project: "shop".into(),
+            ..ProjectData::default()
+        });
+        let filed = Event::WorkFiled {
+            work: "w1".into(),
+            project: "shop".into(),
+            flow: "flow audit\nrounds 1\nsession Audit class=strong children=fix\nconsent Approve back=Audit\n"
+                .into(),
+            harness: "stand-in".into(),
+            checking_harness: None,
+            earlier: None,
+            repositories: Vec::new(),
+            toolchains: Vec::new(),
+            child_flows: Vec::new(),
+            parent: None,
+        };
+        let entry = |request: &str| ListedWork {
+            request: request.into(),
+            repositories: Vec::new(),
+        };
+        let children = vec![
+            entry("Fix it:\n\u{1b}[2J\tthe route.\r\n"),
+            entry("Read it."),
+        ];
+        let listed = Event::StepEnded {
+            work: "w1".into(),
+            step: 0,
+            verdict: Verdict::ChildWorks { children },
+            files: Vec::new(),
+            removed: Vec::new(),
+            commits: Vec::new(),
+            conflicts: Vec::new(),
+            pull_requests: Vec::new(),
+            reviews: Vec::new(),
+            usage: None,
+        };
+        let events = [project, filed, listed];
+        let state = State::fold(events.iter().zip(0..).map(|(event, at)| (at, 0, event)));
+        let consent = consent_view(&state.works[0], 1);
+        let shown: Vec<_> = consent.child_works.into_iter().flatten().collect();
+        let shown: Vec<_> = shown
+            .iter()
+            .map(|listed| (listed.entry, listed.request.as_str()))
+            .collect();
+        let first = "Fix it:\n\\u{1b}[2J\\u{9}the route.\\u{d}\n";
+        assert_eq!(shown, [(1, first), (2, "Read it.")]);
     }
 
     #[test]

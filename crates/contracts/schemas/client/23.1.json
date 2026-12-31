@@ -475,6 +475,16 @@
               "description": "they go with the remark",
               "type": "array",
               "items": { "$ref": "#/definitions/SentFile" }
+            },
+            "strike": {
+              "description": "the numbers of the entries of the list of child works that are not to start, only where it passes",
+              "type": ["array", "null"],
+              "items": {
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0,
+                "maximum": 4294967295
+              }
             }
           },
           "required": ["command", "work", "passed", "attachments"],
@@ -886,6 +896,7 @@
             "flow": { "type": "string" },
             "harness": { "type": "string" },
             "earlier": { "type": ["string", "null"] },
+            "parent": { "type": ["string", "null"] },
             "repositories": {
               "type": "array",
               "items": { "$ref": "#/definitions/WorkRepositoryView" }
@@ -906,6 +917,11 @@
             "commits": { "type": "array", "items": { "$ref": "#/definitions/RepositoryCommit" } },
             "history": { "type": "array", "items": { "$ref": "#/definitions/EntryView" } },
             "consent": { "oneOf": [{ "$ref": "#/definitions/ConsentView" }, { "type": "null" }] },
+            "children": {
+              "description": "every child work that the work ever had, in the order they were listed",
+              "type": ["array", "null"],
+              "items": { "$ref": "#/definitions/ChildView" }
+            },
             "cleanup_left": {
               "description": "what the hosting or the executor did not let the cleanup finish",
               "type": "array",
@@ -1603,7 +1619,12 @@
         },
         "rounds_used_by": { "type": "array", "items": { "$ref": "#/definitions/ReportView" } },
         "changed_files": { "type": "array", "items": { "type": "string" } },
-        "deleted_files": { "type": "array", "items": { "type": "string" } }
+        "deleted_files": { "type": "array", "items": { "type": "string" } },
+        "child_works": {
+          "description": "the list of the step directly before, whose entries start once the consent passes",
+          "type": ["array", "null"],
+          "items": { "$ref": "#/definitions/ListedWorkView" }
+        }
       },
       "required": [
         "step",
@@ -1616,6 +1637,28 @@
         "changed_files",
         "deleted_files"
       ]
+    },
+    "ListedWorkView": {
+      "type": "object",
+      "properties": {
+        "entry": {
+          "description": "its number in the list, counted from 1",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "request": { "type": "string" }
+      },
+      "required": ["entry", "request"]
+    },
+    "ChildView": {
+      "type": "object",
+      "properties": {
+        "work": { "type": "string" },
+        "status": { "$ref": "#/definitions/StatusView" }
+      },
+      "required": ["work", "status"]
     },
     "ReportView": {
       "type": "object",

@@ -961,13 +961,13 @@ impl Core {
                 let asked_again = self.waiting.get(&work.id);
                 let tokens = (self.running_total)(&work.id);
                 views::work_view(
+                    &state,
                     work,
                     workflow::work_branch(&self.instance, &work.id),
-                    self.status(&state, work),
+                    |work| self.status(&state, work),
                     asked_again.map(|(reason, _)| reason.as_str()),
                     tokens,
                     now(),
-                    &workflow::harness_descriptions(&state),
                 )
             }
             Request::ListWorks { project, all } => {
@@ -975,12 +975,19 @@ impl Core {
                 if let Some(project) = &project {
                     workflow::known_project(&state, project)?;
                 }
+                let shown = state
+                    .works
+                    .iter()
+                    .filter(|work| all || !work.status.is_ended())
+                    .filter(|work| project.as_ref().is_none_or(|name| *name == work.project));
+                let mut shown: Vec<_> = shown.collect();
+                // each child work directly below its parent
+                shown.sort_by_key(|work| {
+                    domain::work_number(work.parent.as_ref().unwrap_or(&work.id))
+                });
                 Reply::Works {
-                    works: state
-                        .works
-                        .iter()
-                        .filter(|work| all || !work.status.is_ended())
-                        .filter(|work| project.as_ref().is_none_or(|name| *name == work.project))
+                    works: shown
+                        .into_iter()
                         .map(|work| views::work_line(work, self.status(&state, work)))
                         .collect(),
                 }
@@ -1033,8 +1040,11 @@ impl Core {
                 passed,
                 remark,
                 attachments,
+                strike,
             } => {
-                factory.consent(&work, passed, remark.as_deref(), entries(attachments))?;
+                let strike = strike.unwrap_or_default();
+                let attached = entries(attachments);
+                factory.consent(&work, passed, remark.as_deref(), attached, &strike)?;
                 Reply::Done
             }
             Request::Remark {
