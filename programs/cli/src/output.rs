@@ -576,6 +576,7 @@ fn status(status: &StatusView) -> String {
             harness,
             reason,
         } => format!("waiting for {harness} to be resumed at {step}: {reason}"),
+        StatusView::WaitingForChildren { step } => format!("waiting for child works at {step}"),
         StatusView::Suspended { step } => {
             format!("suspended at {step}: factory work is suspended")
         }

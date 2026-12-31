@@ -43,8 +43,7 @@ pub fn work_line(work: &Work, status: StatusView) -> WorkLine {
         project: work.project.clone(),
         flow: work.flow.name.clone(),
         harness: work.harness.clone(),
-        // shortcut: no child works yet; they come with stage 4
-        parent: None,
+        parent: work.parent.clone(),
         status,
     }
 }
@@ -112,6 +111,7 @@ pub fn status_view(
             reason: stop_reason(work, reason),
             commands: reason.takes().iter().map(|c| c.id().into()).collect(),
         },
+        Status::WaitingChildren { step } => StatusView::WaitingForChildren { step: name(*step) },
         Status::Ended { by_owner } => StatusView::Ended {
             outcome: if *by_owner { "cancelled" } else { "walked" }.into(),
             cleaned: work.cleanup.is_some(),
@@ -244,7 +244,8 @@ pub fn work_view(
                 repeated_tokens: usage.repeated_tokens,
                 session_seconds: usage.session_seconds,
                 work_seconds: usage.work_seconds,
-                // shortcut: no child works yet; they come with stage 4
+                // shortcut: a parent shows its own tokens alone; add those of its child works with the lines that show
+                // them, later in stage 4
                 tokens_with_children: None,
             }
         },

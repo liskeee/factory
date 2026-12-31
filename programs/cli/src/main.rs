@@ -1502,7 +1502,9 @@ fn exit_status(status: &StatusView, ending: bool) -> Option<u8> {
         StatusView::Running { .. }
         | StatusView::WaitingForBudget { .. }
         | StatusView::WaitingForPlace { .. }
-        | StatusView::WaitingForLimit { .. } => return None,
+        | StatusView::WaitingForLimit { .. }
+        // shortcut: a child work that needs the owner does not end the waiting; return with its status, later in stage 4
+        | StatusView::WaitingForChildren { .. } => return None,
         StatusView::WaitingAnswer { .. }
         | StatusView::WaitingConsent { .. }
         | StatusView::WaitingProposal { .. } => 10,

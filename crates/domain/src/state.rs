@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::event::{
-    Asked, ClassEntry, Conflict, Event, ProjectData, ProjectRepository, Receipt, RecordedCommit,
-    RecordedPullRequest, Usage, Verdict, WorkRepository,
+    Asked, ClassEntry, Conflict, Event, ListedWork, ProjectData, ProjectRepository, Receipt,
+    RecordedCommit, RecordedPullRequest, Usage, Verdict, WorkRepository,
 };
 use crate::flow::{Flow, LIBRARY, Operation, StepKind};
 
@@ -289,6 +289,8 @@ pub enum Status {
     // `proposal` is the report in which the step proposes a change of the flow
     WaitingProposal { step: usize, proposal: String },
     Stopped { step: usize, reason: StopReason },
+    // `step` is the one that listed the child works
+    WaitingChildren { step: usize },
     Ended { by_owner: bool },
 }
 
@@ -313,7 +315,8 @@ impl Status {
             | Status::WaitingAnswer { step, .. }
             | Status::WaitingConsent { step }
             | Status::WaitingProposal { step, .. }
-            | Status::Stopped { step, .. } => Some(*step),
+            | Status::Stopped { step, .. }
+            | Status::WaitingChildren { step } => Some(*step),
             Status::Ended { .. } => None,
         }
     }
@@ -350,6 +353,9 @@ pub struct Work {
     pub toolchains: Vec<String>,
     // the flows that the steps of the flow name for their child works, as they stood when the flow was given to the work
     pub child_flows: Vec<DefinedFlow>,
+    pub parent: Option<String>,
+    // the entries of its list of child works that are no works yet, in order
+    pub listed: Vec<ListedWork>,
     pub history: Vec<Entry>,
     // the files the owner attached, by the file of the factory they came with
     pub attachments: BTreeMap<String, Vec<String>>,
@@ -508,6 +514,7 @@ impl Work {
             Status::WaitingConsent { step } => ("waiting-consent", step),
             Status::WaitingProposal { step, .. } => ("waiting-proposal", step),
             Status::Stopped { step, .. } => ("stopped", step),
+            Status::WaitingChildren { step } => ("waiting-for-children", step),
             Status::Ended { .. } => return "ended".into(),
         };
         format!("{state} {} {}", self.name(step), self.visit(step))
@@ -607,7 +614,17 @@ impl Work {
         })
     }
 
+    // The step that follows once the child works of this one have ended: the consent directly behind it, where there is
+    // one, let them start.
+    pub fn behind_children(&self, step: usize) -> usize {
+        let next = self.flow.steps.get(step + 1);
+        let consent = next.is_some_and(|next| next.kind == StepKind::Consent);
+        step + if consent { 2 } else { 1 }
+    }
+
     fn enter(&mut self, step: usize) {
+        // the entries of a list become works only where the work goes past it
+        self.listed.clear();
         self.fresh_starts = 0;
         self.ready_at = self.last_at;
         self.ready_record = self.last_record;
@@ -661,8 +678,20 @@ impl Work {
         }
         self.history.push(Entry::Step(run));
         match verdict {
-            // shortcut: a list starts no child work yet and the work waits for none; have the work wait here once the
-            // engine makes works of a list, later in stage 4
+            Verdict::ChildWorks { children }
+                if self.flow.steps[step]
+                    .child_works()
+                    .is_some_and(|named| !named.collected) =>
+            {
+                // the consent directly behind the step lets them start
+                match self.behind_children(step) > step + 1 {
+                    true => self.enter(step + 1),
+                    false => self.status = Status::WaitingChildren { step },
+                }
+                self.listed = children;
+            }
+            // shortcut: a list of collected child works starts none and the work goes on; have it wait too once their
+            // commits are collected, later in stage 4
             Verdict::Passed { .. } | Verdict::ChildWorks { .. } => self.enter(step + 1),
             Verdict::Question { questions } => {
                 self.status = Status::WaitingAnswer { step, questions }
@@ -862,6 +891,19 @@ impl State {
             .filter(|work| work.status.is_ended() && work.cleanup.is_none())
     }
 
+    // Works that wait for their child works and are owed a record: the filing of the next entry of the list, or that the
+    // work goes on, as every child work has ended.
+    pub fn owed_parents(&self) -> impl Iterator<Item = &Work> {
+        let ended = |parent: &Work| {
+            let mut works = self.works.iter();
+            works.all(|work| work.parent.as_ref() != Some(&parent.id) || work.status.is_ended())
+        };
+        self.works.iter().filter(move |work| {
+            matches!(work.status, Status::WaitingChildren { .. })
+                && (!work.listed.is_empty() || ended(work))
+        })
+    }
+
     // ended works whose files the executor has not removed, though the rest of their cleanup ran
     pub fn owed_files(&self) -> impl Iterator<Item = &Work> {
         self.works.iter().filter(|work| {
@@ -1041,12 +1083,23 @@ impl State {
                 repositories,
                 toolchains,
                 child_flows,
+                parent,
             } => {
                 if !self.projects.contains_key(&project) {
                     return Err(format!("no project `{project}`"));
                 }
                 let flow = flow_of(&work, &flow)?;
                 let child_flows = child_flows_of(&work, child_flows)?;
+                // the event names the child work, so the times of the parent stay
+                if let Some(parent) = &parent {
+                    let known = self.works.iter_mut().find(|work| work.id == *parent);
+                    known
+                        .filter(|work| matches!(work.status, Status::WaitingChildren { .. }))
+                        .filter(|work| !work.listed.is_empty())
+                        .ok_or_else(|| format!("work `{parent}` lists no more child works"))?
+                        .listed
+                        .remove(0);
+                }
                 let mut work = Work {
                     id: work,
                     project,
@@ -1056,6 +1109,8 @@ impl State {
                     repositories,
                     toolchains,
                     child_flows,
+                    parent,
+                    listed: Vec::new(),
                     history: Vec::new(),
                     attachments: BTreeMap::new(),
                     visits: BTreeMap::new(),
@@ -1277,6 +1332,7 @@ impl State {
                 work.command(Command::End, step, String::new());
                 // a session that runs stays open for the record of its end
                 work.status = Status::Ended { by_owner: true };
+                work.listed.clear();
             }
             Event::WorkCleanedUp {
                 work,
@@ -1326,6 +1382,13 @@ impl State {
                 repositories.retain(|held| held.name != repository.name);
                 repositories.insert(place.min(repositories.len()), repository);
             }
+            Event::ChildrenEnded { work } => {
+                let work = self.work_mut(&work)?;
+                let Status::WaitingChildren { step } = work.status else {
+                    return Err(format!("work `{}` waits for no child works", work.id));
+                };
+                work.enter(work.behind_children(step));
+            }
             // the checking steps too, so that the work leaves a held harness, whichever of its two that is
             Event::HarnessChanged { work, harness } => {
                 let work = self.work_mut(&work)?;
@@ -1348,6 +1411,10 @@ impl State {
                 });
                 match work.flow.steps[step].back {
                     Some(back) if !passed => work.enter(back),
+                    // the list of the step before this one
+                    _ if !work.listed.is_empty() => {
+                        work.status = Status::WaitingChildren { step: step - 1 }
+                    }
                     _ => work.enter(step + 1),
                 }
             }
@@ -1380,7 +1447,7 @@ mod tests {
     use std::sync::LazyLock;
 
     use super::*;
-    use crate::event::{CommandFailure, LimitWindow, ListedWork};
+    use crate::event::{CommandFailure, LimitWindow};
 
     const FLOW: &str = "flow build\nrounds 2\nsession Build class=standard\nsession Review class=strong back=Build\nconsent Approve back=Build\n";
     const PASSED: Verdict = Verdict::Passed { report: None };
@@ -1396,6 +1463,7 @@ mod tests {
             repositories: Vec::new(),
             toolchains: Vec::new(),
             child_flows: Vec::new(),
+            parent: None,
         }]
     }
 
@@ -3509,25 +3577,191 @@ mod tests {
         assert_eq!((work.visit(0), work.rounds_used), (1, 0));
     }
 
-    #[test]
-    fn a_step_that_ends_with_a_list_of_child_works_moves_the_work_on_as_a_passed_one_does() {
-        let list = || Verdict::ChildWorks {
-            children: vec![ListedWork {
-                request: "Add the export route.".into(),
-                repositories: Vec::new(),
-            }],
-        };
+    // the work w1 on a flow of these steps, whose child works run the fix flow
+    fn listing(steps: &str) -> Vec<Event> {
         let mut events = filed();
-        events.push(ended(0, list()));
+        if let Event::WorkFiled {
+            flow, child_flows, ..
+        } = &mut events[0]
+        {
+            *flow = format!("flow listing\nrounds 2\n{steps}");
+            *child_flows = vec![FIX.into()];
+        }
+        events
+    }
+
+    fn list(requests: &[&str]) -> Verdict {
+        let entry = |request: &&str| ListedWork {
+            request: request.to_string(),
+            repositories: Vec::new(),
+        };
+        Verdict::ChildWorks {
+            children: requests.iter().map(entry).collect(),
+        }
+    }
+
+    // the next entry of the list of w1 as this work
+    fn child(work: &str) -> Event {
+        let mut event = filed_as(work);
+        if let Event::WorkFiled { flow, parent, .. } = &mut event {
+            (*flow, *parent) = (FIX.into(), Some("w1".into()));
+        }
+        event
+    }
+
+    fn consent(step: usize, passed: bool) -> Event {
+        Event::ConsentGiven {
+            work: "w1".into(),
+            step,
+            passed,
+            remark: None,
+        }
+    }
+
+    fn ended_by_owner(work: &str) -> Event {
+        Event::WorkEnded { work: work.into() }
+    }
+
+    fn children_ended() -> Event {
+        Event::ChildrenEnded { work: "w1".into() }
+    }
+
+    fn requests(work: &Work) -> Vec<&str> {
+        let listed = work.listed.iter();
+        listed.map(|entry| entry.request.as_str()).collect()
+    }
+
+    // the works that wait for their child works and are owed a record
+    fn owed(events: &[Event]) -> Vec<String> {
+        let records = events.iter().zip(0..);
+        let state = folded(records.map(|(event, record)| (record, 0, event)));
+        state.owed_parents().map(|work| work.id.clone()).collect()
+    }
+
+    #[test]
+    fn a_work_waits_past_the_step_that_listed_its_child_works_until_the_last_of_them_has_ended() {
+        const PLAN: &str = "session Plan class=fast\n";
+        const LISTS: &str = "session Audit class=strong children=fix\n";
+        const APPROVE: &str = "consent Approve back=Audit\n";
+        const REPORT: &str = "session Report class=fast\n";
+        let walked = Status::Ended { by_owner: false };
+        for (steps, consents, next) in [
+            ([LISTS, REPORT, ""], false, Status::Ready { step: 1 }),
+            // the consent directly behind the list stands before the wait, and one further on behind it
+            ([LISTS, APPROVE, REPORT], true, Status::Ready { step: 2 }),
+            ([LISTS, REPORT, APPROVE], false, Status::Ready { step: 1 }),
+            // a work whose last step lists child works ends with them
+            ([LISTS, "", ""], false, walked.clone()),
+            ([LISTS, APPROVE, ""], true, walked.clone()),
+            ([PLAN, LISTS, REPORT], false, Status::Ready { step: 2 }),
+            ([PLAN, LISTS, APPROVE], true, walked),
+        ] {
+            let at = steps.iter().position(|step| *step == LISTS).unwrap();
+            let steps = steps.concat();
+            let mut events = listing(&steps);
+            events.extend((0..at).map(|step| ended(step, PASSED)));
+            events.push(ended(at, list(&["Fix the list.", "Fix the page."])));
+            if consents {
+                let work = fold(&events);
+                let asks = Status::WaitingConsent { step: at + 1 };
+                assert_eq!(work.status, asks, "{steps}");
+                assert!(owed(&events).is_empty(), "no child work before the consent");
+                events.push(consent(at + 1, true));
+            }
+            let waits = Status::WaitingChildren { step: at };
+            let work = fold(&events);
+            assert_eq!(work.status, waits, "{steps}");
+            assert_eq!(work.precondition(), "waiting-for-children Audit 1");
+            assert!(!work.status.waits_for_owner());
+            let (since, visits) = ((work.last_at, work.last_record), work.visits.clone());
+            assert_eq!(requests(&work), ["Fix the list.", "Fix the page."]);
+            assert_eq!(owed(&events), ["w1"], "{steps}");
+
+            events.push(child("w2"));
+            assert_eq!(requests(&fold(&events)), ["Fix the page."]);
+            assert_eq!(owed(&events), ["w1"], "the second entry is no work yet");
+            events.push(child("w3"));
+            assert_eq!(requests(&fold(&events)), [""; 0]);
+            assert!(owed(&events).is_empty(), "two child works walk");
+            events.push(ended_by_owner("w3"));
+            assert!(owed(&events).is_empty(), "one still walks");
+            events.push(ended_by_owner("w2"));
+            let work = fold(&events);
+            assert_eq!((&work.status, &work.visits), (&waits, &visits), "{steps}");
+            assert_eq!((work.last_at, work.last_record), since, "no event names it");
+            assert_eq!(owed(&events), ["w1"], "{steps}");
+
+            events.push(children_ended());
+            let work = fold(&events);
+            assert_eq!(work.status, next, "{steps}");
+            let record = events.len() as u64 - 1;
+            assert_eq!((work.ready_at, work.ready_record), (10 * record, record));
+            assert_eq!((work.last_at, work.last_record), (10 * record, record));
+            assert_eq!(work.rounds_used, 0);
+            assert!(owed(&events).is_empty(), "it goes on once");
+        }
+    }
+
+    #[test]
+    fn a_list_that_its_work_does_not_go_past_starts_no_child_work() {
+        const STEPS: &str = "session Audit class=strong children=fix\nconsent Approve back=Audit\nsession Report class=fast\n";
+        let mut listed = listing(STEPS);
+        listed.push(ended(0, list(&["Fix the list."])));
+        assert_eq!(requests(&fold(&listed)), ["Fix the list."]);
+        let dropped = |event: Event| {
+            let mut events = listed.clone();
+            events.push(event);
+            let work = fold(&events);
+            assert_eq!(requests(&work), [""; 0], "{:?}", work.status);
+            assert!(owed(&events).is_empty(), "{:?}", work.status);
+            (events, work.status)
+        };
+        let (mut events, status) = dropped(consent(1, false));
+        assert_eq!(status, Status::Ready { step: 0 });
+        // the next visit passes with no list, and the same consent then lets the work go on
+        events.extend([ended(0, PASSED), consent(1, true)]);
+        assert_eq!(fold(&events).status, Status::Ready { step: 2 });
+
+        // the consent of the new flow stands behind no list
+        let flow = format!("flow other\nrounds 1\n{STEPS}");
+        let (mut events, status) = dropped(flow_changed(&flow, 1));
+        assert_eq!(status, Status::WaitingConsent { step: 1 });
+        events.push(consent(1, true));
+        assert_eq!(fold(&events).status, Status::Ready { step: 2 });
+
+        let (_, status) = dropped(ended_by_owner("w1"));
+        assert_eq!(status, Status::Ended { by_owner: true });
+    }
+
+    #[test]
+    fn a_work_that_waits_for_its_child_works_takes_a_remark_a_harness_and_its_end() {
+        let mut events = listing("session Audit class=strong children=fix\n");
+        events.push(ended(0, list(&["Fix the list."])));
+        events.push(Event::RemarkSent {
+            work: "w1".into(),
+            file: "factory/remarks/1.md".into(),
+        });
+        events.push(harness_changed("kilo"));
         let work = fold(&events);
-        assert_eq!(work.status, Status::Ready { step: 1 });
+        assert_eq!(work.status, Status::WaitingChildren { step: 0 });
+        assert_eq!(work.harness, "kilo");
+        assert_eq!(commands(&work), [(Command::Harness, "Audit", "to kilo")]);
+        events.push(ended_by_owner("w1"));
+        assert_eq!(fold(&events).status, Status::Ended { by_owner: true });
+        assert!(owed(&events).is_empty());
+    }
+
+    #[test]
+    fn a_list_of_collected_child_works_moves_the_work_on_as_a_passed_step_does() {
+        let mut events = listing(
+            "session Audit class=strong collected=fix\nconsent Approve back=Audit\nsession Report class=fast\n",
+        );
+        events.push(ended(0, list(&["Fix the list."])));
+        let work = fold(&events);
+        assert_eq!(work.status, Status::WaitingConsent { step: 1 });
         assert_eq!((work.visit(1), work.rounds_used), (1, 0));
-        // a list is no failed check, and the consent behind the step that made it is the next step
-        events.push(ended(1, list()));
-        let work = fold(&events);
-        assert_eq!(work.status, Status::WaitingConsent { step: 2 });
-        assert_eq!(work.rounds_used, 0);
-        assert!(matches!(work.history.last(), Some(Entry::Step(run)) if run.verdict == list()));
+        events.push(consent(1, true));
+        assert_eq!(fold(&events).status, Status::Ready { step: 2 });
     }
 
     #[test]
@@ -3680,6 +3914,11 @@ mod tests {
         };
         let (nothing, ready, stopped) = (Vec::new(), filed(), reviews_not_passed(3));
         let ended_work = [filed(), vec![ended_by_owner()]].concat();
+        // at the consent on a list of one child work, and past it once that one is a work
+        let mut asks =
+            listing("session Audit class=strong children=fix\nconsent Approve back=Audit\n");
+        asks.push(ended(0, list(&["Fix the list."])));
+        let served = [asks.clone(), vec![consent(1), child("w2")]].concat();
         let mut cases = vec![
             (&nothing, added, unread_alone.as_str()),
             (&nothing, filed_cut.remove(0), unread),
@@ -3709,6 +3948,15 @@ mod tests {
                 "the retry of work `w1` at its round limit names no limit",
             ),
             (&ended_work, ended_by_owner(), "work `w1` has ended"),
+            (
+                &ready,
+                children_ended(),
+                "work `w1` waits for no child works",
+            ),
+            (&ready, child("w2"), "work `w1` lists no more child works"),
+            (&nothing, child("w2"), "work `w1` lists no more child works"),
+            (&asks, child("w2"), "work `w1` lists no more child works"),
+            (&served, child("w3"), "work `w1` lists no more child works"),
             (&ended_work, harness_changed("kilo"), "work `w1` has ended"),
         ];
         let no_step = "the flow of work `w1` has no step 3";

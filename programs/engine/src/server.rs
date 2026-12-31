@@ -197,7 +197,8 @@ fn failed_connection(error: &io::Error) {
 
 // Starts every task that can start now on a thread of its own. It looks again at each request of a client but the
 // polled view, at the end of each task, when a work comes back to its step or to a record that the store refused, when
-// the limit of a harness passes and a while after a look that failed. It returns once an engine that stops has ended.
+// the limit of a harness passes, behind each record that a parent was owed for its child works and a while after a look
+// that failed. It returns once an engine that stops has ended.
 fn dispatch(shared: &Arc<Shared>, machine: &Arc<impl Machine + 'static>) {
     let mut core = lock(&shared.core);
     loop {

@@ -919,6 +919,7 @@ impl<S: Store> Factory<S> {
                 .map(|project| project.data.toolchains.clone())
                 .unwrap_or_default(),
             child_flows,
+            parent: None,
         };
         self.record_with(
             &work,
@@ -929,6 +930,59 @@ impl<S: Store> Factory<S> {
             &format!("file {work}"),
         )?;
         Ok(work)
+    }
+
+    // Records what one of `State::owed_parents` is owed next: the filing of the next entry of its list as a work, which
+    // inherits what the parent holds, or, once there is none left, that the parent goes on.
+    pub fn serve_parent(&self, state: &State, parent: &Work) -> Result<(), Refusal> {
+        let Some(entry) = parent.listed.first() else {
+            let event = Event::ChildrenEnded {
+                work: parent.id.clone(),
+            };
+            let message = format!("the child works of {} have ended", parent.id);
+            return self.record(&[], &[event], &message);
+        };
+        let step = parent.status.step();
+        let step = step.and_then(|step| parent.flow.steps.get(step));
+        let named = step.and_then(Step::child_works);
+        let mut flows = parent.child_flows.iter();
+        let flow = flows
+            .find(|known| named.is_some_and(|named| named.flow == known.flow.name))
+            .ok_or_else(|| format!("work `{}` holds no flow for its child works", parent.id))?;
+        let named = |held: &WorkRepository| {
+            let mut listed = entry.repositories.iter();
+            let listed = listed.find(|listed| listed.name == held.name)?;
+            Some(WorkRepository {
+                writable: listed.writable && held.writable,
+                ..held.clone()
+            })
+        };
+        let repositories = match entry.repositories.as_slice() {
+            [] => parent.repositories.clone(),
+            // In the order of the parent, which the operations follow. The list was refused where it named one that the
+            // parent lacks, and no command takes one away.
+            _ => parent.repositories.iter().filter_map(named).collect(),
+        };
+        let work = state.next_work_id();
+        let event = Event::WorkFiled {
+            work: work.clone(),
+            project: parent.project.clone(),
+            flow: flow.text.clone(),
+            harness: parent.harness.clone(),
+            checking_harness: parent.checking_harness.clone(),
+            earlier: None,
+            repositories,
+            toolchains: parent.toolchains.clone(),
+            child_flows: Vec::new(),
+            parent: Some(parent.id.clone()),
+        };
+        let request = entry.request.clone().into_bytes();
+        let message = format!("file {work}, a child work of {}", parent.id);
+        self.record(
+            &[(work_path(&work, REQUEST_FILE), request)],
+            &[event],
+            &message,
+        )
     }
 
     pub fn answer(
@@ -1244,7 +1298,14 @@ impl<S: Store> Factory<S> {
     ) -> Result<(), Refusal> {
         let state = self.state()?;
         let work = known_work(&state, work_id)?;
-        let Some(stands) = work.status.step() else {
+        let stands = match work.status {
+            // each entry is a work of its own by now, and the step that listed them is behind this one
+            Status::WaitingChildren { step } if work.listed.is_empty() => {
+                Some(work.behind_children(step))
+            }
+            _ => work.status.step(),
+        };
+        let Some(stands) = stands else {
             return Err(already_ended(work_id));
         };
         // a session is recorded at its end under the harness of its step, so none may be open, with a thread or without
@@ -2670,10 +2731,14 @@ fn known_work<'a>(state: &'a State, work: &str) -> Result<&'a Work, Refusal> {
 
 #[cfg(test)]
 mod tests {
+    use domain::{ListedRepository, ListedWork};
+
     use super::*;
 
     const FLOW: &str =
         "flow checked\nrounds 1\nsession Build class=standard\noperation wait-for-checks\n";
+    // of child works; the stand-in harness lacks the word that it requires
+    const FIX: &str = "flow fix\nrounds 1\nsession Build class=fast requires=token-usage\nsession Review class=strong back=Build\n";
     // a harness of the owner that runs one session at a time
     const SOLO: &str = r#"{"name": "solo", "title": "Solo", "program": "solo", "login": [],
         "session_limit": 1, "versions": ["1.0.0"]}"#;
@@ -2689,6 +2754,7 @@ mod tests {
             repositories: Vec::new(),
             toolchains: Vec::new(),
             child_flows: Vec::new(),
+            parent: None,
         }
     }
 
@@ -2853,6 +2919,191 @@ mod tests {
             factory.change_flow("w1", flow, None).unwrap();
             assert_eq!(recorded(), texts, "{flow}");
         }
+    }
+
+    // the entry of a list with this request and these repositories, each with whether the child work is to write to it
+    fn entry(request: &str, repositories: &[(&str, bool)]) -> ListedWork {
+        let named = repositories
+            .iter()
+            .map(|(name, writable)| ListedRepository {
+                name: name.to_string(),
+                writable: *writable,
+            });
+        ListedWork {
+            request: request.into(),
+            repositories: named.collect(),
+        }
+    }
+
+    // A project with two repositories and the work w1 in both, which reads `web` alone. Its second step ended with this
+    // list of child works, which run the flow `fix`, and a consent stands behind it. The fix flow requires a word that
+    // the stand-in harness lacks, and so does the second step. The first step names another flow for child works.
+    fn at_the_consent_on(children: Vec<ListedWork>) -> Factory<Log> {
+        let factory = Factory::new(Log::default());
+        let repository = |name: &str, base: &str| ProjectRepository {
+            name: name.into(),
+            address: format!("github:example/{name}"),
+            base: base.into(),
+        };
+        let data = ProjectData {
+            project: "bookshop".into(),
+            repositories: vec![repository("api", "main"), repository("web", "trunk")],
+            toolchains: vec!["node@22.23.5".into()],
+            harness: Some("codex".into()),
+            checking_harness: Some("claude-code".into()),
+            ..ProjectData::default()
+        };
+        let known = Event::ProjectSet(data);
+        factory.store.record(&[], &[], &[known], "").unwrap();
+        for text in [
+            "flow slice\nrounds 1\nsession Cut class=fast\n",
+            FIX,
+            "flow audit\nrounds 1\nsession Split class=fast children=slice\nsession Audit class=strong requires=token-usage children=fix\nconsent Approve back=Audit\nsession Report class=fast\n",
+        ] {
+            factory.add_flow(None, text).unwrap();
+        }
+        let chosen = |name: &str, writable, base: Option<&str>| ChosenRepository {
+            name: name.into(),
+            writable,
+            base: base.map(String::from),
+        };
+        let filing = Filing {
+            project: "bookshop".into(),
+            flow: Some("audit".into()),
+            harness: None,
+            earlier: None,
+            repositories: vec![
+                chosen("api", true, Some("release")),
+                chosen("web", false, None),
+            ],
+            request: "Audit it.".into(),
+            attachments: Vec::new(),
+        };
+        factory.file_work(filing).unwrap();
+        let listed = [
+            step_ended("w1", 0, Verdict::Passed { report: None }),
+            step_ended("w1", 1, Verdict::ChildWorks { children }),
+        ];
+        factory.store.record(&[], &[], &listed, "").unwrap();
+        factory
+    }
+
+    // records what w1 is owed now
+    fn serve(factory: &Factory<Log>) {
+        let state = factory.state().unwrap();
+        let parent = state.owed_parents().next().unwrap();
+        factory.serve_parent(&state, parent).unwrap();
+    }
+
+    #[test]
+    fn a_child_work_inherits_what_its_parent_holds_and_nothing_of_the_project_of_the_moment() {
+        let factory = at_the_consent_on(vec![
+            entry("Fix the list.", &[]),
+            entry("Fix the page.", &[("web", false), ("api", true)]),
+            // the list is judged as it is handed over, so no list of a session holds this mode of `web`
+            entry("Read the list.", &[("api", false), ("web", true)]),
+        ]);
+        for change in [
+            ProjectChange::Repository(ProjectRepository {
+                name: "api".into(),
+                address: "github:example/moved".into(),
+                base: "next".into(),
+            }),
+            ProjectChange::Toolchains(vec!["node@24.0.0".into()]),
+            ProjectChange::Harness {
+                harness: "stand-in".into(),
+                checking: None,
+            },
+        ] {
+            factory.change_project("bookshop", change).unwrap();
+        }
+        let mended = "flow fix\nrounds 1\nsession Mend class=fast\n";
+        factory.add_flow(None, mended).unwrap();
+        factory.consent("w1", true, None, Vec::new()).unwrap();
+        for _ in 0..3 {
+            serve(&factory);
+        }
+
+        let state = factory.state().unwrap();
+        assert_eq!(state.fault, None);
+        let api = |writable| ("api", "github:example/api", "release", writable);
+        let web = ("web", "github:example/web", "trunk", false);
+        let held = |work: &Work| -> Vec<(String, String, String, bool)> {
+            let held = work.repositories.iter().cloned();
+            held.map(|held| (held.name, held.address, held.base, held.writable))
+                .collect()
+        };
+        for (id, repositories) in [
+            ("w2", vec![api(true), web]),
+            // in the order of its parent, which its operations follow, and not in that of the entry
+            ("w3", vec![api(true), web]),
+            ("w4", vec![api(false), web]),
+        ] {
+            let work = state.work(id).unwrap();
+            let repositories: Vec<_> = repositories
+                .into_iter()
+                .map(|(name, address, base, writes)| {
+                    (name.into(), address.into(), base.into(), writes)
+                })
+                .collect();
+            assert_eq!(held(work), repositories, "{id}");
+            assert_eq!(work.parent.as_deref(), Some("w1"));
+            assert_eq!(work.project, "bookshop");
+            assert_eq!(work.flow, Flow::parse(FIX).unwrap());
+            assert_eq!(work.harness_at(0), Some("codex"));
+            assert_eq!(work.harness_at(1), Some("claude-code"));
+            assert_eq!(work.toolchains, ["node@22.23.5"]);
+            assert_eq!((&work.earlier, &work.child_flows), (&None, &Vec::new()));
+        }
+        assert_eq!(state.works.len(), 4);
+        assert!(state.owed_parents().next().is_none());
+
+        for id in ["w2", "w3", "w4"] {
+            factory.end(id).unwrap();
+        }
+        serve(&factory);
+        let state = factory.state().unwrap();
+        assert_eq!(state.works[0].status, Status::Ready { step: 3 });
+    }
+
+    #[test]
+    fn the_receipt_of_the_consent_that_starts_child_works_names_their_parent() {
+        let factory = at_the_consent_on(vec![entry("Fix the list.", &[])]);
+        let receipt = Receipt {
+            identity: "0".repeat(32),
+            authority: "owner".into(),
+            command: "consent".into(),
+            target: Some("w1".into()),
+            precondition: "waiting-consent Approve 1".into(),
+            digest: "0".repeat(64),
+            executing: false,
+            failure: None,
+        };
+        factory.receipt.replace(Some(receipt.clone()));
+        factory.consent("w1", true, None, Vec::new()).unwrap();
+        serve(&factory);
+        let state = factory.state().unwrap();
+        assert_eq!(state.works.len(), 2);
+        let kept: Vec<_> = state.receipts.values().map(|(_, kept)| kept).collect();
+        assert_eq!(kept, [&receipt]);
+    }
+
+    #[test]
+    fn a_work_past_its_list_takes_a_harness_that_its_list_and_the_child_works_do_not_run_on() {
+        let factory = at_the_consent_on(vec![entry("Fix the list.", &[])]);
+        let refused = |factory: &Factory<Log>| match factory.change_harness("w1", "stand-in", false)
+        {
+            Err(Refusal::Problems(problems)) => problems.len(),
+            other => panic!("{other:?}"),
+        };
+        factory.consent("w1", true, None, Vec::new()).unwrap();
+        // the entry becomes a work on the harness its parent has then
+        assert_eq!(refused(&factory), 2);
+        serve(&factory);
+        factory.change_harness("w1", "stand-in", false).unwrap();
+        let state = factory.state().unwrap();
+        let harnesses: Vec<_> = state.works.iter().map(|work| &*work.harness).collect();
+        assert_eq!(harnesses, ["stand-in", "codex"]);
     }
 
     #[test]

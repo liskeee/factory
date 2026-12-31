@@ -1513,6 +1513,87 @@ If you cannot do"#;
 }
 
 #[test]
+fn two_child_works_commit_side_by_side_from_the_moved_base_and_the_clone_of_their_parent_stays() {
+    let Some(factory) = Factory::start_processes("executor-children") else {
+        return;
+    };
+    set_up(&factory);
+    for (name, steps) in [
+        (
+            "mend",
+            "session Build class=standard\nconsent Approve back=Build\n",
+        ),
+        (
+            "listing",
+            "session Audit class=strong children=mend\nsession Report class=fast\n",
+        ),
+    ] {
+        factory.write(name, &format!("flow {name}\nrounds 1\n{steps}"));
+        factory.ok(&["flow", "add", name]);
+    }
+    // it commits once the base has moved, and lists two child works
+    let audits = r#"touch "$scenes/1.ready"
+while [ ! -e "$scenes/1.go" ]; do sleep 0.05; done
+cd "$(repository api)"
+git commit --quiet --allow-empty --message 'mark the alerts'
+printf '%s' '{"verdict":"child-works","children":[{"request":"Fix the alert."},{"request":"Fix the mail."}]}' > "$result""#;
+    scene_of(&factory, "w1", 1, audits);
+    let looks =
+        format!("git -C \"$(repository api)\" log --format=%s > \"$scenes/2.log\"\n{PASSED}");
+    scene_of(&factory, "w1", 2, &looks);
+    for (work, other) in [("w2", "w3"), ("w3", "w2")] {
+        // each ends only where the session of the other runs beside it
+        let commits = format!(
+            r#"touch "$scenes/1.ready"
+for i in $(seq 600); do [ -e "$STAND_IN_SCENES/{other}/1.ready" ] && break; sleep 0.05; done
+[ -e "$STAND_IN_SCENES/{other}/1.ready" ] || exit 5
+cd "$(repository api)"
+git commit --quiet --allow-empty --message 'fix of {work}'
+{PASSED}"#
+        );
+        scene_of(&factory, work, 1, &commits);
+    }
+
+    factory.note(
+        "The base branch moves while Audit runs, which commits and then lists two child works.",
+    );
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "listing"];
+    filing.extend(["--harness", "stand-in", "--repository", "api", REQUEST]);
+    factory.ok(&filing);
+    wait_for_file(&factory, "w1/1.ready");
+    let moved = ["commit", "--quiet", "--allow-empty", "--message", "moved"];
+    factory.git(&mirror("api"), &moved);
+    factory.write("scenes/w1/1.go", "");
+    for work in ["w2", "w3"] {
+        show_work_until(&factory, work, AT_CONSENT);
+    }
+
+    factory.note("Each child work stands on the moved base with a branch of its own, and the parent where it stood.");
+    let log = |work: &str| {
+        let clone = format!("state/factory/works/{work}/repositories/api");
+        let branch = format!("factory/main/{work}");
+        let log = factory.git(&clone, &["log", "--format=%s", &branch]);
+        let own = ["branch", "--format=%(refname:short)", "--list", "factory/*"];
+        let branches = factory.git(&clone, &own);
+        assert_eq!(branches, format!("{branch}\n"));
+        log
+    };
+    assert_eq!(log("w2"), "fix of w2\nmoved\nbase\n");
+    assert_eq!(log("w3"), "fix of w3\nmoved\nbase\n");
+    assert_eq!(log("w1"), "mark the alerts\nbase\n");
+    let recorded = |shown: &str| history_line(shown, "recorded commit: api ");
+    let waits = show_until(&factory, "status: waiting for child works at Audit\n");
+
+    factory.note("Both end, and the parent goes on from its own commit.");
+    for work in ["w2", "w3"] {
+        factory.ok(&["consent", work, "pass", "--wait"]);
+    }
+    let ended = show_until(&factory, "status: ended\n");
+    assert_eq!(scene_file(&factory, "w1/2.log"), "mark the alerts\nbase\n");
+    assert_eq!(recorded(&ended), recorded(&waits));
+}
+
+#[test]
 fn the_reason_of_a_refused_history_carries_what_git_says_cut_and_escaped() {
     let Some(factory) = Factory::start_processes("executor-history-reason") else {
         return;

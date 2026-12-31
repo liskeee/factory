@@ -28,6 +28,9 @@ const LOOK_AGAIN: Duration = Duration::from_secs(1);
 // most for the next try, as one does whose files the executor has not removed: doubled at each failure in a row
 pub const FIRST_WAIT: Duration = Duration::from_secs(1);
 pub const LONGEST_WAIT: Duration = Duration::from_secs(30);
+// How long the engine leaves its core free after a record that a parent was owed for its child works. A lock is not
+// handed on in turn: with no wait the engine would take it again ahead of a client that waits for it.
+const LET_IN: Duration = Duration::from_millis(1);
 // how long the engine waits at most before it reads the clock again while a harness is limited: the limit passes at a time
 // of that clock, which runs on while the machine sleeps
 const READ_CLOCK: Duration = Duration::from_secs(60);
@@ -88,13 +91,15 @@ pub struct Core {
     // the name of the instance in the branch of every work
     instance: String,
     factory: Factory<GitStore>,
-    // works whose step failed with no session started, and those of `unrecorded`: why, which the status of a work that
-    // has not ended shows until the next try is due, and the longest wait before that one
+    // works whose step failed with no session started, those of `unrecorded` and parents for whose child works the store
+    // refused a record: why, which the status of a work that is ready shows until the next try is due, and the longest
+    // wait before that one
     waiting: BTreeMap<String, (String, Duration)>,
     // when a work comes back to its step, for its next try or the next poll of an operation, or to its record in
     // `unrecorded`; kept in memory
     later: BTreeMap<String, Instant>,
-    // when to look for a task again after a look that failed, or whether the limit of a harness has passed
+    // when to look for a task again after a look that failed or one that recorded what a parent was owed, or whether the
+    // limit of a harness has passed
     look_again: Option<Instant>,
     unrecorded: BTreeMap<String, Unrecorded>,
     // Works whose step or cleanup a thread carries out: a work has one task at a time. A session step has a place on
@@ -441,23 +446,48 @@ impl Core {
                 .factory
                 .next_request(&state, &self.skip(&state), &self.taken(), clock);
             match next {
-                Ok(request) => {
-                    return request.map(|request| {
-                        let session = matches!(request.kind, StepKind::Session { .. });
-                        let place = session.then(|| Place {
-                            harness: request.harness.clone(),
-                            step: request.step.clone(),
-                            started: false,
-                            interrupted: None,
-                        });
-                        self.in_flight.insert(request.work.clone(), place);
-                        Task::Step(Box::new(request))
+                Ok(Some(request)) => {
+                    let session = matches!(request.kind, StepKind::Session { .. });
+                    let place = session.then(|| Place {
+                        harness: request.harness.clone(),
+                        step: request.step.clone(),
+                        started: false,
+                        interrupted: None,
                     });
+                    self.in_flight.insert(request.work.clone(), place);
+                    return Some(Task::Step(Box::new(request)));
                 }
+                Ok(None) => break,
                 // a step that cannot be prepared holds its own work alone
                 Err((work, refusal)) => self.try_later(&work, failure(refusal).description),
             }
         }
+        self.serve_parent(&state);
+        None
+    }
+
+    // Files the next child work that the list of a waiting parent still holds, or lets a parent go on whose child works
+    // have all ended: one record in a look that hands out no task. The next look comes at once, but with the core free
+    // before it, so that a command, the end of a session and a stop come between two child works of a long list.
+    fn serve_parent(&mut self, state: &State) {
+        let due = |work: &&Work| !self.later.contains_key(&work.id);
+        let Some(parent) = state.owed_parents().find(due) else {
+            return;
+        };
+        match self.factory.serve_parent(state, parent) {
+            Ok(()) => {
+                self.waiting.remove(&parent.id);
+            }
+            Err(refusal) => {
+                let reason = failure(refusal).description;
+                contracts::log(&format!(
+                    "factory-engine: cannot record what {} is owed for its child works: {reason}",
+                    parent.id
+                ));
+                self.try_later(&parent.id, reason);
+            }
+        }
+        self.look_again = Some(Instant::now() + LET_IN);
     }
 
     // takes back the task of a work that got no thread
@@ -2583,6 +2613,203 @@ exit 1";
         assert_eq!(started, ["w1", "w2", "w3"]);
         // the turn of w5 did not fail, and it comes back at its own time
         assert_eq!(core.later.keys().collect::<Vec<_>>(), ["w5"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // the core of an engine with the work w1 at the first step of a flow whose child works run the flow `fix`, on a
+    // harness that runs one session at a time
+    fn core_with_parent(name: &str) -> (PathBuf, Core) {
+        let root = crate::tests::root(name);
+        let mut core = started(&root).unwrap();
+        for request in [
+            Request::AddProject {
+                project: "bookshop".into(),
+                repositories: vec![contracts::RepositorySetting {
+                    name: "api".into(),
+                    address: "github:owner/api".into(),
+                    base: "main".into(),
+                }],
+                forbidden: Vec::new(),
+            },
+            Request::AddFlow {
+                project: None,
+                text: "flow fix\nrounds 1\nsession Build class=standard\n".into(),
+            },
+            Request::AddFlow {
+                project: None,
+                text: "flow audit\nrounds 1\nsession Audit class=strong children=fix\nsession Report class=fast\n"
+                    .into(),
+            },
+            Request::SetHarnessLimit {
+                harness: "stand-in".into(),
+                limit: NonZeroU32::new(1),
+            },
+            filing_by("audit"),
+        ] {
+            let response = core.handle(request);
+            assert!(matches!(response, Response::Ok(_)), "{response:?}");
+        }
+        (root, core)
+    }
+
+    fn filing_by(name: &str) -> Request {
+        let mut request = filing();
+        if let Request::FileWork { flow, .. } = &mut request {
+            *flow = Some(name.into());
+        }
+        request
+    }
+
+    // the next step, whose session starts, once the cleanups that come before it are recorded and the looks are over
+    // that come at once, each behind a record for a parent
+    fn session(core: &mut Core) -> Option<Box<StepRequest>> {
+        loop {
+            match core.next_task() {
+                Some(Task::Step(request)) => {
+                    core.record_start(&request, &Learned::default()).unwrap();
+                    return Some(request);
+                }
+                Some(Task::CleanUp { work, .. }) => core.cleaned(&work, Cleanup::default()),
+                Some(Task::RemoveFiles { work, .. }) => panic!("{work} left files"),
+                None if looks_at_once(core) => {}
+                None => return None,
+            }
+        }
+    }
+
+    fn looks_at_once(core: &Core) -> bool {
+        let at_once = Instant::now() + LET_IN;
+        core.next_wake().is_some_and(|wake| wake <= at_once)
+    }
+
+    // the end of a session that listed child works with these requests
+    fn lists(requests: &[&str]) -> StepEnd {
+        let entry = |request: &&str| domain::ListedWork {
+            request: request.to_string(),
+            repositories: Vec::new(),
+        };
+        let mut end = passed();
+        if let StepEnd::Handed(outcome) = &mut end {
+            let children = requests.iter().map(entry).collect();
+            outcome.verdict = Verdict::ChildWorks { children };
+        }
+        end
+    }
+
+    fn waits_for_children() -> StatusView {
+        StatusView::WaitingForChildren {
+            step: "Audit".into(),
+        }
+    }
+
+    #[test]
+    fn child_works_get_the_free_place_in_the_order_of_their_list_and_among_the_works_filed_beside_them()
+     {
+        let (root, mut core) = core_with_parent("child-places");
+        let audit = session(&mut core).unwrap();
+        core.handle(filing_by("fix"));
+        assert!(session(&mut core).is_none(), "Audit has the one place");
+        core.finish(&audit, Ok(lists(&["One.", "Two.", "Three."])));
+        let first = session(&mut core).unwrap();
+        assert_eq!(first.work, "w2", "it was ready before the list was made");
+        assert!(session(&mut core).is_none(), "each entry becomes a work");
+        assert_eq!(w1(&mut core).status, waits_for_children());
+        core.handle(filing_by("fix"));
+        let mut order = vec![first.work.clone()];
+        let mut running = first;
+        while order.len() < 6 {
+            assert_eq!(taken(&mut core), 1);
+            assert!(session(&mut core).is_none(), "one place alone");
+            let record = core.state().unwrap().record;
+            assert!(core.next_task().is_none());
+            assert_eq!(core.state().unwrap().record, record, "nothing was owed");
+            if order.len() < 5 {
+                assert_eq!(w1(&mut core).status, waits_for_children());
+            }
+            core.finish(&running, Ok(passed()));
+            running = session(&mut core).unwrap();
+            order.push(running.work.clone());
+        }
+        // w1 became ready again once w5, the last of its child works, had ended, and w6 was filed before that
+        assert_eq!(order, ["w2", "w3", "w4", "w5", "w6", "w1"]);
+        assert_eq!(running.step, "Report");
+        let state = core.state().unwrap();
+        let parents: Vec<_> = state.works.iter().map(|work| work.parent.clone()).collect();
+        let of_w1 = Some("w1".to_string());
+        let none = None;
+        assert_eq!(
+            parents,
+            [&none, &none, &of_w1, &of_w1, &of_w1, &none].map(Clone::clone)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_end_of_a_parent_and_a_stop_of_the_engine_come_between_two_child_works_of_its_list() {
+        let end = Request::End { work: "w1".into() };
+        for (name, command, walks) in [
+            ("child-end", end, Some("w2")),
+            ("child-stop", Request::StopEngine, None),
+        ] {
+            let (root, mut core) = core_with_parent(name);
+            let audit = session(&mut core).unwrap();
+            core.finish(&audit, Ok(lists(&["One.", "Two.", "Three."])));
+            assert!(core.next_task().is_none(), "{name}: the core is let go");
+            assert!(looks_at_once(&core), "{name}: w2 is ready");
+            assert_eq!(core.state().unwrap().works.len(), 2, "{name}");
+            let response = core.handle(command);
+            assert!(matches!(response, Response::Ok(_)), "{response:?}");
+            let next = session(&mut core).map(|request| request.work);
+            assert_eq!(next.as_deref(), walks, "{name}");
+            assert!(session(&mut core).is_none(), "{name}");
+            let works = core.state().unwrap().works.len();
+            assert_eq!(works, 2, "{name}: no entry is filed behind it");
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn what_a_parent_is_owed_and_the_store_refuses_is_recorded_later_and_holds_no_other_work() {
+        let (root, mut core) = core_with_parent("child-refused");
+        let refuse = |message: &str| {
+            let script = format!(
+                "grep -q \"{message}\" \"$1\" || exit 0\necho \"refused for a moment\" >&2\nexit 1"
+            );
+            hook(&root, "commit-msg", &script);
+        };
+        // the wait of w1 after a look that the store refused, and the number of works there are then
+        let refused = |core: &mut Core| {
+            assert_eq!(w1(core).status, waits_for_children());
+            let wake = core.next_wake().expect("w1 is served again by itself");
+            assert!(wake <= Instant::now() + LONGEST_WAIT);
+            assert!(core.later.contains_key("w1"));
+            core.state().unwrap().works.len()
+        };
+        let audit = session(&mut core).unwrap();
+        core.finish(&audit, Ok(lists(&["One.", "Two."])));
+        refuse("file w3");
+        let one = session(&mut core).expect("w2 walks beside the refusal");
+        assert!(session(&mut core).is_none(), "w3 is refused");
+        assert_eq!((one.work.as_str(), refused(&mut core)), ("w2", 2));
+        core.finish(&one, Ok(passed()));
+        assert!(session(&mut core).is_none(), "w1 is to have w3 still");
+        assert_eq!(refused(&mut core), 2);
+
+        refuse("the child works of w1 have ended");
+        // the wait is over
+        core.later.clear();
+        let two = session(&mut core).expect("w3 walks");
+        assert_eq!(two.work, "w3");
+        assert!(!core.waiting.contains_key("w1"), "a record ends the wait");
+        core.finish(&two, Ok(passed()));
+        assert!(session(&mut core).is_none());
+        assert_eq!(refused(&mut core), 3);
+
+        refuse("nothing");
+        core.later.clear();
+        let report = session(&mut core).expect("w1 goes on");
+        assert_eq!((&*report.work, &*report.step), ("w1", "Report"));
+        assert_eq!(core.state().unwrap().works.len(), 3);
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -1391,6 +1391,15 @@
           "required": ["state", "step", "harness", "reason"]
         },
         {
+          "description": "a parent, until every work of the list that this step made has ended",
+          "type": "object",
+          "properties": {
+            "state": { "type": "string", "const": "waiting-for-children" },
+            "step": { "type": "string" }
+          },
+          "required": ["state", "step"]
+        },
+        {
           "description": "between two steps, until the owner resumes factory work",
           "type": "object",
           "properties": {

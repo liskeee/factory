@@ -275,6 +275,7 @@ mod tests {
                     repositories: Vec::new(),
                     toolchains: Vec::new(),
                     child_flows: Vec::new(),
+                    parent: None,
                 },
             ),
             (at + 5, start(0, StartReason::FirstRun)),
@@ -402,6 +403,7 @@ mod tests {
                         repositories: Vec::new(),
                         toolchains: Vec::new(),
                         child_flows: Vec::new(),
+                        parent: None,
                     },
                 ),
                 (

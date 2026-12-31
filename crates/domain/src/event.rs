@@ -241,6 +241,9 @@ pub enum Event {
         // the text of each flow that a step of the flow names for its child works, as it was checked with the filing
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         child_flows: Vec<String>,
+        // the work whose list this child work comes from, as its next entry
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
     },
     StepEnded {
         work: String,
@@ -355,6 +358,10 @@ pub enum Event {
         work: String,
         repository: WorkRepository,
         place: usize,
+    },
+    // every child work of the work has ended, and it goes on
+    ChildrenEnded {
+        work: String,
     },
     // the owner put every step of the work on this harness, the checking ones too
     HarnessChanged {

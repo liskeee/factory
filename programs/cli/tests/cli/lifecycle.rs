@@ -101,7 +101,7 @@ fn assert_holds_no_file_for_a_stop(factory: &mut Factory, name: &str, stop: &[&s
 
 // A hook of the Git of the store. A shell writes it: had this process written it, a program that another scenario starts
 // meanwhile would hold it open, and Git could not run it.
-fn hook_of_the_store(factory: &Factory, name: &str, script: &str) {
+pub fn hook_of_the_store(factory: &Factory, name: &str, script: &str) {
     let file = format!(".git/hooks/{name}");
     let written = format!(
         "mkdir -p .git/hooks && cat > {file} << 'end' && chmod +x {file}\n#!/bin/sh\n{script}\nend"

@@ -969,7 +969,7 @@ fn a_step_proposes_a_change_of_the_flow_the_owner_declines_it_and_then_changes_t
 }
 
 #[test]
-fn a_step_that_names_a_flow_for_child_works_ends_with_their_list_and_the_work_goes_on() {
+fn the_audit_flow_ends_with_the_child_works_of_the_list_that_the_owner_passed() {
     let factory = Factory::start("child-works");
     set_up(&factory);
     factory.add_skills(&["audit", "fix"]);
@@ -1018,8 +1018,22 @@ fn a_step_that_names_a_flow_for_child_works_ends_with_their_list_and_the_work_go
     ];
     let shown = factory.exits(10, &back);
     assert!(shown.contains("rounds used: 0 of 3\n"), "{shown}");
-    let ended = factory.ok(&["consent", "w1", "pass", "--wait"]);
-    assert!(ended.contains("status: ended\n"), "{ended}");
+    let asks = question("Which list?", "the long one");
+    stand_in.of("w2").then("Build", asks);
+    factory.ok(&["consent", "w1", "pass"]);
+    show_until(&factory, "status: waiting for child works at Audit\n");
+
+    factory.note("The child work runs the fix flow. It is the last thing the audit waits for, also where the owner ends it.");
+    let fix = "w2  bookshop  fix  stand-in  waiting for the owner's answer at Build\n";
+    show_work_until(
+        &factory,
+        "w2",
+        "status: waiting for the owner's answer at Build",
+    );
+    let list = factory.ok(&["work", "list"]);
+    assert!(list.contains(fix), "{list}");
+    factory.ok(&["work", "end", "w2"]);
+    let ended = show_until(&factory, "status: ended\n");
     assert!(
         ended.contains("  Audit visit 2: child works; session strong, round, "),
         "{ended}"
