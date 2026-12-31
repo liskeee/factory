@@ -1063,7 +1063,7 @@ impl<H: Hosting, P: Publisher> Operations<'_, H, P> {
         let mut reviews = Vec::new();
         for (target, pull) in open {
             let hosted = &target.hosted;
-            // shortcut: that a review moves the time of the last change was not measured, and one that does not is missed after the first poll; read the reviews at every poll once the hosting shows such a one
+            // shortcut: a review that only comments moves the time of the last change some ten seconds after the list of reviews has it, and one that requests changes was not measured; read the reviews at every poll once the hosting shows one that does not move it
             if self.remembered.reviewed.get(&hosted.name) == Some(&pull.updated) {
                 continue;
             }
