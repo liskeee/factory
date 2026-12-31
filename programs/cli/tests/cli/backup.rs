@@ -1280,6 +1280,7 @@ more='link: <https://api.github.com/2>; rel="next"\r\n'
 next=
 case $request in
 *owner/web/*) found='[]' ;;
+*/compare/main...*) found='{"ahead_by":1}' ;;
 *matching-refs/heads/factory/main*page=2*) found=$(cat scenes/more-branches) ;;
 *matching-refs/heads/factory/main*) found=$(cat scenes/branches); next=$more ;;
 *sort=created*page=3*) found='[]' ;;

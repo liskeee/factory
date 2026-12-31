@@ -233,6 +233,17 @@ impl Hosting for GitHub {
         .map(|_| ())
     }
 
+    fn on_base(&self, repository: &HostedRepository, commit: &str) -> Result<bool, HostingError> {
+        let named = HostedRepository {
+            branch: repository.base.clone(),
+            ..repository.clone()
+        };
+        let Checked { slug, branch, .. } = checked(&named)?;
+        let commit = commit_id(commit)?;
+        let path = format!("/repos/{slug}/compare/{branch}...{commit}?per_page=1");
+        held(self.call("GET", &path, None))
+    }
+
     fn tip(&self, repository: &HostedRepository, branch: &str) -> Result<String, HostingError> {
         let named = HostedRepository {
             branch: branch.into(),
@@ -375,6 +386,19 @@ fn pulls_of(pulls: &[Value], below: &str, since: &str) -> Vec<PublishedPullReque
         })
     };
     pulls.iter().filter_map(pull).collect()
+}
+
+// Whether the first side of a comparison holds the second. The hosting answers 404 for a commit that was never pushed.
+fn held(comparison: Result<Answer, HostingError>) -> Result<bool, HostingError> {
+    match comparison {
+        Err(HostingError::Refused(refusal)) if refusal.contains(" answered 404: ") => Ok(false),
+        comparison => match comparison?.json()?["ahead_by"].as_u64() {
+            Some(ahead) => Ok(ahead == 0),
+            None => Err(HostingError::Transient(
+                "the hosting answered a comparison with no number of commits".into(),
+            )),
+        },
+    }
 }
 
 // A branch that is gone already is deleted. The hosting answers 422 for a branch it protects too.
@@ -930,6 +954,29 @@ mod tests {
                 "DELETE {path} answered 422: Cannot delete a protected branch"
             )))
         );
+    }
+
+    #[test]
+    fn a_base_holds_a_commit_that_is_not_ahead_of_it_and_none_that_the_hosting_does_not_know() {
+        let path = "/repos/o/r/compare/release/1.0...1111";
+        let answered = |status, body: &str| {
+            let answer = Answer {
+                body: body.into(),
+                ..answer(status, &[])
+            };
+            held(judged("GET", path, answer, 1_000))
+        };
+        assert_eq!(answered(200, r#"{"ahead_by":0,"behind_by":2}"#), Ok(true));
+        assert_eq!(answered(200, r#"{"ahead_by":1,"behind_by":0}"#), Ok(false));
+        assert_eq!(answered(404, r#"{"message":"Not Found"}"#), Ok(false));
+        assert!(matches!(
+            answered(200, "{}"),
+            Err(HostingError::Transient(_))
+        ));
+        assert!(matches!(
+            answered(403, r#"{"message":"Forbidden"}"#),
+            Err(HostingError::Refused(_))
+        ));
     }
 
     #[test]

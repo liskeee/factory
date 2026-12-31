@@ -1158,7 +1158,8 @@ impl Supervised<'_> {
 
     fn unfinished(&mut self, reason: String, known: bool) -> SessionReport {
         SessionReport::Unfinished {
-            reason,
+            // a remark has a line for each repository, and a reason is one line
+            reason: reason.replace('\n', " "),
             known,
             cause: None,
             usage: usage(self.session),
@@ -1279,32 +1280,42 @@ fn commits(
     given_up: impl Fn() -> bool + Clone + Send + Sync + 'static,
 ) -> Result<Commits, Failed> {
     let mut commits = Vec::new();
+    // a session gets one remark of a kind, so it names every repository at fault
+    let (mut histories, mut identities) = (Vec::new(), Vec::new());
     for clone in clones.iter().filter(|clone| clone.writable) {
         let git = clone.clone.until(given_up.clone());
         let in_repository = |error: io::Error| failed(&format!("repository {}", clone.name), error);
         // both faults carry text of the session: what Git says of its clone, and the names in its commits
-        let refused = |fault, problem: String| {
+        let refused = |problem: String| {
             let problem: String = problem.chars().take(500).collect();
-            let problem = format!("repository {}: {problem}", clone.name);
-            Commits::Refused((fault, contracts::escaped(&problem)))
+            contracts::escaped(&format!("repository {}: {problem}", clone.name))
         };
         let commit = match git
             .handed_back(&order.branch, &clone.start)
             .map_err(in_repository)?
         {
             Handed::Descends(commit) => commit,
-            Handed::Refused(problem) => return Ok(refused(Fault::History, problem)),
+            Handed::Refused(problem) => {
+                histories.push(refused(problem));
+                continue;
+            }
         };
         if let Some(foreign) = git
             .foreign_commit(&commit, &clone.start, identity)
             .map_err(in_repository)?
         {
-            return Ok(refused(Fault::Identity, foreign));
+            identities.push(refused(foreign));
+            continue;
         }
         commits.push(RepositoryCommit {
             repository: clone.name.clone(),
             commit,
         });
+    }
+    for (fault, problems) in [(Fault::History, histories), (Fault::Identity, identities)] {
+        if !problems.is_empty() {
+            return Ok(Commits::Refused((fault, problems.join(";\n"))));
+        }
     }
     Ok(Commits::Descending(commits))
 }
@@ -1331,6 +1342,27 @@ fn prepare_clones(
             (Some(commit), true) => commit.clone(),
             _ => repository.start.clone(),
         };
+        let git = clone.path().join(".git");
+        // before each session, since the put back does not meet every lock that a Git killed with its session, or with
+        // the executor, left behind: that of a merge refuses each later merge alone
+        repositories::remove_locks(&git);
+        // a clone with no repository in it is gone, whatever else a session left there
+        let gone = git
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+        // Nothing is to be kept in a repository that is only read, also not what sessions left that wrote to it, and in one
+        // that is to write since the session before, which only read it.
+        let kept = kept
+            && repository.writable
+            && (gone
+                || start != repository.start
+                || !clone
+                    .is_only_read(&order.branch)
+                    .or_else(|error| match sandbox::unresolved(&error) {
+                        Some(_) => Err(error),
+                        None => Ok(false),
+                    })
+                    .map_err(in_repository)?);
         // The mirror is held for a clone or a fetch and no longer: a checkout runs what a session left in its clone. An
         // order that refreshes it holds it for up to half an hour, and a session that is given up does not wait for that.
         let hold_mirror = || {
@@ -1345,7 +1377,7 @@ fn prepare_clones(
             if repository.writable {
                 clone.put_back(&order.branch, &start)
             } else {
-                clone.put_back_read_only(&start)
+                clone.put_back_read_only(&order.branch, &start)
             }
         };
         let make_anew = || {
@@ -1376,14 +1408,6 @@ fn prepare_clones(
                 contracts::escaped(&error.to_string())
             ));
         };
-        let git = clone.path().join(".git");
-        // before each session, since the put back does not meet every lock that a Git killed with its session, or with
-        // the executor, left behind: that of a merge refuses each later merge alone
-        repositories::remove_locks(&git);
-        // a clone with no repository in it is gone, whatever else a session left there
-        let gone = git
-            .symlink_metadata()
-            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
         if gone {
             if clone.path().is_dir() {
                 log("gets a new repository", &io::Error::other("it held none"));
@@ -1392,6 +1416,7 @@ fn prepare_clones(
         } else if !kept {
             let put_back = || {
                 fetch()?;
+                clone.take(&start)?;
                 check_out(&clone)
             };
             // a directory with no write permission holds Git, and so does one deeper than a path reaches; Git then runs
@@ -1422,13 +1447,18 @@ fn prepare_clones(
             })
         } else {
             // also where Git no longer runs in it
-            fetch().or_else(|error| match sandbox::unresolved(&error) {
-                Some(_) => Err(error),
-                None => {
-                    log("is kept and did not take the heads of the mirror", &error);
-                    Ok(())
-                }
-            })
+            fetch()
+                .and_then(|()| clone.take(&start))
+                .or_else(|error| match sandbox::unresolved(&error) {
+                    Some(_) => Err(error),
+                    None => {
+                        log(
+                            "is kept and did not take the heads of the mirror and its recorded commit",
+                            &error,
+                        );
+                        Ok(())
+                    }
+                })
         }
         .map_err(in_repository)?;
         clones.push(HeldClone {
@@ -2076,9 +2106,11 @@ exit 1
             let git = clone.join(".git");
             let held = "touch .git/held; for i in $(seq 400); do [ -e .git/go ] && break; sleep 0.05; done; cat";
             let config = fs::read_to_string(git.join("config")).unwrap();
-            let config = format!("{config}[filter \"held\"]\n\tsmudge = \"{held}\"\n");
+            let config = format!(
+                "{config}[core]\n\tattributesFile = /factory/clone/.git/holds\n[filter \"held\"]\n\tsmudge = \"{held}\"\n"
+            );
             fs::write(git.join("config"), config).unwrap();
-            fs::write(git.join("info/attributes"), "*.md filter=held\n").unwrap();
+            fs::write(git.join("holds"), "*.md filter=held\n").unwrap();
             fs::remove_file(clone.join("notes.md")).unwrap();
 
             let let_go = crate::tests::hold_next_git(&mirror);
@@ -2246,7 +2278,7 @@ exit 1
             "git config core.bare true",
             "git config core.worktree /factory/repositories/api",
             "echo '[core' >> .git/config",
-            "echo '*.md filter=x' > .git/info/attributes; git config filter.x.required true; git config filter.x.smudge false; rm notes.md",
+            "echo '*.md filter=x' > .git/x; git config core.attributesFile /factory/clone/.git/x; git config filter.x.required true; git config filter.x.smudge false; rm notes.md",
             "mv .git moved; echo 'gitdir: /factory/repositories/api/moved' > .git",
             "mv .git ../outside; ln -s ../outside .git",
             "git checkout --quiet --detach; git worktree add --quiet elsewhere factory/main/w1",
@@ -2325,6 +2357,192 @@ exit 1
         shell(&api, &format!("git cat-file -e {alone}"));
         shell(&verification, &format!("git cat-file -e {built}"));
         fs::remove_dir_all(&options.state).unwrap();
+    }
+
+    // The clones of api and web in w1 as the preparation makes them, with an order that writes to both and asks for the
+    // same start commit of both, and what checks the commits that the sessions leave in them.
+    struct Two {
+        options: Options,
+        order: RunSession,
+        places: PathBuf,
+        start: String,
+    }
+
+    impl Two {
+        fn new(name: &str) -> Option<Two> {
+            if !sandbox::available() {
+                eprintln!("skipped: {} is missing", sandbox::BUBBLEWRAP);
+                return None;
+            }
+            use crate::tests::shell;
+            let options = crate::tests::options(name);
+            let mirror = crate::tests::mirror(&options);
+            shell(
+                &mirror,
+                "echo cache/ > .gitignore; git add --all; git commit --quiet --message rules; git clone --quiet --bare . ../web.git",
+            );
+            let start = shell(&mirror, "git rev-parse HEAD").trim().to_string();
+            let repositories = ["api", "web"].map(|name| {
+                serde_json::json!({"name": name, "writable": true,
+                    "address": format!("github:owner/{name}"), "start": start, "commit": null})
+            });
+            Some(Two {
+                order: crate::tests::session_order(repositories.as_slice().into()),
+                places: options.state.join("works/w1/repositories"),
+                options,
+                start,
+            })
+        }
+
+        fn prepare(&self, kept: bool) -> Vec<HeldClone> {
+            let engine = EngineWatch::default();
+            prepare_clones(&self.options, &self.order, &self.places, kept, &engine).unwrap()
+        }
+
+        fn shell(&self, repository: &str, command: &str) -> String {
+            let told = crate::tests::shell(&self.places.join(repository), command);
+            told.trim().to_string()
+        }
+
+        // the commits that pass, or the kind and the text of the remark
+        fn checked(&self, clones: &[HeldClone]) -> Result<Vec<String>, (Fault, String)> {
+            let identity = ("test".to_string(), "test@localhost".to_string());
+            match commits(&self.order, clones, &identity, || false).unwrap() {
+                Commits::Descending(commits) => {
+                    Ok(commits.into_iter().map(|commit| commit.commit).collect())
+                }
+                Commits::Refused(refused) => Err(refused),
+            }
+        }
+    }
+
+    #[test]
+    fn one_remark_names_every_repository_at_fault_and_a_refused_history_comes_before_an_identity() {
+        let Some(two) = Two::new("faults") else {
+            return;
+        };
+        let clones = two.prepare(false);
+        let rewrite = "git commit --quiet --amend --message rewritten";
+        let foreign = "git commit --quiet --allow-empty --message foreign --author 'other <other@localhost>'; git rev-parse HEAD";
+        let start = &two.start;
+        let descends = |name: &str| {
+            format!(
+                "repository {name}: the branch factory/main/w1 does not descend from commit {start}"
+            )
+        };
+        let made = |name: &str, commit: &str| {
+            format!(
+                "repository {name}: commit {commit} has the author other <other@localhost> and the committer test <test@localhost>, and a session commits only as test <test@localhost>"
+            )
+        };
+        for name in ["api", "web"] {
+            two.shell(name, rewrite);
+        }
+        let both = format!("{};\n{}", descends("api"), descends("web"));
+        assert_eq!(two.checked(&clones), Err((Fault::History, both)));
+
+        let to_start = format!("git reset --quiet --hard {start}; {foreign}");
+        let api = two.shell("api", &to_start);
+        assert_eq!(
+            two.checked(&clones),
+            Err((Fault::History, descends("web"))),
+            "the first repository has a fault of the later kind"
+        );
+        let web = two.shell("web", &to_start);
+        let both = format!("{};\n{}", made("api", &api), made("web", &web));
+        assert_eq!(two.checked(&clones), Err((Fault::Identity, both)));
+        two.shell("api", &format!("git reset --quiet --hard {start}"));
+        let one = Err((Fault::Identity, made("web", &web)));
+        assert_eq!(two.checked(&clones), one);
+        fs::remove_dir_all(&two.options.state).unwrap();
+    }
+
+    #[test]
+    fn of_the_clones_that_are_kept_one_that_changes_its_mode_is_put_back_and_no_other() {
+        let Some(mut two) = Two::new("modes") else {
+            return;
+        };
+        let state = "git status --porcelain --branch --ignored; git rev-parse HEAD; git branch --list 'factory/*'";
+        let start = two.start.clone();
+        let on_the_branch = format!("## factory/main/w1\n{start}\n* factory/main/w1");
+        let only_read = format!("## HEAD (no branch)\n!! cache/\n{start}");
+        two.order.repositories[1].writable = false;
+        two.prepare(false);
+        let api = two.shell(
+            "api",
+            "git commit --quiet --allow-empty --message built; echo left > left.txt; mkdir cache; echo kept > cache/kept; git rev-parse HEAD",
+        );
+        let left = format!("## factory/main/w1\n?? left.txt\n!! cache/\n{api}\n* factory/main/w1");
+
+        two.order.repositories[1].writable = true;
+        two.prepare(true);
+        assert_eq!(two.shell("web", state), on_the_branch);
+        assert_eq!(two.shell("api", state), left);
+        // what a session leaves in it from now on stays, also on no branch
+        two.shell("web", "git checkout --quiet --detach; echo left > left.txt");
+        two.prepare(true);
+        let detached = format!("## HEAD (no branch)\n?? left.txt\n{start}\nfactory/main/w1");
+        assert_eq!(two.shell("web", state).replace("  ", ""), detached);
+        // and where the branch of the work is missing: on a branch of its own, or once a commit is recorded
+        two.shell(
+            "web",
+            "git checkout --quiet factory/main/w1; git branch --move mine",
+        );
+        two.order.repositories[0].commit = Some(api.clone());
+        two.shell(
+            "api",
+            "git checkout --quiet --detach; git branch --quiet -D factory/main/w1",
+        );
+        two.prepare(true);
+        assert_eq!(
+            two.shell("web", state),
+            format!("## mine\n?? left.txt\n{start}")
+        );
+        let detached = format!("## HEAD (no branch)\n?? left.txt\n!! cache/\n{api}");
+        assert_eq!(two.shell("api", state), detached);
+
+        two.order.repositories[0].writable = false;
+        two.prepare(true);
+        assert_eq!(two.shell("api", state), only_read);
+        // a clone in which Git runs no more holds no session
+        two.shell("web", "echo '[core' >> .git/config");
+        two.prepare(true);
+        assert!(two.places.join("web/left.txt").exists());
+        fs::remove_dir_all(&two.options.state).unwrap();
+    }
+
+    #[test]
+    fn a_recorded_commit_that_the_verification_repository_alone_holds_reaches_the_clone_as_it_is() {
+        let Some(mut two) = Two::new("lacks-commit") else {
+            return;
+        };
+        let start = two.start.clone();
+        let clones = two.prepare(false);
+        let built = two.shell(
+            "api",
+            "mkdir cache; echo kept > cache/kept; echo built > notes.md; git commit --quiet --all --message built; git rev-parse HEAD",
+        );
+        assert_eq!(two.checked(&clones), Ok(vec![built.clone(), start.clone()]));
+        two.order.repositories[0].commit = Some(built.clone());
+        for (kept, head) in [(true, &start), (false, &built)] {
+            // as where another work made the commit
+            two.shell(
+                "api",
+                &format!(
+                    "git reset --quiet --hard {start}; git reflog expire --expire=now --all; git gc --quiet --prune=now; ! git cat-file -e {built}; touch .git/kept"
+                ),
+            );
+            two.prepare(kept);
+            let told = two.shell(
+                "api",
+                &format!(
+                    "git cat-file -e {built}; git rev-parse HEAD; cat cache/kept; ls .git/kept"
+                ),
+            );
+            // the last one goes with the Git directory where the clone is made anew
+            assert_eq!(told, format!("{head}\nkept\n.git/kept"), "kept: {kept}");
+        }
+        fs::remove_dir_all(&two.options.state).unwrap();
     }
 
     // a session that its harness cut for the cause, with the errors of its stops in reverse; a stop with none ends it

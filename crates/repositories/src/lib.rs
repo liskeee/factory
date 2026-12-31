@@ -113,7 +113,6 @@ impl WorkClone {
     // Git ended by force leaves would pass for a clone. It holds the commit, which only the verification repository
     // has where it was not pushed.
     pub fn draft(&self, commit: &str) -> io::Result<WorkClone> {
-        let commit = object_id(commit)?;
         let draft = WorkClone {
             path: self.verification.with_extension("clone"),
             ..self.clone()
@@ -123,39 +122,47 @@ impl WorkClone {
             Access::WriteFromOrigin,
             &["clone", "--quiet", "--no-hardlinks", ORIGIN, CLONE],
         )?;
-        let object = format!("{commit}^{{commit}}");
-        let known = draft.git_output(Access::Read, &["cat-file", "-e", &object])?;
-        if known.ended.exit != Exit::Code(0) {
-            let fetched = in_verification(&self.verification, self.limit, || {
-                draft.git_output(
-                    Access::WriteFromVerification,
-                    &[
-                        "fetch",
-                        "--quiet",
-                        "--no-tags",
-                        "--no-write-fetch-head",
-                        VERIFICATION,
-                        &commit,
-                    ],
-                )
-            })?;
-            if fetched.ended.exit != Exit::Code(0) {
-                // Each recorded commit was handed over there. One that holds objects and does not give the commit is
-                // damaged, for which Git has the same words, and may still have it.
-                let objects = vec![self.verification.join("objects")];
-                let holds_nothing = !files(objects).any(|(_, found)| found.is_file());
-                return Err(io::Error::other(match holds_nothing {
-                    true => format!(
-                        "the recorded commit {commit} is lost: neither the hosting nor this machine has it, so it was never pushed or its branch is gone"
-                    ),
-                    false => format!(
-                        "neither the mirror nor the verification repository gave the recorded commit {commit}: {}",
-                        String::from_utf8_lossy(&fetched.stderr).trim()
-                    ),
-                }));
-            }
-        }
+        draft.take(commit)?;
         Ok(draft)
+    }
+
+    // Takes the commit from the verification repository where the clone lacks it.
+    pub fn take(&self, commit: &str) -> io::Result<()> {
+        let commit = object_id(commit)?;
+        let object = format!("{commit}^{{commit}}");
+        let known = self.git_output(Access::Read, &["cat-file", "-e", &object])?;
+        if known.ended.exit == Exit::Code(0) {
+            return Ok(());
+        }
+        let fetched = in_verification(&self.verification, self.limit, || {
+            self.git_output(
+                Access::WriteFromVerification,
+                &[
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    VERIFICATION,
+                    &commit,
+                ],
+            )
+        })?;
+        if fetched.ended.exit == Exit::Code(0) {
+            return Ok(());
+        }
+        // Each recorded commit was handed over there. One that holds objects and does not give the commit is
+        // damaged, for which Git has the same words, and may still have it.
+        let objects = vec![self.verification.join("objects")];
+        let holds_nothing = !files(objects).any(|(_, found)| found.is_file());
+        Err(io::Error::other(match holds_nothing {
+            true => format!(
+                "the recorded commit {commit} is lost: neither the hosting nor this machine has it, so it was never pushed or its branch is gone"
+            ),
+            false => format!(
+                "neither the mirror nor the verification repository gave the recorded commit {commit}: {}",
+                String::from_utf8_lossy(&fetched.stderr).trim()
+            ),
+        }))
     }
 
     pub fn path(&self) -> &Path {
@@ -164,7 +171,62 @@ impl WorkClone {
 
     pub fn put_back(&self, branch: &str, commit: &str) -> io::Result<()> {
         let commit = object_id(commit)?;
-        end_in_progress(&self.path.join(".git"))?;
+        self.put_at(&["-B", branch, &commit])?;
+        // a handover takes the whole history, of which the checkout reads the last commit alone, and that of the base
+        // where the session merged it
+        // shortcut: a file of an older commit is looked for and not read, so a damaged one still refuses each handover;
+        // make a bundle here, as a handover does, once one is seen
+        self.git(
+            Access::Read,
+            &[
+                "rev-list",
+                "--quiet",
+                "--objects",
+                &commit,
+                "--remotes=origin",
+            ],
+        )
+        .map(|_| ())
+    }
+
+    // The same for a repository that is only read, which has no branch of the work, also where sessions wrote to it.
+    pub fn put_back_read_only(&self, branch: &str, commit: &str) -> io::Result<()> {
+        let commit = object_id(commit)?;
+        self.put_at(&["--detach", &commit])?;
+        // no fault where there is none
+        let reference = format!("refs/heads/{branch}");
+        self.git(Access::Write, &["update-ref", "-d", &reference])
+            .map(|_| ())
+    }
+
+    // Whether the clone stands as `put_back_read_only` left it: on no branch, and without that of the work.
+    // shortcut: a session that wrote to it, left its branch and deleted it looks the same; compare the files with the
+    // commit too once one does that
+    pub fn is_only_read(&self, branch: &str) -> io::Result<bool> {
+        let reference = format!("refs/heads/{branch}");
+        // the status of an answer that is no, which a Git that fails has not
+        let lacks = |arguments: &[&str]| {
+            self.git_output(Access::Read, arguments)
+                .map(|ran| ran.ended.exit == Exit::Code(1))
+        };
+        Ok(lacks(&["symbolic-ref", "--quiet", "HEAD"])?
+            && lacks(&["show-ref", "--verify", "--quiet", &reference])?)
+    }
+
+    // Checks out with these arguments, of which the last is the commit, and takes away what a dropped session left.
+    // shortcut: the settings and the hooks of a dropped session stay, since the installation of a project writes some
+    // too, such as `core.hooksPath` or a filter, and nothing would write them again beside its ignored files; make the
+    // whole Git directory anew once such a setting is seen to spoil a later session
+    fn put_at(&self, at: &[&str]) -> io::Result<()> {
+        let git = self.path.join(".git");
+        // The checkout tells a changed file by its times, so it passes over one that Git wrote under attributes which the
+        // session put here, and it stays converted once they are gone. So the index is made anew, and that before they go,
+        // or a put back that is cut short in between would leave the next one no sign of it.
+        let attributes = git.join("info/attributes").symlink_metadata();
+        if !attributes.is_err_and(|error| error.kind() == io::ErrorKind::NotFound) {
+            self.git(Access::Write, &["read-tree", "--empty"])?;
+        }
+        clear_git_directory(&git)?;
         let sparse = [
             "config",
             "--type=bool",
@@ -191,36 +253,14 @@ impl WorkClone {
         // The checkout goes by the attributes that it finds in the files: under those of the dropped session they come out
         // converted.
         self.remove_untracked(&[":(glob)**/.gitattributes"])?;
-        let checkout = ["checkout", "--quiet", "--force", "-B", branch, &commit];
-        self.git(Access::Write, &checkout)?;
+        self.git(
+            Access::Write,
+            &[&["checkout", "--quiet", "--force"], at].concat(),
+        )?;
         // after the checkout, since it makes a stash of the changes that a merge had put aside
         self.git(Access::Write, &["stash", "clear"])?;
         // the rule files first, since one of the dropped session may name with a `!` what a recorded rule ignores
         self.remove_untracked(&[":(glob)**/.gitignore"])?;
-        self.remove_untracked(&[])?;
-        // a handover takes the whole history, of which the checkout reads the last commit alone, and that of the base
-        // where the session merged it
-        // shortcut: a file of an older commit is looked for and not read, so a damaged one still refuses each handover;
-        // make a bundle here, as a handover does, once one is seen
-        self.git(
-            Access::Read,
-            &[
-                "rev-list",
-                "--quiet",
-                "--objects",
-                &commit,
-                "--remotes=origin",
-            ],
-        )
-        .map(|_| ())
-    }
-
-    pub fn put_back_read_only(&self, commit: &str) -> io::Result<()> {
-        let commit = object_id(commit)?;
-        self.git(
-            Access::Write,
-            &["checkout", "--quiet", "--force", "--detach", &commit],
-        )?;
         self.remove_untracked(&[])
     }
 
@@ -684,23 +724,25 @@ pub fn remove_locks(git: &Path) {
     }
 }
 
-// Ends the rebase, the sequence of picks and the bisect that a session left in progress in a Git directory. A checkout
-// ends a merge alone, and `git rebase --abort` would bring back the commits that are dropped. No link is followed here
-// either, and what is no directory is told by the next Git.
-fn end_in_progress(git: &Path) -> io::Result<()> {
+// Ends the rebase, the sequence of picks and the bisect that a session left in progress in a Git directory, and empties
+// `info`, whose rules and attributes no `git status` shows. A checkout ends a merge alone, and `git rebase --abort`
+// would bring back the commits that are dropped. No link is followed here either, and what is no directory is told by
+// the next Git.
+fn clear_git_directory(git: &Path) -> io::Result<()> {
     if !git.symlink_metadata().is_ok_and(|found| found.is_dir()) {
         return Ok(());
     }
     for entry in fs::read_dir(git)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if ["rebase-merge", "rebase-apply", "sequencer"].contains(&name.as_str())
+        if ["info", "rebase-merge", "rebase-apply", "sequencer"].contains(&name.as_str())
             || name.starts_with("BISECT_")
         {
             sandbox::remove_tree(&entry.path())?;
         }
     }
-    Ok(())
+    // a program that adds a rule finds the directory in every clone
+    fs::create_dir(git.join("info"))
 }
 
 // What is no directory at the paths and below them. No link is followed, also not one in place of a path itself.
@@ -1181,8 +1223,10 @@ mod tests {
         fs::remove_dir_all(&info).unwrap();
         std::os::unix::fs::symlink(&other, &info).unwrap();
         put_back();
-        fs::remove_file(&info).unwrap();
-        fs::create_dir(&info).unwrap();
+        assert!(
+            other.join("sparse-checkout").exists(),
+            "a link was followed"
+        );
 
         for mark in ["--skip-worktree", "--assume-unchanged"] {
             let hide = || {
@@ -1214,6 +1258,109 @@ mod tests {
         git(&["sparse-checkout", "set", "src"]).unwrap();
         assert!(git(&["merge", "other"]).is_err());
         put_back();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_clone_that_sessions_wrote_to_turns_read_only_with_the_given_commit_and_nothing_of_theirs()
+    {
+        let Some(root) = root("turns-read-only") else {
+            return;
+        };
+        let origin = origin(&root);
+        for file in ["src/main", "docs/guide"] {
+            fs::create_dir_all(origin.join(file).parent().unwrap()).unwrap();
+            fs::write(origin.join(file), "base\n").unwrap();
+        }
+        commit_all(&origin, "directories");
+        let clone = clone_of(&origin, &root);
+        let start = base_head(&origin, "main", LIMIT).unwrap().unwrap();
+        let git = |arguments: &[&str]| host_git(clone.path(), arguments);
+        let guide = clone.path().join("docs/guide");
+        for branch in ["factory/w1-other", "factory/w1"] {
+            clone.put_back(branch, &start).unwrap();
+            fs::write(&guide, branch).unwrap();
+            commit_all(clone.path(), branch);
+        }
+        assert!(!clone.is_only_read("factory/w1").unwrap());
+        fs::write(clone.path().join("src/main"), "stashed\n").unwrap();
+        git(&["stash"]).unwrap();
+        assert!(git(&["merge", "factory/w1-other"]).is_err());
+        let ignored = clone.path().join("cache/kept");
+        fs::create_dir(ignored.parent().unwrap()).unwrap();
+        fs::write(&ignored, "ignored\n").unwrap();
+        let turned = |left: &str| {
+            clone.put_back_read_only("factory/w1", &start).unwrap();
+            assert_eq!(git(&["rev-parse", "HEAD"]).unwrap().trim(), start, "{left}");
+            assert!(clone.is_only_read("factory/w1").unwrap(), "{left}");
+            assert!(git(&["merge", "--abort"]).is_err(), "{left}");
+            assert_eq!(git(&["stash", "list"]).unwrap(), "", "{left}");
+            assert_eq!(git(&UNTRACKED).unwrap(), "", "{left}");
+            assert_eq!(fs::read_to_string(&guide).unwrap(), "base\n", "{left}");
+            let files = git(&["ls-files", "-v"]).unwrap();
+            assert!(files.lines().all(|file| file.starts_with("H ")), "{files}");
+            assert!(git(&["sparse-checkout", "list"]).is_err(), "{left}");
+            assert!(ignored.exists(), "{left}");
+        };
+        turned("a merge in progress and a stash");
+        for mark in ["--skip-worktree", "--assume-unchanged"] {
+            git(&["update-index", mark, "docs/guide"]).unwrap();
+            fs::write(&guide, "hidden\n").unwrap();
+            add_rules(clone.path());
+            turned(mark);
+        }
+        git(&["sparse-checkout", "set", "src"]).unwrap();
+        assert!(!guide.exists());
+        turned("a sparse checkout");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_a_dropped_session_wrote_into_the_info_directory_of_git_hides_and_converts_nothing() {
+        let Some(root) = root("info") else {
+            return;
+        };
+        let origin = origin(&root);
+        let clone = clone_of(&origin, &root);
+        let start = base_head(&origin, "main", LIMIT).unwrap().unwrap();
+        let git = |arguments: &[&str]| host_git(clone.path(), arguments);
+        clone.put_back("factory/w1", &start).unwrap();
+        let readme = clone.path().join("readme.md");
+        let recorded = fs::read_to_string(&readme).unwrap();
+        // as the installation of a project sets it for its hooks
+        git(&["config", "core.hooksPath", ".husky"]).unwrap();
+        let info = clone.path().join(".git/info");
+        let write_rules = || {
+            fs::write(info.join("exclude"), "local\n").unwrap();
+            fs::write(info.join("attributes"), "* text eol=crlf\n").unwrap();
+            fs::write(clone.path().join("local"), "left\n").unwrap();
+            // Git writes the file under the rule, and an index younger than the file takes it for unchanged by its times
+            fs::remove_file(&readme).unwrap();
+            git(&["checkout", "--quiet", "--", "readme.md"]).unwrap();
+            assert!(fs::read_to_string(&readme).unwrap().ends_with("\r\n"));
+            let file = fs::File::options().append(true).open(&readme).unwrap();
+            let before = std::time::SystemTime::now() - Duration::from_secs(60);
+            file.set_modified(before).unwrap();
+            git(&["update-index", "--refresh"]).unwrap();
+        };
+        let holds_none = |mode: &str| {
+            assert!(
+                !clone.path().join("local").exists(),
+                "{mode}: a rule hid a file"
+            );
+            assert_eq!(fs::read_to_string(&readme).unwrap(), recorded, "{mode}");
+        };
+        write_rules();
+        clone.put_back_read_only("factory/w1", &start).unwrap();
+        holds_none("read-only");
+        write_rules();
+        clone.put_back("factory/w1", &start).unwrap();
+        holds_none("write");
+        fs::write(clone.path().join("local"), "of the next session\n").unwrap();
+        assert_eq!(git(&UNTRACKED).unwrap(), "?? local\n");
+        assert!(info.is_dir(), "a program that adds a rule there needs it");
+        let hooks = git(&["config", "--local", "core.hooksPath"]).unwrap();
+        assert_eq!(hooks, ".husky\n");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1391,14 +1538,17 @@ mod tests {
         let origin = origin(&root);
         let clone = clone_of(&origin, &root);
         let base = base_head(&origin, "main", LIMIT).unwrap().unwrap();
-        fs::write(clone.path().join(".git/info/attributes"), "* filter=loud\n").unwrap();
+        fs::write(clone.path().join(".git/loud"), "* filter=loud\n").unwrap();
         for (key, value) in [
-            ("clean", "cat"),
-            ("smudge", "head --bytes=1000000 /dev/zero >&2; false"),
-            ("required", "true"),
+            ("core.attributesFile", "/factory/clone/.git/loud"),
+            ("filter.loud.clean", "cat"),
+            (
+                "filter.loud.smudge",
+                "head --bytes=1000000 /dev/zero >&2; false",
+            ),
+            ("filter.loud.required", "true"),
         ] {
-            let key = format!("filter.loud.{key}");
-            host_git(clone.path(), &["config", &key, value]).unwrap();
+            host_git(clone.path(), &["config", key, value]).unwrap();
         }
         fs::remove_file(clone.path().join("readme.md")).unwrap();
         let refused = clone.put_back("factory/w1", &base).unwrap_err().to_string();

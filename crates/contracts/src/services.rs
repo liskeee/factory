@@ -92,10 +92,10 @@ impl Service {
 
     // Starts the service of a program that does not run, and gives what `open` opens once the program answers there. One
     // that fails ends the wait at once, and so does what `given_up` gives.
-    // A start does nothing while the service manager still counts the old program as running, so it is sent `again` after
-    // that time. `last` is when this program last sent one. Of several threads one alone starts the service at a time.
-    // One that systemd holds as failed ended badly too often, or so that the owner alone starts it again. It gets no
-    // start, or with `failed_too` the first alone.
+    // A program may end before it answers, so a start is sent `again` after that time, and none while the service manager
+    // counts the program as running. `last` is when this program last sent one. Of several threads one alone starts the
+    // service at a time. One that systemd holds as failed ended badly too often, or so that the owner alone starts it
+    // again. It gets no start, or with `failed_too` the first alone.
     pub fn start<T>(
         &self,
         last: &Mutex<Option<Instant>>,
@@ -141,9 +141,9 @@ impl Service {
                         "the service {unit} has failed: `journalctl --user -u {unit}` tells why, and `factory {program} start` starts it again"
                     )));
                 }
-                // In these states systemd ends the service, or starts it itself, 1 second after a crash. A start that
-                // comes meanwhile counts in the limit of the unit beside that of systemd.
-                let busy = state == b"activating" || state == b"deactivating";
+                // In these states the program runs, or systemd ends it, or starts it itself, 1 second after a crash. A
+                // start that comes once the program has ended counts in the limit of the unit beside that of systemd.
+                let busy = [&b"active"[..], b"activating", b"deactivating"].contains(&state);
                 if !busy && last.is_none_or(|last| last.elapsed() >= again) {
                     systemctl(&["start", "--no-block", &unit]).map_err(|said| self.dead(&said))?;
                     **last = Some(Instant::now());

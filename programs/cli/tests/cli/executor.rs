@@ -328,6 +328,105 @@ printf '{"verdict":"passed"}' > "$result"
 }
 
 #[test]
+fn a_work_on_both_repositories_of_its_project_commits_in_each_and_a_review_moves_neither() {
+    let Some(factory) = Factory::start_processes("executor-two") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("web.md", "Every page keeps its address.\n");
+    factory.ok(&["instructions", "set", "bookshop", "web", "web.md"]);
+    // in each clone: its last commits and what Git finds beside them, then a commit and a file with no commit
+    let state = r#"for name in api web; do
+git -C "$(repository $name)" log --format="$name %s"
+git -C "$(repository $name)" status --short --branch
+done > "$scenes/$session.state"
+"#;
+    let both = |message: &str| {
+        format!(
+            r#"{state}for name in api web; do cd "$(repository $name)"
+echo '{message}' > {message}.txt
+git add --all
+git commit --quiet --message '{message}'
+echo '{message}' > left.txt
+done
+"#
+        )
+    };
+    scene(&factory, 1, &format!("{state}{PASSED}\n"));
+    scene(&factory, 2, &format!("{}{PASSED}\n", both("build")));
+    let refuses = r#"echo 'No price is shown.' > "$folder/steps/review.md"
+printf '{"verdict":"not-passed","report":"steps/review.md"}' > "$result"
+"#;
+    scene(&factory, 3, &format!("{}{refuses}", both("review")));
+    let web_alone = format!(
+        "{state}cd \"$(repository web)\"\ngit commit --quiet --allow-empty --message price\n{PASSED}\n"
+    );
+    scene(&factory, 4, &web_alone);
+    scene(&factory, 5, &format!("{state}{PASSED}\n"));
+
+    factory.note("The owner files a work and names no repository.");
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "build", "--wait"];
+    filing.extend(["--harness", "stand-in", REQUEST]);
+    let run = factory.run(&filing);
+    // no session wrote the description of a pull request
+    assert_eq!(run.status, 11, "{}{}", run.stdout, run.stderr);
+    let clone = |name: &str| format!("state/factory/works/w1/repositories/{name}");
+    let [api, web] = ["api", "web"].map(|name| {
+        let commit = factory.git(&clone(name), &["rev-parse", "factory/main/w1"]);
+        format!("{name} {}", trimmed(commit))
+    });
+    let lines = format!("\nrecorded commit: {api}\nrecorded commit: {web}\n");
+    assert!(run.stdout.contains(&lines), "{lines} in {}", run.stdout);
+    let second = history_line(&run.stdout, "Build visit 2");
+    let recorded = format!("passed, recorded {api}, recorded {web}; session ");
+    assert!(second.contains(&recorded), "{recorded} in {second}");
+    for visit in ["Review visit 1", "Review visit 2"] {
+        assert!(!history_line(&run.stdout, visit).contains("recorded"));
+    }
+    let seen = |api: &[&str], web: &[&str]| {
+        [("api", api), ("web", web)]
+            .map(|(name, commits)| {
+                let commits = commits.iter().map(|commit| format!("{name} {commit}\n"));
+                commits.collect::<String>() + "## factory/main/w1\n"
+            })
+            .concat()
+    };
+    let (base, built, priced) = (
+        &["base"][..],
+        &["build", "base"],
+        &["price", "build", "base"],
+    );
+    for (session, state) in [
+        (1, seen(base, base)),
+        (2, seen(base, base)),
+        (3, seen(built, built)),
+        (4, seen(built, built)),
+        (5, seen(built, priced)),
+    ] {
+        assert_eq!(
+            scene_file(&factory, &format!("{session}.state")),
+            state,
+            "{session}"
+        );
+    }
+    let message = scene_file(&factory, "1.message");
+    for line in [
+        "inputs/instructions/api.md",
+        "inputs/instructions/web.md",
+        "Repository api (write, only commits on the branch factory/main/w1 pass): ",
+        "Repository web (write, only commits on the branch factory/main/w1 pass): ",
+    ] {
+        assert!(message.contains(line), "{line} in {message}");
+    }
+
+    factory.note("The owner ends the work, and both clones go.");
+    factory.ok(&["work", "end", "w1", "--wait"]);
+    for name in ["api", "web"] {
+        assert!(!factory.path(&clone(name)).exists(), "{name}");
+    }
+}
+
+#[test]
 fn a_scenario_and_its_programs_work_in_no_repository_that_the_environment_names() {
     let factory = Factory::start("executor-named");
     // a repository with a remote and a staged change, as one whose hook runs the scenarios; the change has the
@@ -695,8 +794,8 @@ fn a_directory_a_session_left_with_no_write_permission_holds_no_later_session_an
     chmod 555 "$place/locked"
 done
 cd "$(repository api)"
-echo ignored > .git/info/exclude
-touch ignored
+mkdir ignored
+echo '*' > ignored/.gitignore
 printf '{"verdict":"passed"}' > "$result"
 "#,
     );
@@ -739,8 +838,8 @@ fn a_chain_of_directories_deeper_than_any_path_holds_no_later_session_and_no_cle
     cd "$place"
     mkdir -p "$(printf 'd/%.0s' $(seq 15000))"
 done
-echo ignored > .git/info/exclude
-touch ignored
+mkdir ignored
+echo '*' > ignored/.gitignore
 printf '{"verdict":"passed"}' > "$result"
 "#,
     );
@@ -788,7 +887,7 @@ git checkout --quiet -b "side-$session" && git commit --quiet --allow-empty --me
     git checkout --quiet - && git merge --quiet "side-$session" && echo merged > "$scenes/$session.merge"
 "#;
     // Git runs again in this clone, whose ignored files stay
-    let ignored = "echo ignored > .git/info/exclude; touch ignored";
+    let ignored = "mkdir ignored; echo '*' > ignored/.gitignore";
     scene(&factory, 1, &format!("{locks}\nexit 4\n"));
     scene(
         &factory,
@@ -1227,6 +1326,43 @@ git commit --quiet --all --message 'add the alert'
     let files = factory.ok(&["work", "files", "w1"]);
     assert!(files.contains("steps/plan.md"), "{files}");
     assert!(!files.contains("steps/notes.md"), "{files}");
+}
+
+#[test]
+fn a_session_that_rewrites_two_repositories_gets_one_remark_and_one_line_of_reason_on_both() {
+    let Some(factory) = Factory::start_processes("executor-two-histories") else {
+        return;
+    };
+    set_up(&factory);
+    let rewrites = r#"for name in api web; do
+git -C "$(repository $name)" rev-parse HEAD > "$scenes/$name.start"
+git -C "$(repository $name)" commit --quiet --amend --message rewritten
+done
+"#;
+    scene(&factory, 1, &format!("{rewrites}{PASSED}\n"));
+    after_remark(&factory, 1, PASSED);
+    let mends = r#"for name in api web; do git -C "$(repository $name)" reset --quiet --hard 'HEAD@{1}'; done
+printf '{"verdict":"question","questions":[{"question":"a or b?"}]}' > "$result"
+"#;
+    scene(&factory, 2, mends);
+
+    factory.note("Plan rewrites both histories and leaves them so after the remark; a fresh session mends them and asks.");
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "build", "--wait"];
+    filing.extend(["--harness", "stand-in", REQUEST]);
+    let run = factory.run(&filing);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    let [api, web] = ["api", "web"].map(|name| {
+        let start = trimmed(scene_file(&factory, &format!("{name}.start")));
+        format!(
+            "repository {name}: the branch factory/main/w1 does not descend from commit {start}"
+        )
+    });
+    // the stand-in harness gets a remark on one line
+    assert_eq!(scene_file(&factory, "1.remarks"), format!("{api}; {web}\n"));
+    let reason =
+        format!("a session did not finish: the handover was refused: {api}; {web}; session ");
+    let line = history_line(&run.stdout, "Plan visit 1");
+    assert!(line.contains(&reason), "{reason} in {}", run.stdout);
 }
 
 #[test]
@@ -2609,11 +2745,12 @@ fn a_work_that_waits_out_a_failure_of_the_hosting_is_running_and_ends_at_once() 
     };
     program(&factory, "gh", "echo token");
     // each request of the engine to the hosting ends here: those of w3 reach nothing, and the message of any other
-    // answer has a line break
+    // answer has a line break, but for the first one of a turn, the comparison with the base
     program(
         &factory,
         "curl",
         r#"cat > request
+if grep -q '/compare/main\.\.\.' request; then printf 'HTTP/1.1 200 OK\r\n\r\n{"ahead_by":1}'; exit; fi
 if grep -q w3 request; then echo 'curl: (6) Could not resolve host' >&2; exit 6; fi
 printf 'HTTP/1.1 502 Bad Gateway\r\n\r\n{"message":"Server\\nError"}'"#,
     );
@@ -2715,6 +2852,7 @@ fn a_log_that_keeps_failing_is_asked_for_until_the_time_limit_of_the_checks_and_
         "curl",
         r#"cat > request
 case $(grep '^url' request) in
+*/compare/main...*) found='{"ahead_by":1}' ;;
 *pulls\?*) found='[{"number":7}]' ;;
 *pulls/7*) found='{"number":7,"state":"open","mergeable":true,"head":{"sha":"'$(cat scenes/commit)'"}}' ;;
 *check-runs*) found='{"total_count":1,"check_runs":[{"id":1,"status":"completed","conclusion":"failure"}]}' ;;
@@ -2776,6 +2914,7 @@ case $request in *PATCH*)
 echo open > scenes/pull ;;
 esac
 case $request in
+*/compare/main...*) found='{"ahead_by":1}' ;;
 *pulls\?*) found='[{"number":7}]' ;;
 *pulls/7*) found='{"number":7,"state":"'$(cat scenes/pull)'","mergeable":true,"head":{"sha":"'$(cat scenes/commit)'"}}' ;;
 *check-runs*) found='{"total_count":1,"check_runs":[{"id":1,"status":"'$(cat scenes/check)'","conclusion":"success"}]}' ;;
@@ -2958,6 +3097,7 @@ fn a_work_whose_pull_request_conflicts_once_that_of_another_is_merged_stops_for_
 case $request in *%2Fw1*|*pulls/1*) n=1 ;; *) n=2 ;; esac
 pull='{"number":'$n',"html_url":"https://hosting/pull/'$n'","head":{"sha":"'$(cat scenes/w$n/commit)'"},'$(cat scenes/w$n/pull)'}'
 case $request in
+*/compare/main...*) found='{"ahead_by":1}' ;;
 *pulls\?*) found="[$pull]" ;;
 *pulls/*) found=$pull ;;
 *heads/main*) found='{"object":{"sha":"2222222222222222222222222222222222222222"}}' ;;
@@ -3049,6 +3189,7 @@ printf 'HTTP/1.1 403 Forbidden\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset:
 exit
 fi
 case $request in
+*/compare/main...*) found='{"ahead_by":1}' ;;
 *pulls\?*) found='[{"number":7}]' ;;
 *pulls/7*) found='{"number":7,"state":"open","mergeable":true,"head":{"sha":"'$(cat scenes/commit)'"}}' ;;
 *check-runs*) found='{"total_count":1,"check_runs":[{"id":1,"status":"completed","conclusion":"success"}]}' ;;
@@ -3113,7 +3254,7 @@ printf 'HTTP/1.1 200 OK\r\n\r\n%s' "$found""#,
     assert!(run.stdout.contains(consent), "{}", run.stdout);
     let requests = asked();
     let before = requests.iter().filter(|(at, _)| *at <= reset).count();
-    assert_eq!(before, 3, "{requests:?}");
+    assert_eq!(before, 4, "{requests:?}");
     let searched = requests.iter().filter(|(_, url)| url.contains("/pulls?"));
     assert_eq!(searched.count(), 1, "the number was lost: {requests:?}");
 
@@ -3159,8 +3300,9 @@ cleanup left: the branch factory/main/w3 of api may still be there: the request 
     let log = read(&factory.path("factory-engine.log"));
     let said = " answered 403: API rate limit exceeded\n";
     assert_eq!(log.matches(said).count(), 2, "{log}");
-    let request = "factory-engine: GET /repos/owner/api/pulls?head=owner%3Afactory%2Fmain%2Fw2&state=all&per_page=10";
-    assert!(log.contains(&format!("{request}{said}")), "{log}");
+    let request = "factory-engine: GET /repos/owner/api/compare/main...";
+    let mut lines = log.lines().filter(|line| line.starts_with(request));
+    assert!(lines.any(|line| line.ends_with(said.trim_end())), "{log}");
     let (turns, seconds): (Vec<_>, Vec<_>) = told().into_iter().unzip();
     let step_of = [
         "w1 wait-for-checks",
@@ -3975,6 +4117,44 @@ printf '{"verdict":"passed"}' > "$result"
         );
         assert!(log.contains(&line), "{log}");
     }
+}
+
+#[test]
+fn a_build_that_only_took_in_the_moved_base_hands_the_branch_over_with_it() {
+    let Some(factory) = Factory::start_processes("executor-only-base") else {
+        return;
+    };
+    set_up(&factory);
+    // the base moves once the work has its start commit
+    let waits = "touch \"$scenes/1.ready\"\nwhile [ ! -e \"$scenes/1.go\" ]; do sleep 0.05; done\n";
+    scene(&factory, 1, &format!("{waits}{PASSED}\n"));
+    let merges = "cd \"$(repository api)\"\ngit merge --quiet origin/main\n";
+    scene(&factory, 2, &format!("{merges}{PASSED}\n"));
+    let asks = r#"git -C "$(repository api)" log --format=%s > "$scenes/3.log"
+printf '{"verdict":"question","questions":[{"question":"a or b?"}]}' > "$result"
+"#;
+    scene(&factory, 3, asks);
+
+    factory.note(
+        "The base branch moves during Plan; Build merges it and commits nothing, and Review looks.",
+    );
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "build", "--wait"];
+    filing.extend(["--harness", "stand-in", "--repository", "api", REQUEST]);
+    let filing = factory.begin(&filing);
+    wait_for_file(&factory, "1.ready");
+    let moved = ["commit", "--quiet", "--allow-empty", "--message", "moved"];
+    factory.git(&mirror("api"), &moved);
+    let head = trimmed(factory.git(&mirror("api"), &["rev-parse", "HEAD"]));
+    factory.write("scenes/1.go", "");
+    let run = filing.finish(&factory);
+    assert_eq!(run.status, 10, "{}{}", run.stdout, run.stderr);
+    let recorded = format!("\nrecorded commit: api {head}\n");
+    assert!(
+        run.stdout.contains(&recorded),
+        "{recorded} in {}",
+        run.stdout
+    );
+    assert_eq!(scene_file(&factory, "3.log"), "moved\nbase\n");
 }
 
 #[test]

@@ -1420,6 +1420,93 @@ consent Approve back=Build
 }
 
 #[test]
+fn a_work_moves_the_recorded_commit_of_each_repository_through_a_question_a_consent_and_a_way_back()
+{
+    let factory = Factory::start("two-repositories");
+    set_up(&factory);
+    let flow = "flow reviewed
+rounds 1
+session Build class=standard
+session Review class=strong back=Build
+consent Approve back=Build
+";
+    factory.write("reviewed.flow", flow);
+    factory.ok(&["flow", "add", "reviewed.flow"]);
+    let committed = |[api, web]: [&str; 2], outcome| StepOutcome {
+        commits: [("api", api), ("web", web)]
+            .map(|(repository, commit)| RecordedCommit {
+                repository: repository.into(),
+                commit: commit.repeat(40),
+            })
+            .into(),
+        ..outcome
+    };
+    let stand_in = &factory.stand_in;
+    // what the last session of the step was sent, by the first digit of each commit
+    let sent = |step: &str| {
+        let seen = stand_in.last_seen(step);
+        let digit = |commit: Option<String>| commit.map(|commit| commit[..1].to_string());
+        let sent = seen.repositories.into_iter();
+        sent.map(|repository| {
+            (
+                repository.name,
+                repository.writable,
+                digit(repository.commit),
+            )
+        })
+        .collect::<Vec<_>>()
+    };
+    let each = |api: Option<&str>, web: Option<&str>| {
+        [("api", api), ("web", web)]
+            .map(|(name, commit)| (name.to_string(), true, commit.map(String::from)))
+    };
+    let shows = |shown: &str, [api, web]: [&str; 2]| {
+        let (api, web) = (api.repeat(40), web.repeat(40));
+        let lines = format!("\nrecorded commit: api {api}\nrecorded commit: web {web}\n");
+        assert!(shown.contains(&lines), "{lines} in {shown}");
+    };
+
+    factory.note("The owner names no repository, so the work writes to both. Build asks once it has committed in each.");
+    stand_in.then("Build", committed(["1", "2"], question("a or b?", "a")));
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "reviewed"];
+    filing.extend(["--harness", "stand-in", "--wait", REQUEST]);
+    shows(&factory.exits(10, &filing), ["1", "2"]);
+    assert_eq!(sent("Build"), each(None, None));
+
+    factory.note("Review changes both and sends the work back, and Build commits in web alone.");
+    let review = || vec![file("review.md", "No price is shown.\n")];
+    stand_in
+        .then("Build", committed(["3", "2"], passed(Vec::new())))
+        .then(
+            "Review",
+            committed(["8", "9"], not_passed("steps/review.md", review())),
+        )
+        .then("Build", committed(["3", "4"], passed(Vec::new())))
+        .then("Review", committed(["8", "9"], passed(Vec::new())));
+    let shown = factory.exits(10, &["answer", "--wait", "w1", "a"]);
+    shows(&shown, ["3", "4"]);
+    assert_eq!(sent("Build"), each(Some("3"), Some("2")), "of the round");
+    assert_eq!(sent("Review"), each(Some("3"), Some("4")));
+
+    factory.note("The consent is not passed, and Build commits in api alone.");
+    stand_in
+        .then("Build", committed(["5", "4"], passed(Vec::new())))
+        .then("Review", committed(["8", "9"], passed(Vec::new())));
+    let back = ["consent", "--remark", "In euros.", "--wait", "w1", "fail"];
+    let shown = factory.exits(10, &back);
+    shows(&shown, ["5", "4"]);
+    assert_eq!(
+        sent("Build"),
+        each(Some("3"), Some("4")),
+        "after the consent"
+    );
+    let run = factory.run(&["consent", "--wait", "w1", "pass"]);
+    assert_eq!(run.status, 0, "{}{}", run.stdout, run.stderr);
+    shows(&run.stdout, ["5", "4"]);
+    assert!(stand_in.script_is_spent());
+}
+
+#[test]
 fn a_named_instance_stands_in_the_branch_of_its_works() {
     let started = Factory::start_instance("instance-branch", Some("trial"), &[], &[]);
     let Some(factory) = started else {
