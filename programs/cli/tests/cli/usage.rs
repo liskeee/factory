@@ -290,11 +290,11 @@ fn the_list_of_flows_shows_the_usual_cost_of_three_walked_works_on_one_harness()
     factory.note(
         "Without a project the list names the owner's flows alone, the library's among them.",
     );
-    let owned = "build (owner)\ndraft (owner)\nfix (owner)\nnote (owner)\nspecification (owner)\n";
+    let owned = "audit (owner)\nbuild (owner)\ndraft (owner)\nfix (owner)\nnote (owner)\nspecification (owner)\n";
     assert_eq!(factory.ok(&["flow", "list"]), owned);
     assert_eq!(
         factory.ok(&["flow", "list", "--project", "bookshop"]),
-        "build (owner)\ndraft (owner)\nfix (owner)\nnote (owner)\nspecification (owner)\ntriage (project)\n"
+        "audit (owner)\nbuild (owner)\ndraft (owner)\nfix (owner)\nnote (owner)\nspecification (owner)\ntriage (project)\n"
     );
 
     for tokens in [Some(100), Some(300)] {
@@ -360,7 +360,7 @@ fn the_list_of_flows_shows_the_usual_cost_of_three_walked_works_on_one_harness()
         "--json",
     ]))
     .unwrap();
-    let note = &json["ok"]["flows"][3];
+    let note = &json["ok"]["flows"][4];
     assert_eq!(note["flow"], "note");
     assert_eq!(note["works"], 3);
     assert_eq!(note["cost"]["tokens"]["unknown_works"], 1);

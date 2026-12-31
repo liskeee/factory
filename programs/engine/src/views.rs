@@ -561,6 +561,7 @@ fn verdict_name(verdict: &Verdict) -> &'static str {
         Verdict::NotPassed { .. } => "not passed",
         Verdict::Question { .. } => "question",
         Verdict::FlowProposal { .. } => "flow proposal",
+        Verdict::ChildWorks { .. } => "child works",
     }
 }
 
@@ -568,7 +569,7 @@ fn report_of(verdict: &Verdict) -> Option<String> {
     match verdict {
         Verdict::Passed { report } => report.clone(),
         Verdict::NotPassed { report } | Verdict::FlowProposal { report } => Some(report.clone()),
-        _ => None,
+        Verdict::Question { .. } | Verdict::ChildWorks { .. } => None,
     }
 }
 
@@ -902,7 +903,10 @@ mod tests {
                     questions: Vec::new(),
                 },
                 Verdict::Question { .. } => Verdict::FlowProposal { report: report() },
-                Verdict::FlowProposal { .. } => return None,
+                Verdict::FlowProposal { .. } => Verdict::ChildWorks {
+                    children: Vec::new(),
+                },
+                Verdict::ChildWorks { .. } => return None,
             })
         });
         held(

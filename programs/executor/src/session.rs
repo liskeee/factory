@@ -748,6 +748,7 @@ fn run_session(
         repositories: &repositories,
         branch: &order.branch,
         result_file: Path::new(RESULT_FILE),
+        child_works: order.child_works == Some(true),
         interrupted,
         kept,
         reason: order.reason.as_deref(),
@@ -997,7 +998,7 @@ impl Supervised<'_> {
                 // checked while the session lives, so that it may put a fault right; the check after its end counts alone
                 let engine = self.engine.clone();
                 let given_up = move || engine.gave_up();
-                let fault = match handed_back(self.layout, &self.order.folder, None) {
+                let fault = match handed_back(self.layout, self.order, None) {
                     Ok(_) => match commits(self.order, self.clones, self.identity, given_up) {
                         Ok(Commits::Descending(_)) => None,
                         Ok(Commits::Refused(fault)) => Some(fault),
@@ -1057,7 +1058,7 @@ impl Supervised<'_> {
         if let Observation::RoleLost(role) = self.stop()? {
             return Ok(self.lost(role));
         }
-        let (result, files, removed) = match handed_back(self.layout, &self.order.folder, asked) {
+        let (result, files, removed) = match handed_back(self.layout, self.order, asked) {
             Ok(handed) => handed,
             Err((_, problem)) => {
                 return Ok(self.unfinished(format!("the handover was refused: {problem}"), true));
@@ -1555,7 +1556,7 @@ type Handover = (Vec<u8>, Vec<SentFile>, Vec<String>);
 // The result, the files of steps that changed and those of the order the session deleted.
 fn handed_back(
     layout: &Layout,
-    sent: &[SentFile],
+    order: &RunSession,
     asked: Option<Vec<u8>>,
 ) -> Result<Handover, (Fault, String)> {
     let size = |problem: String| (Fault::Size, problem);
@@ -1580,12 +1581,18 @@ fn handed_back(
     if let Some(problem) = fault {
         return Err(size(problem));
     }
+    let repositories = order.repositories.iter();
+    let repositories: Vec<_> = repositories
+        .map(|repository| (repository.name.as_str(), repository.writable))
+        .collect();
+    let repositories = (order.child_works == Some(true)).then_some(&repositories[..]);
     if let Some(problem) = written
-        .then(|| contracts::result_fault(&result, &found))
+        .then(|| contracts::result_fault(&result, &found, repositories))
         .flatten()
     {
         return Err((Fault::BadResult, problem));
     }
+    let sent = &order.folder;
     let removed = sent
         .iter()
         .map(|file| &file.path)
@@ -3130,7 +3137,7 @@ exit 1
             ] })
         );
         assert_eq!(
-            contracts::result_fault(&asked(&[question("a?", None)]), &[]),
+            contracts::result_fault(&asked(&[question("a?", None)]), &[], None),
             None
         );
     }

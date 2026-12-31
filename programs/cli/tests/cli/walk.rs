@@ -7,7 +7,8 @@ use workflow::{StepEnd, StepOutcome};
 use crate::executor::{origin, show_work_until};
 use crate::harnesses::KILO;
 use crate::support::{
-    Factory, file, holds, identified, not_passed, passed, proposal, question, questions, read, used,
+    Factory, file, holds, identified, listed, not_passed, passed, proposal, question, questions,
+    read, used,
 };
 
 const SPECIFICATION_FLOW: &str = "flow specification
@@ -964,6 +965,65 @@ fn a_step_proposes_a_change_of_the_flow_the_owner_declines_it_and_then_changes_t
     );
     assert!(run.contains("rounds used: 0 of 1"), "{run}");
     refused(&["work", "flow", "w1", "build"], "not-waiting");
+    assert!(stand_in.script_is_spent());
+}
+
+#[test]
+fn a_step_that_names_a_flow_for_child_works_ends_with_their_list_and_the_work_goes_on() {
+    let factory = Factory::start("child-works");
+    set_up(&factory);
+    factory.add_skills(&["audit", "fix"]);
+    let stand_in = &factory.stand_in;
+    let audit = || vec![file("audit.md", "Two pages read the price twice.\n")];
+    stand_in.then(
+        "Audit",
+        listed(&["Fix the list.", "Fix the page."], audit()),
+    );
+
+    factory.note("The audit flow of the library: Audit leaves a report and ends with a list of child works, and Approve is the step behind it.");
+    let filing = [
+        "work",
+        "file",
+        "bookshop",
+        "--flow",
+        "audit",
+        "--harness",
+        "stand-in",
+        "--wait",
+        "Audit the price pages.",
+    ];
+    let shown = factory.exits(10, &filing);
+    for line in [
+        "status: waiting for the owner's consent at Approve\n",
+        "  Audit visit 1: child works (steps/audit.md); session strong, first, ",
+        "rounds used: 0 of 3\n",
+    ] {
+        assert!(shown.contains(line), "{line} in {shown}");
+    }
+    let view = factory.exits(0, &["--json", "work", "show", "w1"]);
+    let view: Value = serde_json::from_str(&view).unwrap();
+    let entry = &view["ok"]["history"][0];
+    assert_eq!(entry["verdict"], json!("child works"));
+    assert_eq!(entry["report"], Value::Null);
+
+    factory.note("The owner sends the work back, which uses no round as from any consent, and passes the second list.");
+    stand_in.then("Audit", listed(&["Fix the list."], Vec::new()));
+    let back = [
+        "consent",
+        "w1",
+        "fail",
+        "--remark",
+        "The page is fine.",
+        "--wait",
+    ];
+    let shown = factory.exits(10, &back);
+    assert!(shown.contains("rounds used: 0 of 3\n"), "{shown}");
+    let ended = factory.ok(&["consent", "w1", "pass", "--wait"]);
+    assert!(ended.contains("status: ended\n"), "{ended}");
+    assert!(
+        ended.contains("  Audit visit 2: child works; session strong, round, "),
+        "{ended}"
+    );
     assert!(stand_in.script_is_spent());
 }
 

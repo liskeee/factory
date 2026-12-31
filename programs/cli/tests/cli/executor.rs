@@ -1426,6 +1426,93 @@ exit 0
 }
 
 #[test]
+fn a_bad_list_of_child_works_gets_one_remark_and_one_that_stays_bad_starts_the_step_fresh() {
+    let Some(factory) = Factory::start_processes("executor-child-works") else {
+        return;
+    };
+    set_up(&factory);
+    for (name, steps) in [
+        ("plain", "session Build class=fast\n"),
+        (
+            "listing",
+            "session Audit class=strong children=plain\nconsent Approve back=Audit\nsession Report class=fast\n",
+        ),
+    ] {
+        factory.write(name, &format!("flow {name}\nrounds 1\n{steps}"));
+        factory.ok(&["flow", "add", name]);
+    }
+    let lists = |children: &str| {
+        format!(r#"printf '%s' '{{"verdict":"child-works","children":{children}}}' > "$result""#)
+    };
+    let may_list = r#"{"verdict":"flow-proposal","report":"steps/<file>"}.
+This step may end with a list of child works, each with its request: {"verdict":"child-works","children":[{"request":"<request>"},{"request":"<request>"}]}.
+If you cannot do"#;
+
+    factory.note("Audit gives a child work the right to write to web, which the work itself may only read. It hears of it and mends its list.");
+    let of_web = |writable| {
+        lists(&format!(
+            r#"[{{"request":"Fix the route."}},{{"request":"Fix the page.","repositories":[{{"name":"web","writable":{writable}}}]}}]"#
+        ))
+    };
+    scene(&factory, 1, &of_web(true));
+    after_remark(&factory, 1, &of_web(false));
+    let shown = factory.exits(
+        10,
+        &[
+            "work",
+            "file",
+            "bookshop",
+            "--flow",
+            "listing",
+            "--harness",
+            "stand-in",
+            "--repository",
+            "api",
+            "--read-only",
+            "web",
+            "--wait",
+            "Audit the shop.",
+        ],
+    );
+    assert_eq!(
+        scene_file(&factory, "1.remarks"),
+        "the result file is not valid: child work 2 names the repository `web`, which this work holds read-only\n"
+    );
+    let line = history_line(&shown, "Audit visit 1");
+    assert!(line.contains("Audit visit 1: child works"), "{shown}");
+    let told = scene_file(&factory, "1.message");
+    assert!(told.contains(may_list), "{told}");
+
+    factory.note("Sent back, Audit leaves an empty list and after the remark an empty request, so a fresh session makes the step again. It passes with no list.");
+    scene(&factory, 2, &lists("[]"));
+    after_remark(&factory, 2, &lists(r#"[{"request":""}]"#));
+    scene(&factory, 3, PASSED);
+    let back = ["consent", "--remark", "Once more.", "--wait", "w1", "fail"];
+    let shown = factory.exits(10, &back);
+    assert_eq!(
+        scene_file(&factory, "2.remarks"),
+        "the result file is not valid: invalid length 0, expected one or more child works\n"
+    );
+    for line in [
+        "Audit visit 2: a session did not finish: the handover was refused: the result file is not valid: child work 1 has an empty request; session strong, round, ",
+        "Audit visit 2: passed",
+    ] {
+        assert!(shown.contains(line), "{line} in {shown}");
+    }
+
+    factory.note("Report names no flow for child works. Its message says nothing of a list, and the one it leaves is a bad result.");
+    scene(&factory, 4, &lists(r#"[{"request":"Fix the route."}]"#));
+    after_remark(&factory, 4, PASSED);
+    factory.ok(&["consent", "--wait", "w1", "pass"]);
+    assert_eq!(
+        scene_file(&factory, "4.remarks"),
+        "the result file is not valid: the step names no flow for child works\n"
+    );
+    let told = scene_file(&factory, "4.message");
+    assert!(!told.contains("list of child works"), "{told}");
+}
+
+#[test]
 fn the_reason_of_a_refused_history_carries_what_git_says_cut_and_escaped() {
     let Some(factory) = Factory::start_processes("executor-history-reason") else {
         return;

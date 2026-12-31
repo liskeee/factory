@@ -90,6 +90,7 @@ pub enum Verdict {
     NotPassed { report: String },
     Question { questions: Vec<Asked> },
     FlowProposal { report: String },
+    ChildWorks { children: Vec<ListedWork> },
 }
 
 // One question of a question result, with the answer the session recommends.
@@ -97,6 +98,22 @@ pub enum Verdict {
 pub struct Asked {
     pub question: String,
     pub recommendation: Option<String>,
+}
+
+// One entry of a list of child works. The request is that of a work, so it stands as the session wrote it, and what shows
+// it to the owner escapes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedWork {
+    pub request: String,
+    // none: every repository of the parent in the mode the parent holds it
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<ListedRepository>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedRepository {
+    pub name: String,
+    pub writable: bool,
 }
 
 // The questions of one result as one text: one stands as asked, several as numbered lines.
@@ -218,6 +235,9 @@ pub enum Event {
         repositories: Vec<WorkRepository>,
         // the toolchains of the project when the work was filed
         toolchains: Vec<String>,
+        // the text of each flow that a step of the flow names for its child works, as it was checked with the filing
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        child_flows: Vec<String>,
     },
     StepEnded {
         work: String,
@@ -319,6 +339,9 @@ pub enum Event {
         work: String,
         flow: String,
         at: usize,
+        // as with a filing, those of the new flow
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        child_flows: Vec<String>,
     },
     // the owner put every step of the work on this harness, the checking ones too
     HarnessChanged {

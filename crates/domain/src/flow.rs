@@ -58,9 +58,20 @@ pub enum StepKind {
         requires: BTreeSet<String>,
         // what the flow tells the session of this step, on one line
         note: Option<String>,
+        // none for a step that may end with no list of child works
+        child_works: Option<ChildWorks>,
     },
     Operation(Operation),
     Consent,
+}
+
+// The child works that a step may end with a list of.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChildWorks {
+    // the name of the flow they run
+    pub flow: String,
+    // whether they are collected on the branch of the parent, in place of each standing alone
+    pub collected: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +92,13 @@ impl Step {
         }
     }
 
+    pub fn child_works(&self) -> Option<&ChildWorks> {
+        match &self.kind {
+            StepKind::Session { child_works, .. } => child_works.as_ref(),
+            _ => None,
+        }
+    }
+
     pub fn is_checking(&self) -> bool {
         matches!(self.kind, StepKind::Session { .. }) && self.back.is_some()
     }
@@ -94,11 +112,11 @@ pub struct Flow {
 }
 
 // The flows the owner's library starts with; one the owner adds under the same name replaces it.
-// shortcut: `audit` waits for `children=`, which comes with child works in stage 4
-pub const LIBRARY: [&str; 3] = [
+pub const LIBRARY: [&str; 4] = [
     include_str!("../flows/specification.flow"),
     include_str!("../flows/build.flow"),
     include_str!("../flows/fix.flow"),
+    include_str!("../flows/audit.flow"),
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -190,6 +208,7 @@ fn parse_step(keyword: &str, words: &[&str], earlier: &[Step]) -> Result<Step, S
     let mut skills = Vec::new();
     let mut requires = BTreeSet::new();
     let mut back = None;
+    let mut child_works: Option<ChildWorks> = None;
     for setting in settings {
         let Some((key, value)) = setting.split_once('=') else {
             return Err(format!("expected key=value, found `{setting}`"));
@@ -216,6 +235,21 @@ fn parse_step(keyword: &str, words: &[&str], earlier: &[Step]) -> Result<Step, S
                 }
                 requires = value.split(',').map(str::to_string).collect();
             }
+            "children" | "collected" if keyword == "session" => {
+                if value.is_empty() {
+                    return Err(format!("`{setting}` holds an empty name"));
+                }
+                let collected = key == "collected";
+                if child_works.is_some_and(|named| named.collected != collected) {
+                    return Err(format!(
+                        "session step `{name}` takes one of `children` and `collected`"
+                    ));
+                }
+                child_works = Some(ChildWorks {
+                    flow: value.to_string(),
+                    collected,
+                });
+            }
             "back" => {
                 let target = earlier
                     .iter()
@@ -239,6 +273,7 @@ fn parse_step(keyword: &str, words: &[&str], earlier: &[Step]) -> Result<Step, S
                 skills,
                 requires,
                 note: None,
+                child_works,
             }
         }
         "operation" => StepKind::Operation(
@@ -423,10 +458,97 @@ mod tests {
     }
 
     #[test]
-    fn the_library_flows_parse() {
-        for text in LIBRARY {
-            Flow::parse(text).unwrap();
+    fn a_session_step_names_the_flow_of_its_child_works_and_whether_they_are_collected() {
+        let flow = Flow::parse(
+            "flow f\nrounds 1\nsession Audit class=strong children=fix\nsession Split class=strong children=fix children=slice\nsession Build class=standard collected=slice back=Audit\nsession Review class=strong\nconsent Approve back=Split\n",
+        )
+        .unwrap();
+        let named = |flow: &str, collected| {
+            Some(ChildWorks {
+                flow: flow.into(),
+                collected,
+            })
+        };
+        let steps: Vec<_> = flow.steps.iter().map(Step::child_works).collect();
+        assert_eq!(
+            steps
+                .into_iter()
+                .map(Option::<&_>::cloned)
+                .collect::<Vec<_>>(),
+            [
+                named("fix", false),
+                // the last setting of a key holds, as for every other key
+                named("slice", false),
+                named("slice", true),
+                None,
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn refuses_both_settings_on_one_step_an_empty_name_and_either_on_another_step() {
+        for (step, refusal) in [
+            (
+                "session B class=fast children=fix collected=slice",
+                "line 4: session step `B` takes one of `children` and `collected`",
+            ),
+            (
+                "session B collected=fix class=fast children=fix",
+                "line 4: session step `B` takes one of `children` and `collected`",
+            ),
+            (
+                "session B class=fast children=",
+                "line 4: `children=` holds an empty name",
+            ),
+            (
+                "session B class=fast collected=",
+                "line 4: `collected=` holds an empty name",
+            ),
+            (
+                "operation merge children=fix",
+                "line 4: a operation step takes no `children`",
+            ),
+            (
+                "operation merge collected=fix",
+                "line 4: a operation step takes no `collected`",
+            ),
+            (
+                "consent B back=A children=fix",
+                "line 4: a consent step takes no `children`",
+            ),
+            (
+                "consent B back=A collected=fix",
+                "line 4: a consent step takes no `collected`",
+            ),
+        ] {
+            let text = format!("flow f\nrounds 1\nsession A class=fast\n{step}\n");
+            assert_eq!(Flow::parse(&text).unwrap_err().to_string(), refusal);
         }
+    }
+
+    #[test]
+    fn the_library_holds_four_flows_and_that_of_the_audit_starts_fixes_that_stand_alone() {
+        let flows = LIBRARY.map(|text| Flow::parse(text).unwrap());
+        assert_eq!(
+            flows.each_ref().map(|flow| flow.name.as_str()),
+            ["specification", "build", "fix", "audit"]
+        );
+        let [.., audit] = flows;
+        assert_eq!(audit.rounds, 3);
+        let [step, consent] = &audit.steps[..] else {
+            panic!("{audit:?}");
+        };
+        assert_eq!(step.name, "Audit");
+        assert_eq!(step.delivered_skills(), ["audit"]);
+        assert!(matches!(&step.kind, StepKind::Session { class, .. } if class == "strong"));
+        let fixes = ChildWorks {
+            flow: "fix".into(),
+            collected: false,
+        };
+        assert_eq!(step.child_works(), Some(&fixes));
+        assert_eq!((&*consent.name, consent.back), ("Approve", Some(0)));
+        assert_eq!(consent.kind, StepKind::Consent);
     }
 
     #[test]

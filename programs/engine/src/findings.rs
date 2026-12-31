@@ -204,6 +204,7 @@ mod tests {
                 base: "main".into(),
             }],
             toolchains: Vec::new(),
+            child_flows: Vec::new(),
         }
         };
         let commits = |commit: &str| {

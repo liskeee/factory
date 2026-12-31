@@ -16,8 +16,8 @@ use contracts::{
     SessionUsage, StepResult, UnfinishedReport, receive_message, send_message,
 };
 use domain::{
-    Asked, Cause, Cleanup, LimitWindow, Operation, REQUEST_FILE, RecordedCommit, STEPS_PART,
-    StepKind, StopReason, Usage, Verdict,
+    Asked, Cause, Cleanup, LimitWindow, ListedRepository, ListedWork, Operation, REQUEST_FILE,
+    RecordedCommit, STEPS_PART, StepKind, StopReason, Usage, Verdict,
 };
 use integrations::GitHub;
 use workflow::{
@@ -554,8 +554,13 @@ impl Machine for LocalExecutor {
         request: StepRequest,
         started: &mut dyn FnMut(&[RecordedCommit]) -> Result<StepRequest, String>,
     ) -> Result<StepEnd, String> {
-        let (skill, note) = match &request.kind {
-            StepKind::Session { skill, note, .. } => (skill, note),
+        let (skill, note, child_works) = match &request.kind {
+            StepKind::Session {
+                skill,
+                note,
+                child_works,
+                ..
+            } => (skill, note, child_works),
             StepKind::Operation(operation) => return self.operate(*operation, &request),
             StepKind::Consent => return Err("a consent step runs on no machine".into()),
         };
@@ -619,6 +624,7 @@ impl Machine for LocalExecutor {
                 note: note.clone(),
                 skill: skill.clone(),
                 skills: folder_files(&request.skills),
+                child_works: child_works.as_ref().map(|_| true),
                 request: request
                     .folder
                     .iter()
@@ -677,8 +683,13 @@ impl Machine for LocalExecutor {
                 usage,
             } => {
                 log_usage(&request, &usage);
-                let end =
-                    handed_over(&result.0, files, removed, commits).unwrap_or_else(unfinished);
+                let repositories = request.repositories.iter();
+                let repositories: Vec<_> = repositories
+                    .map(|repository| (repository.name.as_str(), repository.writable))
+                    .collect();
+                let repositories = child_works.as_ref().map(|_| &repositories[..]);
+                let end = handed_over(&result.0, files, removed, commits, repositories)
+                    .unwrap_or_else(unfinished);
                 Ok(with_usage(end, usage))
             }
             SessionReport::Unfinished {
@@ -823,6 +834,7 @@ fn handed_over(
     files: Vec<SentFile>,
     removed: Vec<String>,
     commits: Vec<contracts::RepositoryCommit>,
+    repositories: Option<&[(&str, bool)]>,
 ) -> Result<StepEnd, String> {
     let mut entries = Vec::new();
     for file in files {
@@ -862,7 +874,11 @@ fn handed_over(
             "the report `{report}` is not a file of steps"
         ))),
     };
-    let verdict = match StepResult::read(result).map_err(invalid)? {
+    let result = StepResult::read(result).map_err(invalid)?;
+    if let Some(problem) = result.list_fault(repositories) {
+        return Err(invalid(problem));
+    }
+    let verdict = match result {
         StepResult::Passed { report } => Verdict::Passed {
             report: report.map(in_steps).transpose()?,
         },
@@ -878,6 +894,23 @@ fn handed_over(
                 .map(|asked| Asked {
                     question: contracts::escaped_lines(&asked.question),
                     recommendation: asked.recommendation.as_deref().map(contracts::escaped),
+                })
+                .collect(),
+        },
+        // a request becomes that of a work, so it is escaped only where it is shown
+        StepResult::ChildWorks { children } => Verdict::ChildWorks {
+            children: children
+                .into_iter()
+                .map(|child| ListedWork {
+                    request: child.request,
+                    repositories: child
+                        .repositories
+                        .into_iter()
+                        .map(|named| ListedRepository {
+                            name: named.name,
+                            writable: named.writable,
+                        })
+                        .collect(),
                 })
                 .collect(),
         },
@@ -943,7 +976,7 @@ mod tests {
     use std::process::Command;
 
     use contracts::{Bytes, EndRefusedEnd, EndRemoved, EndRemovedEnd};
-    use domain::RecordedPullRequest;
+    use domain::{ChildWorks, RecordedPullRequest};
 
     use super::*;
 
@@ -979,7 +1012,7 @@ mod tests {
     fn the_address_of_a_pull_request_is_escaped_as_it_reaches_the_engine() {
         let opened = |url: &str| {
             let result = br#"{"verdict":"passed"}"#;
-            let end = handed_over(result, Vec::new(), Vec::new(), Vec::new()).unwrap();
+            let end = handed_over(result, Vec::new(), Vec::new(), Vec::new(), None).unwrap();
             let StepEnd::Handed(mut outcome) = end else {
                 panic!("{end:?}");
             };
@@ -1002,11 +1035,68 @@ mod tests {
         for verdict in ["passed", "not-passed", "flow-proposal"] {
             let result = format!(r#"{{"verdict":"{verdict}","report":"factory/request.md"}}"#);
             assert_eq!(
-                handed_over(result.as_bytes(), Vec::new(), Vec::new(), Vec::new()),
+                handed_over(result.as_bytes(), Vec::new(), Vec::new(), Vec::new(), None),
                 Err("the result file is not valid: the report `factory/request.md` is not a file of steps".into()),
                 "{verdict}"
             );
         }
+    }
+
+    #[test]
+    fn a_list_of_child_works_is_judged_after_the_handover_too_and_kept_as_the_session_wrote_it() {
+        let ended = |children: &str, repositories| {
+            let result = format!(r#"{{"verdict":"child-works","children":{children}}}"#);
+            let nothing = (Vec::new(), Vec::new(), Vec::new());
+            handed_over(
+                result.as_bytes(),
+                nothing.0,
+                nothing.1,
+                nothing.2,
+                repositories,
+            )
+        };
+        let held = [("api", true), ("web", false)];
+        let bad = |children: &str, repositories, problem: &str| {
+            assert_eq!(
+                ended(children, repositories),
+                Err(format!("the result file is not valid: {problem}"))
+            );
+        };
+        let one = r#"[{"request":"Fix it."}]"#;
+        bad(one, None, "the step names no flow for child works");
+        for (children, problem) in [
+            ("[]", "invalid length 0, expected one or more child works"),
+            (r#"[{"request":" "}]"#, "child work 1 has an empty request"),
+            (
+                r#"[{"request":"Fix it.","repositories":[{"name":"m\u001bobile","writable":true}]}]"#,
+                r"child work 1 names the repository `m\u{1b}obile`, which this work lacks",
+            ),
+            (
+                r#"[{"request":"Fix it.","repositories":[{"name":"web","writable":true}]}]"#,
+                "child work 1 names the repository `web`, which this work holds read-only",
+            ),
+        ] {
+            bad(children, Some(&held), problem);
+        }
+
+        let listed = r#"[{"request":"Fix it:\n\tthe route.\n"},{"request":"Read it.","repositories":[{"name":"api","writable":false}]}]"#;
+        let Ok(StepEnd::Handed(outcome)) = ended(listed, Some(&held)) else {
+            panic!("the list was refused");
+        };
+        let children = vec![
+            ListedWork {
+                request: "Fix it:\n\tthe route.\n".into(),
+                repositories: Vec::new(),
+            },
+            ListedWork {
+                request: "Read it.".into(),
+                repositories: vec![ListedRepository {
+                    name: "api".into(),
+                    writable: false,
+                }],
+            },
+        ];
+        assert_eq!(outcome.verdict, Verdict::ChildWorks { children });
     }
 
     #[test]
@@ -1165,6 +1255,7 @@ mod tests {
                 skills: Vec::new(),
                 requires: Default::default(),
                 note: None,
+                child_works: None,
             },
             visit: 1,
             start: Start::First,
@@ -1186,9 +1277,17 @@ mod tests {
 
     // the end of a step whose session the executor answers with the report
     fn ended_by(name: &str, report: SessionReport) -> Result<StepEnd, String> {
+        reported(name, request("w1"), report)
+    }
+
+    fn reported(
+        name: &str,
+        request: StepRequest,
+        report: SessionReport,
+    ) -> Result<StepEnd, String> {
         let mut lines = Vec::new();
         send_message(&mut lines, report).unwrap();
-        answered(name, request("w1"), |session| {
+        answered(name, request, |session| {
             assert!(received(&mut BufReader::new(&*session)).is_some());
             session.write_all(&lines).unwrap();
         })
@@ -1631,6 +1730,53 @@ mod tests {
                 cause: None,
             })
         );
+    }
+
+    #[test]
+    fn a_list_the_executor_let_through_is_judged_by_the_step_and_the_repositories_of_the_work() {
+        let listed = SessionReport::HandedOver {
+            result: Bytes(
+                br#"{"verdict":"child-works","children":[{"request":"Fix it.","repositories":[{"name":"web","writable":true}]}]}"#
+                    .to_vec(),
+            ),
+            files: Vec::new(),
+            removed: Vec::new(),
+            commits: Vec::new(),
+            usage: SessionUsage::default(),
+        };
+        let ended = |names_flow: bool, writable| {
+            let mut request = request("w1");
+            if let StepKind::Session { child_works, .. } = &mut request.kind {
+                *child_works = names_flow.then(|| ChildWorks {
+                    flow: "fix".into(),
+                    collected: false,
+                });
+            }
+            request.repositories = vec![StepRepository {
+                name: "web".into(),
+                writable,
+                address: "github:owner/web".into(),
+                base: "main".into(),
+                start: Some("1111".into()),
+                commit: None,
+                pull_request: None,
+                reopen: false,
+            }];
+            reported("listed", request, listed.clone())
+        };
+        assert_eq!(
+            ended(false, true),
+            Ok(refused(
+                "the result file is not valid: the step names no flow for child works"
+            ))
+        );
+        assert_eq!(
+            ended(true, false),
+            Ok(refused(
+                "the result file is not valid: child work 1 names the repository `web`, which this work holds read-only"
+            ))
+        );
+        assert!(matches!(ended(true, true), Ok(StepEnd::Handed(_))));
     }
 
     #[test]

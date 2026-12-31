@@ -338,6 +338,8 @@ pub struct Work {
     pub repositories: Vec<WorkRepository>,
     // the toolchains of the project when the work was filed, in the order of PATH
     pub toolchains: Vec<String>,
+    // the flows that the steps of the flow name for their child works, as they stood when the flow was given to the work
+    pub child_flows: Vec<DefinedFlow>,
     pub history: Vec<Entry>,
     // the files the owner attached, by the file of the factory they came with
     pub attachments: BTreeMap<String, Vec<String>>,
@@ -649,7 +651,9 @@ impl Work {
         }
         self.history.push(Entry::Step(run));
         match verdict {
-            Verdict::Passed { .. } => self.enter(step + 1),
+            // shortcut: a list starts no child work yet and the work waits for none; have the work wait here once the
+            // engine makes works of a list, later in stage 4
+            Verdict::Passed { .. } | Verdict::ChildWorks { .. } => self.enter(step + 1),
             Verdict::Question { questions } => {
                 self.status = Status::WaitingAnswer { step, questions }
             }
@@ -1007,11 +1011,13 @@ impl State {
                 earlier,
                 repositories,
                 toolchains,
+                child_flows,
             } => {
                 if !self.projects.contains_key(&project) {
                     return Err(format!("no project `{project}`"));
                 }
                 let flow = flow_of(&work, &flow)?;
+                let child_flows = child_flows_of(&work, child_flows)?;
                 let mut work = Work {
                     id: work,
                     project,
@@ -1020,6 +1026,7 @@ impl State {
                     earlier,
                     repositories,
                     toolchains,
+                    child_flows,
                     history: Vec::new(),
                     attachments: BTreeMap::new(),
                     visits: BTreeMap::new(),
@@ -1246,13 +1253,19 @@ impl State {
                 }
                 work.cleanup = Some(Cleanup { left, files_stayed });
             }
-            Event::FlowChanged { work, flow, at } => {
+            Event::FlowChanged {
+                work,
+                flow,
+                at,
+                child_flows,
+            } => {
                 let work = self.work_mut(&work)?;
                 let waits = work.status.waits_for_owner();
                 let Some(step) = work.status.step().filter(|_| waits) else {
                     return Err(format!("work `{}` does not wait for the owner", work.id));
                 };
                 let flow = flow_of(&work.id, &flow)?;
+                let child_flows = child_flows_of(&work.id, child_flows)?;
                 let Some(target) = flow.steps.get(at) else {
                     return Err(format!("flow `{}` has no step {at}", flow.name));
                 };
@@ -1260,6 +1273,7 @@ impl State {
                 work.command(Command::Flow, step, description);
                 // the rounds used stay, the limit comes from the new flow
                 work.flow = flow;
+                work.child_flows = child_flows;
                 work.enter(at);
             }
             // the checking steps too, so that the work leaves a held harness, whichever of its two that is
@@ -1301,12 +1315,22 @@ fn flow_of(work: &str, text: &str) -> Result<Flow, String> {
     Flow::parse(text).map_err(|error| format!("the flow of work `{work}` does not parse: {error}"))
 }
 
+fn child_flows_of(work: &str, texts: Vec<String>) -> Result<Vec<DefinedFlow>, String> {
+    let defined = |text: String| {
+        Ok(DefinedFlow {
+            flow: flow_of(work, &text)?,
+            text,
+        })
+    };
+    texts.into_iter().map(defined).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::LazyLock;
 
     use super::*;
-    use crate::event::{CommandFailure, LimitWindow};
+    use crate::event::{CommandFailure, LimitWindow, ListedWork};
 
     const FLOW: &str = "flow build\nrounds 2\nsession Build class=standard\nsession Review class=strong back=Build\nconsent Approve back=Build\n";
     const PASSED: Verdict = Verdict::Passed { report: None };
@@ -1321,6 +1345,7 @@ mod tests {
             earlier: None,
             repositories: Vec::new(),
             toolchains: Vec::new(),
+            child_flows: Vec::new(),
         }]
     }
 
@@ -3214,6 +3239,7 @@ mod tests {
             work: "w1".into(),
             flow: flow.into(),
             at,
+            child_flows: Vec::new(),
         }
     }
 
@@ -3238,6 +3264,59 @@ mod tests {
         let work = fold(&events);
         assert_eq!(work.status, Status::Ready { step: 0 });
         assert_eq!((work.visit(0), work.rounds_used), (1, 0));
+    }
+
+    #[test]
+    fn a_step_that_ends_with_a_list_of_child_works_moves_the_work_on_as_a_passed_one_does() {
+        let list = || Verdict::ChildWorks {
+            children: vec![ListedWork {
+                request: "Add the export route.".into(),
+                repositories: Vec::new(),
+            }],
+        };
+        let mut events = filed();
+        events.push(ended(0, list()));
+        let work = fold(&events);
+        assert_eq!(work.status, Status::Ready { step: 1 });
+        assert_eq!((work.visit(1), work.rounds_used), (1, 0));
+        // a list is no failed check, and the consent behind the step that made it is the next step
+        events.push(ended(1, list()));
+        let work = fold(&events);
+        assert_eq!(work.status, Status::WaitingConsent { step: 2 });
+        assert_eq!(work.rounds_used, 0);
+        assert!(matches!(work.history.last(), Some(Entry::Step(run)) if run.verdict == list()));
+    }
+
+    #[test]
+    fn a_work_keeps_the_flows_its_child_works_run_as_recorded_until_the_owner_changes_its_flow() {
+        let mut events = filed();
+        if let Event::WorkFiled { child_flows, .. } = &mut events[0] {
+            *child_flows = vec![FIX.into(), FLOW.into()];
+        }
+        let texts = |work: &Work| -> Vec<(String, String)> {
+            let flows = work.child_flows.iter();
+            flows
+                .map(|named| (named.flow.name.clone(), named.text.clone()))
+                .collect()
+        };
+        let named = |name: &str, text: &str| (name.to_string(), text.to_string());
+        // the owner replaces one of them, and the work keeps what was checked with it
+        events.push(Event::FlowAdded {
+            project: None,
+            text: "flow fix\nrounds 1\nsession Other class=fast\n".into(),
+        });
+        events.push(ended(0, PASSED));
+        events.push(ended(1, PASSED));
+        assert_eq!(
+            texts(&fold(&events)),
+            [named("fix", FIX), named("build", FLOW)]
+        );
+        let mut changed = flow_changed(FLOW, 0);
+        if let Event::FlowChanged { child_flows, .. } = &mut changed {
+            *child_flows = vec![FIX.into()];
+        }
+        events.push(changed);
+        assert_eq!(texts(&fold(&events)), [named("fix", FIX)]);
     }
 
     #[test]
@@ -3334,6 +3413,10 @@ mod tests {
         if let Event::WorkFiled { flow, .. } = &mut filed_cut[0] {
             *flow = cut.into();
         }
+        let mut filed_cut_child = filed();
+        if let Event::WorkFiled { child_flows, .. } = &mut filed_cut_child[0] {
+            *child_flows = vec![cut.into()];
+        }
         let mut filed_nowhere = filed();
         if let Event::WorkFiled { project, .. } = &mut filed_nowhere[0] {
             *project = "client".into();
@@ -3356,6 +3439,7 @@ mod tests {
         let mut cases = vec![
             (&nothing, added, unread_alone.as_str()),
             (&nothing, filed_cut.remove(0), unread),
+            (&nothing, filed_cut_child.remove(0), unread),
             (&stopped, flow_changed(cut, 0), unread),
             (
                 &nothing,
@@ -3498,7 +3582,7 @@ mod tests {
         assert_eq!(state.skill_level("other", "plan"), Some(None));
         assert_eq!(state.skill_level("client", "fix"), None);
         let library: Vec<_> = state.owner_flows.keys().map(String::as_str).collect();
-        assert_eq!(library, ["build", "fix", "specification"]);
+        assert_eq!(library, ["audit", "build", "fix", "specification"]);
     }
 
     #[test]

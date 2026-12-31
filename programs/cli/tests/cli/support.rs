@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use contracts::{CLIENT, Request, Response, SentRequest};
-use domain::{Asked, Cleanup, Event, State, StepKind, Usage, Verdict};
+use domain::{Asked, Cleanup, Event, ListedWork, State, StepKind, Usage, Verdict};
 use serde_json::Value;
 use workflow::{
     Budget, FileEntry, Machine, RunningTotal, StepEnd, StepOutcome, StepRepository, StepRequest,
@@ -402,6 +402,22 @@ pub fn proposal(report: &str, files: Vec<FileEntry>) -> StepOutcome {
         conflicts: Vec::new(),
         pull_requests: Vec::new(),
         usage: None,
+    }
+}
+
+// the outcome of a session that ended with a list of child works, each with this request and every repository
+pub fn listed(requests: &[&str], files: Vec<FileEntry>) -> StepOutcome {
+    StepOutcome {
+        verdict: Verdict::ChildWorks {
+            children: requests
+                .iter()
+                .map(|request| ListedWork {
+                    request: request.to_string(),
+                    repositories: Vec::new(),
+                })
+                .collect(),
+        },
+        ..passed(files)
     }
 }
 

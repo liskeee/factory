@@ -1391,6 +1391,7 @@ mod tests {
             note: None,
             skill: None,
             skills: vec![file(skills)],
+            child_works: None,
             request: String::new(),
             start: SessionStart::First,
             branch: "factory/main/w1".into(),

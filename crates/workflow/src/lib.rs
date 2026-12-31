@@ -13,10 +13,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sessions::AcpConfiguration;
 
 use domain::{
-    CLASSES, Cause, ClassEntry, Cleanup, Command, CommandFailure, CommandProblem, Conflict, Entry,
-    Event, FACTORY_PART, Flow, OUTCOME_UNKNOWN, Operation, Project, ProjectData, ProjectRepository,
-    REQUEST_FILE, Receipt, RecordedCommit, RecordedPullRequest, STEPS_PART, StartReason, State,
-    Status, Step, StepKind, StopReason, Usage, Verdict, Work, WorkRepository,
+    CLASSES, Cause, ChildWorks, ClassEntry, Cleanup, Command, CommandFailure, CommandProblem,
+    Conflict, DefinedFlow, Entry, Event, FACTORY_PART, Flow, OUTCOME_UNKNOWN, Operation, Project,
+    ProjectData, ProjectRepository, REQUEST_FILE, Receipt, RecordedCommit, RecordedPullRequest,
+    STEPS_PART, StartReason, State, Status, Step, StepKind, StopReason, Usage, Verdict, Work,
+    WorkRepository,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -879,6 +880,7 @@ impl<S: Store> Factory<S> {
             return Err(Refusal::Problems(problems));
         };
         let work = state.next_work_id();
+        let child_flows = child_flow_texts(&state, &filing.project, &flow.flow);
         let event = Event::WorkFiled {
             work: work.clone(),
             project: filing.project,
@@ -890,6 +892,7 @@ impl<S: Store> Factory<S> {
             toolchains: project
                 .map(|project| project.data.toolchains.clone())
                 .unwrap_or_default(),
+            child_flows,
         };
         self.record_with(
             &work,
@@ -1132,6 +1135,7 @@ impl<S: Store> Factory<S> {
             work: work_id.to_string(),
             flow: defined.text.clone(),
             at,
+            child_flows: child_flow_texts(&state, &work.project, &defined.flow),
         };
         self.record(
             &[],
@@ -1163,7 +1167,14 @@ impl<S: Store> Factory<S> {
         }
         known_harness(&state, "harness", harness)?;
         let remaining = remaining_steps(&work.flow, stands);
-        let problems = missing_capabilities(&state, remaining, harness, None);
+        let mut problems = missing_capabilities(&state, remaining, harness, None, None);
+        for DefinedFlow { flow, .. } in &work.child_flows {
+            let mut named = remaining.iter().filter_map(Step::child_works);
+            if named.any(|child_works| child_works.flow == flow.name) {
+                let (steps, name) = (&flow.steps, Some(flow.name.as_str()));
+                problems.extend(missing_capabilities(&state, steps, harness, None, name));
+            }
+        }
         if !problems.is_empty() {
             return Err(Refusal::Problems(problems));
         }
@@ -1481,13 +1492,14 @@ impl<S: Store> Factory<S> {
             Verdict::FlowProposal { report } => Verdict::FlowProposal {
                 report: format!("{part}{report}"),
             },
-            other => other,
+            verdict @ (Verdict::Question { .. } | Verdict::ChildWorks { .. }) => verdict,
         };
         let summary = match &verdict {
             Verdict::Passed { .. } => "passed",
             Verdict::NotPassed { .. } => "not passed",
             Verdict::Question { .. } => "asked a question",
             Verdict::FlowProposal { .. } => "proposed a change of the flow",
+            Verdict::ChildWorks { .. } => "listed child works",
         };
         let message = format!(
             "{} {} visit {} {summary}",
@@ -2049,8 +2061,8 @@ fn running_step(work: &Work, request: &StepRequest) -> Result<usize, Refusal> {
     }
 }
 
-// Every fault that refuses a flow at the filing of a work and at a change of its flow.
-// shortcut: the flows its steps name for child works are not checked, since no step names one yet; check them once steps do, in stage 4
+// Every fault that refuses a flow at the filing of a work and at a change of its flow, with those of each flow that its
+// steps name for child works: these run in the same project and on the harnesses of their parent.
 fn flow_problems(
     state: &State,
     project: &Project,
@@ -2058,12 +2070,92 @@ fn flow_problems(
     harness: Option<&str>,
     checking: Option<&str>,
 ) -> Vec<Problem> {
-    let mut problems = forbidden_operations(project, flow);
-    problems.extend(unknown_skills(state, project.name(), flow));
-    if let Some(harness) = harness {
-        problems.extend(missing_capabilities(state, &flow.steps, harness, checking));
+    let own = |flow: &Flow, child_flow: Option<&str>| {
+        let mut problems = forbidden_operations(project, flow);
+        problems.extend(unknown_skills(state, project.name(), flow, child_flow));
+        if let Some(harness) = harness {
+            let lacked = missing_capabilities(state, &flow.steps, harness, checking, child_flow);
+            problems.extend(lacked);
+        }
+        problems
+    };
+    let mut found = own(flow, None);
+    for step in &flow.steps {
+        let Some(ChildWorks {
+            flow: name,
+            collected,
+        }) = step.child_works()
+        else {
+            continue;
+        };
+        let mut problem = |code, description| {
+            found.push(Problem {
+                code,
+                field: Some("flow"),
+                description,
+            })
+        };
+        let Some(DefinedFlow { flow: named, .. }) = state.flow(project.name(), name) else {
+            let project = project.name();
+            problem(
+                "unknown-flow",
+                format!("no flow `{name}` for project `{project}`"),
+            );
+            continue;
+        };
+        for child_step in &named.steps {
+            if let (true, StepKind::Operation(operation)) = (collected, &child_step.kind) {
+                problem(
+                    "child-flow-operation",
+                    format!(
+                        "step `{}` collects child works by flow `{name}`, which holds `{}`",
+                        step.name,
+                        operation.id()
+                    ),
+                );
+            }
+        }
+        if named.steps.iter().any(|step| step.child_works().is_some()) {
+            problem(
+                "child-flow-children",
+                format!(
+                    "step `{}` names for child works the flow `{name}`, which lists child works itself",
+                    step.name
+                ),
+            );
+        }
+        found.extend(own(named, Some(name)));
+    }
+    // two steps may name one flow
+    let mut problems = Vec::new();
+    for problem in found {
+        if !problems.contains(&problem) {
+            problems.push(problem);
+        }
     }
     problems
+}
+
+// The text of each flow that the steps name for child works, once, as the project has it now.
+fn child_flow_texts(state: &State, project: &str, flow: &Flow) -> Vec<String> {
+    let mut texts = Vec::new();
+    for named in flow.steps.iter().filter_map(Step::child_works) {
+        if let Some(defined) = state.flow(project, &named.flow)
+            && !texts.contains(&defined.text)
+        {
+            texts.push(defined.text.clone());
+        }
+    }
+    texts
+}
+
+// A step in the description of a problem, with its flow where that is one for child works: it may have the name of a
+// step of the work's own.
+fn step_told(step: &Step, child_flow: Option<&str>) -> String {
+    match child_flow {
+        Some(flow) => format!("step `{}` of flow `{flow}`", step.name),
+        None => format!("step `{}`", step.name),
+    }
 }
 
 // Each capability a step requires that the harness it runs on lacks. A checking step runs on the checking harness, where
@@ -2073,6 +2165,7 @@ fn missing_capabilities(
     steps: &[Step],
     harness: &str,
     checking: Option<&str>,
+    child_flow: Option<&str>,
 ) -> Vec<Problem> {
     let harnesses = harness_descriptions(state);
     let mut problems = Vec::new();
@@ -2091,8 +2184,8 @@ fn missing_capabilities(
                     code: "capability-missing",
                     field: Some("flow"),
                     description: format!(
-                        "step `{}` requires `{word}`, which the harness `{runs_on}` lacks",
-                        step.name
+                        "{} requires `{word}`, which the harness `{runs_on}` lacks",
+                        step_told(step, child_flow)
                     ),
                 });
             }
@@ -2117,7 +2210,12 @@ fn remaining_steps(flow: &Flow, stands: usize) -> &[Step] {
 }
 
 // Each skill a step of the flow delivers that neither the project nor the owner's library holds.
-fn unknown_skills(state: &State, project: &str, flow: &Flow) -> Vec<Problem> {
+fn unknown_skills(
+    state: &State,
+    project: &str,
+    flow: &Flow,
+    child_flow: Option<&str>,
+) -> Vec<Problem> {
     let mut problems = Vec::new();
     for step in &flow.steps {
         for skill in step.delivered_skills() {
@@ -2126,8 +2224,8 @@ fn unknown_skills(state: &State, project: &str, flow: &Flow) -> Vec<Problem> {
                     code: "unknown-skill",
                     field: Some("flow"),
                     description: format!(
-                        "step `{}` names the skill `{skill}`, which project `{project}` does not know: add it with `factory skill add <directory>`",
-                        step.name
+                        "{} names the skill `{skill}`, which project `{project}` does not know: add it with `factory skill add <directory>`",
+                        step_told(step, child_flow)
                     ),
                 });
             }
@@ -2442,6 +2540,7 @@ mod tests {
             earlier: None,
             repositories: Vec::new(),
             toolchains: Vec::new(),
+            child_flows: Vec::new(),
         }
     }
 
@@ -2511,6 +2610,103 @@ mod tests {
         )
     }
 
+    // a store that keeps the events alone, each record in the second of its number
+    #[derive(Default)]
+    struct Log(RefCell<Vec<(u64, u64, Event)>>);
+
+    impl Store for Log {
+        fn records(&self) -> Result<Vec<(u64, u64, Event)>, String> {
+            Ok(self.0.borrow().clone())
+        }
+
+        fn read(&self, _: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+
+        fn read_at(&self, _: u64, _: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+
+        fn list(&self, _: &str) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+
+        fn record(
+            &self,
+            _: &[(String, Vec<u8>)],
+            _: &[String],
+            events: &[Event],
+            _: &str,
+        ) -> Result<(), String> {
+            let mut records = self.0.borrow_mut();
+            let next = records.last().map_or(0, |(record, ..)| record + 1);
+            records.extend(events.iter().map(|event| (next, next, event.clone())));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_work_records_the_flows_its_steps_name_for_child_works_as_they_were_checked_with_it() {
+        let flow = |name: &str, steps: &str| {
+            format!("flow {name}\nrounds 1\nsession {steps} class=fast\n")
+        };
+        let factory = Factory::new(Log::default());
+        let data = ProjectData {
+            project: "bookshop".into(),
+            ..ProjectData::default()
+        };
+        let known = Event::ProjectSet(data);
+        factory.store.record(&[], &[], &[known], "").unwrap();
+        let (fix, own_fix) = (flow("fix", "Build"), flow("fix", "Mend"));
+        let (slice, plain) = (flow("slice", "Cut"), flow("plain", "Build"));
+        let named = "flow named\nrounds 1\nsession Audit class=fast children=fix\nsession Split class=fast collected=slice\nsession Again class=fast children=fix\n";
+        let other = "flow other\nrounds 1\nsession Split class=fast collected=slice\n";
+        for text in [&fix, &slice, &plain, named, other] {
+            factory.add_flow(None, text).unwrap();
+        }
+        let project = Some("bookshop");
+        factory.add_flow(project, &own_fix).unwrap();
+        let filing = Filing {
+            project: "bookshop".into(),
+            flow: Some("named".into()),
+            harness: Some("stand-in".into()),
+            earlier: None,
+            repositories: Vec::new(),
+            request: "Audit it.".into(),
+            attachments: Vec::new(),
+        };
+        factory.file_work(filing).unwrap();
+        let recorded = || {
+            let state = factory.state().unwrap();
+            let flows = state.works[0].child_flows.iter();
+            flows.map(|named| named.text.clone()).collect::<Vec<_>>()
+        };
+        // the flow of the project before that of the owner, and one that two steps name once
+        assert_eq!(recorded(), [own_fix.clone(), slice.clone()]);
+
+        let mended = flow("fix", "Patch");
+        factory.add_flow(project, &mended).unwrap();
+        assert_eq!(recorded(), [own_fix, slice.clone()]);
+        let asked = Verdict::Question {
+            questions: Vec::new(),
+        };
+        let asks = [step_ended("w1", 0, asked)];
+        factory.store.record(&[], &[], &asks, "").unwrap();
+        factory.change_flow("w1", "named", Some("Again")).unwrap();
+        assert_eq!(recorded(), [mended, slice.clone()]);
+
+        for (flow, texts) in [("other", vec![slice]), ("plain", Vec::new())] {
+            let asked = Verdict::Question {
+                questions: Vec::new(),
+            };
+            let step = factory.state().unwrap().works[0].status.step().unwrap();
+            let asks = [step_ended("w1", step, asked)];
+            factory.store.record(&[], &[], &asks, "").unwrap();
+            factory.change_flow("w1", flow, None).unwrap();
+            assert_eq!(recorded(), texts, "{flow}");
+        }
+    }
+
     #[test]
     fn a_branch_has_a_name_that_git_takes() {
         // as `git check-ref-format --branch` says of each
@@ -2561,7 +2757,7 @@ mod tests {
         let lacked: Vec<_> = harness_descriptions(&state)
             .iter()
             .map(|harness| {
-                let problems = missing_capabilities(&state, &steps, &harness.name, None);
+                let problems = missing_capabilities(&state, &steps, &harness.name, None, None);
                 let word =
                     |problem: &Problem| problem.description.split('`').nth(3).map(str::to_string);
                 let words: Vec<_> = problems.iter().filter_map(word).collect();

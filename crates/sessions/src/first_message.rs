@@ -30,6 +30,8 @@ pub struct FirstMessage<'a> {
     // the one of the work, on which alone a commit is handed over
     pub branch: &'a str,
     pub result_file: &'a Path,
+    // whether the step may end with a list of child works
+    pub child_works: bool,
     pub interrupted: Option<&'a str>,
     // whether what the session before left is still there
     pub kept: bool,
@@ -110,6 +112,13 @@ impl FirstMessage<'_> {
             r#"{"verdict":"flow-proposal","report":"steps/<file>"}."#,
             "\n"
         ));
+        if self.child_works {
+            text.push_str(concat!(
+                "This step may end with a list of child works, each with its request: ",
+                r#"{"verdict":"child-works","children":[{"request":"<request>"},{"request":"<request>"}]}."#,
+                "\n"
+            ));
+        }
         text.push_str("If you cannot do what the step asks, do not pass it: end with a question to the owner and say what stopped you.\n");
         text
     }
@@ -156,6 +165,7 @@ mod tests {
             repositories: &repositories,
             branch: "factory/main/w1",
             result_file: Path::new("/state/works/w1/result.json"),
+            child_works: false,
             interrupted: Some("the session exited with status 3"),
             kept: true,
             reason: Some(
@@ -182,6 +192,19 @@ mod tests {
         ] {
             assert!(message.contains(line), "{line} missing from {message}");
         }
+
+        // directly after the sentence on the result file, and every other message stays as it is
+        let result_file = r#"{"verdict":"flow-proposal","report":"steps/<file>"}."#;
+        let (before, after) = message.split_once(&format!("{result_file}\n")).unwrap();
+        start.child_works = true;
+        assert_eq!(
+            start.text(),
+            format!(
+                "{before}{result_file}\n{}\n{after}",
+                r#"This step may end with a list of child works, each with its request: {"verdict":"child-works","children":[{"request":"<request>"},{"request":"<request>"}]}."#
+            )
+        );
+        start.child_works = false;
 
         let as_asked = "The work folder and the repositories are as the session that asked left them, with its unfinished work.\n";
         assert!(!message.contains(as_asked), "{message}");

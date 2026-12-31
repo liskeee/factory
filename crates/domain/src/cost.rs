@@ -274,6 +274,7 @@ mod tests {
                     earlier: None,
                     repositories: Vec::new(),
                     toolchains: Vec::new(),
+                    child_flows: Vec::new(),
                 },
             ),
             (at + 5, start(0, StartReason::FirstRun)),
@@ -400,6 +401,7 @@ mod tests {
                         earlier: None,
                         repositories: Vec::new(),
                         toolchains: Vec::new(),
+                        child_flows: Vec::new(),
                     },
                 ),
                 (
@@ -609,6 +611,7 @@ mod tests {
             work: "w3".into(),
             flow: plain.clone(),
             at: 1,
+            child_flows: Vec::new(),
         };
         moved.push((350, change));
         moved.extend(review);

@@ -249,6 +249,10 @@
         "note": { "type": ["string", "null"] },
         "skill": { "type": ["string", "null"] },
         "skills": { "type": "array", "items": { "$ref": "#/definitions/SentFile" } },
+        "child_works": {
+          "description": "whether the step names a flow for child works, so that its session may end with a list of them; absent: no",
+          "type": ["boolean", "null"]
+        },
         "request": { "type": "string" },
         "start": { "$ref": "#/definitions/SessionStart" },
         "branch": {
