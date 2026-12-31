@@ -121,9 +121,9 @@ impl Work {
             Entry::Command { command, .. } => *command == Command::Back,
             _ => false,
         });
-        // every repository with a commit beyond its start commit has its pull request once Open pull request passed
+        // a repository in which the work took in a moved base and committed nothing has none
         match merged && !fixed {
-            true => self.written().len() as u64,
+            true => self.pull_requests.len() as u64,
             false => 0,
         }
     }
@@ -233,7 +233,7 @@ fn spread(mut values: Vec<u64>) -> Option<Spread> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::{Event, ProjectData, Usage};
+    use crate::event::{Event, ProjectData, RecordedPullRequest, Usage};
 
     const FLOW: &str = "flow build\nrounds 2\nsession Build class=standard\nsession Review class=strong back=Build\n";
 
@@ -443,14 +443,28 @@ mod tests {
             },
             files: Vec::new(),
             removed: Vec::new(),
-            // Build commits in api alone: web keeps its start commit and gets no pull request
+            // Build commits in api alone: docs keeps its start commit and web takes in the moved base, so neither gets a
+            // pull request
             commits: match step {
-                0 => vec![recorded("api", "built"), recorded("web", "base")],
+                0 => vec![
+                    recorded("api", "built"),
+                    recorded("docs", "base"),
+                    recorded("web", "moved"),
+                ],
                 _ => Vec::new(),
             },
             conflicts: Vec::new(),
             reviews: Vec::new(),
-            pull_requests: Vec::new(),
+            pull_requests: match (step, passed) {
+                (1, true) => vec![RecordedPullRequest {
+                    repository: "api".into(),
+                    number: 7,
+                    url: "https://hosting/api/pull/7".into(),
+                    merged: false,
+                    green: None,
+                }],
+                _ => Vec::new(),
+            },
             usage: None,
         };
         let consent = |passed| Event::ConsentGiven {
@@ -483,7 +497,9 @@ mod tests {
                         work: "w1".into(),
                         step: 0,
                         reason: StartReason::FirstRun,
-                        starts: vec![recorded("api", "base"), recorded("web", "base")],
+                        starts: ["api", "docs", "web"]
+                            .map(|name| recorded(name, "base"))
+                            .into(),
                         merged: Vec::new(),
                         heads: Vec::new(),
                     },

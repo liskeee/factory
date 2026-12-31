@@ -1978,6 +1978,16 @@ fn wait_for_merge_lets_the_walker_go_between_its_polls_until_the_pull_request_is
         }],
         ..passed(Vec::new())
     };
+    let opened = StepOutcome {
+        pull_requests: vec![RecordedPullRequest {
+            repository: "api".into(),
+            number: 7,
+            url: "https://github.com/owner/api/pull/7".into(),
+            merged: false,
+            green: None,
+        }],
+        ..passed(Vec::new())
+    };
     let not_yet = |after| StepEnd::NotYet { after };
     let file_merging = |wait: bool| {
         let mut arguments = vec![
@@ -1999,7 +2009,7 @@ fn wait_for_merge_lets_the_walker_go_between_its_polls_until_the_pull_request_is
     factory.note("The owner merges the pull request by hand after two polls of Wait for merge.");
     stand_in
         .then("Build", built())
-        .then("open-pull-request", passed(Vec::new()))
+        .then("open-pull-request", opened)
         .then_end("wait-for-merge", not_yet(Duration::from_millis(50)))
         .then_end("wait-for-merge", not_yet(Duration::from_millis(50)))
         .then("wait-for-merge", passed(Vec::new()));

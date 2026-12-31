@@ -82,6 +82,9 @@ pub struct StepRun {
     // how many entries the history had by then.
     pub children_file: Option<(u64, usize)>,
     pub session: Option<Session>,
+    // Of an operation of store format 1, for a work that writes to several repositories: whether it left a pull request
+    // untold, as it did with each one that it found merged.
+    pub untold: bool,
 }
 
 impl StepRun {
@@ -747,9 +750,9 @@ impl Work {
         self.ready_record = self.last_record;
         if let Some(next) = self.flow.steps.get(step) {
             *self.visits.entry(next.name.clone()).or_default() += 1;
-            // the checks are read again
+            // the checks are read again, but for a merged pull request
             if next.kind == StepKind::Operation(Operation::WaitForChecks) {
-                for pull in self.pull_requests.values_mut() {
+                for pull in self.pull_requests.values_mut().filter(|pull| !pull.merged) {
                     pull.green = None;
                 }
             }
@@ -1337,6 +1340,11 @@ impl State {
             } => {
                 let (record, at) = (self.record, self.at);
                 let work = self.work_at(&work, step)?;
+                let told = |known: &String| pull_requests.iter().any(|p| p.repository == *known);
+                // an operation of format 1 hands back no reviews
+                let untold = reviews.is_empty()
+                    && work.writes_to_several()
+                    && !work.pull_requests.keys().all(told);
                 work.found(pull_requests);
                 let session = work.end_session(step, usage, at);
                 work.end_step(
@@ -1353,6 +1361,7 @@ impl State {
                         reviews,
                         record,
                         children_file: None,
+                        untold: untold && session.is_none(),
                         session,
                     },
                 );
@@ -2261,6 +2270,53 @@ mod tests {
             let pulls = fold(&events).pull_requests;
             let pulls: Vec<_> = pulls.values().map(|p| (p.number, p.green)).collect();
             assert_eq!(pulls, known, "after {:?}", events.last());
+        }
+    }
+
+    #[test]
+    fn a_merged_pull_request_keeps_its_checks_as_the_next_wait_reads_those_of_the_others() {
+        // an operation that ends with both pull requests as it read them, that of api merged or not
+        let read = |step, verdict, merged, green: [Option<bool>; 2]| {
+            let mut read = ended(step, verdict);
+            if let Event::StepEnded { pull_requests, .. } = &mut read {
+                let pull =
+                    |(repository, merged, green): (&str, bool, Option<bool>)| RecordedPullRequest {
+                        repository: repository.into(),
+                        number: 7,
+                        url: format!("https://hosting/{repository}/pull/7"),
+                        merged,
+                        green,
+                    };
+                let both = [("api", merged, green[0]), ("web", false, green[1])];
+                *pull_requests = both.map(pull).into();
+            }
+            read
+        };
+        for several in [true, false] {
+            let mut events = hosted(&[]);
+            if let Event::WorkFiled { repositories, .. } = &mut events[0] {
+                *repositories = vec![repository("api", true), repository("web", several)];
+            }
+            for (event, known) in [
+                (ended(0, PASSED), vec![]),
+                (read(1, PASSED, false, [None; 2]), vec![None, None]),
+                (
+                    read(2, not_passed(), false, [Some(true), Some(false)]),
+                    vec![Some(true), Some(false)],
+                ),
+                (ended(0, PASSED), vec![Some(true), Some(false)]),
+                // the wait that begins reads no checks of the merged one
+                (read(1, PASSED, true, [None; 2]), vec![Some(true), None]),
+                (
+                    read(2, PASSED, true, [None, Some(true)]),
+                    vec![Some(true), Some(true)],
+                ),
+            ] {
+                events.push(event);
+                let pulls = fold(&events).pull_requests;
+                let pulls: Vec<_> = pulls.values().map(|pull| pull.green).collect();
+                assert_eq!(pulls, known, "after {:?}", events.last());
+            }
         }
     }
 

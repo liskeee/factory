@@ -1045,6 +1045,10 @@ impl<S: Store> Factory<S> {
     // Records what one of `State::owed_parents` is owed next and what asks nothing of the executor: that its collected
     // child work has no commit for it, the filing of the next entry of its list as a work, which inherits what the parent
     // holds, or, once there is none left, that the parent goes on.
+    // shortcut: a merge by hand since the hosting was asked last, as while the parent stands at the consent behind its
+    // list, is not seen here, so a child work may write to a repository that is closed for the parent, and what it
+    // commits there stops the parent once collected; ask before the first entry is filed, with an event that records the
+    // merge, once an owner meets it
     pub fn serve_parent(&self, state: &State, parent: &Work) -> Result<(), Refusal> {
         if let Some(child) = state.to_collect(parent) {
             return self.collect(parent, &child.id, Vec::new());
@@ -2423,15 +2427,19 @@ fn visit<'a>(moves: &'a [&'a Entry], step: &str) -> (Option<&'a Entry>, Vec<&'a 
 
 // Whether the hosting is asked before the next session which open pull requests of the work were merged, since the owner
 // may merge one by hand while the work stands at a consent or a stop. An operation right before the session asked
-// already.
+// already, but one of store format 1 may have left out a pull request that it found merged.
 // shortcut: a merge by hand between two sessions of one visit, as while a question waits, is not seen, since the later
-// one goes on in the clones of the one before, so a commit there stops the work; ask there too once an owner meets it
+// one goes on in the clones of the one before, so a commit there stops the work; ask there too once an owner meets it.
+// The same holds in a visit that an engine of store format 1 began, since that one never asked, and right behind an Open
+// pull request of that format, which recorded a merged one as every other
 pub fn asks_merges(work: &Work) -> bool {
     // the moves leave out a stop before the session, where the work may have stood since the operation
     let mut latest = work.history.iter().rev();
     let latest = latest.find(|entry| matches!(entry, Entry::Step(_) | Entry::Stop { .. }));
     let first = match work.moves().last() {
-        Some(Entry::Step(run)) if asked_hosting(run) => matches!(latest, Some(Entry::Stop { .. })),
+        Some(Entry::Step(run)) if asked_hosting(run) && !run.untold => {
+            matches!(latest, Some(Entry::Stop { .. }))
+        }
         Some(Entry::Unfinished { .. } | Entry::Answer { .. }) => false,
         _ => true,
     };
@@ -4675,7 +4683,8 @@ session Build class=standard
 session Review class=strong back=Build
 operation open-pull-request back=Build
 consent Approve back=Build
-operation merge back=Build
+operation wait-for-merge back=Build
+session Report class=standard
 ";
         let work = || "w1".to_string();
         // what the word says happens at the step the work stands at, whose pull requests are open once the operation passed
@@ -4688,22 +4697,23 @@ operation merge back=Build
                 merged: Vec::new(),
                 heads: Vec::new(),
             };
-            let ended = |verdict| {
+            let ended = |verdict, found: &[&str]| {
                 let mut end = step_ended("w1", step, verdict);
-                if step == 2
-                    && let Event::StepEnded { pull_requests, .. } = &mut end
-                {
-                    *pull_requests = ["api", "web"]
-                        .map(|name| RecordedPullRequest {
-                            merged: false,
-                            ..merged(name)
-                        })
-                        .into();
+                if step < 2 {
+                    return vec![session.clone(), end];
                 }
-                match step < 2 {
-                    true => vec![session.clone(), end],
-                    false => vec![end],
+                if let Event::StepEnded { pull_requests, .. } = &mut end {
+                    let open = found.iter().map(|name| RecordedPullRequest {
+                        merged: false,
+                        ..merged(name)
+                    });
+                    *pull_requests = open.collect();
                 }
+                vec![end]
+            };
+            let both = &["api", "web"][..];
+            let not_passed = || Verdict::NotPassed {
+                report: "factory/report.md".into(),
             };
             let stopped = |reason, pull_requests| {
                 vec![Event::StepStopped {
@@ -4715,13 +4725,16 @@ operation merge back=Build
                 }]
             };
             match word {
-                "passed" => ended(Verdict::Passed { report: None }),
-                "not-passed" => ended(Verdict::NotPassed {
-                    report: "factory/report.md".into(),
-                }),
-                "asks" => ended(Verdict::Question {
-                    questions: Vec::new(),
-                }),
+                "passed" => ended(Verdict::Passed { report: None }, both),
+                "not-passed" => ended(not_passed(), both),
+                // as a store of format 1 has it, which tells of no pull request that was found merged
+                "none-told" => ended(not_passed(), &[]),
+                "api-told" => ended(not_passed(), &["api"]),
+                "none-told-passed" => ended(Verdict::Passed { report: None }, &[]),
+                "asks" => {
+                    let questions = Vec::new();
+                    ended(Verdict::Question { questions }, both)
+                }
                 "starts" => vec![session],
                 "cut" => vec![session, cut("w1", 100)],
                 "consent" | "refuse" => vec![Event::ConsentGiven {
@@ -4767,6 +4780,11 @@ operation merge back=Build
             // an operation asked right before
             ("passed passed passed consent not-passed", false),
             ("passed passed passed consent not-passed passed", true),
+            // the one that asked did not tell which it found merged
+            ("passed passed passed consent none-told", true),
+            ("passed passed passed consent api-told", true),
+            ("passed passed passed consent api-told cut", false),
+            ("passed passed passed consent none-told-passed", true),
             // one that lacked a description asked for nothing
             ("passed passed passed refuse passed passed not-passed", true),
             // the session runs, or another one of its visit follows
