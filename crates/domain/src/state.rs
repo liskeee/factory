@@ -74,6 +74,8 @@ pub struct StepRun {
     pub removed: Vec<String>,
     pub commits: Vec<RecordedCommit>,
     pub conflicts: Vec<Conflict>,
+    // whether a conflict that returned stopped the work beside red checks, so that these used no round
+    pub spared: bool,
     pub reviews: Vec<RecordedReview>,
     pub record: u64,
     // Of a visit that listed child works, once the wait for them has ended: the record that brought CHILDREN_FILE, and
@@ -87,7 +89,8 @@ impl StepRun {
     // remarks of a reviewer count as those of the owner, but red checks beside them use one.
     pub fn uses_round(&self) -> bool {
         let log = |file: &String| file.starts_with("factory/checks/");
-        self.conflicts.is_empty() && (self.reviews.is_empty() || self.files.iter().any(log))
+        let alone = self.conflicts.is_empty() && self.reviews.is_empty();
+        !self.spared && (alone || self.files.iter().any(log))
     }
 }
 
@@ -758,7 +761,7 @@ impl Work {
         };
     }
 
-    fn end_step(&mut self, step: usize, run: StepRun) {
+    fn end_step(&mut self, step: usize, mut run: StepRun) {
         let verdict = run.verdict.clone();
         let uses_round = run.uses_round();
         if uses_round
@@ -776,6 +779,7 @@ impl Work {
                 repository: conflict.repository.clone(),
                 base: conflict.base.clone(),
             });
+        run.spared = uses_round && returned.is_some();
         for conflict in &run.conflicts {
             self.conflicts
                 .insert(conflict.repository.clone(), conflict.commit.clone());
@@ -1345,6 +1349,7 @@ impl State {
                         removed,
                         commits,
                         conflicts,
+                        spared: false,
                         reviews,
                         record,
                         children_file: None,
@@ -2448,6 +2453,45 @@ mod tests {
         let work = fold(&events);
         assert_eq!(work.status, Status::Ready { step: 2 });
         assert_eq!(work.visit(2), 3, "the retry runs Wait for checks again");
+    }
+
+    #[test]
+    fn a_conflict_beside_red_checks_uses_a_round_and_stops_the_work_when_it_returns() {
+        let beside_red = |commit| {
+            let mut events = conflict_with(commit);
+            if let Some(Event::StepEnded { files, .. }) = events.last_mut() {
+                files.insert(0, "factory/checks/web.md".into());
+            }
+            events
+        };
+        let mut events = hosted(&[]);
+        events.extend(beside_red("base-1"));
+        let work = fold(&events);
+        assert_eq!(work.status, Status::Ready { step: 0 });
+        assert_eq!((work.rounds_used, work.red_checks), (1, 1));
+        let run = |work: &Work| work.last_run_of("wait-for-checks", None).unwrap().clone();
+        assert!(run(&work).uses_round());
+
+        // the session fixed the checks and left the conflict, or it did neither
+        for (again, red_checks) in [(conflict_with("base-1"), 1), (beside_red("base-1"), 2)] {
+            let work = fold(&[&events[..], &again].concat());
+            let returned = StopReason::ConflictReturned {
+                repository: "api".into(),
+                base: "main".into(),
+            };
+            assert_eq!(work.status, stopped(2, returned));
+            assert_eq!((work.rounds_used, work.red_checks), (1, red_checks));
+            assert!(
+                !run(&work).uses_round(),
+                "the stop takes the place of the round"
+            );
+        }
+
+        // a base that moved again is a new conflict, so the red checks beside it meet the round limit
+        events.extend(beside_red("base-2"));
+        let work = fold(&events);
+        assert_eq!(work.status, stopped(2, StopReason::RoundLimit));
+        assert!(run(&work).uses_round(), "once the owner retries it");
     }
 
     #[test]

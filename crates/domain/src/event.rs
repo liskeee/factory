@@ -262,7 +262,7 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         removed: Vec<String>,
         commits: Vec<RecordedCommit>,
-        // an operation that did not pass for a conflict alone, which uses no round
+        // those that an operation which did not pass handed back; they use no round unless red checks stand beside them
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         conflicts: Vec<Conflict>,
         // the requests for changes that an operation which did not pass handed back

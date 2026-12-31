@@ -78,7 +78,7 @@ impl StepRepository {
                 Entry::Step(next) => Some(next.session.is_some()),
                 _ => None,
             });
-            !run.uses_round() || next == Some(true)
+            (!run.uses_round() && !run.spared) || next == Some(true)
         };
         StepRepository {
             name: repository.name.clone(),
@@ -204,7 +204,7 @@ pub struct StepOutcome {
     // files of steps the session deleted: the files of steps it hands back are their whole new state
     pub removed: Vec<String>,
     pub commits: Vec<RecordedCommit>,
-    // an operation that did not pass for a conflict alone names each one
+    // the conflicts that an operation which did not pass hands back, also beside red checks
     pub conflicts: Vec<Conflict>,
     // the requests for changes that an operation which did not pass hands back, also beside red checks
     pub reviews: Vec<RecordedReview>,
@@ -5145,6 +5145,29 @@ operation merge back=Build
         // the stop that the owner passes last is not that of the visit which handed #6 back
         let later = [pass(), alone(2, 6), no_result, pass()];
         assert_eq!(told(&limited, &later), [5, 6]);
+
+        // a conflict that returned stops the work before its round, so #6 beside it went to no session
+        let beside_conflict = |review| {
+            let mut end = beside_red(review);
+            if let Event::StepEnded { conflicts, .. } = &mut end {
+                conflicts.push(Conflict {
+                    repository: "web".into(),
+                    base: "main".into(),
+                    commit: "base-1".into(),
+                });
+            }
+            end
+        };
+        let mut returned = vec![filed_with(" back=Build")];
+        returned.extend(built.clone());
+        returned.push(beside_conflict(5));
+        returned.extend(built.clone());
+        returned.push(beside_conflict(6));
+        let (repository, base) = ("web".into(), "main".into());
+        stopped_for(&returned, StopReason::ConflictReturned { repository, base });
+        assert_eq!(told(&returned, &[retry(None)]), [5]);
+        let answer = [&[back(0)], &built[..]].concat();
+        assert_eq!(told(&returned, &answer), [5, 6]);
 
         // with no way back the owner answers the request itself where it stands alone
         let mut nowhere = vec![filed_with("")];
