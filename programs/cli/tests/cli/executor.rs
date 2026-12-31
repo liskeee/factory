@@ -1745,6 +1745,130 @@ printf '{"verdict":"passed"}' > "$result"
     assert!(again.contains("remarked:\nOnce more.\n"), "{again}");
 }
 
+const ASKS: &str =
+    r#"printf '{"verdict":"question","questions":[{"question":"a or b?"}]}' > "$result""#;
+
+// commits this file to the mirror of the repository, and gives the new head
+fn move_base(factory: &Factory, name: &str, file: &str) -> String {
+    let mirror = mirror(name);
+    fs::write(factory.path(&format!("{mirror}/{file}")), "moved\n").unwrap();
+    factory.git(&mirror, &["add", "--all"]);
+    factory.git(&mirror, &["commit", "--quiet", "--message", file]);
+    trimmed(factory.git(&mirror, &["rev-parse", "HEAD"]))
+}
+
+#[test]
+fn a_repository_given_at_a_question_is_there_with_the_answer_and_one_that_was_read_only_is_written()
+{
+    let Some(factory) = Factory::start_processes("executor-given") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    scene(
+        &factory,
+        1,
+        &format!(
+            "ls \"$(dirname \"$(repository web)\")\" > \"$scenes/1.clones\"\necho draft > \"$folder/steps/draft.md\"\n{ASKS}\n"
+        ),
+    );
+    let builds = r#"cat "$folder/steps/draft.md" > "$scenes/2.draft"
+for name in api web; do cd "$(repository $name)"
+{ git status --short --branch; git rev-parse HEAD origin/main; } > "$scenes/2.$name"
+echo price > price.txt
+git add --all
+git commit --quiet --message price
+done
+"#;
+    scene(&factory, 2, &format!("{builds}{PASSED}\n"));
+
+    factory.note("The owner files a work that only reads web, and its first session asks.");
+    let started_at = trimmed(factory.git(&mirror("web"), &["rev-parse", "HEAD"]));
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "asking"];
+    filing.extend(["--harness", "stand-in", "--read-only", "web", "--wait"]);
+    filing.push("Greet the readers.");
+    factory.exits(10, &filing);
+    assert_eq!(scene_file(&factory, "1.clones"), "web\n");
+
+    factory.note(
+        "The base branch of web moves. The owner gives the work api, and web to write, that of api moves too, and the owner answers.",
+    );
+    let web = move_base(&factory, "web", "moved.txt");
+    factory.ok(&["work", "repository", "w1", "api"]);
+    factory.ok(&["work", "repository", "w1", "web"]);
+    // api starts at the head that its base branch has as the next session is prepared
+    let api = move_base(&factory, "api", "moved-again.txt");
+    let shown = factory.exits(10, &["answer", "--wait", "w1", "a"]);
+    let history = "  owner: gave the repository api (write) at Note
+  owner: gave the repository web (write) at Note
+  owner's answer factory/answers/1.md
+  Note visit 1: passed, recorded api ";
+    assert!(shown.contains(history), "{history} in {shown}");
+    let repositories = "\nrepositories: api (write), web (write)\n";
+    assert!(shown.contains(repositories), "{shown}");
+    assert_eq!(scene_file(&factory, "sessions").trim(), "2");
+
+    let message = scene_file(&factory, "2.message");
+    for line in [
+        "Question: a or b?\n\nAnswer: a\n",
+        "the repositories that the session which asked could write to are as it left them, ",
+        "Repository api (write, only commits on the branch factory/main/w1 pass): ",
+        "Repository web (write, only commits on the branch factory/main/w1 pass): ",
+    ] {
+        assert!(message.contains(line), "{line} in {message}");
+    }
+    assert_eq!(scene_file(&factory, "2.draft"), "draft\n");
+    // the start commit of web does not move, and the head of its base branch is beside it
+    for (name, start, base) in [("api", &api, &api), ("web", &started_at, &web)] {
+        assert_eq!(
+            scene_file(&factory, &format!("2.{name}")),
+            format!("## factory/main/w1\n{start}\n{base}\n"),
+            "{name}"
+        );
+        let clone = format!("state/factory/works/w1/repositories/{name}");
+        let commit = trimmed(factory.git(&clone, &["rev-parse", "factory/main/w1"]));
+        let line = format!("\nrecorded commit: {name} {commit}\n");
+        assert!(shown.contains(&line), "{line} in {shown}");
+        let parent = trimmed(factory.git(&clone, &["rev-parse", "factory/main/w1^"]));
+        assert_eq!(&parent, start, "{name}");
+    }
+}
+
+#[test]
+fn a_given_repository_whose_base_branch_the_hosting_lacks_stops_the_work_until_it_is_there() {
+    let Some(factory) = Factory::start_processes("executor-given-base") else {
+        return;
+    };
+    set_up(&factory);
+    factory.write("asking.flow", ASKING_FLOW);
+    factory.ok(&["flow", "add", "asking.flow"]);
+    origin(&factory, "docs", "index.md");
+    let docs = ["docs=github:owner/docs", "--base", "trunk"];
+    factory.ok(&[&["project", "repository", "bookshop"], &docs[..]].concat());
+    scene(&factory, 1, &format!("{ASKS}\n"));
+    let looks = "cat \"$(repository docs)/index.md\" > \"$scenes/2.docs\"\n";
+    scene(&factory, 2, &format!("{looks}{PASSED}\n"));
+
+    assert_eq!(file_asking_work(&factory).status, 10);
+    factory.ok(&["work", "repository", "w1", "docs", "--read-only"]);
+    let shown = factory.exits(11, &["answer", "--wait", "w1", "a"]);
+    let stop =
+        "status: stopped at Note: the hosting refused: the repository docs has no branch trunk\n";
+    assert!(shown.contains(stop), "{stop} in {shown}");
+
+    factory.note("The branch is there, and the next session gets the answer and the repository.");
+    factory.git(&mirror("docs"), &["branch", "trunk"]);
+    let shown = factory.exits(10, &["work", "retry", "--wait", "w1"]);
+    assert!(
+        history_line(&shown, "Note visit 1: passed").contains("session fast, after answer, "),
+        "{shown}"
+    );
+    let message = scene_file(&factory, "2.message");
+    assert!(message.contains("\n\nAnswer: a\n"), "{message}");
+    assert_eq!(scene_file(&factory, "2.docs"), "base\n");
+}
+
 #[test]
 fn a_clone_kept_as_a_session_left_it_takes_the_heads_of_the_mirror() {
     let Some(factory) = Factory::start_processes("executor-kept-heads") else {
@@ -1769,16 +1893,6 @@ fn a_clone_kept_as_a_session_left_it_takes_the_heads_of_the_mirror() {
         ),
     );
     scene(&factory, 3, &format!("{base}{PASSED}\n"));
-    let move_base = |file: &str| {
-        fs::write(
-            factory.path(&format!("{}/{file}", mirror("api"))),
-            "moved\n",
-        )
-        .unwrap();
-        factory.git(&mirror("api"), &["add", "--all"]);
-        factory.git(&mirror("api"), &["commit", "--quiet", "--message", file]);
-        trimmed(factory.git(&mirror("api"), &["rev-parse", "HEAD"]))
-    };
     let started_at = trimmed(factory.git(&mirror("api"), &["rev-parse", "HEAD"]));
 
     factory.note(
@@ -1798,14 +1912,14 @@ fn a_clone_kept_as_a_session_left_it_takes_the_heads_of_the_mirror() {
         "Greet the readers.",
     ]);
     wait_for_file(&factory, "1.ready");
-    let moved = move_base("moved-once.txt");
+    let moved = move_base(&factory, "api", "moved-once.txt");
     factory.write("scenes/1.go", "");
     assert_eq!(filing.finish(&factory).status, 10);
 
     factory.note(
         "The fresh session asks the owner, and the base branch moves again before the answer.",
     );
-    let moved_again = move_base("moved-twice.txt");
+    let moved_again = move_base(&factory, "api", "moved-twice.txt");
     factory.run(&["answer", "--wait", "w1", "a"]);
     let seen = |session: u32| trimmed(scene_file(&factory, &format!("{session}.base")));
     assert_eq!(seen(1), started_at);

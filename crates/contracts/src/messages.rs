@@ -59,6 +59,7 @@ impl Request {
         match self {
             Request::AddProject { .. }
             | Request::SetRepository { .. }
+            | Request::SetRepositoryOrder { .. }
             | Request::SetForbidden { .. }
             | Request::SetToolchains { .. }
             | Request::SetHostTools { .. }
@@ -79,6 +80,7 @@ impl Request {
             | Request::Pass { .. }
             | Request::End { .. }
             | Request::ChangeFlow { .. }
+            | Request::GiveRepository { .. }
             | Request::ChangeHarness { .. }
             | Request::AddHarness { .. }
             | Request::ResumeHarness { .. }

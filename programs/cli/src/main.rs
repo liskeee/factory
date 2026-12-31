@@ -31,7 +31,7 @@ Entry points:
   factory check                             the readiness of this machine
   factory pending                           decisions waiting for the owner
 
-  factory project add|repository|forbid|toolchains|host-tools|harness|flow|show ...
+  factory project add|repository|order|forbid|toolchains|host-tools|harness|flow|show ...
   factory flow add|default|show|list ...    flows of the library and of a project
   factory skill add|list ...                skills of the library and of a project
   factory instructions set <project> <repository> <file>
@@ -44,7 +44,7 @@ Entry points:
   factory consent <work> pass|fail          end a consent step
   factory work remark <work> <text>         send a remark to a work
   factory work retry|back|pass|end <work>   answer a stop, or end a work
-  factory work flow|harness <work> ...
+  factory work flow|repository|harness <work> ...
 
   factory engine start|stop|status|interrupt|autostart
   factory executor start|stop|status|resume|autostart
@@ -559,8 +559,8 @@ fn repository_setting(word: &str, base: String) -> Result<RepositorySetting, Str
 }
 
 fn project_plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
-    let action =
-        arguments.word("add, repository, forbid, toolchains, host-tools, harness, flow or show")?;
+    let action = arguments
+        .word("add, repository, order, forbid, toolchains, host-tools, harness, flow or show")?;
     if action == "add" {
         let repositories = arguments.all("--repository");
         let bases = arguments.all("--base");
@@ -596,6 +596,19 @@ fn project_plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
                 Request::SetRepository {
                     project,
                     repository,
+                },
+                done,
+            )
+        }
+        "order" => {
+            let project = arguments.word("a project")?;
+            let mut repositories = vec![arguments.word("a repository")?];
+            repositories.extend(arguments.words());
+            let done = format!("set the order of the repositories of {project}");
+            (
+                Request::SetRepositoryOrder {
+                    project,
+                    repositories,
                 },
                 done,
             )
@@ -661,7 +674,7 @@ fn project_plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
 
 fn work_plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
     let action = arguments.word(
-        "file, list, show, files, read, export, remark, retry, back, pass, end, flow or harness",
+        "file, list, show, files, read, export, remark, retry, back, pass, end, flow, repository or harness",
     )?;
     Ok(match action.as_str() {
         "file" => {
@@ -829,6 +842,18 @@ fn work_plan(arguments: &mut Arguments) -> Result<Plan, Fault> {
                 wait_for: wait.then(|| work.clone()),
                 request: Request::ChangeFlow { work, flow, at },
             }
+        }
+        "repository" => {
+            let writable = !arguments.flag("--read-only");
+            let work = arguments.word("a work")?;
+            let repository = arguments.word("a repository")?;
+            let done = format!("gave {work} the repository {repository}");
+            let request = Request::GiveRepository {
+                work,
+                repository,
+                writable,
+            };
+            send(request, done)
         }
         "harness" => {
             let work = arguments.word("a work")?;

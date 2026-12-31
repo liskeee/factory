@@ -39,6 +39,12 @@ impl Project {
             .find(|repository| repository.name == name)
     }
 
+    // the place of a repository in the order of the project
+    pub fn place(&self, repository: &str) -> Option<usize> {
+        let mut repositories = self.data.repositories.iter();
+        repositories.position(|kept| kept.name == repository)
+    }
+
     pub fn forbidden_in(&self, flow: &Flow) -> Vec<Operation> {
         flow.steps
             .iter()
@@ -100,6 +106,7 @@ pub enum Command {
     Pass,
     End,
     Flow,
+    Repository,
     Harness,
 }
 
@@ -111,6 +118,7 @@ impl Command {
             Command::Pass => "pass",
             Command::End => "end",
             Command::Flow => "flow",
+            Command::Repository => "repository",
             Command::Harness => "harness",
         }
     }
@@ -396,9 +404,9 @@ impl Work {
         }
     }
 
-    // The history without what moved nothing: the remarks sent to the work, the changes of its
-    // harness, and a stop before a session with the retry that answers it. What reads the history
-    // by the place of its entries reads this.
+    // The history without what moved nothing: the remarks sent to the work, the repositories it was
+    // given, the changes of its harness, and a stop before a session with the retry that answers it.
+    // What reads the history by the place of its entries reads this.
     pub fn moves(&self) -> Vec<&Entry> {
         let mut stopped = false;
         self.history
@@ -406,7 +414,7 @@ impl Work {
             .filter(|entry| match entry {
                 Entry::Remark { sent: true, .. }
                 | Entry::Command {
-                    command: Command::Harness,
+                    command: Command::Repository | Command::Harness,
                     ..
                 } => false,
                 Entry::Stop { step, reason, .. } if self.before_session(step, reason) => {
@@ -715,6 +723,11 @@ impl Work {
     fn stands(&self) -> Result<usize, String> {
         let step = self.status.step();
         step.ok_or_else(|| format!("work `{}` has ended", self.id))
+    }
+
+    fn waits(&self) -> Result<usize, String> {
+        let step = self.status.step().filter(|_| self.status.waits_for_owner());
+        step.ok_or_else(|| format!("work `{}` does not wait for the owner", self.id))
     }
 
     fn stopped(&self) -> Result<(usize, StopReason), String> {
@@ -1283,10 +1296,7 @@ impl State {
                 child_flows,
             } => {
                 let work = self.work_mut(&work)?;
-                let waits = work.status.waits_for_owner();
-                let Some(step) = work.status.step().filter(|_| waits) else {
-                    return Err(format!("work `{}` does not wait for the owner", work.id));
-                };
+                let step = work.waits()?;
                 let flow = flow_of(&work.id, &flow)?;
                 let child_flows = child_flows_of(&work.id, child_flows)?;
                 let Some(target) = flow.steps.get(at) else {
@@ -1298,6 +1308,23 @@ impl State {
                 work.flow = flow;
                 work.child_flows = child_flows;
                 work.enter(at);
+            }
+            Event::RepositoryGiven {
+                work,
+                repository,
+                place,
+            } => {
+                let work = self.work_mut(&work)?;
+                let step = work.waits()?;
+                let mode = match repository.writable {
+                    true => "write",
+                    false => "read-only",
+                };
+                let description = format!("{} ({mode})", repository.name);
+                work.command(Command::Repository, step, description);
+                let repositories = &mut work.repositories;
+                repositories.retain(|held| held.name != repository.name);
+                repositories.insert(place.min(repositories.len()), repository);
             }
             // the checking steps too, so that the work leaves a held harness, whichever of its two that is
             Event::HarnessChanged { work, harness } => {
@@ -2476,6 +2503,134 @@ mod tests {
         assert_eq!(Command::Harness.id(), "harness");
     }
 
+    fn repository(name: &str, writable: bool) -> WorkRepository {
+        WorkRepository {
+            name: name.into(),
+            writable,
+            address: format!("github:owner/{name}"),
+            base: "main".into(),
+        }
+    }
+
+    fn given(name: &str, writable: bool, place: usize) -> Event {
+        Event::RepositoryGiven {
+            work: "w1".into(),
+            repository: repository(name, writable),
+            place,
+        }
+    }
+
+    #[test]
+    fn a_work_that_waits_for_the_owner_is_given_a_repository_and_moves_nowhere() {
+        use StartReason::{AfterAnswer, FirstRun, OwnerCommand, Round};
+        let held = || vec![repository("api", true), repository("web", false)];
+        let filed = || {
+            let mut events = filed();
+            if let Event::WorkFiled { repositories, .. } = &mut events[0] {
+                *repositories = held();
+            }
+            events.push(Event::SessionStarted {
+                work: "w1".into(),
+                step: 0,
+                reason: FirstRun,
+                starts: ["api", "web"]
+                    .map(|name| RecordedCommit {
+                        repository: name.into(),
+                        commit: format!("base of {name}"),
+                    })
+                    .into(),
+            });
+            events
+        };
+        let asked = || Verdict::Question {
+            questions: Vec::new(),
+        };
+        let answered = || Event::QuestionAnswered {
+            work: "w1".into(),
+            file: "factory/answers/1.md".into(),
+        };
+        let proposed = Verdict::FlowProposal {
+            report: "steps/proposal.md".into(),
+        };
+        let refused = Event::ConsentGiven {
+            work: "w1".into(),
+            step: 2,
+            passed: false,
+            remark: None,
+        };
+        // what the work waits at, what the owner does then, and why its Build starts next
+        for (waits, goes_on, reason) in [
+            (vec![ended(0, asked())], answered(), AfterAnswer),
+            (vec![ended(0, proposed)], answered(), AfterAnswer),
+            (vec![ended(0, PASSED), ended(1, PASSED)], refused, Round),
+            (vec![ended(0, not_passed())], retried(), OwnerCommand),
+        ] {
+            let mut events = filed();
+            events.extend(waits);
+            let before = fold(&events);
+            for (name, writable, place, description, repositories) in [
+                (
+                    "tools",
+                    false,
+                    1,
+                    "tools (read-only)",
+                    vec![
+                        repository("api", true),
+                        repository("tools", false),
+                        repository("web", false),
+                    ],
+                ),
+                (
+                    "web",
+                    true,
+                    1,
+                    "web (write)",
+                    vec![repository("api", true), repository("web", true)],
+                ),
+            ] {
+                let mut events = events.clone();
+                events.push(given(name, writable, place));
+                let last = events.len() as u64 - 1;
+                let mut expected = Work {
+                    repositories,
+                    last_at: 10 * last,
+                    last_record: last,
+                    ..before.clone()
+                };
+                expected.history.push(Entry::Command {
+                    command: Command::Repository,
+                    step: before.name(before.status.step().unwrap()),
+                    description: description.into(),
+                });
+                let work = fold(&events);
+                assert_eq!(work, expected, "a start commit stays too");
+                assert_eq!(work.moves(), before.moves());
+
+                events.push(goes_on.clone());
+                let work = fold(&events);
+                assert_eq!(work.start_reason(0), reason);
+                events.remove(last as usize);
+                let unchanged = fold(&events);
+                assert_eq!(work.moves(), unchanged.moves());
+                assert_eq!(
+                    (work.status, work.visits),
+                    (unchanged.status, unchanged.visits)
+                );
+            }
+        }
+        assert_eq!(Command::Repository.id(), "repository");
+
+        // a work that walks, and one that has ended
+        for more in [None, Some(Event::WorkEnded { work: "w1".into() })] {
+            let mut events = filed();
+            events.extend(more);
+            events.push(given("tools", true, 2));
+            let state = folded(events.iter().map(|event| (1, 0, event)));
+            assert!(state.fault.is_some());
+            assert_eq!(state.works[0].repositories, held());
+        }
+    }
+
     #[test]
     fn after_a_change_of_the_harness_every_session_is_recorded_under_the_named_one() {
         use StartReason::{FirstRun, FreshStart, Round};
@@ -3167,11 +3322,12 @@ mod tests {
                     pull_requests: Vec::new(),
                 });
                 assert_eq!(fold(&events).status, stopped(0, stop.clone()));
-                // neither a remark nor a change of the harness at the stop parts it from its retry
+                // neither a remark nor a repository nor a change of the harness at the stop parts it from its retry
                 events.push(Event::RemarkSent {
                     work: "w1".into(),
                     file: "factory/remarks/9.md".into(),
                 });
+                events.push(given("web", true, 0));
                 events.push(harness_changed("kilo"));
                 events.push(retried());
                 let work = fold(&events);

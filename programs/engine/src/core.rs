@@ -767,6 +767,10 @@ impl Core {
                 &project,
                 ProjectChange::Repository(repository(setting)),
             )?,
+            Request::SetRepositoryOrder {
+                project,
+                repositories,
+            } => change(factory, &project, ProjectChange::Order(repositories))?,
             Request::SetForbidden { project, forbidden } => {
                 change(factory, &project, ProjectChange::Forbidden(forbidden))?
             }
@@ -1034,6 +1038,14 @@ impl Core {
             }
             Request::ChangeFlow { work, flow, at } => {
                 factory.change_flow(&work, &flow, at.as_deref())?;
+                Reply::Done
+            }
+            Request::GiveRepository {
+                work,
+                repository,
+                writable,
+            } => {
+                factory.give_repository(&work, &repository, writable)?;
                 Reply::Done
             }
             Request::ChangeHarness { work, harness } => {

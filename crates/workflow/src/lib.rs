@@ -326,6 +326,8 @@ pub struct ChosenRepository {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProjectChange {
     Repository(ProjectRepository),
+    // the names of all its repositories
+    Order(Vec<String>),
     Forbidden(Vec<String>),
     Toolchains(Vec<String>),
     HostTools(Vec<String>),
@@ -428,6 +430,14 @@ impl<S: Store> Factory<S> {
                     Some(kept) => *kept = repository,
                     None => data.repositories.push(repository),
                 }
+            }
+            ProjectChange::Order(names) => {
+                let problems = order_problems(&data, &names);
+                if !problems.is_empty() {
+                    return Err(Refusal::Problems(problems));
+                }
+                data.repositories
+                    .sort_by_key(|kept| names.iter().position(|name| *name == kept.name));
             }
             ProjectChange::Forbidden(forbidden) => data.forbidden = forbidden,
             ProjectChange::Toolchains(toolchains) => data.toolchains = toolchains,
@@ -858,12 +868,16 @@ impl<S: Store> Factory<S> {
                         if let Some(fault) = base_fault(base) {
                             problem("base-invalid", "repositories", fault);
                         }
-                        repositories.push(WorkRepository {
+                        let repository = WorkRepository {
                             name: choice.name.clone(),
                             writable: choice.writable,
                             address: repository.address.clone(),
                             base: base.clone(),
-                        });
+                        };
+                        if let Some(fault) = address_fault(&repositories, &repository) {
+                            problem("repository-twice", "repositories", fault);
+                        }
+                        repositories.push(repository);
                     }
                     None => problem(
                         "unknown-repository",
@@ -876,6 +890,7 @@ impl<S: Store> Factory<S> {
                     ),
                 }
             }
+            repositories.sort_by_key(|repository| project.place(&repository.name));
         }
         problems.extend(attachment_problems(&filing.attachments));
         if let (Some(project), Some(flow)) = (project, flow) {
@@ -1105,14 +1120,7 @@ impl<S: Store> Factory<S> {
     pub fn change_flow(&self, work_id: &str, flow: &str, at: Option<&str>) -> Result<(), Refusal> {
         let state = self.state()?;
         let work = known_work(&state, work_id)?;
-        let Some(stood) = work.status.step().filter(|_| work.status.waits_for_owner()) else {
-            return Err(stale(
-                work,
-                "not-waiting",
-                "work",
-                "does not wait for the owner",
-            ));
-        };
+        let stood = waiting_step(work)?;
         let Some(defined) = state.flow(&work.project, flow) else {
             return Err(Refusal::one(
                 "unknown-flow",
@@ -1152,6 +1160,77 @@ impl<S: Store> Factory<S> {
             &[],
             &[event],
             &format!("change the flow of {work_id} to {flow}"),
+        )
+    }
+
+    // Adds a repository of the project to a waiting work, or lets the work write to one that it holds read-only.
+    pub fn give_repository(
+        &self,
+        work_id: &str,
+        name: &str,
+        writable: bool,
+    ) -> Result<(), Refusal> {
+        let state = self.state()?;
+        let work = known_work(&state, work_id)?;
+        waiting_step(work)?;
+        let project = known_project(&state, &work.project)?;
+        let Some(known) = project.repository(name) else {
+            return Err(Refusal::one(
+                "unknown-repository",
+                "repository",
+                format!("project `{}` has no repository `{name}`", work.project),
+            ));
+        };
+        let held = &work.repositories;
+        let (repository, place) = match held.iter().position(|held| held.name == name) {
+            Some(_) if !writable => {
+                return Err(Refusal::one(
+                    "already-held",
+                    "repository",
+                    format!("work `{work_id}` holds the repository `{name}` already"),
+                ));
+            }
+            Some(place) if held[place].writable => {
+                return Err(Refusal::one(
+                    "already-writable",
+                    "repository",
+                    format!("work `{work_id}` writes to the repository `{name}` already"),
+                ));
+            }
+            // it keeps the address and the base branch that the work recorded
+            Some(place) => {
+                let writable = WorkRepository {
+                    writable,
+                    ..held[place].clone()
+                };
+                (writable, place)
+            }
+            None => {
+                let added = WorkRepository {
+                    name: name.into(),
+                    writable,
+                    address: known.address.clone(),
+                    base: known.base.clone(),
+                };
+                // the work keeps its own order, which may be another one: ahead of the first that the project has behind it
+                let behind =
+                    |held: &WorkRepository| project.place(&held.name) > project.place(name);
+                let place = held.iter().position(behind);
+                (added, place.unwrap_or(held.len()))
+            }
+        };
+        if let Some(fault) = address_fault(held, &repository) {
+            return Err(Refusal::one("repository-twice", "repository", fault));
+        }
+        let event = Event::RepositoryGiven {
+            work: work_id.to_string(),
+            repository,
+            place,
+        };
+        self.record(
+            &[],
+            &[event],
+            &format!("give {work_id} the repository {name}"),
         )
     }
 
@@ -2062,6 +2141,12 @@ fn stale(work: &Work, code: &'static str, field: &'static str, is: &str) -> Refu
     )
 }
 
+// the step at which the work waits for the owner
+fn waiting_step(work: &Work) -> Result<usize, Refusal> {
+    let step = work.status.step().filter(|_| work.status.waits_for_owner());
+    step.ok_or_else(|| stale(work, "not-waiting", "work", "does not wait for the owner"))
+}
+
 fn already_ended(work: &str) -> Refusal {
     Refusal::one("already-ended", "work", format!("work `{work}` has ended"))
 }
@@ -2296,6 +2381,49 @@ fn base_fault(base: &str) -> Option<String> {
         let shown = base.escape_debug();
         format!("the base `{shown}` is no name that Git takes for a branch")
     })
+}
+
+// The fault of a repository beside another one of the work with the same address, where the work writes to both: its
+// branch has one name everywhere. The hosting tells no case of the letters apart.
+fn address_fault(held: &[WorkRepository], repository: &WorkRepository) -> Option<String> {
+    let other = held.iter().find(|held| {
+        held.name != repository.name
+            && held.writable
+            && repository.writable
+            && held.address.eq_ignore_ascii_case(&repository.address)
+    })?;
+    Some(format!(
+        "the repositories `{}` and `{}` have one address, `{}`, and a work writes to an address under one name alone",
+        other.name, repository.name, repository.address
+    ))
+}
+
+// Every fault of a new order of the repositories of a project, which names each of them once.
+fn order_problems(data: &ProjectData, names: &[String]) -> Vec<Problem> {
+    let known = |name: &String| data.repositories.iter().any(|kept| kept.name == *name);
+    let faults = names.iter().enumerate().filter_map(|(at, name)| {
+        match names[..at]
+            .iter()
+            .filter(|earlier| *earlier == name)
+            .count()
+        {
+            0 if known(name) => None,
+            0 => Some(format!("names `{name}`, which it does not have")),
+            1 => Some(format!("names `{name}` twice")),
+            // told already
+            _ => None,
+        }
+    });
+    let kept = data.repositories.iter().map(|kept| &kept.name);
+    let left_out = kept.filter(|name| !names.contains(name));
+    faults
+        .chain(left_out.map(|name| format!("leaves out `{name}`")))
+        .map(|fault| Problem {
+            code: "order-incomplete",
+            field: Some("repositories"),
+            description: format!("the order of project `{}` {fault}", data.project),
+        })
+        .collect()
 }
 
 // Every fault of the data of a project at once, as the engine refuses them.
@@ -3091,5 +3219,250 @@ operation merge back=Build
             }
             assert_eq!(reopens(&state(&told).works[0], "api"), reopened, "{story}");
         }
+    }
+
+    // a store that holds its events in memory and no file
+    #[derive(Default)]
+    struct Memory(RefCell<Vec<Event>>);
+
+    impl Store for Memory {
+        fn records(&self) -> Result<Vec<(u64, u64, Event)>, String> {
+            let events = self.0.borrow().clone().into_iter().enumerate();
+            Ok(events.map(|(at, event)| (at as u64, 0, event)).collect())
+        }
+
+        fn read(&self, _: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+
+        fn read_at(&self, _: u64, _: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+
+        fn list(&self, _: &str) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+
+        fn record(
+            &self,
+            _: &[(String, Vec<u8>)],
+            _: &[String],
+            events: &[Event],
+            _: &str,
+        ) -> Result<(), String> {
+            self.0.borrow_mut().extend_from_slice(events);
+            Ok(())
+        }
+    }
+
+    // a factory with the project `bookshop` of these repositories, each with its address
+    fn bookshop(repositories: &[(&str, &str)]) -> Factory<Memory> {
+        let factory = Factory::new(Memory::default());
+        let repositories = repositories
+            .iter()
+            .map(|(name, address)| ProjectRepository {
+                name: name.to_string(),
+                address: address.to_string(),
+                base: "main".into(),
+            });
+        let data = ProjectData {
+            project: "bookshop".into(),
+            repositories: repositories.collect(),
+            ..ProjectData::default()
+        };
+        factory.add_project(data).unwrap();
+        factory.add_flow(None, FLOW).unwrap();
+        factory
+    }
+
+    // files a work with these repositories, each with whether the work writes to it
+    fn file(factory: &Factory<Memory>, chosen: &[(&str, bool)]) -> Result<String, Refusal> {
+        let chosen = chosen.iter().map(|&(name, writable)| ChosenRepository {
+            name: name.into(),
+            writable,
+            base: None,
+        });
+        factory.file_work(Filing {
+            project: "bookshop".into(),
+            flow: Some("checked".into()),
+            harness: Some("codex".into()),
+            earlier: None,
+            repositories: chosen.collect(),
+            request: "A request.".into(),
+            attachments: Vec::new(),
+        })
+    }
+
+    // files a work with these repositories, and its Build asks the owner
+    fn asking(factory: &Factory<Memory>, chosen: &[(&str, bool)]) -> String {
+        let work = file(factory, chosen).unwrap();
+        let asked = Verdict::Question {
+            questions: Vec::new(),
+        };
+        let asks = build_ended(&work, asked);
+        factory.store.record(&[], &[], &[asks], "asks").unwrap();
+        work
+    }
+
+    // the repositories of the work, each with whether it writes to it
+    fn held(factory: &Factory<Memory>, work: &str) -> Vec<(String, bool)> {
+        let state = factory.state().unwrap();
+        assert_eq!(state.fault, None);
+        let held = state.work(work).unwrap().repositories.iter();
+        held.map(|held| (held.name.clone(), held.writable))
+            .collect()
+    }
+
+    fn named(repositories: &[(&str, bool)]) -> Vec<(String, bool)> {
+        let named = repositories.iter();
+        named
+            .map(|&(name, writable)| (name.into(), writable))
+            .collect()
+    }
+
+    const SHOP: [(&str, &str); 4] = [
+        ("api", "github:owner/api"),
+        ("web", "github:owner/web"),
+        ("docs", "github:owner/docs"),
+        ("tools", "github:owner/tools"),
+    ];
+
+    #[test]
+    fn a_work_has_the_order_that_its_project_had_when_it_was_filed() {
+        let factory = bookshop(&SHOP);
+        let first = file(&factory, &[("web", true), ("docs", true), ("api", false)]).unwrap();
+        let order = ["docs", "web", "api", "tools"].map(String::from).into();
+        let order = ProjectChange::Order(order);
+        factory.change_project("bookshop", order).unwrap();
+        let second = file(&factory, &[("api", true), ("docs", false)]).unwrap();
+        let third = file(&factory, &[]).unwrap();
+        for (work, repositories) in [
+            (first, &[("api", false), ("web", true), ("docs", true)][..]),
+            (second, &[("docs", false), ("api", true)]),
+            (
+                third,
+                &[
+                    ("docs", true),
+                    ("web", true),
+                    ("api", true),
+                    ("tools", true),
+                ],
+            ),
+        ] {
+            assert_eq!(held(&factory, &work), named(repositories), "{work}");
+        }
+    }
+
+    #[test]
+    fn a_given_repository_comes_with_the_data_and_to_the_place_that_the_project_has_for_it_then() {
+        let factory = bookshop(&SHOP);
+        let work = asking(&factory, &[("web", false), ("tools", true)]);
+        let moved = ProjectRepository {
+            name: "docs".into(),
+            address: "github:owner/handbook".into(),
+            base: "trunk".into(),
+        };
+        let web = ProjectRepository {
+            name: "web".into(),
+            address: "github:owner/pages".into(),
+            base: "trunk".into(),
+        };
+        for repository in [moved, web] {
+            let change = ProjectChange::Repository(repository);
+            factory.change_project("bookshop", change).unwrap();
+        }
+        factory.give_repository(&work, "docs", true).unwrap();
+        // the project has a new order since the work was filed, which keeps its own
+        let order = ["tools", "api", "web", "docs"].map(String::from).into();
+        let order = ProjectChange::Order(order);
+        factory.change_project("bookshop", order).unwrap();
+        factory.give_repository(&work, "api", false).unwrap();
+        factory.give_repository(&work, "web", true).unwrap();
+        assert_eq!(
+            held(&factory, &work),
+            named(&[
+                ("api", false),
+                ("web", true),
+                ("docs", true),
+                ("tools", true)
+            ])
+        );
+        let state = factory.state().unwrap();
+        let places = state.works[0].repositories.iter();
+        let places: Vec<_> = places
+            .map(|held| (held.address.as_str(), held.base.as_str()))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                ("github:owner/api", "main"),
+                // the work keeps what it recorded of a repository that it held
+                ("github:owner/web", "main"),
+                ("github:owner/handbook", "trunk"),
+                ("github:owner/tools", "main"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_work_writes_to_an_address_under_one_name_alone() {
+        let factory = bookshop(&[
+            ("api", "github:owner/shop"),
+            ("next", "github:Owner/Shop"),
+            ("web", "github:owner/web"),
+        ]);
+        let refused = |field, first: [&str; 2], second: [&str; 2]| {
+            Refusal::one(
+                "repository-twice",
+                field,
+                format!(
+                    "the repositories `{}` and `{}` have one address, `{}`, and a work writes to an address under one name alone",
+                    first[0], second[0], second[1]
+                ),
+            )
+        };
+        let (api, next) = (["api", "github:owner/shop"], ["next", "github:Owner/Shop"]);
+        for (chosen, first, second) in [
+            (&[][..], api, next),
+            (&[("next", true), ("web", true), ("api", true)], next, api),
+        ] {
+            let told = file(&factory, chosen).unwrap_err();
+            assert_eq!(told, refused("repositories", first, second));
+        }
+        // it may read what it writes to under the other name, which gets no branch of the work
+        let writes = asking(&factory, &[("api", true)]);
+        factory.give_repository(&writes, "next", false).unwrap();
+        let both = asking(&factory, &[("api", true), ("next", false)]);
+        for work in [&writes, &both] {
+            let told = factory.give_repository(work, "next", true).unwrap_err();
+            assert_eq!(told, refused("repository", api, next));
+            assert_eq!(
+                held(&factory, work),
+                named(&[("api", true), ("next", false)])
+            );
+        }
+        // and it may write to what it reads under the other name
+        let reads = asking(&factory, &[("api", false)]);
+        factory.give_repository(&reads, "next", true).unwrap();
+        file(&factory, &[("api", false), ("next", true)]).unwrap();
+
+        // a work of the released factory may write to both, and it still takes another repository
+        let released = asking(&factory, &[("api", false), ("next", false)]);
+        for event in factory.store.0.borrow_mut().iter_mut() {
+            if let Event::WorkFiled {
+                work, repositories, ..
+            } = event
+                && *work == released
+            {
+                repositories
+                    .iter_mut()
+                    .for_each(|held| held.writable = true);
+            }
+        }
+        factory.give_repository(&released, "web", true).unwrap();
+        assert_eq!(
+            held(&factory, &released),
+            named(&[("api", true), ("next", true), ("web", true)])
+        );
     }
 }

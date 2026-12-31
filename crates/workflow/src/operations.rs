@@ -1701,10 +1701,20 @@ mod tests {
 
     #[test]
     fn open_pull_request_hands_back_each_pull_request_opened_reused_or_found_merged() {
-        for (existing, opened, api) in [
-            (None, 1, recorded("api", None)),
-            (Some(open(COMMIT)), 0, recorded("api", None)),
-            (Some(with(PullState::Merged)), 0, recorded_merged("api")),
+        for (existing, opened, pushed, api) in [
+            (None, 1, &[WEB_COMMIT, COMMIT][..], recorded("api", None)),
+            (
+                Some(open(COMMIT)),
+                0,
+                &[WEB_COMMIT, COMMIT],
+                recorded("api", None),
+            ),
+            (
+                Some(with(PullState::Merged)),
+                0,
+                &[WEB_COMMIT],
+                recorded_merged("api"),
+            ),
         ] {
             let hosting = FakeHosting {
                 listed: RefCell::new([("web".into(), of_web(open(WEB_COMMIT)))].into()),
@@ -1718,9 +1728,17 @@ mod tests {
                 path: "steps/pull-request/web.md".into(),
                 content: b"Title\n".to_vec(),
             });
-            let end = run(&hosting, &mut FakePublisher::default(), 0, &request);
+            // the order of the project, which is not that of the alphabet
+            request.repositories.reverse();
+            let mut publisher = FakePublisher::default();
+            let end = run(&hosting, &mut publisher, 0, &request);
             assert_eq!(hosting.opened.borrow().len(), opened);
-            assert_eq!(pull_requests(&end), [api, recorded("web", None)]);
+            let commits = publisher.pushed.iter().map(|(_, commit)| commit);
+            assert_eq!(commits.collect::<Vec<_>>(), pushed);
+            assert_eq!(pull_requests(&end), [recorded("web", None), api]);
+            let lines = file(&end, PULL_REQUESTS_FILE);
+            let names = lines.lines().map(|line| line.split(':').next().unwrap());
+            assert!(names.eq(["web", "api"]), "{lines}");
         }
     }
 
@@ -3448,18 +3466,21 @@ mod tests {
     #[test]
     fn merge_merges_each_verified_commit_in_the_order_of_the_repositories() {
         let hosting = hosting_two(open(COMMIT), open(WEB_COMMIT));
-        let end = merging(&hosting, false);
+        let mut request = request_two(Operation::Merge);
+        // the order of the project, which is not that of the alphabet
+        request.repositories.reverse();
+        let end = run(&hosting, &mut FakePublisher::default(), 0, &request);
         assert_eq!(verdict(&end), &PASSED);
         assert_eq!(
             *hosting.merges.borrow(),
             [
-                ("api".into(), COMMIT.into()),
-                ("web".into(), WEB_COMMIT.into())
+                ("web".into(), WEB_COMMIT.into()),
+                ("api".into(), COMMIT.into())
             ]
         );
         assert_eq!(
             pull_requests(&end),
-            [recorded_merged("api"), recorded_merged("web")]
+            [recorded_merged("web"), recorded_merged("api")]
         );
     }
 

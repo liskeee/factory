@@ -212,6 +212,16 @@
         {
           "type": "object",
           "properties": {
+            "command": { "type": "string", "const": "set-repository-order" },
+            "project": { "type": "string" },
+            "repositories": { "type": "array", "items": { "type": "string" } }
+          },
+          "required": ["command", "project", "repositories"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
             "command": { "type": "string", "const": "set-forbidden" },
             "project": { "type": "string" },
             "forbidden": { "type": "array", "items": { "type": "string" } }
@@ -536,6 +546,17 @@
             "at": { "type": ["string", "null"] }
           },
           "required": ["command", "work", "flow"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "command": { "type": "string", "const": "give-repository" },
+            "work": { "type": "string" },
+            "repository": { "type": "string" },
+            "writable": { "type": "boolean" }
+          },
+          "required": ["command", "work", "repository", "writable"],
           "additionalProperties": false
         },
         {
@@ -1245,7 +1266,7 @@
     },
     "CommandName": {
       "type": "string",
-      "enum": ["retry", "back", "pass", "end", "flow", "harness"]
+      "enum": ["retry", "back", "pass", "end", "flow", "repository", "harness"]
     },
     "StopName": {
       "type": "string",

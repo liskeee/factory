@@ -349,6 +349,13 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         child_flows: Vec<String>,
     },
+    // The owner gave a waiting work a repository. One that it held read-only it writes to from then on, at the start commit
+    // that it has. `place` is the one among the repositories of the work.
+    RepositoryGiven {
+        work: String,
+        repository: WorkRepository,
+        place: usize,
+    },
     // the owner put every step of the work on this harness, the checking ones too
     HarnessChanged {
         work: String,

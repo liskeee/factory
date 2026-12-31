@@ -11,7 +11,7 @@ fn a_bare_invocation_prints_help_without_an_engine() {
     let factory = Factory::without_programs("help");
     let output = factory.command(&[]).output().unwrap();
     assert!(output.status.success());
-    // the text of part 10 without the lines and the words that stages 3 and 4 bring
+    // the text of part 10
     let help = "factory - the native Software Factory
 
 Entry points:
@@ -20,7 +20,7 @@ Entry points:
   factory check                             the readiness of this machine
   factory pending                           decisions waiting for the owner
 
-  factory project add|repository|forbid|toolchains|host-tools|harness|flow|show ...
+  factory project add|repository|order|forbid|toolchains|host-tools|harness|flow|show ...
   factory flow add|default|show|list ...    flows of the library and of a project
   factory skill add|list ...                skills of the library and of a project
   factory instructions set <project> <repository> <file>
@@ -33,7 +33,7 @@ Entry points:
   factory consent <work> pass|fail          end a consent step
   factory work remark <work> <text>         send a remark to a work
   factory work retry|back|pass|end <work>   answer a stop, or end a work
-  factory work flow|harness <work> ...
+  factory work flow|repository|harness <work> ...
 
   factory engine start|stop|status|interrupt|autostart
   factory executor start|stop|status|resume|autostart
@@ -218,6 +218,9 @@ fn an_option_a_command_does_not_take_and_a_flag_given_twice_are_usage_errors() {
         (&["work", "end", "w1", "--wait", "--wait"], "--wait"),
         (&["work", "list", "--all", "--all"], "--all"),
         (&["work", "harness", "w1", "codex", "--wait"], "--wait"),
+        (&["work", "repository", "w1", "api", "--wait"], "--wait"),
+        (&["work", "repository", "w1", "api", "web"], "web"),
+        (&["project", "order", "bookshop", "api", "--wait"], "--wait"),
         (
             &["work", "files", "w1", "--unfinished", "--unfinished"],
             "--unfinished",

@@ -4,7 +4,7 @@ use domain::{Conflict, RecordedCommit, RecordedPullRequest, StartReason, StopRea
 use serde_json::{Value, json};
 use workflow::{StepEnd, StepOutcome};
 
-use crate::executor::{origin, show_work_until};
+use crate::executor::{origin, show_until, show_work_until};
 use crate::harnesses::KILO;
 use crate::support::{
     Factory, file, holds, identified, listed, not_passed, passed, proposal, question, questions,
@@ -1573,6 +1573,192 @@ consent Approve back=Build
     let run = factory.run(&["consent", "--wait", "w1", "pass"]);
     assert_eq!(run.status, 0, "{}{}", run.stdout, run.stderr);
     shows(&run.stdout, ["5", "4"]);
+    assert!(stand_in.script_is_spent());
+}
+
+#[test]
+fn a_work_is_given_a_repository_wherever_it_waits_for_the_owner_and_nowhere_else() {
+    let factory = Factory::start("repository-given");
+    set_up(&factory);
+    let adding = ["project", "repository", "bookshop", "--base", "trunk"];
+    factory.ok(&[&adding[..], &["docs=github:owner/docs"]].concat());
+    factory.ok(&["project", "order", "bookshop", "web", "docs", "api"]);
+    let flow = "flow given
+rounds 1
+session Build class=standard
+consent Approve back=Build
+operation open-pull-request back=Build
+";
+    factory.write("given.flow", flow);
+    factory.ok(&["flow", "add", "given.flow"]);
+    let stand_in = &factory.stand_in;
+    let refused = |arguments: &[&str], told: &str| {
+        let run = factory.run(&[&["work", "repository"], arguments].concat());
+        assert_eq!(run.status, 1, "{}{}", run.stdout, run.stderr);
+        let line = format!("factory: refused {told}\n");
+        assert!(run.stderr.starts_with(&line), "{line} in {}", run.stderr);
+    };
+    // gives the repository, and tells what the work shows then: its repositories and the last entry of its history
+    let given = |arguments: &[&str]| {
+        let said = factory.ok(&[&["work", "repository"], arguments].concat());
+        let name = arguments.iter().find(|word| {
+            let word: &str = word;
+            ["api", "web", "docs"].contains(&word)
+        });
+        assert_eq!(said, format!("gave w1 the repository {}\n", name.unwrap()));
+        let shown = factory.ok(&["work", "show", "w1"]);
+        let line = |start: &str| {
+            let mut lines = shown.lines().rev();
+            let line = lines.find(|line| line.starts_with(start));
+            line.unwrap_or_else(|| panic!("{start} in {shown}"))
+                .to_string()
+        };
+        [line("repositories: "), line("  owner: gave ")]
+    };
+    // the repositories that the last turn of the step was sent, each with its base branch
+    let sent = |step| {
+        let repositories = stand_in.last_seen(step).repositories.into_iter();
+        repositories
+            .map(|sent| (sent.name, sent.writable, sent.base))
+            .collect::<Vec<_>>()
+    };
+    let expected = |repositories: &[(&str, bool, &str)]| {
+        let repositories = repositories.iter();
+        repositories
+            .map(|&(name, writable, base)| (name.to_string(), writable, base.to_string()))
+            .collect::<Vec<_>>()
+    };
+
+    factory.note("A work that walks takes no repository. Then its Build asks.");
+    stand_in.then("Build", question("a or b?", "a"));
+    stand_in.hold();
+    let mut filing = vec!["work", "file", "bookshop", "--flow", "given"];
+    filing.extend(["--harness", "stand-in", "--repository", "api", REQUEST]);
+    factory.ok(&filing);
+    stand_in.wait_running("Build");
+    let walks = "(not-waiting): work `w1` does not wait for the owner; it is now at Build 1";
+    refused(&["w1", "web"], walks);
+    refused(&["w9", "web"], "(unknown-work): no work `w9`");
+    stand_in.release();
+    show_until(&factory, "waiting for the owner's answer at Build");
+    refused(
+        &["w1", "shop"],
+        "(unknown-repository): project `bookshop` has no repository `shop`",
+    );
+    refused(
+        &["w1", "api"],
+        "(already-writable): work `w1` writes to the repository `api` already",
+    );
+    let holds = "(already-held): work `w1` holds the repository `api` already";
+    refused(&["w1", "api", "--read-only"], holds);
+    assert_eq!(
+        given(&["w1", "docs", "--read-only"]),
+        [
+            "repositories: docs (read-only), api (write)",
+            "  owner: gave the repository docs (read-only) at Build"
+        ]
+    );
+    let shown: Value =
+        serde_json::from_str(&factory.ok(&["--json", "work", "show", "w1"])).unwrap();
+    let entry = json!({"entry": "command", "command": "repository", "step": "Build",
+        "description": "docs (read-only)"});
+    assert_eq!(shown["ok"]["history"][1], entry, "{shown}");
+    let holds = "(already-held): work `w1` holds the repository `docs` already";
+    refused(&["w1", "--read-only", "docs"], holds);
+
+    factory.note(
+        "The answer reaches the next session of the same visit, which proposes another flow.",
+    );
+    let report = || vec![file("report.md", "It is a specification.\n")];
+    stand_in.then("Build", proposal("report.md", report()));
+    factory.exits(10, &["answer", "--wait", "w1", "a"]);
+    let seen = stand_in.last_seen("Build");
+    assert_eq!(seen.visit, 1);
+    assert_eq!(seen.answered, ["Question: a or b?\n\nAnswer: a\n"]);
+    assert_eq!(
+        sent("Build"),
+        expected(&[("docs", false, "trunk"), ("api", true, "main")])
+    );
+    assert_eq!(
+        given(&["w1", "docs"]),
+        [
+            "repositories: docs (write), api (write)",
+            "  owner: gave the repository docs (write) at Build"
+        ]
+    );
+
+    factory.note("The owner declines the proposal, and Build does not pass.");
+    stand_in.then("Build", not_passed("steps/report.md", report()));
+    factory.exits(11, &["answer", "--wait", "w1", "Go on."]);
+    assert_eq!(stand_in.last_seen("Build").answered.len(), 2);
+    assert_eq!(
+        given(&["w1", "web", "--read-only"]),
+        [
+            "repositories: web (read-only), docs (write), api (write)",
+            "  owner: gave the repository web (read-only) at Build"
+        ]
+    );
+
+    factory.note("The owner retries the step, which commits in both repositories.");
+    let commit = |repository: &str, digit: &str| RecordedCommit {
+        repository: repository.into(),
+        commit: digit.repeat(40),
+    };
+    let built = StepOutcome {
+        commits: vec![commit("docs", "2"), commit("api", "1")],
+        ..passed(Vec::new())
+    };
+    stand_in.then("Build", built);
+    factory.exits(10, &["work", "retry", "--wait", "w1"]);
+    assert_eq!(
+        sent("Build"),
+        expected(&[
+            ("web", false, "main"),
+            ("docs", true, "trunk"),
+            ("api", true, "main")
+        ])
+    );
+    assert_eq!(
+        given(&["w1", "web"]),
+        [
+            "repositories: web (write), docs (write), api (write)",
+            "  owner: gave the repository web (write) at Approve"
+        ]
+    );
+
+    factory.note("The pull requests and the commits stand in the order of the repositories of the work, and a work that has ended takes none.");
+    let pull = |repository: &str, number| RecordedPullRequest {
+        repository: repository.into(),
+        number,
+        url: format!("https://github.com/owner/{repository}/pull/{number}"),
+        merged: false,
+        green: None,
+    };
+    let opened = StepOutcome {
+        pull_requests: vec![pull("api", 7), pull("docs", 9)],
+        ..passed(Vec::new())
+    };
+    stand_in.then("open-pull-request", opened);
+    let ended = factory.ok(&["consent", "--wait", "w1", "pass"]);
+    assert_eq!(
+        sent("open-pull-request"),
+        expected(&[
+            ("web", true, "main"),
+            ("docs", true, "trunk"),
+            ("api", true, "main")
+        ])
+    );
+    let lines = format!(
+        "\npull request: docs https://github.com/owner/docs/pull/9, checks unknown
+pull request: api https://github.com/owner/api/pull/7, checks unknown
+recorded commit: docs {}
+recorded commit: api {}\n",
+        "2".repeat(40),
+        "1".repeat(40)
+    );
+    assert!(ended.contains(&lines), "{lines} in {ended}");
+    let gone = "(not-waiting): work `w1` does not wait for the owner; it is now ended";
+    refused(&["w1", "web"], gone);
     assert!(stand_in.script_is_spent());
 }
 

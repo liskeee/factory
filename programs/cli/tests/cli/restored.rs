@@ -527,7 +527,7 @@ git commit --quiet --message mail
     factory.note("The sessions of w1 and w3 start from the recorded commit and are told of nothing that was left. That of w2 gets what the one that asked left.");
     factory.ok(&host_tools("sh"));
     let answer = |work| ["answer", work, "By SMS.", "--wait"];
-    let told = "are as the session that asked left them, with its unfinished work.\n";
+    let told = "that the session which asked could write to are as it left them, with its unfinished work.\n";
     for (work, command, found, holds, left) in [
         ("w1", answer("w1"), "base\n", "Answer: By SMS.\n", false),
         (

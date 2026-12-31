@@ -48,7 +48,7 @@ impl FirstMessage<'_> {
         if let Some(reason) = self.interrupted {
             text.push_str(&format!("This step was interrupted: {reason}."));
             text.push_str(match self.kept {
-                true => " The files under steps/ in the work folder and the repositories are as the interrupted session left them.\n",
+                true => " The files under steps/ in the work folder and the repositories that the interrupted session could write to are as it left them.\n",
                 false => "\n",
             });
         }
@@ -65,7 +65,7 @@ impl FirstMessage<'_> {
             }
             // a fresh start says above which session left them
             if self.interrupted.is_none() && self.kept {
-                text.push_str("The work folder and the repositories are as the session that asked left them, with its unfinished work.\n");
+                text.push_str("The work folder and the repositories that the session which asked could write to are as it left them, with its unfinished work.\n");
             }
         }
         text.push_str(&format!("\nRequest:\n{}\n\n", self.request.trim_end()));
@@ -176,7 +176,7 @@ mod tests {
         let message = start.text();
         for line in [
             "You run the step Build of the work w1, visit 2.",
-            "This step was interrupted: the session exited with status 3. The files under steps/ in the work folder and the repositories are as the interrupted session left them.\n",
+            "This step was interrupted: the session exited with status 3. The files under steps/ in the work folder and the repositories that the interrupted session could write to are as it left them.\n",
             "Add price alerts.",
             "Work folder: /state/works/w1/folder",
             "Why this run of the step began: The owner did not pass the consent step Approve and remarked:\nNo emoji.\n",
@@ -206,7 +206,7 @@ mod tests {
         );
         start.child_works = false;
 
-        let as_asked = "The work folder and the repositories are as the session that asked left them, with its unfinished work.\n";
+        let as_asked = "The work folder and the repositories that the session which asked could write to are as it left them, with its unfinished work.\n";
         assert!(!message.contains(as_asked), "{message}");
         start.interrupted = None;
         let message = start.text();

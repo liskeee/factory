@@ -215,11 +215,13 @@ pub fn work_view(
         rounds_used: work.rounds_used,
         round_limit: work.flow.rounds,
         commits: work
-            .commits
+            .repositories
             .iter()
-            .map(|(repository, commit)| RepositoryCommit {
-                repository: repository.clone(),
-                commit: commit.clone(),
+            .filter_map(|repository| {
+                Some(RepositoryCommit {
+                    repository: repository.name.clone(),
+                    commit: work.commits.get(&repository.name)?.clone(),
+                })
             })
             .collect(),
         history: work
@@ -261,8 +263,9 @@ pub fn work_view(
             .any(|repository| repository.writable)
             .then_some(branch),
         pull_requests: work
-            .pull_requests
-            .values()
+            .repositories
+            .iter()
+            .filter_map(|repository| work.pull_requests.get(&repository.name))
             .map(|pull| PullRequestView {
                 repository: pull.repository.clone(),
                 url: pull.url.clone(),
@@ -874,7 +877,8 @@ mod tests {
                 Command::Back => Command::Pass,
                 Command::Pass => Command::End,
                 Command::End => Command::Flow,
-                Command::Flow => Command::Harness,
+                Command::Flow => Command::Repository,
+                Command::Repository => Command::Harness,
                 Command::Harness => return None,
             })
         });
