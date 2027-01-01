@@ -8,8 +8,8 @@ use contracts::{
     WorkLine, WorkRepositoryView, utc,
 };
 use domain::{
-    Asked, CHILDREN_FILE, CLASSES, Cleanup, Command, Cost, Entry, Origin, Project, Receipt,
-    Session, StartReason, State, Status, StepKind, StopReason, Verdict, Work,
+    Asked, CHILDREN_FILE, CLASSES, Cleanup, Command, Cost, Entry, Operation, Origin, Project,
+    Receipt, Session, StartReason, State, Status, StepKind, StopReason, Verdict, Work,
 };
 use workflow::Wait;
 
@@ -851,6 +851,36 @@ pub fn pending(work: &Work) -> Option<PendingDecision> {
                 })
                 .collect(),
         ),
+        // No command answers it, since somebody merges them on the hosting. What a poll finds merged is recorded with
+        // the end of the step alone, so until then one of several may stand here that is merged already.
+        Status::Ready { step }
+            if work.flow.steps[*step].kind == StepKind::Operation(Operation::WaitForMerge) =>
+        {
+            let recorded = |name: &str| work.pull_requests.get(name);
+            let mut open: Vec<_> = work
+                .repositories
+                .iter()
+                .filter_map(|repository| recorded(&repository.name))
+                .filter(|pull| !pull.merged)
+                .map(|pull| pull.url.clone())
+                .collect();
+            if open.is_empty() {
+                // the owner opened it by hand and passed the step that opens it
+                let written = work.written().into_iter();
+                open = written
+                    .filter(|commit| recorded(&commit.repository).is_none())
+                    .map(|commit| format!("the pull request of {}", commit.repository))
+                    .collect();
+            }
+            if open.is_empty() {
+                return None;
+            }
+            let (step, open) = (name(*step), open.join(", "));
+            (
+                format!("waiting at {step} for the merge of {open}"),
+                Vec::new(),
+            )
+        }
         _ => return None,
     };
     Some(PendingDecision {
@@ -876,7 +906,9 @@ pub fn held_harnesses(state: &State) -> Vec<HeldHarness> {
 mod tests {
     use std::iter::successors;
 
-    use domain::{Event, ListedWork, ProjectData};
+    use domain::{
+        Event, ListedWork, ProjectData, RecordedCommit, RecordedPullRequest, WorkRepository,
+    };
     use serde_json::Value;
 
     use super::*;
@@ -1039,6 +1071,100 @@ mod tests {
             .collect();
         let first = "Fix it:\n\\u{1b}[2J\\u{9}the route.\\u{d}\n";
         assert_eq!(shown, [(1, first), (2, "Read it.")]);
+    }
+
+    #[test]
+    fn a_work_at_wait_for_merge_waits_for_the_owner_with_each_pull_request_not_merged_yet() {
+        const FLOW: &str = "flow merging\nrounds 1\nsession Build class=standard\noperation open-pull-request back=Build\noperation wait-for-checks back=Build\noperation wait-for-merge\n";
+        let repositories = ["web", "api", "docs"].map(|name| WorkRepository {
+            name: name.into(),
+            writable: true,
+            address: format!("github:shop/{name}"),
+            base: "main".into(),
+        });
+        let filed = Event::WorkFiled {
+            work: "w1".into(),
+            project: "shop".into(),
+            flow: FLOW.into(),
+            harness: "stand-in".into(),
+            checking_harness: None,
+            earlier: None,
+            repositories: repositories.into(),
+            toolchains: Vec::new(),
+            child_flows: Vec::new(),
+            parent: None,
+        };
+        let ended = |step, commits, pull_requests| Event::StepEnded {
+            work: "w1".into(),
+            step,
+            verdict: Verdict::Passed { report: None },
+            files: Vec::new(),
+            removed: Vec::new(),
+            commits,
+            conflicts: Vec::new(),
+            pull_requests,
+            reviews: Vec::new(),
+            usage: None,
+        };
+        let told = |written: &[&str], opened: &[(&str, bool)]| -> Vec<Option<String>> {
+            let commits = written.iter().map(|name| RecordedCommit {
+                repository: name.to_string(),
+                commit: "1".repeat(40),
+            });
+            let pulls = opened.iter().map(|(name, merged)| RecordedPullRequest {
+                repository: name.to_string(),
+                number: 7,
+                url: format!("https://hosting/{name}/7"),
+                merged: *merged,
+                green: None,
+            });
+            let project = Event::ProjectSet(ProjectData {
+                project: "shop".into(),
+                ..ProjectData::default()
+            });
+            let walk = [
+                project,
+                filed.clone(),
+                ended(0, commits.collect(), Vec::new()),
+                ended(1, Vec::new(), pulls.collect()),
+                ended(2, Vec::new(), Vec::new()),
+            ];
+            // behind the filing and behind the end of each step
+            (2..=walk.len())
+                .map(|events| {
+                    let events = walk[..events].iter().zip(0..);
+                    let state = State::fold(events.map(|(event, at)| (at, 0, event)));
+                    assert_eq!(state.fault, None);
+                    let entry = pending(&state.works[0])?;
+                    assert_eq!(entry.commands, [""; 0], "the merge is made on the hosting");
+                    Some(entry.description)
+                })
+                .collect()
+        };
+        let waiting = |pulls: &str| {
+            let told = format!("waiting at wait-for-merge for the merge of {pulls}");
+            vec![None, None, None, Some(told)]
+        };
+
+        let opened = [("api", false), ("docs", true), ("web", false)];
+        assert_eq!(
+            told(&["api", "docs", "web"], &opened),
+            waiting("https://hosting/web/7, https://hosting/api/7"),
+            "in the order of the work, without the merged one"
+        );
+        assert_eq!(
+            told(&["api"], &[]),
+            waiting("the pull request of api"),
+            "one that the owner opened by hand and no step recorded"
+        );
+        // the base may hold the commit of web already, and then it never gets a pull request
+        assert_eq!(
+            told(&["api", "web"], &[("api", false)]),
+            waiting("https://hosting/api/7")
+        );
+        // the next poll passes the step
+        assert_eq!(told(&[], &[]), vec![None; 4]);
+        assert_eq!(told(&["api"], &[("api", true)]), vec![None; 4]);
     }
 
     #[test]
