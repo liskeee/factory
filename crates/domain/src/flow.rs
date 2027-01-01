@@ -552,6 +552,19 @@ mod tests {
     }
 
     #[test]
+    fn each_operation_and_consent_of_the_library_that_follows_a_build_goes_back_to_it() {
+        for text in LIBRARY {
+            let flow = Flow::parse(text).unwrap();
+            let Some(build) = flow.steps.iter().position(|step| step.name == "Build") else {
+                continue;
+            };
+            for step in &flow.steps[build + 1..] {
+                assert_eq!(step.back, Some(build), "{} of {}", step.name, flow.name);
+            }
+        }
+    }
+
+    #[test]
     fn refuses_a_flow_without_rounds() {
         assert!(Flow::parse("flow f\nsession A class=strong\n").is_err());
     }

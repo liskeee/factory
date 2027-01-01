@@ -6,4 +6,4 @@ session Review class=strong skill=review skills=requesting-code-review back=Buil
 operation open-pull-request back=Build
 operation wait-for-checks back=Build
 consent Approve back=Build
-operation wait-for-merge
+operation wait-for-merge back=Build
