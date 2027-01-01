@@ -2009,7 +2009,7 @@ fn wait_for_merge_lets_the_walker_go_between_its_polls_until_the_pull_request_is
     factory.note("The owner merges the pull request by hand after two polls of Wait for merge.");
     stand_in
         .then("Build", built())
-        .then("open-pull-request", opened)
+        .then("open-pull-request", opened.clone())
         .then_end("wait-for-merge", not_yet(Duration::from_millis(50)))
         .then_end("wait-for-merge", not_yet(Duration::from_millis(50)))
         .then("wait-for-merge", passed(Vec::new()));
@@ -2039,7 +2039,7 @@ fn wait_for_merge_lets_the_walker_go_between_its_polls_until_the_pull_request_is
     factory.note("A second work waits for a merge an hour away; the owner ends it meanwhile.");
     stand_in
         .then("Build", built())
-        .then("open-pull-request", passed(Vec::new()))
+        .then("open-pull-request", opened)
         .then_end("wait-for-merge", not_yet(Duration::from_secs(3600)));
     file_merging(false);
     for _ in 0..500 {
@@ -2051,8 +2051,13 @@ fn wait_for_merge_lets_the_walker_go_between_its_polls_until_the_pull_request_is
     assert!(stand_in.script_is_spent());
     let show = factory.ok(&["work", "show", "w2"]);
     assert!(show.contains("status: running wait-for-merge\n"), "{show}");
+    assert_eq!(
+        factory.ok(&["pending"]),
+        "bookshop w2: waiting at wait-for-merge for the merge of https://github.com/owner/api/pull/7\n"
+    );
     let ended = factory.run(&["work", "end", "w2", "--wait"]);
     assert_eq!(ended.status, 0, "{}{}", ended.stdout, ended.stderr);
+    assert_eq!(factory.ok(&["pending"]), "nothing waits for the owner\n");
     assert!(
         stand_in.cleaned("w2"),
         "the walker was let go for the cleanup"
