@@ -1028,8 +1028,6 @@ impl<H: Hosting, P: Publisher> Operations<'_, H, P> {
     // One poll: it holds the thread of its step no longer than its requests, so that an end reaches the work.
     fn wait_for_merge(&mut self, targets: &[Target]) -> Result<StepEnd, String> {
         let mut open = Vec::new();
-        let mut reports = Vec::new();
-        let mut conflicts = Vec::new();
         for target in targets {
             let hosted = &target.hosted;
             let pull = match self.listed(target) {
@@ -1039,40 +1037,52 @@ impl<H: Hosting, P: Publisher> Operations<'_, H, P> {
             match pull.state {
                 PullState::Merged => {}
                 PullState::Closed => return Ok(closed(hosted)),
-                // the hosting merges none that conflicts, so this wait would have no end; the first turn may still find
-                // the head of the round before, whose conflict the push resolved
-                PullState::Open
-                    if pull.conflicts == Some(true)
-                        && (pull.head == target.commit || target.seen.is_some()) =>
-                {
-                    match self.conflict(hosted, &pull) {
-                        Ok((report, conflict)) => {
-                            reports.push(report);
-                            conflicts.push(conflict);
-                        }
-                        Err(error) => return Ok(self.failed(hosted, &error)),
-                    }
-                }
                 PullState::Open => open.push((target, pull)),
+            }
+        }
+        if open.is_empty() {
+            return Ok(passed(Vec::new()));
+        }
+        // A fix is pushed with the recorded commit of every other repository, and no push takes one where somebody else
+        // moved the branch. Without a cause for a fix the owner can still merge, and the wait goes on.
+        let moved = open
+            .iter()
+            .find(|(target, pull)| pull.head != target.commit);
+        let moved = moved.map(|(target, pull)| self.moved(target, pull));
+        let mut reports = Vec::new();
+        let mut conflicts = Vec::new();
+        // the hosting merges none that conflicts, so this wait would have no end
+        for (target, pull) in &open {
+            if pull.conflicts != Some(true) {
+                continue;
+            }
+            if let Some(moved) = moved {
+                return Ok(moved);
+            }
+            match self.conflict(&target.hosted, pull) {
+                Ok((report, conflict)) => {
+                    reports.push(report);
+                    conflicts.push(conflict);
+                }
+                Err(error) => return Ok(self.failed(&target.hosted, &error)),
             }
         }
         if !reports.is_empty() {
             return Ok(not_passed(reports, conflicts, Vec::new()));
         }
-        if open.is_empty() {
-            return Ok(passed(Vec::new()));
-        }
         let mut reviews = Vec::new();
-        for (target, pull) in open {
-            let hosted = &target.hosted;
+        for (target, pull) in &open {
             // at every poll, since the hosting moves `updated_at` of the pull request for some reviews and not for others
-            match self.review(target, &pull) {
+            match self.review(target, pull) {
                 Ok(Some((report, found))) => {
+                    if let Some(moved) = moved {
+                        return Ok(moved);
+                    }
                     reports.push(report);
                     reviews.extend(found);
                 }
                 Ok(None) => {}
-                Err(error) => return Ok(self.failed(hosted, &error)),
+                Err(error) => return Ok(self.failed(&target.hosted, &error)),
             }
         }
         Ok(match reports.is_empty() {
@@ -4458,21 +4468,46 @@ Remark 5.
         let (end, _) = waiting_for_merge(Some(conflicting(COMMIT)), false);
         assert_eq!(end, conflict);
 
-        // the owner may have pushed to the branch by hand before the base moved
-        let (end, hosting) = waiting_for_merge(Some(conflicting("4444")), false);
-        assert_eq!(end, NOT_YET);
         let turn = |hosting: &FakeHosting, request: &StepRequest| {
             run(hosting, &mut FakePublisher::default(), 0, request)
         };
-        let end = turn(&hosting, &request(Operation::WaitForMerge, None));
-        assert_eq!(end, conflict);
-
         // also beside a pull request that is merged already, or that the owner can still merge
         for api in [with(PullState::Merged), open(COMMIT)] {
             let hosting = hosting_two(api, conflicting(WEB_COMMIT));
             let end = turn(&hosting, &request_two(Operation::WaitForMerge));
             let names = conflicts(&end).iter().map(|found| &found.repository);
             assert_eq!(names.collect::<Vec<_>>(), ["web"]);
+        }
+    }
+
+    // A fix on the recorded commit could never be pushed, so no session starts one.
+    #[test]
+    fn wait_for_merge_sends_nothing_back_from_a_branch_that_holds_a_commit_of_somebody_else() {
+        let moved = "the branch factory/main/w1 moved under the factory: the pull request holds 4444, the factory verified ";
+        let request = request_two(Operation::WaitForMerge);
+        let turn = |hosting: &FakeHosting| run(hosting, &mut FakePublisher::default(), 0, &request);
+
+        let hosting = hosting_two(open(COMMIT), conflicting("4444"));
+        assert_eq!(turn(&hosting), NOT_YET, "the hosting may lag behind a push");
+        let refused = format!("{moved}{WEB_COMMIT} (repository web)");
+        assert_eq!(refusal(&turn(&hosting)), refused);
+
+        // with neither a conflict nor a request for changes the owner can still merge it
+        let hosting = hosting_two(open(COMMIT), open("4444"));
+        for _ in 0..3 {
+            assert_eq!(turn(&hosting), NOT_YET);
+        }
+        reviewing(&hosting, "web", vec![review(5, "jan", true)]);
+        assert_eq!(refusal(&turn(&hosting)), refused);
+
+        // nor from the other repository, since the commits of both are pushed after the fix
+        let conflict = hosting_two(open("4444"), conflicting(WEB_COMMIT));
+        let reviewed = hosting_two(open("4444"), open(WEB_COMMIT));
+        reviewing(&reviewed, "web", vec![review(5, "jan", true)]);
+        for hosting in [conflict, reviewed] {
+            assert_eq!(turn(&hosting), NOT_YET);
+            let refused = format!("{moved}{COMMIT} (repository api)");
+            assert_eq!(refusal(&turn(&hosting)), refused);
         }
     }
 
